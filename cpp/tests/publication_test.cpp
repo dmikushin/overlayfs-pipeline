@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// countAdmission and publishHead against the Go goldens (tests/formats), Go's
+// stale-head sentence, and the counter under concurrent writers. The
+// concurrency cases fork real children that each run countAdmission on one
+// state directory: the flock is the only thing between them and a lost count.
+
+#include <sys/stat.h>
+
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/publication.hpp"
+#include "core/sysx.hpp"
+#include "support.hpp"
+
+#ifndef WS_FORMATS_DIR
+#error "WS_FORMATS_DIR: tests/formats of this source tree"
+#endif
+#ifndef WS_SELF
+#error "WS_SELF: this test binary"
+#endif
+
+namespace {
+
+std::string golden_body(const std::string &name) {
+    const std::string path = std::string(WS_FORMATS_DIR) + "/" + name + ".golden";
+    const std::string raw = ws::test::read_file(path);
+    EXPECT_FALSE(raw.empty()) << "missing golden " << path;
+    EXPECT_TRUE(raw.starts_with("# golden ")) << path;
+    std::string_view rest = raw;
+    while (rest.starts_with('#')) {
+        const std::size_t nl = rest.find('\n');
+        if (nl == std::string_view::npos) {
+            return {};
+        }
+        rest.remove_prefix(nl + 1);
+    }
+    return std::string(rest);
+}
+
+// Go's atoiFile count: positive decimal, no line ends.
+std::int64_t counter_of(const std::string &state) {
+    const std::string text = ws::test::read_file(ws::admissions_path(state));
+    EXPECT_FALSE(text.empty()) << "the counter file is missing";
+    return text.empty() ? -1 : std::stoll(text);
+}
+
+// The corpus name of the golden recorded after ADMISSION admissions.
+std::string admission_golden(int after) { return "admission-counter-after-" + std::to_string(after); }
+
+constexpr std::chrono::milliseconds kLockWait{5000};
+
+} // namespace
+
+TEST(Publication, CounterAfterEveryAdmissionMatchesGoGolden) {
+    ws::test::TempDir dir;
+    // The state does not exist yet: countAdmission's MkdirAll of the lock
+    // directory is what creates it, as on a first admission after a wipe.
+    const std::string state = dir("state");
+
+    // The corpus's cfg.MaintenanceEvery (format_corpus_test.go:224).
+    constexpr int kEvery = 10;
+    for (int i = 1; i <= kEvery; ++i) {
+        auto due = ws::count_admission(state, kEvery, kLockWait);
+        ASSERT_TRUE(due) << "admission " << i << ": " << due.error().to_string();
+        EXPECT_EQ(*due, i == 1) << "each admission but the first follows a counter that is not 0";
+        const std::string bytes = ws::test::read_file(ws::admissions_path(state));
+        EXPECT_EQ(bytes, golden_body(admission_golden(i))) << "after admission " << i;
+    }
+    EXPECT_EQ(counter_of(state), 0) << "the tenth admission resets the counter, which schedules the sweep";
+
+    // The lock directory is the writer's, created 0700 by MkdirAll.
+    struct stat st {};
+    ASSERT_EQ(::stat(ws::locks_dir(state).c_str(), &st), 0);
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+    EXPECT_EQ(st.st_mode & 07777, 0700u);
+    ASSERT_EQ(::stat((ws::locks_dir(state) + "/admission.lock").c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 07777, 0600u);
+}
+
+TEST(Publication, CounterDefaultsToZeroWhenTheFileIsMissingOrInvalid) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    auto first = ws::count_admission(state, 10, kLockWait);
+    ASSERT_TRUE(first);
+    EXPECT_TRUE(*first);
+    EXPECT_EQ(counter_of(state), 1);
+
+    // Go's Atoi takes a sign and a range; atoiFile then wants value >= 0.
+    for (const char *invalid : {"-3\n", "abc\n", "99999999999999999999999\n", "3.5\n"}) {
+        std::ofstream out(ws::admissions_path(state), std::ios::binary | std::ios::trunc);
+        out << invalid;
+        out.close();
+        auto due = ws::count_admission(state, 10, kLockWait);
+        ASSERT_TRUE(due) << invalid;
+        EXPECT_TRUE(*due) << "an invalid count reads as 0, which is due: " << invalid;
+        EXPECT_EQ(counter_of(state), 1);
+    }
+
+    // " 7 \n" is what writeAtomic of 7 writes with a stray space: a valid 7.
+    std::ofstream out(ws::admissions_path(state), std::ios::binary | std::ios::trunc);
+    out << " 7 \n";
+    out.close();
+    auto eighth = ws::count_admission(state, 10, kLockWait);
+    ASSERT_TRUE(eighth);
+    EXPECT_FALSE(*eighth);
+    EXPECT_EQ(counter_of(state), 8);
+}
+
+// Same bytes when MkdirAll of the lock directory has nothing to create: the
+// state exists already, as in the corpus's own case.
+TEST(Publication, CounterWritesIntoAnExistingState) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    auto due = ws::count_admission(state, 10, kLockWait);
+    ASSERT_TRUE(due) << due.error().to_string();
+    EXPECT_TRUE(*due);
+    EXPECT_EQ(ws::test::read_file(ws::admissions_path(state)), golden_body("admission-counter-after-1"));
+}
+
+TEST(Publication, MaintenanceEveryBelowOneIsRefused) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    auto refused = ws::count_admission(state, 0, kLockWait);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().text, "maintenance_every must be at least 1")
+        << "the config validation rule reads the same";
+    EXPECT_FALSE(std::filesystem::exists(ws::admissions_path(state)));
+}
+
+TEST(Publication, HeadCasAdvancesOnTheMatchingGeneration) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    // No head file yet: readHead reads a missing head as "".
+    ASSERT_TRUE(ws::publish_head(state, "", "published-1"));
+    EXPECT_EQ(ws::test::read_file(ws::head_path(state)), golden_body("publication-head"))
+        << "publication-head.golden is publishHead's first write";
+    // The lock file publishHead created, 0600, as os.OpenFile(0700 omitted) 0600.
+    struct stat st {};
+    ASSERT_EQ(::stat(ws::publish_lock_path(state).c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 07777, 0600u);
+
+    ASSERT_TRUE(ws::publish_head(state, "published-1", "published-2"));
+    EXPECT_EQ(ws::test::read_file(ws::head_path(state)), "published-2\n");
+    // Trailing whitespace is trimmed by readHead, so "published-2\n" is the
+    // expected generation the next build holds.
+    ASSERT_TRUE(ws::publish_head(state, "published-2", "published-3"));
+    EXPECT_EQ(ws::test::read_file(ws::head_path(state)), "published-3\n");
+
+    auto head = ws::read_head(state);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(*head, "published-3");
+}
+
+TEST(Publication, HeadCasRefusesAStaleGenerationWithGoWording) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    ASSERT_TRUE(ws::publish_head(state, "", "published-1"));
+    ASSERT_TRUE(ws::publish_head(state, "published-1", "published-2"));
+
+    // publication.go:517, fmt.Errorf("%w: built on %q, head is %q; %q was not published").
+    // The values are the shapes a generation name has: a semver tag, a dated
+    // name with a leading dash. None of them needs %q's escaping, so the
+    // sentence is plain quoting around each.
+    auto stale = ws::publish_head(state, "v1.20.9", "-2023-01-15");
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error().text,
+              "stale generation: built on \"v1.20.9\", head is \"published-2\"; "
+              "\"-2023-01-15\" was not published");
+    EXPECT_EQ(ws::test::read_file(ws::head_path(state)), "published-2\n") << "a refused publish writes nothing";
+
+    // An empty expected against a head that exists is the same refusal.
+    auto empty_expected = ws::publish_head(state, "", "published-4");
+    ASSERT_FALSE(empty_expected);
+    EXPECT_EQ(empty_expected.error().text,
+              "stale generation: built on \"\", head is \"published-2\"; \"published-4\" was not published");
+}
+
+TEST(Publication, HeadRefusesAnEmptyHeadFile) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    // TempDir's itself is the state directory.
+    std::ofstream(state + "/head", std::ios::binary) << " \n";
+    // readHead (publication.go:38-41): an existing blank head is an error.
+    auto refused = ws::read_head(state);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().text, "generation head file " + state +
+                                        "/head is empty; restore it with `restore -head` or remove it to "
+                                        "reseed");
+    auto publish = ws::publish_head(state, "", "published-1");
+    ASSERT_FALSE(publish);
+    EXPECT_EQ(publish.error().text, refused.error().text);
+}
+
+// The read-compare-write of publishHead is one critical section: of ten
+// writers that all expect the same generation, exactly one advances the head
+// and nine are refused stale. Without the lock two read the same head and both
+// write, and the head then names a generation no writer was admitted on.
+TEST(Publication, ConcurrentPublishKeepsOneWinner) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    ASSERT_TRUE(ws::publish_head(state, "", "base"));
+
+    std::vector<std::unique_ptr<ws::test::Exec>> writers;
+    for (int i = 0; i < 10; ++i) {
+        // Inherited env, like the admission children: both configurations run.
+        writers.push_back(std::make_unique<ws::test::Exec>(
+            WS_SELF, std::vector<std::string>{"--publish-cas", state, "base", "w" + std::to_string(i)}));
+    }
+    int won = 0;
+    int stale = 0;
+    for (auto &writer : writers) {
+        const int status = writer->wait();
+        if (status == 0) {
+            ++won;
+        } else if (status == 2) {
+            ++stale;
+        } else {
+            ADD_FAILURE() << "a writer exited " << status;
+        }
+    }
+    EXPECT_EQ(won, 1) << "lost update: two publishes advanced the same generation";
+    EXPECT_EQ(stale, 9);
+    const std::string head = ws::test::read_file(ws::head_path(state));
+    ASSERT_EQ(head.size(), 3u) << head;
+    EXPECT_EQ(head[0], 'w') << head;
+    EXPECT_EQ(head[2], '\n') << head;
+}
+
+TEST(Publication, ConcurrentAdmissionsLoseNoCount) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    // EVERY 10 and 17 admissions per child: the last per-child counter is
+    // (children * perChild) mod 10, while every intermediate count differs
+    // from it, so a lost or duplicated admission lands on another number.
+    constexpr int kEvery = 10;
+    constexpr int kChildren = 8;
+    constexpr int kPerChild = 17;
+    // Longer than the default lock timeout (600 s) nowhere: a child that waits
+    // out a sibling's 20 ms poll still holds well inside this bound.
+    constexpr std::chrono::milliseconds kWait{30000};
+
+    std::vector<std::unique_ptr<ws::test::Exec>> children;
+    for (int i = 0; i < kChildren; ++i) {
+        // Inherited env: the release and testhooks binaries both run this mode.
+        children.push_back(std::make_unique<ws::test::Exec>(
+            WS_SELF, std::vector<std::string>{"--admission-count", state, std::to_string(kPerChild),
+                                              std::to_string(kEvery), std::to_string(kWait.count())}));
+    }
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        EXPECT_EQ(children[i]->wait(), 0) << "child " << i;
+    }
+    const std::int64_t total = static_cast<std::int64_t>(kChildren) * kPerChild;
+    EXPECT_EQ(counter_of(state), total % kEvery)
+        << "a lost count leaves the counter at something else; " << total << " serialized admissions from "
+        << kChildren << " processes";
+}

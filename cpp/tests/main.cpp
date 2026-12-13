@@ -9,8 +9,13 @@
 //                                        atomic_write(PATH, BYTES) with
 //                                        BUILD_SNAPSHOTTER_TEST_KILL_AT=POINT
 //                                        set in this process; exit 0 or 1
+//   <binary> --admission-count STATE COUNT EVERY WAIT_MS
+//                                        COUNT countAdmission calls, no output
+//   <binary> --publish-cas STATE EXPECTED NEXT
+//                                        one publishHead; exit 0 or 2 (stale)
 //   <binary> --gtest_filter=...          gtest
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +28,7 @@
 #include "core/audit.hpp"
 #include "core/journal.hpp"
 #include "core/killpoint.hpp"
+#include "core/publication.hpp"
 #include "core/store_loss.hpp"
 #include "support.hpp"
 #include "sys/stdfs.hpp"
@@ -90,6 +96,30 @@ int helper_main(int argc, char **argv) {
             return 1;
         }
         return 0;
+    }
+    // --admission-count STATE COUNT EVERY WAIT_MS: COUNT admissions against one
+    // state directory in this process, the child of the concurrency test.
+    if (mode == "--admission-count" && argc == 6) {
+        const int count = std::stoi(argv[3]);
+        const int every = std::stoi(argv[4]);
+        const auto wait = std::chrono::milliseconds(std::stoll(argv[5]));
+        for (int i = 0; i < count; ++i) {
+            if (!ws::count_admission(argv[2], every, wait)) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    // --publish-cas STATE EXPECTED NEXT: one publishHead compare-and-swap.
+    // Exit 0 published, 2 the stale refusal (Go's sentence on stderr), 1 any
+    // other failure.
+    if (mode == "--publish-cas" && argc == 5) {
+        auto r = ws::publish_head(argv[2], argv[3], argv[4]);
+        if (r) {
+            return 0;
+        }
+        std::fprintf(stderr, "%s\n", r.error().text.c_str());
+        return !r.error().text.empty() && r.error().text.starts_with(ws::kStaleHead) ? 2 : 1;
     }
     if (mode.rfind("--gtest", 0) == 0 || mode.rfind("-", 0) != 0) {
         return -1; // not a helper mode: gtest's own arguments

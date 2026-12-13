@@ -128,6 +128,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/audit.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/sysx.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/path_util.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/publication.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env.cpp"
     "${WS_CHILD_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
@@ -139,16 +141,23 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/space_ledger.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_rechain.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_lifecycle.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/handover.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
 target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
@@ -160,6 +169,9 @@ endif()
 
 add_executable(wscore_control "${CMAKE_CURRENT_SOURCE_DIR}/control_main.cpp")
 target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+add_executable(wscore_handover "${CMAKE_CURRENT_SOURCE_DIR}/handover_main.cpp")
+target_link_libraries(wscore_handover PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_client "${CMAKE_CURRENT_SOURCE_DIR}/client_main.cpp")
 target_link_libraries(wscore_client PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
@@ -179,6 +191,11 @@ target_link_libraries(wscore_samples PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 # process's environment and not a value the test process already cached.
 add_executable(wscore_rechain_child "${CMAKE_CURRENT_SOURCE_DIR}/rechain_child_main.cpp")
 target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# Fresh exec for the create/remove kill points. The hook reads this process's
+# environment, not a value the test process already cached.
+add_executable(wscore_lifecycle_child "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_child_main.cpp")
+target_link_libraries(wscore_lifecycle_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -252,12 +269,15 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
+    "WS_HANDOVER=\"$<TARGET_FILE:wscore_handover>\""
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
+    "WS_LIFECYCLE_CHILD=\"$<TARGET_FILE:wscore_lifecycle_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
+    "WS_ENGINE_TESTDATA=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata\""
     "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
     "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
