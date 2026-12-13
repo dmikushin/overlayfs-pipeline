@@ -139,6 +139,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_base.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/project_claim.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/space_ledger.cpp"
