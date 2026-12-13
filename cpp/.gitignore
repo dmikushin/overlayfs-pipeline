@@ -1,0 +1,10 @@
+# In-source CMake outputs. Configure out of tree; these names are what an
+# accidental configure of this directory writes, and they are not sources.
+CMakeCache.txt
+CMakeFiles/
+CTestTestfile.cmake
+Makefile
+cmake_install.cmake
+Testing/
+build/
+*.log

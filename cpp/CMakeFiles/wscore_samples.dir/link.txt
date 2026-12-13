@@ -1,1 +1,0 @@
-/usr/bin/c++ -O2 -g -DNDEBUG -Wl,--dependency-file=CMakeFiles/wscore_samples.dir/link.d CMakeFiles/wscore_samples.dir/core/samples_main.cpp.o -o wscore_samples  -Wl,--start-group libwscore.a -Wl,--end-group
