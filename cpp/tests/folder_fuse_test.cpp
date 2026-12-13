@@ -7,6 +7,8 @@
 
 #include "core/folder_fuse.hpp"
 
+#include "support.hpp"
+
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -530,6 +532,72 @@ TEST(FolderFuse, TrailingSlashRepoDerivesGoShadowPath) {
     request.git_repo = "/x.git";
     EXPECT_NE(ws::folder_mount_options(request).find(",git_dir=/shadows/x.git,"), std::string::npos)
         << ws::folder_mount_options(request);
+}
+
+// R13: start_folder_mount's spawn_scrubbed starts the binary in its own session.
+// The binary here records that session, then execs the real fork. /proc/<daemon
+// pid>/stat field 6 is the daemon's session; the fork's daemonize also calls
+// setsid, so that field differs even without our setsid. The recorded session
+// is the one spawn_scrubbed created, and it is what fails if that call goes
+// back to a fork without setsid.
+TEST(FolderFuse, MountDaemonLeadsItsOwnSession) {
+    std::filesystem::create_directories(kScratch);
+    if (!std::filesystem::is_regular_file(kFuseBin)) {
+        FAIL() << "pinned fork binary missing at " << kFuseBin;
+    }
+    MountGuard guard;
+    guard.root = std::string(kScratch) + "/session-" + std::to_string(::getpid());
+    std::filesystem::remove_all(guard.root);
+    const std::string lower = guard.root + "/lower";
+    const std::string mnt = guard.root + "/mnt";
+    const std::string store = guard.root + "/store";
+    const std::string sid_path = guard.root + "/sid";
+    for (const std::string &d : {lower, mnt, store + "/upper", store + "/work", store + "/trash"}) {
+        std::filesystem::create_directories(d);
+    }
+    std::ofstream(lower + "/hello") << "from-lower\n";
+    const std::string shim = guard.root + "/shim";
+    {
+        std::ofstream out(shim);
+        out << "#!/usr/bin/python3\n"
+            << "import os, sys\n"
+            << "open('" << sid_path << "', 'w').write(str(os.getsid(0)) + '\\n')\n"
+            << "os.execv('" << kFuseBin << "', ['" << kFuseBin << "'] + sys.argv[1:])\n";
+    }
+    ASSERT_EQ(::chmod(shim.c_str(), 0755), 0);
+
+    ws::FolderMountRequest request;
+    request.id = "r13-session";
+    request.store = store;
+    request.lowers = {lower};
+    request.mountpoint = mnt;
+    request.owner_uid = static_cast<int>(::getuid());
+    request.owner_gid = static_cast<int>(::getgid());
+    request.trash_max_bytes = 1048576;
+    request.max_upper_bytes = 8388608;
+    auto started = ws::start_folder_mount(shim, request);
+    if (!started) {
+        const std::string text = started.error().to_string();
+        if (text.find("Operation not permitted") != std::string::npos ||
+            text.find("Permission denied") != std::string::npos) {
+            GTEST_SKIP() << "FUSE mount not permitted for this user: " << text;
+        }
+        FAIL() << text;
+    }
+    guard.mounted = *started;
+    const long self = ws::test::proc_sid(::getpid());
+    const long daemon = ws::test::proc_sid(started->pid);
+    ASSERT_GT(self, 0);
+    ASSERT_GT(daemon, 0) << "daemon pid " << started->pid;
+    EXPECT_NE(daemon, self);
+    std::ifstream sid_in(sid_path);
+    long spawned = -1;
+    sid_in >> spawned;
+    EXPECT_GT(spawned, 0) << "spawn_scrubbed's child did not record its session";
+    EXPECT_NE(spawned, self);
+    auto stopped = ws::stop_folder_mount(*started);
+    ASSERT_TRUE(stopped) << stopped.error().to_string();
+    guard.mounted.reset();
 }
 
 } // namespace

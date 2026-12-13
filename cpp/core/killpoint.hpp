@@ -19,6 +19,11 @@
 // variable; the port's store code reads it with ws::store_kill_at() when store
 // points are ported. Until then a point named only in STORE_KILL_AT does not
 // fire, the same as in Go, where killPoint() reads KILL_AT only.
+//
+// BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS is not a point: publish_delay() reads
+// it on each call and sleeps, widening publishHead's read-compare-write window
+// so that ConcurrentPublishKeepsOneWinner fails when the flock is removed. It
+// has no Go counterpart (the Go test observes the race without it).
 
 #pragma once
 
@@ -71,6 +76,13 @@ void die(std::string_view point) noexcept;
 /// Not WS_KILL_POINT: that macro reads KILL_AT only, and a point named only
 /// in STORE_KILL_AT must not fire there.
 void die_store(std::string_view point) noexcept;
+
+/// BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS: how long publish_head holds its
+/// lock after reading the head and before writing it, widening the
+/// read-compare-write window so a test can observe the flock. Read once per
+/// call; unset, empty or not a positive decimal is no delay, and the release
+/// is always no delay.
+void publish_delay();
 
 } // namespace testhook
 } // namespace ws

@@ -101,6 +101,17 @@ std::expected<std::string, IoError> service_git_output(const FolderRecord &folde
                                                       std::string_view gitdir,
                                                       const std::vector<std::string> &args);
 
+/// run_git: git ARGV_AFTER with ENV as the whole environment and STDIN_BYTES
+/// on stdin, in a session of its own (R13), from /. What the tests call to
+/// observe the process the service starts.
+struct GitRan {
+    int code = -1;
+    std::string out;
+    std::string err;
+};
+GitRan service_git_run(const std::vector<std::string> &argv_after, const std::vector<std::string> &env,
+                       std::string_view stdin_bytes);
+
 /// The argv of the last git this process exec'd (program name first). Tests
 /// compare it to the builder. Empty before any run.
 const std::vector<std::string> &last_git_argv();

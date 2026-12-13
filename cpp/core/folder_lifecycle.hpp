@@ -31,6 +31,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/audit.hpp"
 #include "core/folder_fuse.hpp"
 #include "core/journal_folder.hpp"
 #include "core/snapstore.hpp"
@@ -110,6 +111,9 @@ struct LifecycleWorld {
     double lease_idle_seconds = 300;
     bool check_linger = true;
     ShadowTake take_shadow;
+    /// The folder pass's audit sink (folderTickAfter, folderReap). Null writes
+    /// nothing: the daemon passes its session, a test a recorder.
+    AuditRecordSink *audit = nullptr;
 };
 
 struct FolderCreateResult {
@@ -159,5 +163,13 @@ std::string folder_lost_reason(const FolderRecord &record);
 /// The mount folder_fuse started for this record, found by who holds
 /// store/lock.alive. No holder: fusermount3 -u -z only, no signal.
 std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record);
+
+/// liveLease.holder when the record's lease is live, else "". Expiry uses the
+/// wall clock and world.lease_idle_seconds, as folder_lease.go does.
+std::string live_lease_holder(const LifecycleWorld &world, const FolderRecord &record);
+
+/// capture_git: /usr/bin/git ARGS, stdout trimmed, stderr inherited. The child
+/// leads its own session (R13). published_commit calls this.
+std::expected<std::string, IoError> lifecycle_capture_git(const std::vector<std::string> &args);
 
 } // namespace ws

@@ -1266,54 +1266,6 @@ std::expected<std::string, IoError> read_all_fd(int fd, int64_t limit) {
 
 bool snapshot_missing(const IoError &error) { return error.errno_value == ENOENT; }
 
-std::expected<ProjectRecord, IoError> load_project(const OverlayConfig &cfg, std::string_view name) {
-    const std::string path = record_path(cfg, name);
-    auto bytes = ovl::sys::stdfs::read_to_string(path);
-    if (!bytes) {
-        return std::unexpected(err_errno(bytes.error()));
-    }
-    auto parsed = ws::json::parse(*bytes);
-    if (!parsed || !parsed->is_object()) {
-        return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: " +
-                                                    (parsed ? "not an object" : parsed.error())));
-    }
-    ProjectRecord record;
-    if (const ws::json::Value *file = parsed->field("file")) {
-        if (file->kind() != ws::json::Value::Kind::String) {
-            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
-                                                    "file is not a string"));
-        }
-        record.file = file->str();
-    }
-    if (const ws::json::Value *epoch = parsed->field("epoch")) {
-        if (epoch->kind() != ws::json::Value::Kind::Int) {
-            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
-                                                    "epoch is not an integer"));
-        }
-        record.epoch = epoch->integer();
-    }
-    if (const ws::json::Value *down = parsed->field("down")) {
-        if (down->kind() != ws::json::Value::Kind::Bool) {
-            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
-                                                    "down is not a bool"));
-        }
-        record.down = down->boolean();
-    }
-    if (const ws::json::Value *kind = parsed->field("kind")) {
-        if (kind->kind() != ws::json::Value::Kind::String) {
-            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
-                                                    "kind is not a string"));
-        }
-        record.kind = kind->str();
-    }
-    // parseProjectFile: the stored file is what declares the base's kind, and
-    // a file this build cannot follow is a project that does not load.
-    if (auto file = parse_project_file(record.file); !file) {
-        return std::unexpected(err_text(EINVAL, "stored file of project " + std::string(name) + ": " +
-                                                    file.error().to_string()));
-    }
-    return record;
-}
 
 } // namespace
 

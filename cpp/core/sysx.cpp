@@ -3,12 +3,15 @@
 #include "core/sysx.hpp"
 
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -24,6 +27,9 @@ void close_if_not_std(int fd) {
     }
 }
 
+// The fork's env_with: environ without the entries whose name is in ENV_ADD,
+// then the name=value entries of ENV_ADD. execvpe takes the first match, so a
+// duplicate inherited key would hide the addition.
 std::vector<std::string> env_with(const std::vector<std::pair<std::string, std::string>> &env_add) {
     std::vector<std::string> env;
     std::vector<std::string> prefixes;
@@ -49,6 +55,32 @@ std::vector<std::string> env_with(const std::vector<std::pair<std::string, std::
         env.push_back(key + "=" + value);
     }
     return env;
+}
+
+std::vector<char *> pointers_of(std::vector<std::string> &strings) {
+    std::vector<char *> out;
+    out.reserve(strings.size() + 1);
+    for (std::string &s : strings) {
+        out.push_back(s.data());
+    }
+    out.push_back(nullptr);
+    return out;
+}
+
+void close_all(const int *fds, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (fds[i] >= 0) {
+            ::close(fds[i]);
+        }
+    }
+}
+
+// setsid before anything else the child does (R13). A failure is exit 127:
+// execing in the parent's session is the outcome this wrapper exists to refuse.
+void child_setsid_or_exit() {
+    if (::setsid() < 0) {
+        ::_exit(127);
+    }
 }
 
 } // namespace
@@ -89,8 +121,7 @@ LocalTime local_time(int64_t sec) noexcept {
 
 std::expected<ovl::sys::Spawned, int>
 spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
-                    const std::vector<std::pair<std::string, std::string>> &env_add,
-                    std::string_view cwd) {
+                    const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd) {
     int stdin_pipe[2] = {-1, -1};
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
@@ -131,32 +162,21 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
     for (const std::string &a : args) {
         argv_strings.push_back(a);
     }
-    std::vector<char *> argv;
-    argv.reserve(argv_strings.size() + 1);
-    for (std::string &a : argv_strings) {
-        argv.push_back(a.data());
-    }
-    argv.push_back(nullptr);
+    std::vector<char *> argv = pointers_of(argv_strings);
     std::vector<std::string> env_strings = env_with(env_add);
-    std::vector<char *> envp;
-    envp.reserve(env_strings.size() + 1);
-    for (std::string &entry : env_strings) {
-        envp.push_back(entry.data());
-    }
-    envp.push_back(nullptr);
+    std::vector<char *> envp = pointers_of(env_strings);
 
     const pid_t pid = ::fork();
     if (pid < 0) {
         const int saved = errno;
-        for (int fd : {stdin_pipe[0], stdin_pipe[1], stdout_pipe[0], stdout_pipe[1], stderr_pipe[0],
-                       stderr_pipe[1], status_pipe[0], status_pipe[1]}) {
-            ::close(fd);
-        }
+        const int opened[] = {stdin_pipe[0], stdin_pipe[1], stdout_pipe[0], stdout_pipe[1], stderr_pipe[0],
+                              stderr_pipe[1], status_pipe[0], status_pipe[1]};
+        close_all(opened, 8);
         return std::unexpected(saved);
     }
     if (pid == 0) {
-        // setsid before dup2/exec (R13, control_server.cpp and folder_repo.cpp).
-        // A failure is the status-pipe errno, the same channel a failed exec uses.
+        // setsid before dup2/exec (R13). A failure uses the status pipe, the
+        // same channel a failed exec uses.
         if (::setsid() < 0) {
             const int err = errno;
             const ssize_t written = ::write(status_pipe[1], &err, sizeof(err));
@@ -212,6 +232,188 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
     out.stdin_write.reset(stdin_pipe[1]);
     out.stdout_read.reset(stdout_pipe[0]);
     out.stderr_read.reset(stderr_pipe[0]);
+    return out;
+}
+
+std::expected<ovl::sys::Spawned, int>
+spawn_replaced_env_session(std::string_view program, const std::vector<std::string> &args,
+                           const std::vector<std::string> &env, std::string_view cwd, bool perror_exec,
+                           bool require_chdir) {
+    int stdin_pipe[2] = {-1, -1};
+    int stdout_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+    if (::pipe2(stdin_pipe, O_CLOEXEC) < 0) {
+        return std::unexpected(errno);
+    }
+    if (::pipe2(stdout_pipe, O_CLOEXEC) < 0) {
+        const int saved = errno;
+        ::close(stdin_pipe[0]);
+        ::close(stdin_pipe[1]);
+        return std::unexpected(saved);
+    }
+    if (::pipe2(stderr_pipe, O_CLOEXEC) < 0) {
+        const int saved = errno;
+        ::close(stdin_pipe[0]);
+        ::close(stdin_pipe[1]);
+        ::close(stdout_pipe[0]);
+        ::close(stdout_pipe[1]);
+        return std::unexpected(saved);
+    }
+
+    const std::string program_str(program);
+    const std::string cwd_str(cwd);
+    std::vector<std::string> argv_strings;
+    argv_strings.reserve(args.size() + 1);
+    argv_strings.push_back(program_str);
+    for (const std::string &a : args) {
+        argv_strings.push_back(a);
+    }
+    std::vector<char *> argv = pointers_of(argv_strings);
+    // ENV is the whole environment. Copying it keeps the pointers alive until exec.
+    std::vector<std::string> env_strings = env;
+    std::vector<char *> envp = pointers_of(env_strings);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int saved = errno;
+        const int opened[] = {stdin_pipe[0], stdin_pipe[1], stdout_pipe[0], stdout_pipe[1], stderr_pipe[0],
+                              stderr_pipe[1]};
+        close_all(opened, 6);
+        return std::unexpected(saved);
+    }
+    if (pid == 0) {
+        child_setsid_or_exit();
+        ::dup2(stdin_pipe[0], 0);
+        ::dup2(stdout_pipe[1], 1);
+        ::dup2(stderr_pipe[1], 2);
+        close_if_not_std(stdin_pipe[0]);
+        close_if_not_std(stdin_pipe[1]);
+        close_if_not_std(stdout_pipe[0]);
+        close_if_not_std(stdout_pipe[1]);
+        close_if_not_std(stderr_pipe[0]);
+        close_if_not_std(stderr_pipe[1]);
+        if (!cwd_str.empty() && ::chdir(cwd_str.c_str()) < 0 && require_chdir) {
+            ::_exit(127);
+        }
+        ::execvpe(program_str.c_str(), argv.data(), envp.data());
+        if (perror_exec) {
+            std::perror("exec");
+        }
+        ::_exit(127);
+    }
+
+    ::close(stdin_pipe[0]);
+    ::close(stdout_pipe[1]);
+    ::close(stderr_pipe[1]);
+    ovl::sys::Spawned out;
+    out.pid = static_cast<int>(pid);
+    out.stdin_write.reset(stdin_pipe[1]);
+    out.stdout_read.reset(stdout_pipe[0]);
+    out.stderr_read.reset(stderr_pipe[0]);
+    return out;
+}
+
+std::expected<ovl::sys::Spawned, int> spawn_scrubbed_session(const std::vector<std::string> &argv,
+                                                            const std::vector<std::string> &env) {
+    if (argv.empty() || argv[0].empty()) {
+        return std::unexpected(EINVAL);
+    }
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (::pipe2(out_pipe, O_CLOEXEC) < 0) {
+        return std::unexpected(errno);
+    }
+    if (::pipe2(err_pipe, O_CLOEXEC) < 0) {
+        const int saved = errno;
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        return std::unexpected(saved);
+    }
+
+    // Built before the fork: the child must not allocate, and the pointers must
+    // outlive execve. ENV is the scrubbed list as given, not environ plus it.
+    std::vector<std::string> argv_strings = argv;
+    std::vector<std::string> env_strings = env;
+    std::vector<char *> args = pointers_of(argv_strings);
+    std::vector<char *> envp = pointers_of(env_strings);
+    const std::string program = argv_strings[0];
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int saved = errno;
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        return std::unexpected(saved);
+    }
+    if (pid == 0) {
+        child_setsid_or_exit();
+        // dup2 before close_range. close_range first would close the pipes.
+        if (::dup2(out_pipe[1], STDOUT_FILENO) < 0 || ::dup2(err_pipe[1], STDERR_FILENO) < 0) {
+            ::_exit(127);
+        }
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        // Nothing of the caller's descriptors reaches the daemon. A failure
+        // still execs; the fork's daemonize redirects 0, 1 and 2 itself.
+        ::syscall(SYS_close_range, 3, ~0U, 0);
+        if (::chdir("/") != 0) {
+            std::fprintf(stderr, "folder_fuse: chdir / failed (%s)\n", std::strerror(errno));
+            ::_exit(127);
+        }
+        ::execve(program.c_str(), args.data(), envp.data());
+        std::fprintf(stderr, "folder_fuse: execve %s failed (%s)\n", program.c_str(), std::strerror(errno));
+        ::_exit(127);
+    }
+
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+    ovl::sys::Spawned out;
+    out.pid = static_cast<int>(pid);
+    out.stdout_read.reset(out_pipe[0]);
+    out.stderr_read.reset(err_pipe[0]);
+    return out;
+}
+
+std::expected<ovl::sys::Spawned, int> spawn_stdout_exec_session(std::string_view program,
+                                                               const std::vector<std::string> &args) {
+    // pipe(), not pipe2: capture_git's original pipe had no CLOEXEC, and the
+    // child closes both ends itself. The parent's write end is closed below.
+    int pipes[2] = {-1, -1};
+    if (::pipe(pipes) != 0) {
+        return std::unexpected(errno);
+    }
+    const std::string program_str(program);
+    std::vector<std::string> argv_strings;
+    argv_strings.reserve(args.size() + 1);
+    argv_strings.push_back(program_str);
+    for (const std::string &a : args) {
+        argv_strings.push_back(a);
+    }
+    std::vector<char *> argv = pointers_of(argv_strings);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int saved = errno;
+        ::close(pipes[0]);
+        ::close(pipes[1]);
+        return std::unexpected(saved);
+    }
+    if (pid == 0) {
+        child_setsid_or_exit();
+        ::dup2(pipes[1], STDOUT_FILENO);
+        ::close(pipes[0]);
+        ::close(pipes[1]);
+        ::execv(program_str.c_str(), argv.data());
+        ::_exit(127);
+    }
+    ::close(pipes[1]);
+    ovl::sys::Spawned out;
+    out.pid = static_cast<int>(pid);
+    out.stdout_read.reset(pipes[0]);
     return out;
 }
 

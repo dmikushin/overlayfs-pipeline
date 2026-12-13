@@ -2,6 +2,7 @@
 
 #include "core/reaper.hpp"
 
+#include "core/folder_repo.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 
@@ -139,7 +140,74 @@ FolderMountRequest mount_of(const FolderRecord &record) {
     return request;
 }
 
+// folder_shadow.go's two lines. An attribute is present only where Go's
+// logger.Info names it; a null sink is a test with no logger.
+std::optional<std::string> recorded_shadow(const FolderRecord &record) {
+    if (!record.git || !record.git->shadow) {
+        return std::nullopt;
+    }
+    return record.git->shadow->commit;
+}
+
+std::string build_dirs_joined(const FolderRecord &record) {
+    std::string out;
+    for (std::size_t i = 0; i < record.build_dirs.size(); ++i) {
+        if (i != 0) {
+            out.push_back(':');
+        }
+        out += record.build_dirs[i];
+    }
+    return out;
+}
+
+// Go writes shadow only on the not-clean line (folder_shadow.go:640); the lease
+// line (:563) and the waitKeep lines (:604) never carry it.
+void write_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours, const std::string &reason,
+                bool with_project, bool with_shadow = false) {
+    if (sink == nullptr) {
+        return;
+    }
+    std::vector<Attr> attrs;
+    attrs.push_back(Attr::str("folder", record.id));
+    if (with_project) {
+        attrs.push_back(Attr::str("project", record.project));
+        attrs.push_back(Attr::integer("owner_uid", record.owner_uid));
+    }
+    attrs.push_back(Attr::floating("idle_hours", idle));
+    attrs.push_back(Attr::floating("idle_reap_hours", hours));
+    attrs.push_back(Attr::str("reason", reason));
+    if (with_shadow) {
+        if (const std::optional<std::string> shadow = recorded_shadow(record)) {
+            attrs.push_back(Attr::str("shadow", *shadow));
+        }
+    }
+    sink->record(Level::Info, "folder reaper: idle folder kept", std::move(attrs));
+}
+
+void write_reaped(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours) {
+    if (sink == nullptr) {
+        return;
+    }
+    std::vector<Attr> attrs;
+    attrs.push_back(Attr::str("folder", record.id));
+    attrs.push_back(Attr::str("project", record.project));
+    attrs.push_back(Attr::integer("owner_uid", record.owner_uid));
+    attrs.push_back(Attr::floating("idle_hours", idle));
+    attrs.push_back(Attr::floating("idle_reap_hours", hours));
+    if (const std::optional<std::string> shadow = recorded_shadow(record)) {
+        attrs.push_back(Attr::str("shadow", *shadow));
+    }
+    attrs.push_back(Attr::str("shadow_repo", shadow_repo(record)));
+    attrs.push_back(Attr::str("proof", "clean; no ignored work outside " + build_dirs_joined(record)));
+    sink->record(Level::Info, "folder reaped", std::move(attrs));
+}
+
 } // namespace
+
+void audit_reap_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours,
+                     const std::string &reason, bool with_project) {
+    write_kept(sink, record, idle, hours, reason, with_project);
+}
 
 double idle_reap_hours(std::optional<double> configured) {
     if (!configured) {
@@ -156,6 +224,12 @@ std::int64_t folder_stamp(const FolderRecord &record) {
     }
     for (const char *name : {"HEAD", "index", "packed-refs"}) {
         note_stamp(join_path(record.git->repo, name), newest);
+    }
+    // keepClientPack touches this file so a waiting shadow job is retried
+    // (folder_shadow.go folderStamp, ruling F8).
+    const std::string shadow = shadow_repo(record);
+    if (!shadow.empty()) {
+        note_stamp(join_path(shadow, "overlayfs-pipeline-delivered"), newest);
     }
     walk_stamp(join_path(record.git->repo, "refs"), newest);
     return newest;
@@ -188,8 +262,12 @@ CleanProof overlay_clean() {
     return {false, "an overlay folder has no shadow to rebuild its runtime from yet (O4)"};
 }
 
-std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle, double hours) {
-    auto kept = [&](std::string reason) -> ReapResult {
+namespace {
+
+std::expected<ReapResult, IoError> folder_reap_impl(LifecycleWorld &world, FolderRecord record, double idle,
+                                                   double hours, AuditRecordSink *sink) {
+    auto kept = [&](std::string reason, bool with_shadow = false) -> ReapResult {
+        write_kept(sink, record, idle, hours, reason, true, with_shadow);
         return ReapResult{"kept: " + reason};
     };
     if (record.git && record.git->waiting && folder_stamp(record) <= record.git->waiting->stamp) {
@@ -229,14 +307,20 @@ std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderReco
         if (auto remounted = start_folder_mount(world.fuse_bin, mount_of(record)); !remounted) {
             return std::unexpected(remounted.error());
         }
-        return kept(proof.reason);
+        return kept(proof.reason, true);
     }
     if (auto removed = finish_remove(world, record); !removed) {
         return std::unexpected(removed.error());
     }
-    (void)idle;
-    (void)hours;
+    write_reaped(sink, record, idle, hours);
     return ReapResult{"removed"};
+}
+
+} // namespace
+
+std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle, double hours,
+                                               AuditRecordSink *sink) {
+    return folder_reap_impl(world, record, idle, hours, sink);
 }
 
 std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout) {

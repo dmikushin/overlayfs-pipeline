@@ -366,3 +366,50 @@ TEST(FolderRepo, GoldensMatchGoWriters) {
     ASSERT_TRUE(head_wrote) << head_wrote.error().to_string();
     EXPECT_EQ(slurp(ws::shadow_repo(folder) + "/overlayfs-pipeline-folder-head"), folder_head);
 }
+
+// R13: service_git_run is the git the folder repository starts. ENV is the
+// child's whole environment (a parent-only variable must not appear) and the
+// child leads its own session.
+TEST(FolderRepo, GitChildLeadsItsOwnSession) {
+    ws::test::TempDir dir;
+    const std::string sid_path = dir("sid");
+    const std::string env_path = dir("env");
+    const std::string cwd_path = dir("cwd");
+    const std::string bindir = dir("bin");
+    std::filesystem::create_directories(bindir);
+    {
+        std::ofstream script(bindir + "/git");
+        script << "#!/usr/bin/python3\n"
+               << "import os\n"
+               << "open('" << sid_path << "', 'w').write(str(os.getsid(0)) + '\\n')\n"
+               << "open('" << cwd_path << "', 'w').write(os.getcwd() + '\\n')\n"
+               << "open('" << env_path << "', 'w').write(''.join(f'{k}={v}\\n' for k, v in os.environ.items()))\n";
+    }
+    ASSERT_EQ(::chmod((bindir + "/git").c_str(), 0755), 0);
+    ASSERT_EQ(::setenv("WS_R13_PARENT_ONLY", "secret", 1), 0);
+    // glibc execvpe searches this process's PATH, not the env list passed to
+    // service_git_run. The child's environment is still that list alone.
+    const char *old_path = ::getenv("PATH");
+    const std::string saved = old_path == nullptr ? std::string() : old_path;
+    ASSERT_EQ(::setenv("PATH", (bindir + ":/usr/bin").c_str(), 1), 0);
+    const std::vector<std::string> env = {"PATH=" + bindir + ":/usr/bin", "WS_R13_MARKER=present"};
+    const ws::GitRan ran = ws::service_git_run({"--version"}, env, {});
+    ::unsetenv("WS_R13_PARENT_ONLY");
+    if (old_path == nullptr) {
+        ::unsetenv("PATH");
+    } else {
+        ::setenv("PATH", saved.c_str(), 1);
+    }
+    ASSERT_EQ(ran.code, 0) << ran.err << ran.out;
+    std::ifstream sid_in(sid_path);
+    long sid = -1;
+    sid_in >> sid;
+    const long self = ws::test::proc_sid(::getpid());
+    ASSERT_GT(self, 0);
+    EXPECT_GT(sid, 0);
+    EXPECT_NE(sid, self);
+    EXPECT_EQ(ws::test::read_file(cwd_path), "/\n");
+    const std::string seen = ws::test::read_file(env_path);
+    EXPECT_NE(seen.find("WS_R13_MARKER=present"), std::string::npos) << seen;
+    EXPECT_EQ(seen.find("WS_R13_PARENT_ONLY"), std::string::npos) << seen;
+}

@@ -1,0 +1,4 @@
+version: 1
+project: demo
+folder:
+  idle_reap_hours: '24'

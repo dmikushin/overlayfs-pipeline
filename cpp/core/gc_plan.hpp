@@ -4,9 +4,11 @@
 // an in-memory description of the store's records, the roots a sweep protects,
 // the folder names, the lease state and the project roots, it decides what the
 // sweep keeps (name -> reason) and the leaf-first order it removes the rest in.
-// Nothing here reads the disk, takes a lock or removes a snapshot: the caller's
-// world (GcWorld) supplies those facts, and the removal loop of gc.go (sweep)
-// is not part of this file.
+// Nothing here takes a lock or removes a snapshot: the caller's world
+// (GcWorld) supplies the store, the views, the generations and the lease facts,
+// and the removal loop of gc.go (sweep) is not part of this file. The one
+// reader is project_root_generations (projectGenerations, gc.go:73), which
+// reads the projects directory and the git lines; nothing writes.
 //
 // Every decision and every refusal reproduces planSweep's, in its order:
 //   1. resolveRoot: a committed flat-<name> supersedes <name> (gc.go:17-24).
@@ -28,9 +30,6 @@
 //   7. A missing parent refuses the plan; the removal order is leaves first,
 //      ties in name order, an unresolved cycle refuses it (gc.go:176-205).
 //
-//   8. Before every decision above, projectGenerations (gc.go:73) names the
-//      roots of the projects: project_root_generations below.
-
 // The lease facts are given per lease key (leaseKey: the managed prefix when
 // the name has one, else the name), as Go's plan.leases map holds them.
 

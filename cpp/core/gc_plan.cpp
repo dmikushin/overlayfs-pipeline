@@ -16,6 +16,7 @@
 #include "core/git_source.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/project.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 #include "sys/stdfs.hpp"
@@ -25,25 +26,8 @@ namespace ws {
 
 namespace {
 
-constexpr int64_t kMaxProjectName = 64; // project.go maxProjectName
-
-// project.go projectName: ^[a-z0-9][a-z0-9-]{0,63}$.
-bool project_name_ok(std::string_view name) {
-    if (name.empty() || name.size() > static_cast<std::size_t>(kMaxProjectName)) {
-        return false;
-    }
-    const auto head = static_cast<unsigned char>(name.front());
-    if (!((head >= 'a' && head <= 'z') || (head >= '0' && head <= '9'))) {
-        return false;
-    }
-    for (char c : name) {
-        // ASCII only: project.go's pattern never matches a byte outside it.
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
-            return false;
-        }
-    }
-    return true;
-}
+// project_name_ok (project.cpp:182) decides which stored files are projects:
+// one whose base name it refuses is no project of the engine.
 
 // The managed transient prefixes and the 32 hex digits after them that
 // ops.go:282 managedName matches: ^(build|ckpt|arch|rest)-[0-9a-f]{32}
@@ -69,7 +53,7 @@ const char *kind_label(SnapKind kind) {
 // kindOf (base_kind.go:41): the base kind a record names is the KIND ITS FILE
 // declares ("git" or "overlay"); a record that names no kind is a git base.
 std::expected<std::string, std::string> base_kind_of(std::string_view name, const ProjectRecord &record) {
-    if (record.kind.empty() || record.kind == "git") {
+    if (record.kind.empty() || record.kind == kGitKind) {
         return std::string("git");
     }
     if (record.kind == kOverlayKind) {
@@ -194,6 +178,9 @@ project_generations_impl(const OverlayConfig &cfg, const std::map<std::string, S
     // projects directory that is not there has no projects; a name projectName
     // would refuse is not a project (loadProject refuses it, and
     // loadProjectsForPass skips only a project that is os.ErrNotExist).
+    ProjectConfig projects_cfg;
+    projects_cfg.layout = cfg.layout;
+    projects_cfg.project_paths = cfg.project_paths;
     std::vector<std::pair<std::string, std::expected<ProjectRecord, IoError>>> projects;
     auto listing = ovl::sys::stdfs::read_dir(cfg.layout.projects);
     if (listing) {
@@ -203,7 +190,7 @@ project_generations_impl(const OverlayConfig &cfg, const std::map<std::string, S
             }
             const std::string name = entry.name.substr(0, entry.name.size() - 5);
             if (project_name_ok(name)) {
-                projects.emplace_back(name, load_project(cfg, name));
+                projects.emplace_back(name, load_project(projects_cfg, name));
             }
         }
     } else if (listing.error() != ENOENT) {
@@ -269,44 +256,35 @@ project_root_generations(const OverlayConfig &cfg, const std::map<std::string, S
     return project_generations_impl(cfg, records);
 }
 
-bool gc_managed_name(std::string_view name) {
+namespace {
+
+// ops.go managedName = ^(build|ckpt|arch|rest)-[0-9a-f]{32}: anchored at the
+// start of the name. The length of that match, or 0 when the name has none.
+std::size_t managed_match(std::string_view name) {
     for (const std::string_view prefix : kManagedPrefixes) {
-        for (std::size_t at = name.find(prefix); at != std::string_view::npos;
-             at = name.find(prefix, at + 1)) {
-            const std::size_t hex_at = at + prefix.size();
-            if (name.size() - hex_at < 32) {
-                continue;
-            }
-            bool all_hex = true;
-            for (std::size_t i = hex_at; i < hex_at + 32 && all_hex; ++i) {
-                all_hex = is_lower_hex(name[i]);
-            }
-            if (all_hex) {
-                return true;
-            }
+        if (!name.starts_with(prefix) || name.size() < prefix.size() + 32) {
+            continue;
+        }
+        bool all_hex = true;
+        for (std::size_t i = prefix.size(); i < prefix.size() + 32 && all_hex; ++i) {
+            all_hex = is_lower_hex(name[i]);
+        }
+        if (all_hex) {
+            return prefix.size() + 32;
         }
     }
-    return false;
+    return 0;
 }
 
+} // namespace
+
+bool gc_managed_name(std::string_view name) { return managed_match(name) != 0; }
+
+// ops.go leaseKey: managedName.FindString, i.e. only the matched prefix plus
+// 32 hex digits, so ckpt-<id>-view and ckpt-<id>-root share ckpt-<id>'s lease.
 std::string gc_lease_key(std::string_view name) {
-    for (const std::string_view prefix : kManagedPrefixes) {
-        for (std::size_t at = name.find(prefix); at != std::string_view::npos;
-             at = name.find(prefix, at + 1)) {
-            const std::size_t hex_at = at + prefix.size();
-            if (name.size() - hex_at < 32) {
-                continue;
-            }
-            bool all_hex = true;
-            for (std::size_t i = hex_at; i < hex_at + 32 && all_hex; ++i) {
-                all_hex = is_lower_hex(name[i]);
-            }
-            if (all_hex) {
-                return std::string(name.substr(at)); // Go's FindString: to the end
-            }
-        }
-    }
-    return std::string(name);
+    const std::size_t n = managed_match(name);
+    return std::string(n != 0 ? name.substr(0, n) : name);
 }
 
 std::string gc_resolve_root(const std::map<std::string, SnapInfo> &records, std::string_view name) {
@@ -400,7 +378,8 @@ std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vect
         if (name.starts_with("flat-") && state != GcLease::Held) {
             // A checkpoint is the same generation as the name it flattens:
             // a pin on that name protects it.
-            if (probe_key(name.substr(std::string_view("flat-").size())) == GcLease::Held) {
+            // gc.go:147 probes leasePath(base), i.e. leaseKey(base).
+            if (probe_key(gc_lease_key(name.substr(std::string_view("flat-").size()))) == GcLease::Held) {
                 state = GcLease::Held;
             }
         }
