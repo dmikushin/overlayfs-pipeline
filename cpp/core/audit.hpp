@@ -162,7 +162,14 @@ struct LogConfig {
     int64_t log_max_bytes = 16LL << 20;
     int log_keep = 4;
     std::chrono::milliseconds lock_timeout{5000};
+    /// How long flush and the destructor wait for an append. Go's flushAudit
+    /// and Close wait fsTimeout()+2s (auditbound.go); 5s+2s is the corpus bound.
+    std::chrono::milliseconds append_bound{7000};
 };
+
+/// Test seam: the append thread calls FN after taking a batch and before
+/// writing. Null in production. A test blocks here to make flush time out.
+void set_audit_append_block(void (*fn)());
 
 /// The audit log's sink. record() queues one JSON line and returns; flush()
 /// waits until that line has been appended or counted as dropped.
@@ -179,6 +186,10 @@ public:
     std::string argv_path() const { return argv_file_path(config_.log_file); }
 
     void record(Level level, std::string_view message, std::vector<Attr> attrs);
+    /// Returns when the records queued so far are appended, or when
+    /// append_bound elapses. On the bound, the un-drained queue and the batch
+    /// the append thread is inside are counted in .reserve/audit-dropped, as
+    /// Close does when its wait expires (auditbound.go).
     void flush();
 
 private:
@@ -186,24 +197,20 @@ private:
         std::string line;
         bool argv = false;
     };
+    struct Impl;
 
-    AuditSession(LogConfig config, LogIdentity identity, AuditDrops drops);
+    AuditSession(LogConfig config, LogIdentity identity, std::shared_ptr<Impl> impl);
+
+    static void audit_thread(std::shared_ptr<Impl> impl);
+    static void append_batch(Impl &impl, std::vector<std::string> records, std::vector<std::string> argvs);
+    static int take_undrained(Impl &impl);
+    static void count_drop(AuditDrops &drops, int n);
 
     void enqueue(Item item);
-    void run();
-    void append_once(std::vector<std::string> records, std::vector<std::string> argvs);
 
     LogConfig config_;
     LogIdentity identity_;
-    AuditDrops drops_;
-
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::condition_variable drained_cv_;
-    std::vector<Item> queue_;
-    int generation_ = 0;
-    int drained_ = 0;
-    bool closed_ = false;
+    std::shared_ptr<Impl> impl_;
     std::thread thread_;
 };
 

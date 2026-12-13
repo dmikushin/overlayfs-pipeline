@@ -816,18 +816,148 @@ Attr Attr::argv(std::string key, std::vector<std::string> words) {
     return a;
 }
 
-AuditSession::AuditSession(LogConfig config, LogIdentity identity, AuditDrops drops)
-    : config_(std::move(config)), identity_(std::move(identity)), drops_(std::move(drops)),
-      thread_([this] { run(); }) {}
+struct AuditSession::Impl {
+    LogConfig config;
+    LogIdentity identity;
+    AuditDrops drops;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable drained_cv;
+    std::vector<Item> queue;
+    int generation = 0;
+    int drained = 0;
+    bool closed = false;
+    // The batch the append thread has taken was counted by a timed-out flush
+    // or destructor. The thread skips writing it.
+    bool drop_inflight = false;
+    int inflight = 0;
+    bool finished = false;
+};
+
+namespace {
+
+std::mutex g_block_mu;
+void (*g_block)() = nullptr;
+
+void call_block() {
+    void (*fn)() = nullptr;
+    {
+        std::lock_guard lock(g_block_mu);
+        fn = g_block;
+    }
+    if (fn != nullptr) {
+        fn();
+    }
+}
+
+} // namespace
+
+// The caller holds IMPL.mu. The returned count is what the caller adds to the
+// drop counter after releasing the mutex.
+int AuditSession::take_undrained(Impl &impl) {
+    const int n = static_cast<int>(impl.queue.size()) + impl.inflight;
+    impl.queue.clear();
+    if (impl.inflight > 0) {
+        impl.drop_inflight = true;
+    }
+    impl.inflight = 0;
+    impl.drained = impl.generation;
+    return n;
+}
+
+void AuditSession::count_drop(AuditDrops &drops, int n) {
+    if (n > 0) {
+        (void)drops.update([n](int v) { return v + n; });
+    }
+}
+
+void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
+    for (;;) {
+        std::vector<Item> batch;
+        int gen = 0;
+        {
+            std::unique_lock lock(impl->mu);
+            impl->cv.wait(lock, [&] { return impl->closed || !impl->queue.empty(); });
+            if (impl->queue.empty()) {
+                impl->finished = true;
+                impl->drained_cv.notify_all();
+                return;
+            }
+            batch.swap(impl->queue);
+            gen = impl->generation;
+            impl->inflight = static_cast<int>(batch.size());
+        }
+        call_block();
+        {
+            std::lock_guard lock(impl->mu);
+            if (impl->drop_inflight) {
+                impl->drop_inflight = false;
+                impl->inflight = 0;
+                impl->drained_cv.notify_all();
+                continue;
+            }
+        }
+        std::vector<std::string> records;
+        std::vector<std::string> argvs;
+        for (Item &item : batch) {
+            if (item.argv) {
+                argvs.push_back(std::move(item.line));
+            } else {
+                records.push_back(std::move(item.line));
+            }
+        }
+        append_batch(*impl, std::move(records), std::move(argvs));
+        {
+            std::lock_guard lock(impl->mu);
+            if (gen > impl->drained) {
+                impl->drained = gen;
+            }
+            impl->inflight = 0;
+        }
+        impl->drained_cv.notify_all();
+    }
+}
+
+void set_audit_append_block(void (*fn)()) {
+    std::lock_guard lock(g_block_mu);
+    g_block = fn;
+}
+
+AuditSession::AuditSession(LogConfig config, LogIdentity identity, std::shared_ptr<Impl> impl)
+    : config_(std::move(config)), identity_(std::move(identity)), impl_(std::move(impl)),
+      thread_([state = impl_] { AuditSession::audit_thread(state); }) {}
 
 AuditSession::~AuditSession() {
     {
-        std::lock_guard lock(mu_);
-        closed_ = true;
+        std::lock_guard lock(impl_->mu);
+        impl_->closed = true;
     }
-    cv_.notify_all();
-    if (thread_.joinable()) {
+    impl_->cv.notify_all();
+    bool done = false;
+    int dropped = 0;
+    {
+        std::unique_lock lock(impl_->mu);
+        const auto deadline = std::chrono::steady_clock::now() + config_.append_bound;
+        impl_->drained_cv.wait_until(lock, deadline, [&] { return impl_->finished; });
+        done = impl_->finished;
+        if (!done) {
+            dropped = take_undrained(*impl_);
+        }
+    }
+    if (dropped > 0) {
+        count_drop(impl_->drops, dropped);
+    }
+    if (!thread_.joinable()) {
+        return;
+    }
+    if (done) {
         thread_.join();
+    } else {
+        // The append thread is inside a write or the test block. Joining would
+        // wait for the filesystem. It holds its own shared_ptr, so detaching
+        // does not free the state under it. Go's Close SIGKILLs the helper
+        // instead of waiting; this is that bound, in-process.
+        thread_.detach();
     }
 }
 
@@ -850,18 +980,22 @@ std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(LogConf
     } else {
         identity.request = identity.invocation;
     }
+    auto impl = std::make_shared<Impl>();
+    impl->config = config;
+    impl->identity = identity;
+    impl->drops = std::move(*drops);
     return std::unique_ptr<AuditSession>(
-        new AuditSession(std::move(config), std::move(identity), std::move(*drops)));
+        new AuditSession(std::move(config), std::move(identity), std::move(impl)));
 }
 
 void AuditSession::enqueue(Item item) {
-    std::lock_guard lock(mu_);
-    if (closed_) {
+    std::lock_guard lock(impl_->mu);
+    if (impl_->closed) {
         return;
     }
-    queue_.push_back(std::move(item));
-    ++generation_;
-    cv_.notify_one();
+    impl_->queue.push_back(std::move(item));
+    ++impl_->generation;
+    impl_->cv.notify_one();
 }
 
 void AuditSession::record(Level level, std::string_view message, std::vector<Attr> attrs) {
@@ -936,62 +1070,46 @@ void AuditSession::record(Level level, std::string_view message, std::vector<Att
 }
 
 void AuditSession::flush() {
-    std::unique_lock lock(mu_);
-    const int gen = generation_;
-    drained_cv_.wait(lock, [&] { return drained_ >= gen; });
-}
-
-void AuditSession::run() {
-    for (;;) {
-        std::vector<Item> batch;
-        int gen = 0;
-        {
-            std::unique_lock lock(mu_);
-            cv_.wait(lock, [&] { return closed_ || !queue_.empty(); });
-            if (queue_.empty()) {
-                return;
-            }
-            batch.swap(queue_);
-            gen = generation_;
-        }
-        std::vector<std::string> records;
-        std::vector<std::string> argvs;
-        for (Item &item : batch) {
-            if (item.argv) {
-                argvs.push_back(std::move(item.line));
-            } else {
-                records.push_back(std::move(item.line));
-            }
-        }
-        append_once(std::move(records), std::move(argvs));
-        {
-            std::lock_guard lock(mu_);
-            if (gen > drained_) {
-                drained_ = gen;
-            }
-        }
-        drained_cv_.notify_all();
+    int gen = 0;
+    {
+        std::lock_guard lock(impl_->mu);
+        gen = impl_->generation;
     }
+    int dropped = 0;
+    {
+        std::unique_lock lock(impl_->mu);
+        const auto deadline = std::chrono::steady_clock::now() + config_.append_bound;
+        const bool done = impl_->drained_cv.wait_until(lock, deadline, [&] {
+            return impl_->drained >= gen || impl_->finished;
+        });
+        if (done) {
+            return;
+        }
+        dropped = take_undrained(*impl_);
+    }
+    impl_->drained_cv.notify_all();
+    count_drop(impl_->drops, dropped);
 }
 
-void AuditSession::append_once(std::vector<std::string> records, std::vector<std::string> argvs) {
-    const auto counted = drops_.count();
+void AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
+                                std::vector<std::string> argvs) {
+    const auto counted = impl.drops.count();
     const int lost = counted.second ? counted.first : 0;
     std::vector<std::string> lines;
     if (lost > 0) {
-        lines.push_back(drop_note(lost, identity_.component, identity_.pid));
+        lines.push_back(drop_note(lost, impl.identity.component, impl.identity.pid));
     }
     for (std::string &line : records) {
         lines.push_back(std::move(line));
     }
     std::expected<void, IoError> err;
     if (!lines.empty()) {
-        auto file = open_rotating_path(config_.log_file, config_.log_max_bytes, config_.log_keep,
-                                       kAuditLogMode, config_.lock_timeout);
+        auto file = open_rotating_path(impl.config.log_file, impl.config.log_max_bytes, impl.config.log_keep,
+                                       kAuditLogMode, impl.config.lock_timeout);
         if (!file) {
             err = std::unexpected(file.error());
-        } else if (auto held = lock_within(file->as_raw_fd(), LockMode::Exclusive, config_.lock_timeout,
-                                           "audit log", config_.log_file);
+        } else if (auto held = lock_within(file->as_raw_fd(), LockMode::Exclusive, impl.config.lock_timeout,
+                                           "audit log", impl.config.log_file);
                    !held) {
             err = std::unexpected(held.error());
         } else {
@@ -1006,8 +1124,8 @@ void AuditSession::append_once(std::vector<std::string> records, std::vector<std
     // err is engaged on success. operator bool is that, so a failed open above
     // (err disengaged) must not be followed by an argv write that hides it.
     if (err && !argvs.empty()) {
-        auto file = open_rotating_path(argv_file_path(config_.log_file), config_.log_max_bytes,
-                                       config_.log_keep, kArgvFileMode, config_.lock_timeout);
+        auto file = open_rotating_path(argv_file_path(impl.config.log_file), impl.config.log_max_bytes,
+                                       impl.config.log_keep, kArgvFileMode, impl.config.lock_timeout);
         if (!file) {
             err = std::unexpected(file.error());
         } else {
@@ -1020,13 +1138,13 @@ void AuditSession::append_once(std::vector<std::string> records, std::vector<std
     }
     if (err) {
         if (lost > 0) {
-            (void)drops_.update([lost](int n) { return n - lost; });
+            (void)impl.drops.update([lost](int n) { return n - lost; });
         }
         return;
     }
     const int n = static_cast<int>(records.size() + argvs.size());
     if (n > 0) {
-        (void)drops_.update([n](int v) { return v + n; });
+        (void)impl.drops.update([n](int v) { return v + n; });
     }
 }
 
