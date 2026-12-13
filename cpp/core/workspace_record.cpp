@@ -1,0 +1,640 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Port of internal/engine/workspace.go saveWorkspaceRecord (163) through
+// loadWorkspaceRecord (141), and of the path helpers they call. The bytes are
+// json.dump(indent=1)'s: one space per level, a final newline, no HTML escaping.
+
+#include "core/workspace_record.hpp"
+
+#include <sys/stat.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "core/json_go.hpp"
+#include "core/sysx.hpp"
+#include "sys/stdfs.hpp"
+
+namespace ws {
+namespace {
+
+// Go's encoding/json error for a value whose JSON type does not fit the field.
+// object is the struct encoding/json's errorContext names (its Struct, empty
+// at the top level), field the key path below it, go_type the field's Go type,
+// which fmt prints as invalid syntax inside the "%T" of a type value; Error()
+// skips the "Go struct field ..." half when object is empty. field is owned:
+// the decoders replace it with the element path they build.
+struct FieldType {
+    std::string_view object; // "workspaceRecord.attachments.0.git" -> "workspaceRecord"
+    std::string field;       // "workspaceRecord.attachments.0.git" -> "attachments.0.git"
+    std::string_view go_type;
+    std::string_view json_key;
+};
+
+// The attachment and cache fields, in declaration order. Go names the outer
+// struct for them: a leaf below a slice element still reports Struct as the
+// struct being decoded (measured on Go 1.27).
+constexpr FieldType kAttachmentFields[] = {
+    {"workspaceRecord", "kind", "string", "kind"},
+    {"workspaceRecord", "git", "string", "git"},
+    {"workspaceRecord", "target", "string", "target"},
+    {"workspaceRecord", "folder", "string", "folder"},
+};
+constexpr FieldType kCacheFields[] = {
+    {"workspaceRecord", "cache", "string", "cache"},
+    {"workspaceRecord", "target", "string", "target"},
+    {"workspaceRecord", "socket", "string", "socket"},
+};
+
+struct Fail {
+    int errno_value = 0;
+    std::string text;
+    template <typename T>
+    operator std::expected<T, IoError>() const {
+        return std::unexpected(IoError{errno_value, text});
+    }
+};
+
+Fail fail(int errno_value, std::string text = {}) { return Fail{errno_value, std::move(text)}; }
+
+std::string join_path(std::string_view base, std::string_view name) {
+    std::string out(base);
+    if (out.empty() || out.back() != '/') {
+        out.push_back('/');
+    }
+    out.append(name);
+    return out;
+}
+
+// Go's os.MkdirAll(dir, 0700), as store_loss.cpp holds it: create_dir_all is
+// 0777 minus umask, which is not this mode.
+std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
+    if (path.empty() || path == ".") {
+        return {};
+    }
+    for (std::size_t i = 1; i <= path.size(); ++i) {
+        if (i != path.size() && path[i] != '/') {
+            continue;
+        }
+        if (i == 1 && path[0] == '/') {
+            continue;
+        }
+        const std::string prefix = path.substr(0, i);
+        if (prefix.empty()) {
+            continue;
+        }
+        if (::mkdir(prefix.c_str(), 0700) == 0) {
+            continue;
+        }
+        if (errno != EEXIST) {
+            return fail(errno);
+        }
+        auto st = ovl::sys::stdfs::metadata(prefix);
+        if (!st) {
+            return fail(st.error());
+        }
+        if (!S_ISDIR(st->st_mode)) {
+            return fail(ENOTDIR);
+        }
+    }
+    return {};
+}
+
+// time.Since, in whole nanoseconds: the monotonic clock when the two share one,
+// which st_mtim does not carry, so the wall clock is what is compared -- the
+// same shape as Go's reading of modtime.
+int64_t since_ns(int64_t sec, int64_t nsec) {
+    using namespace std::chrono;
+    const auto now = system_clock::now().time_since_epoch();
+    const int64_t now_ns = duration_cast<nanoseconds>(now).count();
+    return now_ns - (sec * 1000000000LL + nsec);
+}
+
+// The temporary atomic_write names: "." + base + "-" + 8 digits.
+bool atomic_temp_name(std::string_view name) {
+    const std::size_t dash = name.rfind('-');
+    if (dash == std::string_view::npos || dash == 0 || dash == name.size() - 1) {
+        return false;
+    }
+    for (std::size_t i = dash + 1; i < name.size(); ++i) {
+        if (name[i] < '0' || name[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool has_suffix(std::string_view text, std::string_view suffix) {
+    return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+}
+
+// plain_json: encoding/json's default for strings (SetEscapeHTML(false), which
+// saveWorkspaceRecord sets): the escapes of marshal.go, but "<", ">", "&" and
+// U+2028/U+2029 stand as themselves.
+void plain_string(std::string &out, std::string_view s) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    out.push_back('"');
+    for (const char c : s) {
+        const auto u = static_cast<unsigned char>(c);
+        switch (c) {
+        case '"':
+            out.append("\\\"");
+            break;
+        case '\\':
+            out.append("\\\\");
+            break;
+        case '\b':
+            out.append("\\b");
+            break;
+        case '\f':
+            out.append("\\f");
+            break;
+        case '\n':
+            out.append("\\n");
+            break;
+        case '\r':
+            out.append("\\r");
+            break;
+        case '\t':
+            out.append("\\t");
+            break;
+        default:
+            if (u < 0x20) {
+                out.append("\\u00");
+                out.push_back(kHex[u >> 4]);
+                out.push_back(kHex[u & 0xf]);
+            } else {
+                // Bytes of non-ASCII text pass through: encoding/json replaces
+                // an invalid UTF-8 byte, which a field this port writes (all
+                // read from files the engine wrote) does not hold.
+                out.push_back(c);
+            }
+        }
+    }
+    out.push_back('"');
+}
+
+void newline_indent(std::string &out, int depth) {
+    out.push_back('\n');
+    out.append(static_cast<std::size_t>(depth), ' ');
+}
+
+void key(std::string &out, int depth, std::string_view name) {
+    newline_indent(out, depth);
+    plain_string(out, name);
+    out.append(": ");
+}
+
+void dump_attachment(std::string &out, const WorkspaceAttachment &a) {
+    out.push_back('{');
+    if (!a.kind.empty()) {
+        key(out, 3, "kind");
+        plain_string(out, a.kind);
+        out.push_back(',');
+    }
+    key(out, 3, "git");
+    plain_string(out, a.git);
+    out.push_back(',');
+    key(out, 3, "target");
+    plain_string(out, a.target);
+    out.push_back(',');
+    key(out, 3, "folder");
+    plain_string(out, a.folder);
+    newline_indent(out, 2);
+    out.push_back('}');
+}
+
+void dump_cache(std::string &out, const WorkspaceCache &c) {
+    out.push_back('{');
+    key(out, 3, "cache");
+    plain_string(out, c.cache);
+    out.push_back(',');
+    key(out, 3, "target");
+    plain_string(out, c.target);
+    out.push_back(',');
+    key(out, 3, "socket");
+    plain_string(out, c.socket);
+    newline_indent(out, 2);
+    out.push_back('}');
+}
+
+// FORMAT of encoding/json's Marshal with SetIndent(" ", ...) (indent.go
+// appendIndent): an object or array on one line when it holds nothing or fits,
+// and `newline + indentation + element` for each element, with an empty element
+// written as "null". Depth is the level the value itself stands at.
+void dump_pretty(std::string &out, const json::Value &v, int depth) {
+    switch (v.kind()) {
+    case json::Value::Kind::Null:
+        out.append("null");
+        return;
+    case json::Value::Kind::Bool:
+        out.append(v.boolean() ? "true" : "false");
+        return;
+    case json::Value::Kind::Int:
+        out.append(std::to_string(v.integer()));
+        return;
+    case json::Value::Kind::String:
+        plain_string(out, v.str());
+        return;
+    case json::Value::Kind::Array: {
+        out.push_back('[');
+        if (v.array().empty()) {
+            out.push_back(']');
+            return;
+        }
+        for (std::size_t i = 0; i < v.array().size(); ++i) {
+            if (i != 0) {
+                out.push_back(',');
+            }
+            newline_indent(out, depth + 1);
+            dump_pretty(out, v.array()[i], depth + 1);
+        }
+        newline_indent(out, depth);
+        out.push_back(']');
+        return;
+    }
+    case json::Value::Kind::Object: {
+        out.push_back('{');
+        if (v.object().empty()) {
+            out.push_back('}');
+            return;
+        }
+        for (std::size_t i = 0; i < v.object().size(); ++i) {
+            if (i != 0) {
+                out.push_back(',');
+            }
+            newline_indent(out, depth + 1);
+            plain_string(out, v.object()[i].first);
+            out.append(": ");
+            dump_pretty(out, v.object()[i].second, depth + 1);
+        }
+        newline_indent(out, depth);
+        out.push_back('}');
+        return;
+    }
+    }
+}
+
+// encoding/json's UnmarshalTypeError.Error: "<type> into Go struct field
+// <object>.<field> of type <go type>" (the middle part dropped when OBJECT is
+// empty), or "<type> into <go type>" when the field is empty too. VALUE is the
+// raw JSON text of the value that did not fit; literalStore names its type:
+// a string, a bool, a number, or value for an object, an array or null.
+std::string unmarshal_error(const FieldType &f, std::string_view value) {
+    std::string_view json_type;
+    if (value == "null" || value == "true" || value == "false") {
+        json_type = "value";
+    } else if (!value.empty() && value.front() == '"') {
+        json_type = "string";
+    } else if (!value.empty() && (value.front() == '{' || value.front() == '[')) {
+        json_type = "value";
+    } else {
+        json_type = "number";
+    }
+    std::string out = "json: cannot unmarshal ";
+    out.append(json_type);
+    out.append(" into ");
+    if (!f.field.empty()) {
+        if (!f.object.empty()) {
+            out.append("Go struct field ");
+            out.append(f.object);
+            out.push_back('.');
+        }
+        out.append(f.field);
+        out.append(" of type ");
+    }
+    out.append(f.go_type);
+    return out;
+}
+
+// The field path of the N-th element of list: Go's UnmarshalTypeError.Field is
+// the key path below the error's Struct, so "attachments.0.git" for the git of
+// the first attachment (measured on Go 1.27).
+std::string element_field(std::string_view list_key, std::size_t index, std::string_view suffix) {
+    std::string out(list_key);
+    out.push_back('.');
+    out.append(std::to_string(index));
+    if (!suffix.empty()) {
+        out.push_back('.');
+        out.append(suffix);
+    }
+    return out;
+}
+
+// decode_string: one Go string field. An absent key or null leaves it as it
+// was; a string is unquoted; any other JSON type is the unmarshal error Go
+// raises and stores in the field while the rest of the document still loads.
+void decode_string(const json::Value &obj, const FieldType &f, std::string &dst, std::string &type_error) {
+    const json::Value *value = obj.field(f.json_key);
+    if (value == nullptr || value->is_null()) {
+        return;
+    }
+    if (value->kind() != json::Value::Kind::String) {
+        if (type_error.empty()) {
+            type_error = unmarshal_error(f, value->dump());
+        }
+        return;
+    }
+    dst = value->str();
+}
+
+// One string field of list element I. The error's field path is the leaf's
+// below the struct being decoded ("git" of "attachments.0"), and the struct Go
+// names is the enclosing one (measured: a struct's own fields are named by the
+// error's Struct while a slice element's leaf still names the outer struct).
+void decode_element_string(const json::Value &item, const FieldType &leaf, std::string_view list_key,
+                           std::size_t i, std::string &dst, std::string &type_error) {
+    FieldType f = leaf;
+    f.field = element_field(list_key, i, leaf.field);
+    decode_string(item, f, dst, type_error);
+}
+
+void decode_attachments(const json::Value &obj, WorkspaceRecord &rec, std::string &type_error) {
+    const json::Value *list = obj.field("attachments");
+    if (list == nullptr || list->is_null()) {
+        rec.attachments.clear(); // Go: null sets the nil slice
+        return;
+    }
+    if (!list->is_array()) {
+        if (type_error.empty()) {
+            type_error = unmarshal_error({"workspaceRecord", "attachments", "[]engine.workspaceAttachment",
+                                          "attachments"},
+                                         list->dump());
+        }
+        return;
+    }
+    std::vector<WorkspaceAttachment> out;
+    out.reserve(list->array().size());
+    // d.literalElem: an element of another JSON type still contributes the
+    // element's struct, holding only the fields the source gave, so the error
+    // is recorded there and the walk continues.
+    for (std::size_t i = 0; i < list->array().size(); ++i) {
+        const json::Value &item = list->array()[i];
+        WorkspaceAttachment a;
+        if (!item.is_object()) {
+            if (type_error.empty()) {
+                type_error = unmarshal_error({"", element_field("attachments", i, ""),
+                                              "engine.workspaceAttachment", ""},
+                                             item.dump());
+            }
+        } else {
+            decode_element_string(item, kAttachmentFields[0], "attachments", i, a.kind, type_error);
+            decode_element_string(item, kAttachmentFields[1], "attachments", i, a.git, type_error);
+            decode_element_string(item, kAttachmentFields[2], "attachments", i, a.target, type_error);
+            decode_element_string(item, kAttachmentFields[3], "attachments", i, a.folder, type_error);
+        }
+        out.push_back(std::move(a));
+    }
+    rec.attachments = std::move(out);
+}
+
+void decode_caches(const json::Value &obj, WorkspaceRecord &rec, std::string &type_error) {
+    const json::Value *list = obj.field("caches");
+    if (list == nullptr || list->is_null()) {
+        rec.caches.clear();
+        return;
+    }
+    if (!list->is_array()) {
+        if (type_error.empty()) {
+            type_error = unmarshal_error({"workspaceRecord", "caches", "[]engine.workspaceCache", "caches"},
+                                         list->dump());
+        }
+        return;
+    }
+    std::vector<WorkspaceCache> out;
+    out.reserve(list->array().size());
+    for (std::size_t i = 0; i < list->array().size(); ++i) {
+        const json::Value &item = list->array()[i];
+        WorkspaceCache c;
+        if (!item.is_object()) {
+            if (type_error.empty()) {
+                type_error = unmarshal_error({"", element_field("caches", i, ""), "engine.workspaceCache", ""},
+                                             item.dump());
+            }
+        } else {
+            decode_element_string(item, kCacheFields[0], "caches", i, c.cache, type_error);
+            decode_element_string(item, kCacheFields[1], "caches", i, c.target, type_error);
+            decode_element_string(item, kCacheFields[2], "caches", i, c.socket, type_error);
+        }
+        out.push_back(std::move(c));
+    }
+    rec.caches = std::move(out);
+}
+
+// decode_record: json.Unmarshal of the document into a workspaceRecord. The
+// second result is the stored type error ("" when none), which Go returns
+// after the document is loaded.
+std::expected<std::string, std::string> decode_record(std::string_view text, WorkspaceRecord &rec) {
+    auto parsed = json::parse(text);
+    if (!parsed) {
+        // json_go names the byte offset; encoding/json indents a SyntaxError
+        // by the nesting depth. The document and the failure are named; the
+        // trailing note is the parser's own.
+        return std::unexpected("syntax error at " + parsed.error());
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected("json: cannot unmarshal value into Go value of type engine.workspaceRecord");
+    }
+    std::string type_error;
+    decode_string(*parsed, {"workspaceRecord", "name", "string", "name"}, rec.name, type_error);
+    // uid is an int: only a JSON number of integral value fits it; a null
+    // leaves it as it was.
+    const json::Value *uid = parsed->field("uid");
+    if (uid != nullptr && !uid->is_null()) {
+        if (uid->kind() != json::Value::Kind::Int) {
+            if (type_error.empty()) {
+                type_error = unmarshal_error({"workspaceRecord", "uid", "int", "uid"}, uid->dump());
+            }
+        } else {
+            rec.uid = uid->integer();
+        }
+    }
+    decode_string(*parsed, {"workspaceRecord", "unit", "string", "unit"}, rec.unit, type_error);
+    // native is json.RawMessage: any value is the document itself. It is held
+    // as the indented text a rewrite emits (encoding/json indents a
+    // RawMessage's bytes with the encoder's prefix and indent), so the bytes
+    // Go writes for a loaded record are the bytes written here.
+    if (const json::Value *native = parsed->field("native"); native != nullptr) {
+        rec.native.clear();
+        dump_pretty(rec.native, *native, 1);
+    }
+    decode_attachments(*parsed, rec, type_error);
+    decode_caches(*parsed, rec, type_error);
+    decode_string(*parsed, {"workspaceRecord", "control_socket", "string", "control_socket"}, rec.control_socket,
+                  type_error);
+    return type_error;
+}
+
+// Go's "workspace: container %s: parse its record %s: %w" (workspace.go:155).
+std::string parse_record_error(std::string_view name, std::string_view path, std::string_view why) {
+    std::string out = "workspace: container ";
+    out.append(name);
+    out.append(": parse its record ");
+    out.append(path);
+    out.append(": ");
+    out.append(why);
+    return out;
+}
+
+} // namespace
+
+std::string workspace_record_bytes(const WorkspaceRecord &rec) {
+    std::string out;
+    out.reserve(256 + rec.native.size());
+    out.push_back('{');
+    key(out, 1, "name");
+    plain_string(out, rec.name);
+    out.push_back(',');
+    key(out, 1, "uid");
+    out.append(std::to_string(rec.uid));
+    out.push_back(',');
+    key(out, 1, "unit");
+    plain_string(out, rec.unit);
+    out.push_back(',');
+    if (!rec.native.empty()) {
+        key(out, 1, "native");
+        out.append(rec.native);
+        out.push_back(',');
+    }
+    key(out, 1, "attachments");
+    if (rec.attachments.empty()) {
+        out.append("[]");
+    } else {
+        out.push_back('[');
+        for (std::size_t i = 0; i < rec.attachments.size(); ++i) {
+            if (i != 0) {
+                out.push_back(',');
+            }
+            newline_indent(out, 2);
+            dump_attachment(out, rec.attachments[i]);
+        }
+        newline_indent(out, 1);
+        out.push_back(']');
+    }
+    out.push_back(',');
+    key(out, 1, "caches");
+    if (rec.caches.empty()) {
+        out.append("[]");
+    } else {
+        out.push_back('[');
+        for (std::size_t i = 0; i < rec.caches.size(); ++i) {
+            if (i != 0) {
+                out.push_back(',');
+            }
+            newline_indent(out, 2);
+            dump_cache(out, rec.caches[i]);
+        }
+        newline_indent(out, 1);
+        out.push_back(']');
+    }
+    if (!rec.control_socket.empty()) {
+        out.push_back(',');
+        key(out, 1, "control_socket");
+        plain_string(out, rec.control_socket);
+    }
+    newline_indent(out, 0);
+    out.push_back('}');
+    out.push_back('\n');
+    return out;
+}
+
+std::expected<std::string, IoError> workspace_state_home() {
+    // os.Getenv: an empty value is unset, so an empty XDG_STATE_HOME falls
+    // through to the home directory.
+    const std::string base = sysx::get_env("XDG_STATE_HOME");
+    if (!base.empty()) {
+        return base;
+    }
+    const std::string home = sysx::get_env("HOME");
+    if (home.empty()) {
+        // os.UserHomeDir is $HOME, and its failure is "the state directory:
+        // $HOME is not defined".
+        return fail(0, "workspace: the state directory: $HOME is not defined");
+    }
+    return join_path(join_path(home, ".local"), "state");
+}
+
+std::expected<std::string, IoError> workspace_state_dir() {
+    auto base = workspace_state_home();
+    if (!base) {
+        return std::unexpected(base.error());
+    }
+    const std::string dir = join_path(join_path(*base, "overlayfs-pipeline"), "workspaces");
+    if (auto made = mkdir_all_0700(dir); !made) {
+        return std::unexpected(made.error());
+    }
+    return dir;
+}
+
+std::expected<std::string, IoError> workspace_record_path(std::string_view name) {
+    auto dir = workspace_state_dir();
+    if (!dir) {
+        return std::unexpected(dir.error());
+    }
+    return join_path(*dir, std::string(name) + ".json");
+}
+
+std::expected<std::optional<WorkspaceRecord>, IoError> load_workspace_record(std::string_view name) {
+    auto path = workspace_record_path(name);
+    if (!path) {
+        return std::unexpected(path.error());
+    }
+    // os.ReadFile: a missing record is no record, and every other failure is
+    // the call's errno, as Go returns it unwrapped.
+    auto data = ovl::sys::stdfs::read_to_string(*path);
+    if (!data) {
+        if (data.error() == ENOENT) {
+            return std::optional<WorkspaceRecord>{};
+        }
+        return fail(data.error());
+    }
+    WorkspaceRecord rec;
+    auto type_error = decode_record(*data, rec);
+    if (!type_error) {
+        return fail(0, parse_record_error(name, *path, type_error.error()));
+    }
+    if (!type_error->empty()) {
+        return fail(0, parse_record_error(name, *path, *type_error));
+    }
+    return std::optional<WorkspaceRecord>{std::move(rec)};
+}
+
+std::expected<void, IoError> save_workspace_record(const WorkspaceRecord &rec) {
+    auto path = workspace_record_path(rec.name);
+    if (!path) {
+        return std::unexpected(path.error());
+    }
+    // The record's directory is not one the service's sweepAtomicTemps covers,
+    // so a killed save's temporary is reclaimed here, before the next write of
+    // any record.
+    const std::string dir = path->substr(0, path->rfind('/'));
+    auto entries = ovl::sys::stdfs::read_dir(dir);
+    if (entries) {
+        for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
+            const std::string &n = entry.name;
+            if (!entry.ok() || !S_ISREG(entry.metadata->st_mode) || n.empty() || n.front() != '.' ||
+                has_suffix(n, ".lock") || !atomic_temp_name(n)) {
+                continue;
+            }
+            // "." + NAME + ".json" + "-" + <digits>: the temporary of a record.
+            if (!has_suffix(n.substr(0, n.rfind('-')), ".json")) {
+                continue;
+            }
+            const auto &st = *entry.metadata;
+            if (since_ns(static_cast<int64_t>(st.st_mtim.tv_sec), static_cast<int64_t>(st.st_mtim.tv_nsec)) <
+                60000000000LL) {
+                continue; // atomicTempAge is one minute: a save in flight
+            }
+            (void)ovl::sys::stdfs::remove_file(entry.path);
+        }
+    }
+    return atomic_write(*path, workspace_record_bytes(rec));
+}
+
+} // namespace ws
