@@ -97,6 +97,15 @@ TEST(ProjectFile, DifferentialAgainstGoParseProjectFile) {
                 } else {
                     EXPECT_TRUE(got->folder.build_dirs.empty()) << name;
                 }
+                const ws::json::Value *ignored = view->field("ignored_work");
+                if (ignored != nullptr && !ignored->is_null()) {
+                    ASSERT_EQ(got->folder.ignored_work.size(), ignored->array().size()) << name;
+                    for (std::size_t i = 0; i < got->folder.ignored_work.size(); ++i) {
+                        EXPECT_EQ(got->folder.ignored_work[i], ignored->array()[i].str()) << name;
+                    }
+                } else {
+                    EXPECT_TRUE(got->folder.ignored_work.empty()) << name;
+                }
                 const ws::json::Value *idle = view->field("idle_reap_hours");
                 if (idle != nullptr && !idle->is_null()) {
                     ASSERT_TRUE(got->folder.idle_reap_hours) << name;

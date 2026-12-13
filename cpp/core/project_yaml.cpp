@@ -13,6 +13,9 @@
 
 #include <yaml.h>
 
+#include "core/project_claim.hpp"
+
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -74,11 +77,19 @@ std::string type_error(int line, std::string_view tag, std::string_view value, s
            " into " + std::string(into);
 }
 
+// unmarshal_errors joins the decoder's errors the way join_problems joins a
+// schema refusal (project.go decodeError): the first kMaxProblems, each line
+// as yaml.v3 wrote it, then "; and N more". Every unknown or repeated key is
+// an error, so the client's file must not set the size of the refusal.
 std::string unmarshal_errors(const std::vector<std::string> &errors) {
     std::string text = "project file: yaml: unmarshal errors:";
-    for (const std::string &err : errors) {
+    const std::size_t listed = std::min(errors.size(), kMaxProblems);
+    for (std::size_t i = 0; i < listed; ++i) {
         text += "\n  ";
-        text += err;
+        text += errors[i];
+    }
+    if (errors.size() > listed) {
+        text += "\n  and " + std::to_string(errors.size() - listed) + " more";
     }
     return text;
 }
