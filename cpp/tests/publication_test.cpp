@@ -183,7 +183,7 @@ TEST(Publication, HeadCasRefusesAStaleGenerationWithGoWording) {
     ASSERT_TRUE(ws::publish_head(state, "", "published-1"));
     ASSERT_TRUE(ws::publish_head(state, "published-1", "published-2"));
 
-    // publication.go:192, fmt.Errorf("%w: built on %q, head is %q; %q was not published").
+    // publication.go:517, fmt.Errorf("%w: built on %q, head is %q; %q was not published").
     // The values are the shapes a generation name has: a semver tag, a dated
     // name with a leading dash. None of them needs %q's escaping, so the
     // sentence is plain quoting around each.
