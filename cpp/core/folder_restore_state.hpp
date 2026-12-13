@@ -115,8 +115,11 @@ struct ShadowSnapshot {
 /// "shadow %s: its record names no modes". Single source of the sentence.
 std::string restore_no_modes_reason(std::string_view commit);
 
-/// readRestoreShadow's record check, over a shadow ref's commit body ("<commit
-/// text>\n\n<tree>\n<parent...>\n<author...>\n<committer...>\n\n<record>").
+/// readRestoreShadow's record check, over a shadow ref's `git cat-file commit`
+/// body: git's header, a blank line, the subject line takeShadow writes
+/// ("overlayfs-pipeline folder shadow <id>", folder_rechain_go.go:1257), a
+/// blank line, then the record. Strings.SplitN(body, "\n\n", 3) puts the
+/// header in part 0, the subject in part 1 and the record in part 2.
 /// The body must split into three parts; the record must be a JSON object
 /// and carry a non-null "modes". A body or record that does not parse is
 /// refused with Go's wording. The record's other fields are read for the plan

@@ -325,10 +325,8 @@ std::expected<ShadowSnapshot, RestoreRefusal> read_shadow_snapshot(std::string_v
                                                                    const std::string &body) {
     // No std::string_view body.substr(0, npos) here (it returns the whole
     // view): a find that fails is tested against npos explicitly.
-    // strings.SplitN(body, "\n\n", 3): the first part is the commit header
-    // (its blank line included, neither part read here), the second the
-    // "<tree>\n<parents>\n<author>\n<committer>" block, and the third the
-    // record after the second blank line.
+    // strings.SplitN(body, "\n\n", 3): part 0 is git's header, part 1 the
+    // subject line takeShadow writes, and part 2 the record after it.
     std::vector<std::string> parts;
     std::size_t pos = 0;
     while (parts.size() < 2) {

@@ -4,11 +4,8 @@
 // against Go's own output (measured, /home/marcusmae/scratch/overlayfs-pipeline/
 // swarm/w4i1/z_probe_restore_test.go: since/next as time.RFC3339, failed
 // omitted when empty, mode 0600, a bad time skips the record), and
-// readRestoreShadow's record check. That check refuses a record whose modes
-// is absent or null, but a real commit body has one blank line, so Go's SplitN
-// gives two parts and every record of a real shadow is refused there: one
-// defect covering the whole check (README-format defects list in the port's
-// report). The port keeps Go's two-part behaviour.
+// readRestoreShadow's record check over the body of a real shadow commit (the
+// subject line takeShadow writes between git's header and the record).
 
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -86,20 +83,18 @@ const char *kGoGolden =
     "{\"since\":\"2026-12-08T10:00:00Z\",\"failed\":\"generation missing\",\"attempts\":2,\"next\":"
     "\"2026-12-08T11:00:00Z\"}\n";
 
-// A shadow ref's commit body: "<commit>\n\n<record>", the real one-blank-line
-// shape (git's header, author, committer, then the record).
-std::string shadow_body(const std::string &commit, const std::string &record) {
-    return "tree " + commit + "\nparent 1111111111111111111111111111111111111111\nauthor A <a@b> 0 +0000\n"
-           "committer A <a@b> 0 +0000\n\n" +
-           record;
+// A shadow ref's `git cat-file commit` body, laid out by git itself: the tree,
+// the author and committer lines, a blank line, the subject line takeShadow
+// writes (folder_rechain_go.go:1257: "overlayfs-pipeline folder shadow <id>"),
+// a blank line, then the record and the message's final newline.
+std::string shadow_commit_body(const std::string &tree, const std::string &record) {
+    return std::string("tree ") + tree + "\nauthor A <a@b> 1797196314 +0100\n" +
+           "committer A <a@b> 1797196314 +0100\n\n" +
+           "overlayfs-pipeline folder shadow demo\n\n" + record + "\n";
 }
 
 const char *kCommit = "0123456789abcdef0123456789abcdef01234567";
-
-// Two blank lines: the only body shape whose record part is read.
-std::string two_blank_lines(const std::string &commit, const std::string &record) {
-    return std::string("tree ") + commit + "\n\n" + "parent 1111111111111111111111111111111111111111\n\n" + record;
-}
+const char *kTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 } // namespace
 
@@ -212,60 +207,52 @@ TEST(FolderRestoreState, LoadRestoresResumesAndSkipsUnreadable) {
     EXPECT_TRUE(ws::load_restores(empty).series.empty());
 }
 
-// A real shadow commit has ONE blank line (header\n\nrecord), so
-// strings.SplitN(body, "\n\n", 3) gives two parts and readRestoreShadow
-// refuses every record of a real shadow with "its record does not parse"
-// (measured on main: z_probe_real_test.go, len(parts)=2). The port reproduces
-// that, so a body shaped like a real commit is refused before any modes check.
-TEST(FolderRestoreState, RealCommitBodyIsRefusedAsInGo) {
+// A real shadow commit is accepted: its body splits into the header, the
+// subject and the record, and the reader takes the record's fields and the
+// commit's tree. Measured: `git cat-file commit` of a commit-tree with the same
+// message, read back by this function (w4i1/dbg5.cpp), gives w_tree and head.
+TEST(FolderRestoreState, RealShadowCommitIsAccepted) {
     const std::string commit(kCommit);
-    auto real = ws::read_shadow_snapshot(commit, shadow_body(commit, "{\"modes\":{}}"));
-    ASSERT_FALSE(real);
-    EXPECT_EQ(real.error().reason, "shadow " + commit + ": its record does not parse");
-}
-
-// Two blank lines: parts[1] is the header and parts[2] the record, the only
-// shape that reaches the modes check. There absent and null modes are Go's
-// refusal sentence; {} is accepted and a list fails the Unmarshal.
-TEST(FolderRestoreState, TwoBlankLinesReachTheModesCheck) {
-    const std::string commit(kCommit);
-    // std::string, not a literal chain: a const char[] of the same content may
-    // share the needle's storage, which reads past the buffer.
-    auto two = [&](const std::string &record) { return two_blank_lines(commit, record); };
-    auto no_modes = ws::read_shadow_snapshot(commit, two("{\"head\":\"h\",\"base\":\"b\"}"));
-    ASSERT_FALSE(no_modes);
-    EXPECT_EQ(no_modes.error().reason, "shadow " + commit + ": its record names no modes");
-    auto null_modes = ws::read_shadow_snapshot(commit, two("{\"head\":\"h\",\"modes\":null}"));
-    ASSERT_FALSE(null_modes);
-    EXPECT_EQ(null_modes.error().reason, "shadow " + commit + ": its record names no modes");
-    // A record that does not parse, Go's wording.
-    auto bad = ws::read_shadow_snapshot(commit, two("{\"head\":"));
-    ASSERT_FALSE(bad);
-    EXPECT_TRUE(bad.error().reason.starts_with("shadow " + commit + ": its record does not parse ("))
-        << bad.error().reason;
-    // A record that is not an object is an Unmarshal error for Go's struct too.
-    auto list_record = ws::read_shadow_snapshot(commit, two("[1]"));
-    ASSERT_FALSE(list_record);
-    EXPECT_TRUE(list_record.error().reason.starts_with("shadow " + commit + ": its record does not parse ("));
-}
-
-TEST(FolderRestoreState, TwoBlankLinesReaderTakesTheRecordFields) {
-    const std::string commit(kCommit);
-    const std::string body = two_blank_lines(
-        commit, "{\"head\":\"h\",\"base\":\"b\",\"index_tree\":\"i\",\"modes\":{\"a\":\"100755\"},\"taken\":\"t\"}");
+    const std::string body = shadow_commit_body(
+        kTree, "{\"head\":\"h\",\"base\":\"b\",\"index_tree\":\"i\",\"modes\":{\"a\":\"100755\"},\"taken\":\"t\"}");
     auto snap = ws::read_shadow_snapshot(commit, body);
     ASSERT_TRUE(snap) << snap.error().reason;
     EXPECT_EQ(snap->commit, commit);
-    EXPECT_EQ(snap->w_tree, commit) << "the second word of the commit's header";
+    EXPECT_EQ(snap->w_tree, kTree) << "the second word of the commit's header";
     EXPECT_EQ(snap->head, "h");
     EXPECT_EQ(snap->base, "b");
     EXPECT_EQ(snap->index_tree, "i");
     EXPECT_EQ(snap->taken, "t");
     EXPECT_TRUE(snap->modes_present);
     // {} is a map: accepted, as Go's Unmarshal accepts it (measured PROBE
-    // rec[emptyobj]); a list is not: Go fails the Unmarshal (PROBE rec[modeslist]).
-    EXPECT_TRUE(ws::read_shadow_snapshot(commit, two_blank_lines(commit, "{\"modes\":{}}")));
-    auto list = ws::read_shadow_snapshot(commit, two_blank_lines(commit, "{\"modes\":[1]}"));
+    // rec[emptyobj]).
+    EXPECT_TRUE(ws::read_shadow_snapshot(commit, shadow_commit_body(kTree, "{\"modes\":{}}")));
+}
+
+// Where Go refuses, in a real commit's shape: absent and null modes give the
+// "names no modes" sentence; a record that does not parse and a list for modes
+// fail the Unmarshal and carry Go's type word. (Measured with the same bodies
+// through Go's json.Unmarshal into shadowSnapshot.)
+TEST(FolderRestoreState, RealShadowCommitRefusalsMatchGo) {
+    const std::string commit(kCommit);
+    auto snap_of = [&](const std::string &record) { return ws::read_shadow_snapshot(commit, shadow_commit_body(kTree, record)); };
+    auto no_modes = snap_of("{\"head\":\"h\",\"base\":\"b\"}");
+    ASSERT_FALSE(no_modes);
+    EXPECT_EQ(no_modes.error().reason, "shadow " + commit + ": its record names no modes");
+    auto null_modes = snap_of("{\"head\":\"h\",\"modes\":null}");
+    ASSERT_FALSE(null_modes);
+    EXPECT_EQ(null_modes.error().reason, "shadow " + commit + ": its record names no modes");
+    auto bad = snap_of("{\"head\":");
+    ASSERT_FALSE(bad);
+    EXPECT_TRUE(bad.error().reason.starts_with("shadow " + commit + ": its record does not parse (json: "))
+        << bad.error().reason;
+    // Not an object: Go's Unmarshal refuses a struct too, but its message is a
+    // type error; the port says so in words (not byte-compared).
+    auto list_record = snap_of("[1]");
+    ASSERT_FALSE(list_record);
+    EXPECT_TRUE(list_record.error().reason.starts_with("shadow " + commit + ": its record does not parse ("));
+    // A list is not a map: Go fails the Unmarshal (Go probe 2026-12-13: json.Unmarshal fails on a list).
+    auto list = snap_of("{\"modes\":[1]}");
     ASSERT_FALSE(list);
     EXPECT_TRUE(list.error().reason.find("of type map[string]string") != std::string::npos)
         << list.error().reason;
