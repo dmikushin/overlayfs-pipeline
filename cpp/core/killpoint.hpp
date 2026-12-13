@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Kill points: one named point per process environment, a once-claim directory
+// and a SIGKILL (port of internal/engine/journal.go:22-45, CPPD-CRASH section
+// 1.1).
+//
+// A kill point is a line a test build dies at when the environment names it.
+// The Go engine has one point per process (BUILD_SNAPSHOTTER_TEST_KILL_AT) and
+// runs one process per request, so the point kills that request only (R8 keeps
+// the process-per-request model for the port). WS_KILL_POINT(name) is that hook
+// on the C++ side; in the release library it is a no-op with no branch and no
+// variable name in the binary (core/hooks_release.cpp).
+//
+// Who reads the environment, and when: core/hooks_testhooks.cpp reads
+// BUILD_SNAPSHOTTER_TEST_KILL_AT once (magic static, cached at the first call)
+// and the once-claim directory BUILD_SNAPSHOTTER_TEST_KILL_ONCE with it.
+// BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT belongs to the store-loss driver
+// (integration_test.py killed_daemon), which passes the point through that
+// variable; the port's store code reads it with ws::store_kill_at() when store
+// points are ported. Until then a point named only in STORE_KILL_AT does not
+// fire, the same as in Go, where killPoint() reads KILL_AT only.
+
+#pragma once
+
+#include <string_view>
+
+namespace ws {
+
+/// Whether this build carries kill hooks. False in the release library.
+constexpr bool testhooks_built() noexcept {
+#ifdef WS_TESTHOOKS
+    return true;
+#else
+    return false;
+#endif
+}
+
+namespace testhook {
+
+/// The point this process dies at (BUILD_SNAPSHOTTER_TEST_KILL_AT), read once.
+/// The release returns "" without reading the environment.
+std::string_view configured_kill_at();
+
+/// The point BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT names, read once. The store
+/// driver's channel to the store-loss kill points; not consulted by
+/// WS_KILL_POINT.
+std::string_view configured_store_kill_at();
+
+/// Claim POINT for this process: create <BUILD_SNAPSHOTTER_TEST_KILL_ONCE>/<point
+/// with '/' -> '_'>.killed with O_CREAT|O_EXCL. Returns whether the point may
+/// fire: always true when KILL_ONCE is unset, and true only for the process
+/// that created the marker when it is set (the Go r4_once contract: the request
+/// that later checks the recovery is not killed in turn). The Go code relies on
+/// O_EXCL alone; so does this.
+bool claim_once(std::string_view point);
+
+/// Die at POINT when this process is configured for it and, under KILL_ONCE,
+/// this process claimed it: SIGKILL to self; if the process is a PID namespace
+/// init that ignores it (the fork-mount worker), _exit(137), which the kernel
+/// turns into the end of the whole namespace. Returns without effect otherwise,
+/// in both builds, so a call site never has to know which build it is in.
+void die(std::string_view point) noexcept;
+
+} // namespace testhook
+} // namespace ws
+
+/// WS_KILL_POINT("name") -- the point name is a literal so that the source
+/// scanner (journal-points, CPPD-CRASH section 1.2) can find it.
+#define WS_KILL_POINT(point) ::ws::testhook::die(point)

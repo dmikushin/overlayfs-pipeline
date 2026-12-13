@@ -1,0 +1,5 @@
+/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/W1A/cpp/CMakeFiles/wscore.dir
+/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/W1A/cpp/CMakeFiles/wscore_samples.dir
+/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/W1A/cpp/CMakeFiles/test.dir
+/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/W1A/cpp/CMakeFiles/edit_cache.dir
+/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/W1A/cpp/CMakeFiles/rebuild_cache.dir

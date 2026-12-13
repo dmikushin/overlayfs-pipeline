@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Port of internal/engine/ops.go flockWithin (202-217) and lockVerified
+// (312-339). The poll interval, the timeout as a refusal, the "held by pids"
+// sentence and the attempt/backoff shape are the Go engine's.
+
+#include "core/lock.hpp"
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "sys/stdfs.hpp"
+
+namespace ws {
+
+namespace {
+
+int mode_flag(LockMode mode) { return mode == LockMode::Shared ? LOCK_SH : LOCK_EX; }
+
+std::string timeout_text(std::string_view what, std::string_view path,
+                         std::chrono::milliseconds timeout, int fd, HoldersFn fn) {
+    const Holders held = (fn != nullptr ? fn : lock_holders)(fd);
+    std::string text = "lock ";
+    text.append(what);
+    text += " (";
+    text.append(path);
+    text += ") not acquired within ";
+    text += std::to_string(timeout.count());
+    text += " ms; held by ";
+    if (!held.why.empty()) {
+        text += held.why;
+    } else if (held.pids.empty()) {
+        text += "pids none-visible";
+    } else {
+        text += "pids ";
+        text += held.pids;
+    }
+    return text;
+}
+
+} // namespace
+
+Holders lock_holders(int fd) {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        return {{}, "unknown"};
+    }
+    std::ifstream locks("/proc/locks");
+    if (!locks) {
+        return {{}, "unknown"};
+    }
+    // A line is "1: FLOCK ADVISORY WRITE 1234 08:01:5678 0 EOF": fields[4] is
+    // the pid, fields[5] "<major>:<minor>:<inode>". The inode is compared
+    // numerically, not as the Go code's ":<ino>" suffix of the field, which
+    // would also match a longer inode ending in the same digits.
+    std::vector<std::string> pids;
+    std::string line;
+    while (std::getline(locks, line)) {
+        std::vector<std::string> fields;
+        std::size_t start = 0;
+        while (start < line.size()) {
+            const std::size_t end = line.find(' ', start);
+            const std::size_t stop = end == std::string::npos ? line.size() : end;
+            if (stop > start) {
+                fields.push_back(line.substr(start, stop - start));
+            }
+            start = stop + 1;
+        }
+        if (fields.size() < 6 || fields[1] != "FLOCK") {
+            continue;
+        }
+        const std::string &inode_field = fields[5];
+        const std::size_t colon = inode_field.rfind(':');
+        if (colon == std::string::npos) {
+            continue;
+        }
+        const std::string inode_text = inode_field.substr(colon + 1);
+        if (inode_text.empty() || inode_text.find_first_not_of("0123456789") != std::string::npos) {
+            continue;
+        }
+        if (std::stoull(inode_text) != static_cast<unsigned long long>(st.st_ino) ||
+            fields[4] == "-1") {
+            continue;
+        }
+        pids.push_back(fields[4]);
+    }
+    std::string joined;
+    for (const std::string &pid : pids) {
+        if (!joined.empty()) {
+            joined.push_back(',');
+        }
+        joined += pid;
+    }
+    return {joined, {}};
+}
+
+std::expected<void, IoError> lock_within(int fd, LockMode mode, std::chrono::milliseconds timeout,
+                                         std::string_view what, std::string_view path,
+                                         std::string *refusal, HoldersFn holders) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const int how = mode_flag(mode);
+    for (;;) {
+        if (::flock(fd, how | LOCK_NB) == 0) {
+            return {};
+        }
+        const int lock_errno = errno;
+        if (lock_errno == EINTR) {
+            if (std::chrono::steady_clock::now() < deadline) {
+                continue;
+            }
+        } else if (lock_errno != EWOULDBLOCK) {
+            return std::unexpected(IoError{lock_errno});
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            // ETIMEDOUT, not EWOULDBLOCK: "somebody holds it now" and "I
+            // waited as long as I agreed to" are different answers to the
+            // caller, and only the second one has a refusal text.
+            if (refusal != nullptr) {
+                *refusal = timeout_text(what, path, timeout, fd, holders);
+            }
+            return std::unexpected(IoError{ETIMEDOUT});
+        }
+        const auto now = std::chrono::steady_clock::now();
+        std::this_thread::sleep_until(
+            now + std::min<std::chrono::steady_clock::duration>(kPollInterval, deadline - now));
+    }
+}
+
+std::expected<ovl::sys::UniqueFd, IoError>
+lock_verified(std::string_view path, LockMode mode, std::chrono::milliseconds timeout,
+              std::string_view what, std::function<void(std::string_view path)> retry) {
+    std::chrono::milliseconds backoff = kLeaseBackoff;
+    const std::string path_copy(path);
+    for (std::size_t attempt = 1;; ++attempt) {
+        auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
+        if (!opened) {
+            return std::unexpected(IoError{opened.error()});
+        }
+        {
+            ovl::sys::UniqueFd file = std::move(*opened);
+            if (auto locked = lock_within(file.as_raw_fd(), mode, timeout, what, path); !locked) {
+                return std::unexpected(locked.error());
+            }
+            if (retry) {
+                retry(path);
+            }
+            struct stat held {};
+            struct stat current {};
+            if (::fstat(file.as_raw_fd(), &held) == 0 && ::stat(path_copy.c_str(), &current) == 0 &&
+                held.st_ino == current.st_ino && held.st_dev == current.st_dev) {
+                return file;
+            }
+            // Lock released by FILE's destruction at the end of this block,
+            // before the backoff sleep: a lock this attempt knows is on the
+            // wrong inode must not keep a waiter out.
+        }
+        if (attempt == kLeaseAttempts) {
+            return std::unexpected(IoError{ESTALE});
+        }
+        std::this_thread::sleep_for(backoff);
+        backoff *= 2;
+    }
+}
+
+} // namespace ws

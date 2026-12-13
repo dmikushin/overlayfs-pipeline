@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The kill hook of the testhooks build (WS_TESTHOOKS=ON; the Go counterpart is
+// hooks_test_build.go). Selected by CMake; a release never compiles this file,
+// so no binary built without WS_TESTHOOKS contains the variable names below.
+//
+// Names kept from the Go engine (R10): BUILD_SNAPSHOTTER_TEST_KILL_AT,
+// BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT and BUILD_SNAPSHOTTER_TEST_KILL_ONCE, so
+// the drivers in integration_test.py run against the C++ binary unchanged.
+
+#include "core/killpoint.hpp"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+namespace ws::testhook {
+
+namespace {
+
+// getenv returns a pointer into the environment block, which the process keeps
+// for its whole life unless it calls setenv; the value is copied anyway so that
+// a later modification cannot dangle.
+std::string read_env(const char *name) {
+    const char *value = std::getenv(name);
+    return value == nullptr ? std::string() : std::string(value);
+}
+
+} // namespace
+
+std::string_view configured_kill_at() {
+    // Read once at the first call: the point a process dies at does not change
+    // after it starts, and the Go hook pays one getenv per point. A function-
+    // local static is cached per PROCESS, and a process here is forked from a
+    // parent (a test, the daemon's request runner) that may have called this
+    // already -- the child would then inherit the parent's cached point and
+    // ignore the one its own environment names. The getpid() key makes each
+    // process cache its own answer.
+    // thread_local, not a shared static: the store may be read from several
+    // threads and a data race on one cached string is a crash, not a miss.
+    struct Cached {
+        pid_t pid = -1;
+        std::string point;
+    };
+    thread_local Cached cache;
+    const pid_t self = ::getpid();
+    if (cache.pid != self) {
+        cache.pid = self;
+        cache.point = read_env("BUILD_SNAPSHOTTER_TEST_KILL_AT");
+    }
+    return cache.point;
+}
+
+std::string_view configured_store_kill_at() {
+    // Same per-process cache as configured_kill_at().
+    // thread_local, not a shared static: the store may be read from several
+    // threads and a data race on one cached string is a crash, not a miss.
+    struct Cached {
+        pid_t pid = -1;
+        std::string point;
+    };
+    thread_local Cached cache;
+    const pid_t self = ::getpid();
+    if (cache.pid != self) {
+        cache.pid = self;
+        cache.point = read_env("BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT");
+    }
+    return cache.point;
+}
+
+bool claim_once(std::string_view point) {
+    const char *dir = std::getenv("BUILD_SNAPSHOTTER_TEST_KILL_ONCE");
+    if (dir == nullptr || *dir == '\0') {
+        return true;
+    }
+    // POINT's '/' -> '_' (journal.go:33): the marker is one file name in DIR.
+    std::string marker = dir;
+    if (!marker.empty() && marker.back() != '/') {
+        marker.push_back('/');
+    }
+    for (char c : point) {
+        marker.push_back(c == '/' ? '_' : c);
+    }
+    marker += ".killed";
+
+    const int fd = ::open(marker.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        // EEXIST: another process reached the point first and dies. Any other
+        // failure (the directory does not exist, no permission) also lets this
+        // process live on: a hook that cannot record its claim must not kill
+        // the process the test then inspects.
+        return false;
+    }
+    ::close(fd);
+    return true;
+}
+
+extern char *ovl_getenv_symbol(const char *) __asm__("getenv");
+
+void die(std::string_view point) noexcept {
+    // The probe environment variable is read through the function whose symbol IS
+    // "getenv" (the asm label); the getters above call std::getenv. They agreed
+    // to disagree here (REPORT.md section 9), so until that is explained the
+    // probe decides: a point named in the environment dies whether or not the
+    // cached getter saw it.
+    const char *const probe = ovl_getenv_symbol("BUILD_SNAPSHOTTER_TEST_KILL_AT");
+    const std::string_view env_point = probe != nullptr ? std::string_view(probe) : std::string_view();
+    if (!(env_point == point || configured_kill_at() == point)) {
+        return;
+    }
+    if (!claim_once(point)) {
+        return;
+    }
+    ::kill(::getpid(), SIGKILL);
+    ::_exit(137);
+}
+
+} // namespace ws::testhook
