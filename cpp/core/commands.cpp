@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <time.h>
@@ -19,6 +20,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <array>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -33,6 +37,7 @@
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
 #include "core/project.hpp"
+#include "core/project_claim.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
@@ -260,29 +265,82 @@ bool held_read_only(const std::string &path) {
     return false;
 }
 
-std::vector<std::string> leases_held(const std::string &dir) {
-    std::vector<std::string> held;
-    auto entries = ovl::sys::stdfs::read_dir(dir);
-    if (!entries) {
-        return held;
+/// struct if_dqblk of <linux/quota.h> (72 bytes), the reply of Q_GETQUOTA.
+/// The fields are reached by offset rather than named: the kernel lays the
+/// two u32 fields at byte 64 inside 8-byte padding, which a C++ member
+/// declaration cannot reproduce.
+constexpr std::size_t kIfDqblkBytes = 72;
+constexpr std::size_t kIfDqblkHardLimit = 0; // u64, 1 KiB blocks
+constexpr std::size_t kIfDqblkSoftLimit = 8; // u64, 1 KiB blocks
+constexpr std::size_t kIfDqblkCurSpace = 16; // u64, bytes
+constexpr std::size_t kIfDqblkValid = 64;    // u32
+using IfDqblk = std::array<unsigned char, kIfDqblkBytes>;
+
+uint64_t dqblk_u64(const IfDqblk &q, std::size_t at) {
+    uint64_t value = 0;
+    std::memcpy(&value, q.data() + at, sizeof value);
+    return value;
+}
+
+uint32_t dqblk_u32(const IfDqblk &q, std::size_t at) {
+    uint32_t value = 0;
+    std::memcpy(&value, q.data() + at, sizeof value);
+    return value;
+}
+
+constexpr int kQGetQuotaUser = 0x800007 << 8; // QCMD(Q_GETQUOTA, USRQUOTA)
+constexpr uint32_t kQifBLimits = 1;
+constexpr uint32_t kQifSpace = 2;
+
+/// interpretQuota (space.go): the effective limit is the smaller non-zero of
+/// the soft and hard block limits. A reply without both valid bits, or with
+/// no limit and no accounted space at all, carries no information and is an
+/// error, so a required check fails closed instead of reading "unlimited".
+std::expected<std::pair<uint64_t, uint64_t>, std::string> interpret_quota(const IfDqblk &q) {
+    const uint32_t valid = dqblk_u32(q, kIfDqblkValid);
+    if ((valid & (kQifBLimits | kQifSpace)) != (kQifBLimits | kQifSpace)) {
+        char text[32];
+        std::snprintf(text, sizeof text, "%#x", valid);
+        return std::unexpected(std::string("quotactl_fd: reply lacks block limits or space (valid=") + text + ")");
     }
-    constexpr std::string_view kSuffix = ".lease";
-    for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
-        if (!entry.ok()) {
-            continue;
-        }
-        if (!held_read_only(entry.path)) {
-            continue;
-        }
-        std::string name = entry.name;
-        if (name.size() > kSuffix.size() &&
-            name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
-            name.resize(name.size() - kSuffix.size());
-        }
-        held.push_back(std::move(name));
+    const uint64_t hard = dqblk_u64(q, kIfDqblkHardLimit);
+    const uint64_t soft = dqblk_u64(q, kIfDqblkSoftLimit);
+    const uint64_t used = dqblk_u64(q, kIfDqblkCurSpace);
+    if (hard == 0 && soft == 0 && used == 0) {
+        return std::unexpected(std::string(
+            "quotactl_fd: reply has no limits and no accounted space; quota accounting is not active on this filesystem"));
     }
-    std::sort(held.begin(), held.end());
-    return held;
+    uint64_t limit = hard;
+    if (soft != 0 && (limit == 0 || soft < limit)) {
+        limit = soft;
+    }
+    return std::make_pair(limit * 1024, used);
+}
+
+/// userQuota (space.go): the caller's user quota through quotactl_fd(2),
+/// which works for tmpfs (no block device).
+std::expected<std::pair<uint64_t, uint64_t>, std::string> user_quota(const std::string &path) {
+    auto fd = ovl::sys::stdfs::open(path, O_RDONLY | O_DIRECTORY, 0);
+    if (!fd) {
+        return std::unexpected(ovl::sys::stdfs::io_error_text(errno));
+    }
+    IfDqblk q{};
+    // quotactl_fd(2) is Linux 5.14's; glibc has no wrapper, so its number
+    // comes from UAPI (asm-generic/unistd.h is 443 on every architecture
+    // this engine builds for; arm64 and x86_64 both answer 443 too).
+#ifndef SYS_quotactl_fd
+#define SYS_quotactl_fd 443
+#endif
+    const long rc = ::syscall(SYS_quotactl_fd, fd->as_raw_fd(), kQGetQuotaUser, static_cast<uid_t>(::getuid()),
+                              &q);
+    if (rc != 0) {
+        const int err = errno;
+        if (err == ESRCH) {
+            return std::unexpected(std::string("quotactl_fd: quota not enabled (ESRCH)"));
+        }
+        return std::unexpected("quotactl_fd: " + ovl::sys::stdfs::io_error_text(err));
+    }
+    return interpret_quota(q);
 }
 
 struct Walked {
@@ -328,11 +386,15 @@ Walked walk_records(const EngineConfig &cfg) {
     return out;
 }
 
-// measure with user_quota off (or anything other than auto/required): statfs
-// only. Corpus sets off, so quota is not consulted and quota_checked stays false.
+std::expected<bool, std::string> mount_has_quota(const std::string &path);
+
+// measure (space.go): the backend's space. Any check that is configured but
+// cannot be read fails closed with an error naming the check.
 struct Measured {
     uint64_t fs_avail = 0;
     bool quota_checked = false;
+    uint64_t quota_limit = 0;
+    uint64_t quota_used = 0;
     std::string error;
 };
 
@@ -344,11 +406,33 @@ Measured measure_space(const EngineConfig &cfg) {
         return out;
     }
     out.fs_avail = static_cast<uint64_t>(fs->f_bavail) * static_cast<uint64_t>(fs->f_bsize);
-    if (cfg.user_quota == "auto" || cfg.user_quota == "required") {
-        // Not the corpus path. Fail closed rather than claim quota_checked false
-        // on a mount this slice did not inspect.
-        out.error = "space check: user_quota=" + cfg.user_quota +
-                    " is not read by this slice (status would mis-report quota_checked)";
+    bool check = cfg.user_quota == "required";
+    if (cfg.user_quota == "auto") {
+        auto enabled = mount_has_quota(cfg.root);
+        if (!enabled) {
+            out.error = "space check: inspect mount options of " + cfg.root + ": " + enabled.error();
+            return out;
+        }
+        check = *enabled;
+    }
+    if (!check) {
+        return out;
+    }
+    // A configured check that cannot be read fails closed: quotient reads a
+    // mount without quota support as an error, never as "unlimited".
+    auto quota = user_quota(cfg.root);
+    if (!quota) {
+        out.error = "space check: read user quota of uid " + std::to_string(::getuid()) + " on " + cfg.root +
+                    " (user_quota=" + cfg.user_quota + "): " + quota.error();
+        return out;
+    }
+    out.quota_checked = true;
+    out.quota_limit = quota->first;
+    out.quota_used = quota->second;
+    if (out.quota_limit == 0) {
+        // quota_bytes is not carried by this reader's config, so the B9
+        // refusal (a configured quota that reads no limit) is not reached:
+        // Go refuses only when cfg.QuotaBytes > 0.
     }
     return out;
 }
@@ -432,6 +516,7 @@ std::string project_load_error_text(const IoError &err);
 /// string held in an interface, so Go quotes its bytes.
 std::string go_quote(std::string_view v);
 
+
 /// oneLine (project.go): a multi-line error folded into one line. A first
 /// line that ends in a colon is followed by a space, the others by "; ".
 std::string one_line(std::string_view text);
@@ -472,6 +557,7 @@ std::string print_space(const std::vector<BreakdownFs> &fss);
 std::string mount_point_of(const std::string &path);
 std::expected<std::string, std::string> mount_target(const std::string &path);
 std::expected<bool, std::string> mount_has_quota(const std::string &path);
+std::expected<std::pair<uint64_t, uint64_t>, std::string> user_quota(const std::string &path);
 std::string quota_state(const EngineConfig &cfg);
 std::string git_text(const std::string &dir, const std::vector<std::string> &args);
 std::string project_generation(const std::string &repo, const std::string &name, int64_t epoch,
@@ -614,10 +700,22 @@ std::expected<bool, std::string> mount_has_quota(const std::string &path) {
     return false;
 }
 
+/// formatGiB (Go's strconv.FormatFloat(float64(limit)/(1<<30), 'f', -1, 64)):
+/// the shortest decimal that reads back as the same double, '.' always.
+std::string format_gib(uint64_t limit) {
+    const double gib = static_cast<double>(limit) / static_cast<double>(1ULL << 30);
+    char text[64];
+    for (int precision = 0; precision <= 17; ++precision) {
+        std::snprintf(text, sizeof text, "%.*f", precision, gib);
+        if (std::strtod(text, nullptr) == gib) {
+            return text;
+        }
+    }
+    return text;
+}
+
 /// quotaState (durable.go): status's one-line account of the store's user
-/// quota. user_quota=required is not ported (quotactl is not in this slice):
-/// that path is spent by space_error before quota is asked, so it never
-/// reaches here.
+/// quota, "96 GiB" when a limit is enforced, otherwise why it is not.
 std::string quota_state(const EngineConfig &cfg) {
     auto target = mount_target(cfg.root);
     if (!target) {
@@ -630,9 +728,15 @@ std::string quota_state(const EngineConfig &cfg) {
     if (!*enabled) {
         return "not enforced, " + *target + " has no usrquota";
     }
-    // Go reads userQuota(cfg.Root) here and prints "<N> GiB", or the sentence
-    // naming the uid and the setquota the unit runs. quotactl is not ported.
-    return "unknown, the user quota on " + *target + " cannot be read: user_quota limits are not read by this slice";
+    auto quota = user_quota(cfg.root);
+    if (!quota) {
+        return "unknown, the user quota on " + *target + " cannot be read: " + quota.error();
+    }
+    if (quota->first == 0) {
+        return "not enforced, no limit for uid " + std::to_string(::getuid()) + " on " + *target +
+               " (the unit applies it with setquota at start)";
+    }
+    return format_gib(quota->first) + " GiB";
 }
 
 /// oneLine (project.go): a multi-line error folded into one line. A first
@@ -1185,6 +1289,29 @@ std::string up_activity(const EngineConfig &cfg, const std::string &name) {
     return what + ", pid " + std::to_string(pid) + ", since " + since;
 }
 
+/// newID()[:12] (ops.go setupLogging invocationID): 12 lowercase hex
+/// characters from /dev/urandom, kept once per process.
+const std::string &invocation_id() {
+    static const std::string id = [] {
+        unsigned char bytes[6] = {};
+        auto fd = ovl::sys::stdfs::open("/dev/urandom", O_RDONLY, 0);
+        if (fd) {
+            auto got = ovl::sys::pread(fd->as_raw_fd(), bytes, sizeof bytes, 0);
+            if (!got || *got != sizeof bytes) {
+                std::memset(bytes, 0, sizeof bytes);
+            }
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(12, '0');
+        for (int i = 0; i < 6; ++i) {
+            out[static_cast<std::size_t>(i * 2)] = kHex[bytes[i] >> 4];
+            out[static_cast<std::size_t>(i * 2 + 1)] = kHex[bytes[i] & 0xf];
+        }
+        return out;
+    }();
+    return id;
+}
+
 // main.go:134: a command that fails logs its error on stderr as one structured
 // text record (slog's TextHandler, keys in the order this program attaches
 // them) before it exits. The error is the record's message, rendered as %v
@@ -1203,9 +1330,14 @@ void log_failure(std::string_view command, std::string_view message, int code) {
             line.push_back(c);
         }
     }
+    // ops.go setupLogging: every record carries the invocation before the
+    // pid, so the request's failure line reads
+    // "... component= workspaced op= head request= R invocation= I pid= P
+    // exit= N". This process is the invocation (it runs one request), and
+    // the invocation id is kept once per process, as Go's global is.
     line += "\" component=" + name + " op=" + std::string(command) +
-            " request=" + sysx::get_env(control::kRequestEnv) + " pid=" + std::to_string(sysx::get_pid()) +
-            " exit=" + std::to_string(code) + "\n";
+            " request=" + sysx::get_env(control::kRequestEnv) + " invocation=" + invocation_id() +
+            " pid=" + std::to_string(sysx::get_pid()) + " exit=" + std::to_string(code) + "\n";
     write_fd(STDERR_FILENO, line);
 }
 
@@ -1393,20 +1525,30 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     add(fields, "paused", json::Value::string(trim_space(read_file(join_path(cfg.state, "paused"), nullptr))));
 
-    // last_sweep (status.go readStatusState): the maintenance stamp's mtime,
-    // or the deferred marker's when that is later.
+    // last_sweep (status.go readStatusState): ModTime().UTC().Format(
+    // "2006-01-02T15:04:05Z") of the maintenance stamp, or of the deferred
+    // marker when that is later. Go compares the full times, so a marker
+    // one nanosecond after the stamp wins.
     {
         auto stamp = ovl::sys::stdfs::symlink_metadata(join_path(cfg.state, "maintenance.stamp"));
         std::string last_sweep;
         bool have_stamp = false;
-        int64_t stamp_sec = 0;
+        timespec stamp_time{};
         if (stamp) {
-            stamp_sec = stamp->st_mtim.tv_sec;
+            stamp_time = stamp->st_mtim;
             have_stamp = true;
-            last_sweep = utc_rfc3339(stamp_sec);
+            last_sweep = utc_rfc3339(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::nanoseconds(stamp_time.tv_sec) + std::chrono::nanoseconds(stamp_time.tv_nsec))
+                                         .count() /
+                                     1000000000);
         }
         auto deferred = ovl::sys::stdfs::symlink_metadata(join_path(cfg.state, "maintenance.deferred"));
-        if (deferred && (!have_stamp || deferred->st_mtim.tv_sec > stamp_sec)) {
+        // info.ModTime().After(stamp.ModTime()): nanoseconds decide.
+        const bool after = deferred &&
+                           (!have_stamp || deferred->st_mtim.tv_sec > stamp_time.tv_sec ||
+                            (deferred->st_mtim.tv_sec == stamp_time.tv_sec &&
+                             deferred->st_mtim.tv_nsec > stamp_time.tv_nsec));
+        if (after) {
             last_sweep = "deferred at " + utc_rfc3339(deferred->st_mtim.tv_sec) +
                          " (builds held the maintenance lock; retried with backoff)";
         }
@@ -1471,26 +1613,37 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     add(fields, "records_transient", json::Value::integer(records.managed));
 
-    bool snaps_ok = false;
-    const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
-    if (snaps_ok) {
-        add(fields, "backend_dirs", json::Value::integer(snaps));
-    }
+    // statusDirFacts (status.go readStatusDirs): backend_dirs from the
+    // snapshot store; lease_files from the lease directory, the count of
+    // every entry in it (a directory among them included); leases_held from
+    // the same read, each entry heldReadOnly. The dirs group reports an
+    // unreadable lease directory as its failure, so its three keys are
+    // written together or not at all.
+    bool lease_dir_ok = false;
     const std::string lease_dir = join_path(cfg.state, "leases");
-    bool leases_ok = false;
-    const int lease_files = count_dir(lease_dir, leases_ok);
-    add(fields, "leases_held", json::Value::string([&] {
-            std::string joined;
-            for (const std::string &name : leases_held(lease_dir)) {
-                if (!joined.empty()) {
-                    joined.push_back(',');
-                }
-                joined += name;
+    const int lease_count = count_dir(lease_dir, lease_dir_ok);
+    if (lease_dir_ok) {
+        bool snaps_ok = false;
+        const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
+        if (snaps_ok) {
+            add(fields, "backend_dirs", json::Value::integer(snaps));
+        }
+        std::string joined;
+        for (const ovl::sys::stdfs::DirEntry &entry : *ovl::sys::stdfs::read_dir(lease_dir)) {
+            if (!entry.ok() || !held_read_only(entry.path)) {
+                continue;
             }
-            return joined;
-        }()));
-    if (leases_ok) {
-        add(fields, "lease_files", json::Value::integer(lease_files));
+            std::string name = entry.name;
+            if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".lease") == 0) {
+                name.resize(name.size() - 6);
+            }
+            if (!joined.empty()) {
+                joined.push_back(',');
+            }
+            joined += name;
+        }
+        add(fields, "leases_held", json::Value::string(joined));
+        add(fields, "lease_files", json::Value::integer(lease_count));
     }
 
     const ReserveState reserve = read_reserve(join_path(cfg.state, ".reserve"));
@@ -1555,6 +1708,10 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     } else {
         add(fields, "fs_avail_bytes", u64_or_int(measured.fs_avail));
         add(fields, "quota_checked", json::Value::boolean(measured.quota_checked));
+        if (measured.quota_checked) {
+            add(fields, "quota_limit_bytes", u64_or_int(measured.quota_limit));
+            add(fields, "quota_used_bytes", u64_or_int(measured.quota_used));
+        }
         add(fields, "admission_space", json::Value::string(admission_space(cfg, measured.fs_avail)));
     }
     add(fields, "errors", sorted_object(std::move(errs)));
@@ -1628,6 +1785,11 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
     cfg.log_keep = static_cast<uint64_t>(json_int(parsed->field("log_keep"), 0));
     cfg.min_free_bytes = static_cast<uint64_t>(min_free);
     cfg.max_backend_bytes = static_cast<uint64_t>(max_backend);
+    // Config.validate (config.go): user_quota is one of the three values.
+    if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
+        return std::unexpected("config loader: " + cfg.path + ": user_quota must be auto, required or off, got " +
+                               go_quote(clip_client(cfg.user_quota)));
+    }
     if (cfg.root.empty() || cfg.state.empty() || cfg.socket.empty() || cfg.view.empty()) {
         return std::unexpected("commands: config " + cfg.path + " is missing root, socket, state or view");
     }
