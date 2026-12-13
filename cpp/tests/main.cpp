@@ -23,6 +23,7 @@
 #include "core/audit.hpp"
 #include "core/journal.hpp"
 #include "core/killpoint.hpp"
+#include "core/store_loss.hpp"
 #include "sys/stdfs.hpp"
 
 namespace {
@@ -63,6 +64,31 @@ int helper_main(int argc, char **argv) {
         }
         auto wrote = ovl::sys::stdfs::write_all(fd->as_raw_fd(), argv[6]);
         return wrote ? 0 : 1;
+    }
+    // --store-loss OP ROOT STATE: recover / reset-boot / write-id. The kill
+    // variable is the child's environment, not an argument: STORE_KILL_AT for
+    // the store points, KILL_AT for storeid-pending and storeid-store.
+    if (mode == "--store-loss" && argc == 5) {
+        ws::Layout layout;
+        layout.root = argv[3];
+        layout.state = argv[4];
+        const std::string op = argv[2];
+        std::expected<void, ws::IoError> r;
+        if (op == "recover") {
+            r = ws::recover_store(layout);
+        } else if (op == "reset-boot") {
+            r = ws::reset_boot(layout);
+        } else if (op == "write-id") {
+            r = ws::write_store_id(layout);
+        } else {
+            std::fprintf(stderr, "helper: unknown store-loss op %s\n", op.c_str());
+            return 2;
+        }
+        if (!r) {
+            std::fprintf(stderr, "store-loss %s: %s\n", op.c_str(), r.error().to_string().c_str());
+            return 1;
+        }
+        return 0;
     }
     if (mode.rfind("--gtest", 0) == 0 || mode.rfind("-", 0) != 0) {
         return -1; // not a helper mode: gtest's own arguments

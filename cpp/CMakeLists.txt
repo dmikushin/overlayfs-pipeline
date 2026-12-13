@@ -126,6 +126,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
     "${WS_HOOKS_SOURCE}"

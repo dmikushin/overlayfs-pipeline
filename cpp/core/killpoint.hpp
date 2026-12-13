@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <string>
 #include <string_view>
 
 namespace ws {
@@ -46,6 +47,10 @@ std::string_view configured_kill_at();
 /// WS_KILL_POINT.
 std::string_view configured_store_kill_at();
 
+/// BUILD_SNAPSHOTTER_TEST_BOOT_ID when this build honours it, otherwise "".
+/// The release returns "" and does not compile the variable name.
+std::string configured_boot_id();
+
 /// Claim POINT for this process: create <BUILD_SNAPSHOTTER_TEST_KILL_ONCE>/<point
 /// with '/' -> '_'>.killed with O_CREAT|O_EXCL. Returns whether the point may
 /// fire: always true when KILL_ONCE is unset, and true only for the process
@@ -60,6 +65,12 @@ bool claim_once(std::string_view point);
 /// turns into the end of the whole namespace. Returns without effect otherwise,
 /// in both builds, so a call site never has to know which build it is in.
 void die(std::string_view point) noexcept;
+
+/// storeKillPoint (storeloss.go): STORE_KILL_AT, no once-claim. SIGKILL to
+/// self, then _exit(137) if the signal was ignored. The release is empty.
+/// Not WS_KILL_POINT: that macro reads KILL_AT only, and a point named only
+/// in STORE_KILL_AT must not fire there.
+void die_store(std::string_view point) noexcept;
 
 } // namespace testhook
 } // namespace ws
