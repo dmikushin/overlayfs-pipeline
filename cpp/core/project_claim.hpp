@@ -64,9 +64,10 @@ std::string clip_client(std::string_view text);
 /// parse_claim decodes claim file TEXT the way Go's `var dirs []string;
 /// json.Unmarshal(data, &dirs)` does, with Go's own refusal text. The scan is
 /// sequential over the ORIGINAL text, as encoding/json's is: the first syntax
-/// error stops it, and an element the value cannot take is reported only once
-/// the whole document has parsed (so a type error at element 1 beats a syntax
-/// error after it). The shared json_go parser refuses numbers with a fraction,
+/// error stops it. An element the value cannot take is reported only once the
+/// whole document has parsed, so a syntax error after a bad element wins
+/// (measured: `["a",1}` is "'}' after array element", not the type error).
+/// The shared json_go parser refuses numbers with a fraction,
 /// which Go accepts here and then refuses as an element, so this reader scans
 /// instead of reusing it.
 std::expected<std::vector<std::string>, std::string> parse_claim(std::string_view text);
@@ -94,7 +95,8 @@ struct ClaimFile {
 /// a bare errno (Go returns os.ReadFile's error as it is; a directory is
 /// EISDIR, as Go's ReadFile returns). A JSON error is Go's sentence "up: read
 /// the claim <path>: <encoding/json error>", worded as Go words it. A
-/// worktree: entry is the retirement refusal, its entry quoted with %q.
+/// worktree: entry is the retirement refusal. Go quotes clipClient(entry)
+/// with %q (git_source.go:804), not the raw entry and not a bare clip.
 std::expected<ClaimFile, IoError> read_claim(std::string_view path);
 
 /// list_claims: filepath.Glob(<projects>/*.claim) order, which is sorted, each

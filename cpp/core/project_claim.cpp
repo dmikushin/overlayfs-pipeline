@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <optional>
 
@@ -189,11 +190,13 @@ std::string cut_utf8(std::string_view s, std::size_t n) {
     return valid.substr(0, n);
 }
 
-// Go's %q for a string (fmt/format.go): the whole value quoted, an ordinary
-// printable rune as itself, ' and " escaped inside double quotes (which is
-// none, for these entries), and Go's own escapes for \a \b \f \n \r \t \v \\,
-// \xXX for other bytes below 0x20 and 0x7f, and U+00A0 and above as \uXXXX
-// (or \UXXXXXXXX past the BMP). Measured on go1.27.1.
+// Go's %q for a string (strconv.Quote): the whole value in double quotes.
+// ASCII is itself, with Go's escapes for \a \b \f \n \r \t \v \\ \" and \xXX
+// for other bytes below 0x20 and 0x7f. A Latin-1 rune stays raw when Go's
+// unicode.IsPrint keeps it (measured: U+00E9 in "café"); U+0080..U+009F,
+// U+00A0 and U+00AD are \uXXXX. A rune above U+00FF is kept raw, which matches
+// IsPrint for letters and punctuation; format characters (U+2028, U+FEFF) are
+// not IsPrint and are not what the claim-entry probe quoted.
 std::string go_quote(std::string_view s) {
     std::string out = "\"";
     for (std::size_t i = 0; i < s.size();) {
@@ -212,6 +215,13 @@ std::string go_quote(std::string_view s) {
             char32_t cp = n == 2 ? (c & 0x1fu) : n == 3 ? (c & 0x0fu) : (c & 0x07u);
             for (std::size_t k = 1; k < n; ++k) {
                 cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3fu);
+            }
+            // unicode.IsPrint on Latin-1, measured via strconv.Quote on go1.27.1.
+            const bool keep = (cp >= 0xA1 && cp <= 0xAC) || (cp >= 0xAE && cp <= 0xFF) || cp > 0xFF;
+            if (keep) {
+                out.append(s.substr(i, n));
+                i += n;
+                continue;
             }
             char buf[16];
             if (cp > 0xffff) {
@@ -274,18 +284,20 @@ public:
             // json.Unmarshal of null into a slice leaves a nil slice: no error.
             i_ += 4;
         } else {
-            // Not an array: Go decodes the value's kind first, then refuses the
-            // whole of it, which is reported the same as an element's.
-            const std::string_view start = s_.substr(i_);
+            // Not an array. checkValid runs before the type error, so trailing
+            // junk on `42x` is "after top-level value", not the unmarshal error.
             std::optional<std::string> type;
-            if (value_type(start, type) && type) {
-                return err("json: cannot unmarshal " + *type + " into Go value of type []string");
+            if (!value(type)) {
+                return std::unexpected(error_);
             }
-            return std::unexpected(error_);
+            top_type_ = std::move(type);
         }
         skip_ws();
         if (!at_end()) {
             return err("invalid character " + quoted_char(i_) + " after top-level value");
+        }
+        if (top_type_) {
+            return err("json: cannot unmarshal " + *top_type_ + " into Go value of type []string");
         }
         if (bad_) {
             return err("json: cannot unmarshal " + bad_type_ + " into ." + std::to_string(bad_index_) +
@@ -479,36 +491,34 @@ private:
         } else {
             return bad_char("in numeric literal");
         }
-        // Go's scanNumber resumes its loop after each of these and names the
-        // stopping byte "in numeric literal" (measured: "[1.]" and "[1ex]").
-        // A '.' stops the first segment and Go's scanNumber routine resumes
-        // there (its rescanCode label), so a byte it cannot use is named after
-        // that loop: measured, "[1.]" is "']' in numeric literal" and
-        // "[1ex]" is "'x' in numeric literal".
-        if (std::getenv("WS_CLAIM_DEBUG") != nullptr) {
-            std::fprintf(stderr, "number: at %zu of %zu, peek=%d\n", i_, s_.size(),
-                         at_end() ? -1 : static_cast<int>(peek()));
-        }
+        // encoding/json on go1.27.1 (jsonv2, legacy wording): a missing digit
+        // after '-', '.', 'e' or the exponent sign is "in numeric literal" on
+        // the stopping byte, or "unexpected end of JSON input" at EOF.
+        // A finished number stops, so "[01]" names '1' after the array element
+        // and "[1.5]" is a type error, not a syntax error. Measured.
         if (!at_end() && peek() == '.') {
             ++i_;
+            if (at_end()) {
+                return unfinished();
+            }
+            if (!digit()) {
+                return bad_char("in numeric literal");
+            }
             while (digit()) {
                 ++i_;
             }
-            if (!at_end() && (peek() == 'e' || peek() == 'E')) {
-                ++i_;
-                if (!at_end() && (peek() == '+' || peek() == '-')) {
-                    ++i_;
-                }
-                while (digit()) {
-                    ++i_;
-                }
-            }
-            return true;
         }
-        // Without a fraction the exponent is read by the same runtime routine
-        // (the case 'e' arm), which a '.' before it would have rejected.
         if (!at_end() && (peek() == 'e' || peek() == 'E')) {
             ++i_;
+            if (!at_end() && (peek() == '+' || peek() == '-')) {
+                ++i_;
+            }
+            if (at_end()) {
+                return unfinished();
+            }
+            if (!digit()) {
+                return bad_char("in numeric literal");
+            }
             while (digit()) {
                 ++i_;
             }
@@ -566,15 +576,35 @@ private:
         case 'r': out.push_back('\r'); ++i_; return true;
         case 't': out.push_back('\t'); ++i_; return true;
         case 'u': {
-            const std::size_t start = i_ - 1; // the backslash
-            ++i_;
+            // jsonwire: a \u escape is six bytes. Too short, and still a
+            // possible \uXXXX prefix, is unexpected EOF. Otherwise the error
+            // quotes those six bytes, or the remainder when fewer remain.
+            // Measured: `["\u12"]` is `\u12"]`.
+            const std::size_t start = i_ - 1;
+            auto hex = [](char h) {
+                return (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+            };
+            if (start + 6 > s_.size()) {
+                bool prefix = s_[start] == '\\';
+                for (std::size_t k = start + 1; prefix && k < s_.size(); ++k) {
+                    const std::size_t rel = k - start;
+                    const char c = s_[k];
+                    if (rel == 1) {
+                        prefix = c == 'u';
+                    } else {
+                        prefix = hex(c);
+                    }
+                }
+                if (prefix) {
+                    return unfinished();
+                }
+                error_ = "invalid escape sequence `" + std::string(s_.substr(start)) + "` in string";
+                return false;
+            }
             std::uint32_t cp = 0;
             bool ok = true;
             for (int k = 0; k < 4; ++k) {
-                if (at_end()) {
-                    return unfinished();
-                }
-                const char h = peek();
+                const char h = s_[start + 2 + static_cast<std::size_t>(k)];
                 std::uint32_t v = 0;
                 if (h >= '0' && h <= '9') {
                     v = static_cast<std::uint32_t>(h - '0');
@@ -587,19 +617,12 @@ private:
                     break;
                 }
                 cp = (cp << 4) | v;
-                ++i_;
             }
             if (!ok) {
-                // Go quotes from the backslash: four bytes, cut at the closing
-                // quote. Measured: `"\u12"` gives `\u12"]`.
-                std::size_t end = start;
-                while (end < s_.size() && end < start + 4 && s_[end] != '"') {
-                    ++end;
-                }
-                // Go quotes with %q of a rune in BACKQUOTES: `\u12"]`.
-                error_ = "invalid escape sequence `" + std::string(s_.substr(start, end)) + "` in string";
+                error_ = "invalid escape sequence `" + std::string(s_.substr(start, 6)) + "` in string";
                 return false;
             }
+            i_ = start + 6;
             append_rune(out, cp);
             return true;
         }
@@ -711,19 +734,6 @@ private:
         }
     }
 
-    // value_type classifies the value at I without moving I: used for a
-    // document whose top level is not an array, which Go scans whole first.
-    bool value_type(std::string_view start, std::optional<std::string> &type) {
-        ClaimDecoder probe(start);
-        std::optional<std::string> t;
-        if (!probe.value(t)) {
-            error_ = probe.error_;
-            return false;
-        }
-        type = t;
-        return true;
-    }
-
     std::string_view s_;
     std::size_t i_ = 0;
     std::string error_;
@@ -735,6 +745,9 @@ private:
     bool bad_ = false;
     std::size_t bad_index_ = 0;
     std::string bad_type_;
+    /// Set when the document is not an array: the kind Go refuses as the
+    /// whole value, after trailing syntax has been checked.
+    std::optional<std::string> top_type_;
 };
 
 } // namespace
@@ -873,9 +886,9 @@ std::expected<ClaimFile, IoError> read_claim(std::string_view path) {
     out.dirs = std::move(*parsed);
     for (const std::string &entry : out.dirs) {
         if (entry.starts_with(kLegacyWorktreeClaimPrefix)) {
-            // "holds %q": the whole entry, not the clip (claim_legacy_test.go
-            // checks the entry appears verbatim).
-            return fail(EINVAL, "up: the claim " + out.base + " holds " + go_quote(entry) +
+            // git_source.go:804: holds %q of clipClient(entry). A short entry
+            // is unchanged by the clip, so %q quotes it whole.
+            return fail(EINVAL, "up: the claim " + out.base + " holds " + go_quote(clip_client(entry)) +
                                     ", an entry of the retired worktree mode; no command writes it any "
                                     "more: remove that entry from the file (it names no directory a project "
                                     "may claim), then run up again");
@@ -983,15 +996,18 @@ std::expected<void, IoError> claim(const Layout &layout, const std::vector<Claim
     }
     const std::string body = claim_body(mine);
     if (auto wrote = atomic_write(claim_path(layout, project), body); !wrote) {
-        // atomic_write reports the bare errno; Go's os.CreateTemp returns
-        // *PathError, so the up reports "open <dir>/.<base>-<digits>: ...".
-        // Measured on go1.27.1 with <projects> a regular file:
-        // "open .../.demo.claim-931453568: not a directory".
-        const std::string path_at = claim_path(layout, project);
-        const std::string dir = path_at.substr(0, path_at.rfind('/'));
-        return fail(wrote.error().errno_value,
-                    "open " + dir + "/." + std::string(project) + ".claim-" + std::string(kTempDigits, '0') + ": " +
-                        ovl::sys::stdfs::io_error_text(wrote.error().errno_value));
+        // Go's os.CreateTemp against a regular file is
+        // "open <projects>/.demo.claim-<digits>: not a directory" (measured on
+        // go1.27.1; the digits are random, and Go's text is lowercase, not
+        // glibc's "Not a directory"). atomic_write returns only the errno, so
+        // the suffix here is the fixed width, not the name open() tried.
+        if (wrote.error().errno_value == ENOTDIR) {
+            const std::string path_at = claim_path(layout, project);
+            const std::string dir = path_at.substr(0, path_at.rfind('/'));
+            return fail(ENOTDIR, "open " + dir + "/." + std::string(project) + ".claim-" +
+                                     std::string(kTempDigits, '0') + ": not a directory");
+        }
+        return std::unexpected(wrote.error());
     }
     return {};
 }

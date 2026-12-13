@@ -217,8 +217,8 @@ TEST(ProjectClaim, RetiredWorktreeEntryIsRefusedThenThePlainClaimBounds) {
     for (const std::string &want : {std::string("other.claim"), entry, std::string("retired worktree mode")}) {
         EXPECT_NE(msg.find(want), std::string::npos) << msg << " does not name " << want;
     }
-    // Go's %q quotes the WHOLE entry (claim_legacy_test.go checks it appears
-    // verbatim), not the 64-byte clip.
+    // git_source.go:804 quotes clipClient(entry) with %q. This entry is shorter
+    // than the clip, so %q quotes it whole. Measured on go1.27.1.
     EXPECT_NE(msg.find("holds \"worktree:w-{name}-src:/srv/agents\","), std::string::npos) << msg;
     // A refused up writes no claim of its own.
     EXPECT_TRUE(ws::test::read_file(ws::claim_path(layout, "p")).empty());
@@ -365,6 +365,8 @@ TEST(ProjectClaim, ReadClaimRefusalsMatchGoEncodingJson) {
         {"[1.5]", "json: cannot unmarshal number into .0 of type string"},
         {"[\"a\",1.5]", "json: cannot unmarshal number into .1 of type string"},
         {"[{\"a\":1},2.5]", "json: cannot unmarshal object into .0 of type string"},
+        // checkValid runs first: trailing junk on a non-array beats the type error.
+        {"42x", "invalid character 'x' after top-level value"},
     };
     ws::test::TempDir dir;
     for (const auto &[text, want] : cases) {
@@ -407,6 +409,31 @@ TEST(ProjectClaim, ReadClaimAcceptsGoQuirks) {
     dirs = ws::parse_claim("[\"a\"]  \n");
     ASSERT_TRUE(dirs) << dirs.error();
     EXPECT_EQ(*dirs, (std::vector<std::string>{"a"}));
+}
+
+// git_source.go:804: holds %q of clipClient(entry). A long entry is cut first
+// (measured: 80 a's after "worktree:" is "...(25 more bytes)" inside the
+// quotes). A quote and a backslash are escaped, which a bare wrap in " would
+// not do.
+TEST(ProjectClaim, RetiredWorktreeEntryIsQuotedLikeGoPercentQ) {
+    ws::test::TempDir dir;
+    const std::string path = dir("q.claim");
+
+    const std::string long_entry = "worktree:" + std::string(80, 'a');
+    write_text(path, "[\"" + long_entry + "\"]");
+    auto parsed = ws::read_claim(path);
+    ASSERT_FALSE(parsed);
+    const std::string clipped = "worktree:" + std::string(55, 'a') + "...(25 more bytes)";
+    EXPECT_NE(parsed.error().to_string().find("holds \"" + clipped + "\","), std::string::npos)
+        << parsed.error().to_string();
+    EXPECT_EQ(parsed.error().to_string().find(long_entry), std::string::npos)
+        << "the refusal quoted the unclipped entry";
+
+    write_text(path, "[\"worktree:a\\\"b\\\\c\"]");
+    parsed = ws::read_claim(path);
+    ASSERT_FALSE(parsed);
+    EXPECT_NE(parsed.error().to_string().find("holds \"worktree:a\\\"b\\\\c\","), std::string::npos)
+        << parsed.error().to_string();
 }
 
 // Review 4: a <projects> that is a regular file. Go's Glob reports no error and
