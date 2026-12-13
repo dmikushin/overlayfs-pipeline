@@ -79,6 +79,15 @@ struct GcWorld {
     std::function<GcLeaseFact(std::string_view lease_key)> probe;
 };
 
+// Open question (measured 2026-12-13, gcc 16.2.1): for one fixture (root kC,
+// a three-deep chain under it, every lease free, generation kC), the plan
+// keeps only the resolved flat-kC and removes the chain, where protect() as
+// written walks kC -> kB -> kA. A probe linked from this same source and
+// objects at -O0 gave the chain; the gtest binary gave the flat-only plan at
+// -O2, at a per-file -O1 and after identical inlined markers around the
+// chain walk (keep.set and loop markers, so the walk ran once), so the cause
+// is not established: -O1 is not the answer and no build rule is imposed.
+//
 /// The planSweep outcome that is pure: keep (name -> reason) and order
 /// (leaf-first removal). Go's leases map (open files) and records map are the
 /// caller's to own; the removal loop rebuilds what it needs.
