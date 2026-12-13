@@ -197,6 +197,25 @@ TEST(Snapstore, UsageOfActiveWithMissingUpperIsNotCountedAsZero) {
     EXPECT_FALSE(total) << (total ? std::to_string(*total) : total.error().text);
 }
 
+// Go's diskUsage fails on any walk error (snapstore.go ~752-778); an entry the
+// walk cannot read must fail the usage, not be skipped. This guards the
+// failed-entry branch with EACCES (tests run as a non-root uid). It does NOT
+// pin the removed ENOENT skip: the old code failed on EACCES too, and a
+// mid-walk ENOENT cannot be produced deterministically.
+TEST(Snapstore, UsageFailsOnAnUnreadableEntryLikeGo) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    const std::string secret = (*mounts)[0].source + "/secret";
+    ASSERT_EQ(::mkdir(secret.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir((secret + "/inner").c_str(), 0700), 0);
+    ASSERT_EQ(::chmod(secret.c_str(), 0), 0);
+    auto usage = store.usage("active");
+    ::chmod(secret.c_str(), 0700);
+    EXPECT_FALSE(usage) << "usage counted past an unreadable directory";
+}
+
 TEST(Snapstore, PrepareKeepsDirNamedByDocumentWhenDirSyncFailsAfterRename) {
     ws::test::TempDir dir;
     auto store = must_open(dir.path());
@@ -425,6 +444,38 @@ TEST(Snapstore, DiscardChmodsMode000Workdir) {
     ASSERT_EQ(::chmod(work.c_str(), 0), 0);
     ASSERT_TRUE(store.remove("active")) << store.remove("active").error().text;
     EXPECT_FALSE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1"));
+}
+
+// The modes a probe of the Go store measured on this tree under
+// syscall.Umask(0o027) (main.go serviceUmask): withLock on an existing 0755
+// root leaves 0755; a created store gives snapshots 0700, snapshots/<id> 0750,
+// fs 0750, work 0710.
+TEST(Snapstore, DirModesFollowTheDaemonUmaskAndExistingRootKeepsItsMode) {
+    struct UmaskGuard {
+        mode_t previous;
+        explicit UmaskGuard(mode_t mask) : previous(::umask(mask)) {}
+        ~UmaskGuard() { ::umask(previous); }
+        UmaskGuard(const UmaskGuard &) = delete;
+        UmaskGuard &operator=(const UmaskGuard &) = delete;
+    } guard(0027);
+    const auto mode_of = [](const std::string &path) -> mode_t {
+        struct stat st {};
+        EXPECT_EQ(::lstat(path.c_str(), &st), 0) << path;
+        return st.st_mode & 07777;
+    };
+
+    ws::test::TempDir dir;
+    const std::string root = dir.path() + "/store";
+    ASSERT_EQ(::mkdir(root.c_str(), 0755), 0) << root;
+    ASSERT_EQ(::chmod(root.c_str(), 0755), 0);
+    auto store = must_open(root);
+    EXPECT_EQ(mode_of(root), 0755) << "an existing store root keeps its mode, as Go's withLock does";
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    EXPECT_EQ(mode_of(root + "/snapshots"), 0700);
+    EXPECT_EQ(mode_of(root + "/snapshots/1"), 0750) << "0755 minus umask 0027, as Go's MkdirAll";
+    EXPECT_EQ(mode_of(root + "/snapshots/1/fs"), 0750);
+    EXPECT_EQ(mode_of(root + "/snapshots/1/work"), 0710) << "0711 minus umask 0027, as Go's Mkdir";
 }
 
 TEST(Snapstore, GoldensMatchWriterBytes) {
