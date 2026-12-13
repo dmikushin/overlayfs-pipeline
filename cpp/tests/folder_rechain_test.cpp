@@ -324,6 +324,32 @@ TEST(FolderRechain, MaterializeWritesTheNewBase) {
     EXPECT_EQ(read_text(fixture.root + "/upper/top.c"), "t2\n");
 }
 
+// R13: rechain_git_capture is the call git and /usr/bin/unshare both go through
+// (folder_rechain_go.go sessionCommand at 71, 679 and 894). The program is a
+// script so the session it records is the session that call started.
+TEST(FolderRechain, GitCaptureChildLeadsItsOwnSession) {
+    ws::test::TempDir dir;
+    const std::string sid_path = dir("sid");
+    const std::string program = dir("program");
+    {
+        std::ofstream out(program);
+        out << "#!/usr/bin/python3\n"
+            << "import os\n"
+            << "open('" << sid_path << "', 'w').write(str(os.getsid(0)) + '\\n')\n";
+    }
+    ASSERT_EQ(::chmod(program.c_str(), 0755), 0);
+    const auto ran = ws::rechain_git_capture(program, {"count-objects"}, {}, {}, "/");
+    ASSERT_TRUE(ran) << ran.error().to_string();
+    ASSERT_EQ(ran->code, 0) << ran->err;
+    std::ifstream in(sid_path);
+    long sid = -1;
+    in >> sid;
+    const long self = ws::test::proc_sid(::getpid());
+    ASSERT_GT(self, 0);
+    EXPECT_GT(sid, 0);
+    EXPECT_NE(sid, self);
+}
+
 std::vector<std::string> rechain_points() {
     std::vector<std::string> out;
     std::istringstream lines(ws::format_journal_points());

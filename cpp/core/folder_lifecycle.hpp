@@ -164,4 +164,8 @@ std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record);
 /// wall clock and world.lease_idle_seconds, as folder_lease.go does.
 std::string live_lease_holder(const LifecycleWorld &world, const FolderRecord &record);
 
+/// capture_git: /usr/bin/git ARGS, stdout trimmed, stderr inherited. The child
+/// leads its own session (R13). published_commit calls this.
+std::expected<std::string, IoError> lifecycle_capture_git(const std::vector<std::string> &args);
+
 } // namespace ws

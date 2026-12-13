@@ -4,7 +4,18 @@
 
 #include <sys/prctl.h>
 
+#include <poll.h>
+#include <sys/stat.h>
+
+#include <cerrno>
+#include <chrono>
+#include <sstream>
+
+#include <cstdio>
+#include <cstring>
 #include <string>
+
+extern char **environ;
 
 namespace ws::test {
 
@@ -31,6 +42,35 @@ std::vector<std::string> strings_of(const std::string &path) {
         out.push_back(run);
     }
     return out;
+}
+
+long proc_stat_field(pid_t pid, int number) {
+    const std::string raw = read_file("/proc/" + std::to_string(pid) + "/stat");
+    // comm may hold spaces and parentheses: it ends at the LAST ')'.
+    const std::size_t close = raw.rfind(')');
+    if (close == std::string::npos) {
+        return 0;
+    }
+    std::istringstream fields(raw.substr(close + 1));
+    std::string field;
+    for (int i = 3; i <= number; ++i) {
+        if (!(fields >> field)) {
+            return 0;
+        }
+    }
+    try {
+        return std::stol(field);
+    } catch (const std::exception &) {
+        return 0;
+    }
+}
+
+long proc_sid(pid_t pid) {
+    if (pid <= 0) {
+        return -1;
+    }
+    const long sid = proc_stat_field(pid, 6);
+    return sid <= 0 ? -1 : sid;
 }
 
 } // namespace ws::test

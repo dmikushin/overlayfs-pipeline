@@ -535,16 +535,38 @@ TEST(GitSource, HugePaxLengthIsRefusedNotThrown) {
     EXPECT_NE(got.error().to_string().find("bad pax length"), std::string::npos) << got.error().to_string();
 }
 
-// R13: a spawned git's session is not the test process's session.
+// R13: git_run (through git_capture, the call the service makes) starts git in
+// a session of its own. The program is a PATH shim named git, so switching
+// git_run back to ovl::sys::spawn_piped makes this assertion fail.
 TEST(GitSource, GitChildLeadsItsOwnSession) {
-    auto child = ws::sysx::spawn_piped_session("git", {"hash-object", "--stdin"}, {}, "");
-    ASSERT_TRUE(child.has_value()) << child.error();
-    const pid_t child_sid = ::getsid(child->pid);
-    const pid_t self_sid = ::getsid(0);
-    EXPECT_NE(child_sid, static_cast<pid_t>(-1));
-    EXPECT_NE(child_sid, self_sid);
-    child->stdin_write.reset();
-    (void)ovl::sys::stdfs::read_to_end(child->stdout_read);
-    (void)ovl::sys::stdfs::read_to_end(child->stderr_read);
-    (void)ovl::sys::wait(child->pid);
+    ws::test::TempDir dir;
+    const std::string sid_path = dir("sid");
+    const std::string shim = dir("git");
+    {
+        std::ofstream out(shim);
+        out << "#!/usr/bin/python3\n"
+            << "import os\n"
+            << "open('" << sid_path << "', 'w').write(str(os.getsid(0)) + '\\n')\n";
+    }
+    ASSERT_EQ(::chmod(shim.c_str(), 0755), 0);
+    // glibc execvpe searches the calling process's PATH, not the envp it is
+    // about to install. The shim directory has to be first here, or the search
+    // finds /usr/bin/git and this test never sees the child git_run started.
+    const char *old_path = ::getenv("PATH");
+    const std::string saved = old_path == nullptr ? std::string() : old_path;
+    ASSERT_EQ(::setenv("PATH", (dir.path() + ":/usr/bin").c_str(), 1), 0);
+    const ws::GitCaptured ran = ws::git_capture({"--version"}, {}, {{"PATH", dir.path() + ":/usr/bin"}});
+    if (old_path == nullptr) {
+        ::unsetenv("PATH");
+    } else {
+        ::setenv("PATH", saved.c_str(), 1);
+    }
+    ASSERT_EQ(ran.code, 0) << ran.err << ran.out;
+    std::ifstream in(sid_path);
+    long sid = -1;
+    in >> sid;
+    const long self = ws::test::proc_sid(::getpid());
+    ASSERT_GT(self, 0);
+    EXPECT_GT(sid, 0);
+    EXPECT_NE(sid, self);
 }

@@ -3,6 +3,7 @@
 #include "core/folder_lifecycle.hpp"
 
 #include "core/atomic_write.hpp"
+#include "core/sysx.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_rechain.hpp"
 #include "core/folder_shadow.hpp"
@@ -25,6 +26,44 @@
 #include "sys/stdfs.hpp"
 
 namespace ws {
+
+std::expected<std::string, IoError> lifecycle_capture_git(const std::vector<std::string> &args) {
+    auto spawned = sysx::spawn_stdout_exec_session("/usr/bin/git", args);
+    if (!spawned) {
+        const int err = spawned.error();
+        const char *what = (err == EMFILE || err == ENFILE) ? "pipe" : "fork";
+        return std::unexpected(IoError(err, std::string("folder_lifecycle: ") + what + " for git failed"));
+    }
+    std::string out;
+    char buf[256];
+    while (true) {
+        const ssize_t n = ::read(spawned->stdout_read.as_raw_fd(), buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            spawned->stdout_read.reset();
+            int status = 0;
+            ::waitpid(static_cast<pid_t>(spawned->pid), &status, 0);
+            return std::unexpected(IoError(errno, "folder_lifecycle: read git stdout failed"));
+        }
+        if (n == 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    spawned->stdout_read.reset();
+    int status = 0;
+    ::waitpid(static_cast<pid_t>(spawned->pid), &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return std::unexpected(IoError(EIO, "folder_lifecycle: git failed"));
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
 namespace {
 
 IoError fail(int err, std::string text) { return IoError(err, std::move(text)); }
@@ -144,56 +183,7 @@ std::expected<std::uint64_t, IoError> proc_start(pid_t pid) {
 }
 
 std::expected<std::string, IoError> capture_git(const std::vector<std::string> &args) {
-    int pipes[2];
-    if (::pipe(pipes) != 0) {
-        return std::unexpected(fail(errno, "folder_lifecycle: pipe for git failed"));
-    }
-    const pid_t child = ::fork();
-    if (child < 0) {
-        ::close(pipes[0]);
-        ::close(pipes[1]);
-        return std::unexpected(fail(errno, "folder_lifecycle: fork for git failed"));
-    }
-    if (child == 0) {
-        ::dup2(pipes[1], 1);
-        ::close(pipes[0]);
-        ::close(pipes[1]);
-        std::vector<char *> argv;
-        argv.push_back(const_cast<char *>("/usr/bin/git"));
-        for (const std::string &arg : args) {
-            argv.push_back(const_cast<char *>(arg.c_str()));
-        }
-        argv.push_back(nullptr);
-        ::execv("/usr/bin/git", argv.data());
-        ::_exit(127);
-    }
-    ::close(pipes[1]);
-    std::string out;
-    char buf[256];
-    while (true) {
-        const ssize_t n = ::read(pipes[0], buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ::close(pipes[0]);
-            return std::unexpected(fail(errno, "folder_lifecycle: read git stdout failed"));
-        }
-        if (n == 0) {
-            break;
-        }
-        out.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(pipes[0]);
-    int status = 0;
-    ::waitpid(child, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return std::unexpected(fail(EIO, "folder_lifecycle: git failed"));
-    }
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
-        out.pop_back();
-    }
-    return out;
+    return lifecycle_capture_git(args);
 }
 
 std::expected<void, IoError> setfacl_owner(const std::string &path, int uid) {
