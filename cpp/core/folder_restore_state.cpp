@@ -247,10 +247,13 @@ std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::
         if (oh < 0 || om < 0) {
             return std::unexpected(quoted);
         }
-        // Measured: minutes over 59 are refused ("time zone offset minute out
-        // of range"); an hour over 23 is accepted by Go (no check).
-        if (om > 59) {
+        // Measured on go1.27.1 time.Parse(RFC3339): minute checked first and
+        // refused over 60, then hour refused over 24; +24:60 and +02:60 parse.
+        if (om > 60) {
             return std::unexpected(R"(time ")" + std::string(text) + R"(": time zone offset minute out of range)");
+        }
+        if (oh > 24) {
+            return std::unexpected(R"(time ")" + std::string(text) + R"(": time zone offset hour out of range)");
         }
         offset = (oh * 3600 + om * 60) * (text[at] == '-' ? -1 : 1);
         at += 6;

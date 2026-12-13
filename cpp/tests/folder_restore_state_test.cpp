@@ -133,9 +133,9 @@ TEST(FolderRestoreState, TimeIsGoRfc3339) {
 // What Go's time.Parse(time.RFC3339) refuses, measured on this host
 // 2026-12-13 (go-probe-parse.log): a lowercase t or z ("cannot parse \"t10...
 // as \"T\""), a day the month does not have ("day out of range"), a second
-// 60 ("second out of range", no leap-second clamp) and an offset minute over
-// 59 ("time zone offset minute out of range"). Go accepts an offset hour over
-// 23 (+99:99 parses) and the same clock with seconds below 60.
+// 60 ("second out of range", no leap-second clamp), an offset minute over 60
+// (checked first) and an offset hour over 24. Measured on go1.27.1: +02:60 and
+// +24:60 parse; +24:61 and +99:99 refuse the minute; +25:00 and +99:00 the hour.
 TEST(FolderRestoreState, ParseRefusesWhatGoRefuses) {
     EXPECT_FALSE(ws::parse_restore_time("2026-12-08t10:00:00Z")) << "lowercase t";
     EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00z")) << "lowercase z";
@@ -145,10 +145,15 @@ TEST(FolderRestoreState, ParseRefusesWhatGoRefuses) {
     EXPECT_FALSE(ws::parse_restore_time("2026-02-30T00:00:00Z")) << "day out of range";
     EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:60Z")) << "second out of range, not clamped to 59";
     EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00+99:99")) << "offset minute out of range";
-    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00+02:60")) << "offset minute out of range";
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00+24:61")) << "offset minute out of range";
     auto big_hour = ws::parse_restore_time("2026-12-08T10:00:00+99:00");
-    ASSERT_TRUE(big_hour) << "Go has no offset-hour check";
-    EXPECT_EQ(big_hour->first, 1796724000 - 99 * 3600);
+    ASSERT_FALSE(big_hour);
+    EXPECT_EQ(big_hour.error(), R"(time "2026-12-08T10:00:00+99:00": time zone offset hour out of range)");
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00+25:00")) << "offset hour out of range";
+    auto edge = ws::parse_restore_time("2026-12-08T10:00:00+24:60");
+    ASSERT_TRUE(edge) << "Go accepts hour 24 and minute 60";
+    EXPECT_EQ(edge->first, 1796724000 - (24 * 3600 + 60 * 60));
+    EXPECT_TRUE(ws::parse_restore_time("2026-12-08T10:00:00+02:60")) << "Go accepts minute 60";
     // A leap year's 29 February is a real day.
     auto leap_2028 = ws::parse_restore_time("2028-02-29T00:00:00Z");
     ASSERT_TRUE(leap_2028);
