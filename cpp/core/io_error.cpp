@@ -10,6 +10,11 @@
 
 namespace ws {
 
-std::string IoError::to_string() const { return ovl::io_error_display(errno_value); }
+std::string IoError::to_string() const {
+    if (!text.empty()) {
+        return text;
+    }
+    return ovl::io_error_display(errno_value);
+}
 
 } // namespace ws

@@ -41,9 +41,12 @@ using HoldersFn = Holders (*)(int fd);
 
 /// lock_within takes FLOCK on FD, polling with LOCK_NB every kPollInterval and
 /// returning ETIMEDOUT at the deadline; the lock is refused, not waited for
-/// longer. At the timeout HOLDERS (lock_holders when null) names the holder,
-/// and the refusal goes to REFUSAL (when given) in the engine's sentence:
-/// "lock <what> (<path>) not acquired within <N> ms; held by pids <pids>".
+/// longer. At the timeout HOLDERS (lock_holders when null) names the holder.
+/// The refusal is Go's sentence (ops.go flockWithin), on IoError::text and, when
+/// REFUSAL is given, in that string too:
+/// "lock <what> (<path>) not acquired within <duration>; held by pids <holders>".
+/// <duration> is time.Duration's text (100ms, 1s, 2m0s). <holders> is
+/// "unknown", "none-visible", or comma-separated pids.
 std::expected<void, IoError> lock_within(int fd, LockMode mode, std::chrono::milliseconds timeout,
                                          std::string_view what, std::string_view path,
                                          std::string *refusal = nullptr,

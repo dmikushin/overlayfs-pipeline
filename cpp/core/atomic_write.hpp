@@ -11,15 +11,22 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace ws {
 
 /// A filesystem failure of this core: the errno of the call that failed.
 struct IoError {
-    int errno_value;
+    int errno_value = 0;
+    /// Non-empty when the failure is a refusal sentence (Go's error text), not a
+    /// bare errno. Empty for a syscall failure.
+    std::string text;
 
-    /// "<strerror text> (os error N)", the ovl::FsError Display text, so a log
-    /// line reads the same as the engine's.
+    explicit IoError(int errno_value, std::string text = {})
+        : errno_value(errno_value), text(std::move(text)) {}
+
+    /// TEXT when set, otherwise "<strerror text> (os error N)", the ovl::FsError
+    /// Display text, so a log line reads the same as the engine's.
     std::string to_string() const;
 };
 
@@ -40,9 +47,9 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
                                           uint32_t mode = 0600);
 
 /// The decimal-digit suffix of a temporary as atomic_write names it: NUM_DIGITS
-/// digits, each 0-9. The Go os.CreateTemp uses 8 digits (prefix + 8-digit
-/// uint32), kept here so the names have the same length and one
-/// `.<base>-<digits>` regex matches both engines' files during a handover.
+/// digits, each 0-9. Go's os.CreateTemp suffix is a variable-length decimal
+/// (measured 9-15 digits), not a fixed 8. Eight fixed digits stay: the shape
+/// `^\.<base>-[0-9]+$` and the B6 row `state/.*-[0-9]*` match both engines.
 inline constexpr std::size_t kTempDigits = 8;
 
 } // namespace ws

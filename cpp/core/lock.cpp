@@ -25,24 +25,69 @@ namespace {
 
 int mode_flag(LockMode mode) { return mode == LockMode::Shared ? LOCK_SH : LOCK_EX; }
 
+// time.Duration.String for a whole number of milliseconds (Go 1.22 format,
+// measured: 0 -> "0s", 100 -> "100ms", 1000 -> "1s", 1500 -> "1.5s",
+// 120000 -> "2m0s", 3600000 -> "1h0m0s"). flockWithin prints the timeout with
+// %s, which calls that String.
+std::string go_duration(std::chrono::milliseconds timeout) {
+    const auto count = timeout.count();
+    if (count <= 0) {
+        return "0s";
+    }
+    const unsigned long long ns = static_cast<unsigned long long>(count) * 1000000ULL;
+    if (ns < 1000000000ULL) {
+        return std::to_string(count) + "ms";
+    }
+    unsigned long long frac = ns % 1000000000ULL;
+    std::string fraction;
+    if (frac != 0) {
+        char digits[9];
+        for (int i = 8; i >= 0; --i) {
+            digits[i] = static_cast<char>('0' + (frac % 10));
+            frac /= 10;
+        }
+        int end = 9;
+        while (end > 0 && digits[end - 1] == '0') {
+            --end;
+        }
+        fraction.push_back('.');
+        fraction.append(digits, digits + end);
+    }
+    const unsigned long long sec = ns / 1000000000ULL;
+    const unsigned long long minutes_total = sec / 60;
+    const unsigned long long seconds = sec % 60;
+    if (minutes_total == 0) {
+        return std::to_string(seconds) + fraction + "s";
+    }
+    const unsigned long long hours = minutes_total / 60;
+    const unsigned long long minutes = minutes_total % 60;
+    std::string out;
+    if (hours > 0) {
+        out += std::to_string(hours);
+        out += 'h';
+    }
+    out += std::to_string(minutes);
+    out += 'm';
+    out += std::to_string(seconds);
+    out += fraction;
+    out += 's';
+    return out;
+}
+
 std::string timeout_text(std::string_view what, std::string_view path,
                          std::chrono::milliseconds timeout, int fd, HoldersFn fn) {
     const Holders held = (fn != nullptr ? fn : lock_holders)(fd);
+    // Go: "lock %s (%s) not acquired within %s; held by pids %s"
+    // lockHolders returns "unknown", "none-visible", or the joined pids.
+    const std::string holders = !held.why.empty() ? held.why : (held.pids.empty() ? "none-visible" : held.pids);
     std::string text = "lock ";
     text.append(what);
     text += " (";
     text.append(path);
     text += ") not acquired within ";
-    text += std::to_string(timeout.count());
-    text += " ms; held by ";
-    if (!held.why.empty()) {
-        text += held.why;
-    } else if (held.pids.empty()) {
-        text += "pids none-visible";
-    } else {
-        text += "pids ";
-        text += held.pids;
-    }
+    text += go_duration(timeout);
+    text += "; held by pids ";
+    text += holders;
     return text;
 }
 
@@ -122,11 +167,14 @@ std::expected<void, IoError> lock_within(int fd, LockMode mode, std::chrono::mil
         if (std::chrono::steady_clock::now() >= deadline) {
             // ETIMEDOUT, not EWOULDBLOCK: "somebody holds it now" and "I
             // waited as long as I agreed to" are different answers to the
-            // caller, and only the second one has a refusal text.
+            // caller, and only the second one has a refusal text. The sentence
+            // is the error, as in Go; REFUSAL is the same text for a caller
+            // that already has an out-parameter.
+            IoError err{ETIMEDOUT, timeout_text(what, path, timeout, fd, holders)};
             if (refusal != nullptr) {
-                *refusal = timeout_text(what, path, timeout, fd, holders);
+                *refusal = err.text;
             }
-            return std::unexpected(IoError{ETIMEDOUT});
+            return std::unexpected(std::move(err));
         }
         const auto now = std::chrono::steady_clock::now();
         std::this_thread::sleep_until(
@@ -146,8 +194,16 @@ lock_verified(std::string_view path, LockMode mode, std::chrono::milliseconds ti
         }
         {
             ovl::sys::UniqueFd file = std::move(*opened);
-            if (auto locked = lock_within(file.as_raw_fd(), mode, timeout, what, path); !locked) {
-                return std::unexpected(locked.error());
+            // Pass the refusal through: a timeout's IoError.text is Go's
+            // sentence, and dropping the pointer here used to discard it.
+            std::string refusal;
+            if (auto locked = lock_within(file.as_raw_fd(), mode, timeout, what, path, &refusal);
+                !locked) {
+                IoError err = locked.error();
+                if (err.text.empty()) {
+                    err.text = std::move(refusal);
+                }
+                return std::unexpected(std::move(err));
             }
             if (retry) {
                 retry(path);

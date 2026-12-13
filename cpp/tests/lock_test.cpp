@@ -159,6 +159,25 @@ TEST(Lock, TimeoutNamesTheHolderPid) {
     EXPECT_NE(refusal.find("held by pids "), std::string::npos) << refusal;
     EXPECT_NE(refusal.find(std::to_string(holder.pid())), std::string::npos)
         << "the refusal names the holder: " << refusal;
+    EXPECT_EQ(r.error().to_string(), refusal);
+}
+
+TEST(Lock, VerifiedTimeoutKeepsGoRefusalSentence) {
+    // lock_verified used to call lock_within without a refusal, so a timeout
+    // on the production path lost the sentence flockWithin returns.
+    ws::test::TempDir dir;
+    const std::string path = dir("held");
+    Holder holder(path, ws::LockMode::Exclusive);
+    ASSERT_EQ(holder.report(), "locked");
+    let_holder_settle();
+
+    const auto r = ws::lock_verified(path, ws::LockMode::Exclusive, 100ms, "lease x");
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error().errno_value, ETIMEDOUT);
+    const std::string text = r.error().to_string();
+    const std::string prefix = "lock lease x (" + path + ") not acquired within 100ms; held by pids ";
+    EXPECT_EQ(text.compare(0, prefix.size(), prefix), 0) << text;
+    EXPECT_NE(text.find(std::to_string(holder.pid())), std::string::npos) << text;
 }
 
 TEST(Lock, WaitEndsWhenTheHolderDies) {
