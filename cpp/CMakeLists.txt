@@ -83,7 +83,8 @@ endif()
 # ---------------------------------------------------------------------------
 
 # The fork modules compiled here so that libc is reached only through ovl::sys
-# (the fork's own boundary rule, stdfs.hpp):
+# (the fork's own boundary rule, stdfs.hpp) or, for the calls ovl::sys does not
+# wrap (getpid, clock_gettime, localtime_r, getenv), through our core/sysx:
 #   error.cpp  the ovl::FsError definitions (sys/io.cpp and stdfs.cpp return
 #              FsError, which is ovl::FsError{errno})
 #   util.cpp   io_error_display, which FsError::to_string uses
