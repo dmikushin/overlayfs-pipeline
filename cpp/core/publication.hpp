@@ -36,9 +36,11 @@ std::expected<std::string, IoError> read_head(std::string_view state);
 
 /// countAdmission: under <state>/locks/admission.lock (created with its
 /// directory, both 0700), read <state>/admissions (a missing file is 0) and
-/// write (count+1) mod EVERY back. The result says whether this admission is a
+/// write (count+1) mod EVERY back, with count+1 wrapping at INT64_MAX as Go's
+/// int64 arithmetic does. The result says whether this admission is a
 /// maintenance one (count mod EVERY == 0), so with EVERY = 10 the first
-/// admission is due and the tenth writes 0 and is due again.
+/// admission is due (count 0) and the eleventh (count 10); the tenth follows
+/// count 9, is not due, and resets the file to 0.
 ///
 /// A counter that does not parse as a non-negative decimal is taken as 0 with
 /// a warning (Go atoiFile's valid=false); a missing file is 0 without one.
@@ -55,8 +57,8 @@ std::expected<bool, IoError> count_admission(std::string_view state, int mainten
 /// the head must be EXPECTED, then it becomes NEXT and a newline. A different
 /// head is the stale refusal, Go's sentence on IoError::text:
 ///   stale generation: built on "<expected>", head is "<current>"; "<next>" was not published
-/// The values are quoted the way Go's %q quotes them, JSON-quoted when the value
-/// is printable ASCII and Go's %#U form ("U+XXXX 'c'") otherwise. Go has no
+/// The values are quoted the way Go's %q quotes them, which for a generation
+/// name (Go's checkName admits only [A-Za-z0-9._-]) is a JSON-quoted string. Go has no
 /// errno for this refusal and a nonzero number would claim a syscall failure
 /// that did not happen, so errno_value is 0 and the sentence is the contract.
 ///

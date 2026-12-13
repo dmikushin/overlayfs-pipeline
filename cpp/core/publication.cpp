@@ -12,9 +12,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
+#include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 #include "core/sysx.hpp"
@@ -63,63 +65,18 @@ std::expected<std::int64_t, IoError> atoi_file(std::string_view path, bool &ok) 
     return value;
 }
 
-// go_quote is Go's %q for a string (strconv quoteWith, graphicOnly=false) for
-// the bytes that reach it here.
+// quoting is Go's %q for the two generation names of the stale refusal.
 //
-// The port covers the case this sentence is reached with in practice, an ASCII
-// name, and the argv-log golden's "" (printed as `""`). For a value with no
-// printable ASCII run it prints Go's %#U form "U+XXXX 'c'" for a rune outside
-// ASCII rather than Go's mixed "…\u00e9" text: a cosmetic difference in a log
-// line, recorded here because this port does not reproduce it.
-std::string go_quote(std::string_view value) {
-    bool printable = true;
-    for (char ch : value) {
-        const auto c = static_cast<unsigned char>(ch);
-        if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\') {
-            printable = false;
-            break;
-        }
-    }
-    if (!printable) {
-        if (value.empty()) {
-            return "\"\"";
-        }
-        std::string out;
-        for (std::size_t i = 0; i < value.size();) {
-            const auto c = static_cast<unsigned char>(value[i]);
-            std::size_t need = 1;
-            char32_t cp = c;
-            if ((c & 0xe0) == 0xc0) {
-                need = 2;
-                cp = c & 0x1f;
-            } else if ((c & 0xf0) == 0xe0) {
-                need = 3;
-                cp = c & 0x0f;
-            } else if ((c & 0xf8) == 0xf0) {
-                need = 4;
-                cp = c & 0x07;
-            }
-            if (need > 1 && i + need <= value.size()) {
-                for (std::size_t k = 1; k < need; ++k) {
-                    cp = (cp << 6) | (static_cast<unsigned char>(value[i + k]) & 0x3f);
-                }
-            } else {
-                need = 1;
-                cp = 0xFFFD;
-            }
-            char buf[32];
-            if (cp >= 0x20 && cp <= 0x7e) {
-                std::snprintf(buf, sizeof buf, "U+%04X '%c'", static_cast<unsigned>(cp),
-                              static_cast<char>(cp));
-            } else {
-                std::snprintf(buf, sizeof buf, "U+%04X", static_cast<unsigned>(cp));
-            }
-            out.append(buf);
-            i += need;
-        }
-        return out;
-    }
+// A name Go admits is printable ASCII without '"' or '\\' (checkName allows only
+// [A-Za-z0-9._-]), so %q prints it as a JSON-quoted string and nothing else can
+// be said about a name the engine produces. The empty expectation is Go's
+// `""`. This port used to carry a non-ASCII escaping branch said to differ from
+// Go's %#U form; that claim was wrong (Go's %q prints "café" as "café"), and a
+// name outside the allowed set cannot reach this sentence, so the branch is
+// gone rather than corrected.
+std::string quoting(std::string_view value) {
     std::string out;
+    out.reserve(value.size() + 2);
     out.push_back('"');
     out.append(value);
     out.push_back('"');
@@ -186,7 +143,18 @@ std::expected<bool, IoError> count_admission(std::string_view state, int mainten
         count = 0;
     }
     const bool due = count % maintenance_every == 0;
-    const std::string line = std::to_string((count + 1) % maintenance_every) + "\n";
+    // Go's (count + 1) % every. Go's int addition wraps, so at MaxInt64 the
+    // sum is MinInt64, and Go's % is truncated toward zero and keeps the
+    // dividend's sign: MinInt64 % 10 == -8. C++ int + 1 is undefined at
+    // MaxInt64, so only the addition is unsigned (modulo 2^64) and cast back to
+    // the value Go's two's complement holds; the % after the cast is C++'s,
+    // which truncates the same way.
+    const std::int64_t sum = static_cast<std::int64_t>(static_cast<std::uint64_t>(count) + 1);
+    const std::int64_t next = sum % maintenance_every;
+    // fmt.Sprintln((count+1)%EVERY), which writeAtomic is given: with one
+    // operand that is "N\n" (Sprintln's space is only BETWEEN operands), the
+    // same bytes as fmt.Sprint plus a newline.
+    const std::string line = std::to_string(next) + "\n";
     if (auto wrote = atomic_write(path, line); !wrote) {
         return std::unexpected(
             IoError{wrote.error().errno_value, "admission: write counter: " + wrote.error().to_string()});
@@ -217,16 +185,21 @@ std::expected<void, IoError> publish_head(std::string_view state, std::string_vi
     if (!current) {
         return std::unexpected(current.error());
     }
+    // Testhook: widens the window between this read and the write below, so
+    // that ConcurrentPublishKeepsOneWinner sees the lost update the flock
+    // prevents. Inside the lock on purpose: a delay outside it would also be
+    // observed without a lock. It is empty in the release.
+    testhook::publish_delay();
     if (*current != expected) {
-        return std::unexpected(IoError{0, std::string(kStaleHead) + ": built on " + go_quote(expected) +
-                                              ", head is " + go_quote(*current) + "; " + go_quote(next) +
+        return std::unexpected(IoError{0, std::string(kStaleHead) + ": built on " + quoting(expected) +
+                                              ", head is " + quoting(*current) + "; " + quoting(next) +
                                               " was not published"});
     }
     std::string bytes(next);
     bytes.push_back('\n');
     if (auto wrote = atomic_write(head_path(state), bytes); !wrote) {
         return std::unexpected(IoError{wrote.error().errno_value,
-                                       "publish " + go_quote(next) + ": " + wrote.error().to_string()});
+                                       "publish " + quoting(next) + ": " + wrote.error().to_string()});
     }
     return {};
 }
