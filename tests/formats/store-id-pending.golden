@@ -1,13 +1,8 @@
 # golden store-id-pending.golden
 # path <state>/store-id.pending
 # writer internal/engine/storeloss.go:73 writeStoreID (its first write, before the store's)
-# what this record does NOT show is the Gaps section of tests/formats/README.md
-# <volatile:clock> = an RFC3339Nano UTC timestamp (time.Now().UTC(), RFC3339Nano of the slog handler)
-# <volatile:clock_offset> = an RFC3339Nano timestamp in the host's zone
-# <volatile:unixns> = unix nanoseconds from time.Now() (a run in this century: 18 digits from 17, or 19)
-# <volatile:unixseconds> = unix seconds from time.Now() (a run in this century: 10 digits from 17)
-# <volatile:random> = the static part of a newID()-derived name, 32 lowercase hex (the audit-append sequence keeps its 1-6 hex suffix)
-# <volatile:short_id> = a 12-hex run anywhere but at a position where the boot id's remainder follows (the audit log's invocation and request id, newID()[:12]; lease labels and git refs are cut the same way)
-# "pid":<volatile:pid> = the process id, a JSON number (the key is part of the placeholder)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:random> = the whole line: newID() and a newline
 # the engine wrote no other byte than these lines' content below
 <volatile:random>

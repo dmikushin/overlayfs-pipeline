@@ -28,20 +28,17 @@ package engine
 // test reads that section and fails when it and the case list disagree.
 //
 // SNAPSHOT STORE TIMES. snapRec.created/updated are set by finishCreateLocked
-// from time.Now() with no seam in the release build. Under -tags testhooks,
-// hooks_test_build.go stamps them through ioAtomicFingerprint (see
-// formatCorpusStoreStamp), so the case records a fixed document; without the
-// tag, the case runs the writers and records the document with its two times
-// normalized by the clock rule.
+// from time.Now(). There is no testhooks stamp for them (no ioAtomicFingerprint,
+// no formatCorpusStoreStamp). Both builds record those two keys as
+// <volatile:unixns>.
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -55,9 +52,8 @@ const formatCorpusRoot = "/corpus"
 const formatCorpusMountBase = "/mount-base"
 
 // The case inputs' fixed times and stamps: values the cases hand to writers
-// that take them from their caller. They are plain, readable values, kept
-// clear of the normalization rules (no 32 or 12 hex run, no clock-looking
-// string, no 19-digit number) so a golden shows them unaltered.
+// that take them from their caller. Normalization is by JSON key, so these
+// stay in the golden even when they look like a clock or a hex run.
 const (
 	formatCorpusFixedTime    = "2026-12-08T10:00:00Z"
 	formatCorpusFixedTimeOld = "2026-12-08T09:00:00Z"
@@ -65,29 +61,6 @@ const (
 	// formatCorpusBootUUID is the stand-in boot id of the boot-id case.
 	formatCorpusBootUUID = "4f0b7c3e-0000-4000-8000-000000000000"
 )
-
-// formatCorpusNorm is one normalization rule.
-type formatCorpusNorm struct {
-	placeholder string
-	what        string
-	re          *regexp.Regexp
-}
-
-// formatCorpusNorms is every rule, in the order it is applied and listed. The
-// 32-hex rule comes before the 12-hex rule: a 32-hex run starts with 12 hex
-// characters, and the 32-hex placeholder must win. The standalone clocks come
-// first so the 19-digit nanos rule never sees a digit run inside them.
-func formatCorpusNorms() []formatCorpusNorm {
-	return []formatCorpusNorm{
-		{"<volatile:clock>", "an RFC3339Nano UTC timestamp (time.Now().UTC(), RFC3339Nano of the slog handler)", regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z`)},
-		{"<volatile:clock_offset>", "an RFC3339Nano timestamp in the host's zone", regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?[+-]\d{2}:\d{2}`)},
-		{"<volatile:unixns>", "unix nanoseconds from time.Now() (a run in this century: 18 digits from 17, or 19)", regexp.MustCompile(`\b1[7-9]\d{17}\b`)},
-		{"<volatile:unixseconds>", "unix seconds from time.Now() (a run in this century: 10 digits from 17)", regexp.MustCompile(`\b1[7-9]\d{8}\b`)},
-		{"<volatile:random>", "the static part of a newID()-derived name, 32 lowercase hex (the audit-append sequence keeps its 1-6 hex suffix)", regexp.MustCompile(`\b[0-9a-f]{32}([0-9a-f]{1,6})?`)},
-		{"<volatile:short_id>", "a 12-hex run anywhere but at a position where the boot id's remainder follows (the audit log's invocation and request id, newID()[:12]; lease labels and git refs are cut the same way)", regexp.MustCompile(`\b[0-9a-f]{12}\b`)},
-		{`"pid":<volatile:pid>`, "the process id, a JSON number (the key is part of the placeholder)", regexp.MustCompile(`"pid":\d+`)},
-	}
-}
 
 // formatCorpusCase is one case: its name (the golden's name), what it drives
 // and the files it records.
@@ -107,6 +80,14 @@ type formatRecord struct {
 	// the runner reads it (the up journal, endUpJournal); empty otherwise,
 	// and then the runner reads FILE.
 	data []byte
+	// source is "real-writer" or "hand-built". Empty means real-writer.
+	source string
+	// volatileKeys are JSON keys the writer fills. Case-input keys are not
+	// listed, so their values stay in the golden.
+	volatileKeys []formatVolatileKey
+	// volatileText is a whole-file rule for a non-JSON file the writer fills
+	// ("random-line", "boot-id", "adopt-mark", "migration-line").
+	volatileText string
 }
 
 // formatCorpusCases is every case, in record order.
@@ -124,9 +105,6 @@ func formatCorpusCases() []formatCorpusCase {
 		{name: "overlay-versions",
 			drives: "internal/engine/overlay_base.go:124 saveOverlayVersions",
 			run:    corpusOverlayVersions},
-		{name: "overlay-seeded-marker",
-			drives: "internal/engine/overlay_base.go:610 overlaySeed (the marker's write)",
-			run:    corpusOverlaySeeded},
 		{name: "folder-record",
 			drives: "internal/engine/folder.go:268 saveFolder",
 			run:    corpusFolderRecords},
@@ -172,6 +150,48 @@ func formatCorpusCases() []formatCorpusCase {
 		{name: "store-losses",
 			drives: "internal/engine/storeloss.go:166 appendLoss",
 			run:    corpusStoreLosses},
+		{name: "daemon-record",
+			drives: "internal/engine/identity.go:200 writeDaemonRecord",
+			run:    corpusDaemonRecord},
+		{name: "format-version",
+			drives: "internal/engine/identity.go:158 migrateState (writeAtomic of the format, when none is recorded)",
+			run:    corpusFormatVersion},
+		{name: "format-migrations",
+			drives: "internal/engine/identity.go:169 journalFormat",
+			run:    corpusFormatMigrations},
+		{name: "restore-state",
+			drives: "internal/engine/storeloss.go:513 persistRestore",
+			run:    corpusRestoreState},
+		{name: "runtime-state",
+			drives: "internal/engine/storeloss.go:625 showRuntime",
+			run:    corpusRuntimeState},
+		{name: "up-marker",
+			drives: "internal/engine/project.go:1028 upLockWithin",
+			run:    corpusUpMarker},
+		{name: "adopt-pending",
+			drives: "internal/engine/storeloss.go:322 recoverStore (the adopt mark at :350)",
+			run:    corpusAdoptPending},
+		{name: "project-claim",
+			drives: "internal/engine/git_source.go:782 claim",
+			run:    corpusProjectClaim},
+		{name: "publication-head",
+			drives: "internal/engine/publication.go:503 publishHead",
+			run:    corpusPublicationHead},
+		{name: "space-view",
+			drives: "internal/engine/spaceloop.go:617 publish",
+			run:    corpusSpaceView},
+		{name: "workspace-record",
+			drives: "internal/engine/workspace.go:163 saveWorkspaceRecord",
+			run:    corpusWorkspaceRecord},
+		{name: "archive-journal",
+			drives: "internal/engine/archive.go:206 beginArchive",
+			run:    corpusArchiveJournal},
+		{name: "audit-dropped",
+			drives: "internal/engine/reserve.go:107 auditDrops.update",
+			run:    corpusAuditDropped},
+		{name: "argv-log",
+			drives: "internal/engine/argv.go:104 argvSink.write (via setupLogging's redactingHandler)",
+			run:    corpusArgvLog},
 	}
 }
 
@@ -255,7 +275,9 @@ func corpusSnapshotDoc(t *testing.T, cfg *Config) []formatRecord {
 	if _, err := s.View(ctx, "pin", "tip"); err != nil {
 		t.Fatal(err)
 	}
-	return []formatRecord{corpusRec(t, "snapshot-metadata", "<root>/metadata.db", filepath.Join(cfg.Root, metaName))}
+	rec := corpusRec(t, "snapshot-metadata", "<root>/metadata.db", filepath.Join(cfg.Root, metaName))
+	rec.volatileKeys = []formatVolatileKey{{"created", "unixns"}, {"updated", "unixns"}}
+	return []formatRecord{rec}
 }
 
 // corpusSnapshotTxn records the transaction field: the document a killed
@@ -306,6 +328,8 @@ func corpusSnapshotTxn(t *testing.T, cfg *Config) []formatRecord {
 		t.Fatal(err)
 	}
 	rec := corpusRec(t, "snapshot-metadata-txn", "<root>/metadata.db", filepath.Join(cfg.Root, metaName))
+	rec.volatileKeys = []formatVolatileKey{{"created", "unixns"}, {"updated", "unixns"}}
+	rec.source = "hand-built"
 	// carry the bytes now: the runner reads a record's file after the case
 	// returned, and this file holds the remove document by then.
 	rec.data = recData(t, rec.file)
@@ -317,6 +341,8 @@ func corpusSnapshotTxn(t *testing.T, cfg *Config) []formatRecord {
 		t.Fatal(err)
 	}
 	removeRec := corpusRec(t, "snapshot-metadata-txn-remove", "<root>/metadata.db", filepath.Join(cfg.Root, metaName))
+	removeRec.volatileKeys = []formatVolatileKey{{"created", "unixns"}, {"updated", "unixns"}}
+	removeRec.source = "hand-built"
 	removeRec.data = recData(t, removeRec.file)
 	return []formatRecord{rec, removeRec}
 }
@@ -353,18 +379,6 @@ func corpusOverlayVersions(t *testing.T, cfg *Config) []formatRecord {
 		t.Fatal(err)
 	}
 	return []formatRecord{corpusRec(t, "overlay-versions", "<projects>/<name>.overlay/versions.json", overlayVersionsPath(cfg, "demo"))}
-}
-
-func corpusOverlaySeeded(t *testing.T, cfg *Config) []formatRecord {
-	// overlaySeed's own marker write; its directory is the base's, which the
-	// production seed already has when it gets here (the tar is recorded).
-	if err := os.MkdirAll(overlayBaseDir(cfg, "demo"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeAtomic(overlaySeededPath(cfg, "demo", 2), []byte(strings.Repeat("c3", 32)+"\n")); err != nil {
-		t.Fatal(err)
-	}
-	return []formatRecord{corpusRec(t, "overlay-seeded-marker", "<projects>/<name>.overlay/<N>.seeded", overlaySeededPath(cfg, "demo", 2))}
 }
 
 // corpusFullFolder is a folder record with every optional part set: the
@@ -454,18 +468,19 @@ func corpusFolderCreateJournal(t *testing.T, cfg *Config) []formatRecord {
 }
 
 func corpusFolderRemoveJournal(t *testing.T, cfg *Config) []formatRecord {
-	// removeFolder's journal write is json.Marshal + writeAtomic of the record
-	// (folder_shadow.go:688-692); everything after it runs job units and
-	// removes the store, which no golden can show. The record is written by
-	// the same two calls the function makes.
+	// removeFolder writes the journal, then folderJob. A cancelled context
+	// makes folderJob return before it starts a unit (folder.go), so the
+	// journal on disk is the real writer's and nothing is mounted.
 	corpusMkdirState(t, cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 	r := corpusFullFolder(cfg)
-	data, err := json.Marshal(r)
-	if err != nil {
-		t.Fatal(err)
+	err := removeFolder(ctx, cfg, r)
+	if err == nil {
+		t.Fatal("removeFolder returned nil on a cancelled context; folderJob should have stopped before the unit")
 	}
-	if err := writeAtomic(folderRemovePath(cfg, r.ID), append(data, '\n')); err != nil {
-		t.Fatal(err)
+	if _, statErr := os.Stat(folderRemovePath(cfg, r.ID)); statErr != nil {
+		t.Fatalf("removeFolder did not leave its journal: %v (removeFolder: %v)", statErr, err)
 	}
 	return []formatRecord{corpusRec(t, "folder-remove-journal", "<state>/folders/<id>.remove", folderRemovePath(cfg, "fj"))}
 }
@@ -545,6 +560,7 @@ func corpusUpJournal(t *testing.T, cfg *Config) []formatRecord {
 		t.Fatal(err)
 	}
 	rec := corpusRec(t, "up-journal", "<state>/ups/<name>.json", upJournalPath(cfg, "demo"))
+	rec.volatileKeys = []formatVolatileKey{{"pid", "pid"}}
 	// endUpJournal removes the journal, so its bytes are read one last time
 	// into the record's holder before the end (formatRecord carries bytes).
 	rec.data = recData(t, rec.file)
@@ -559,44 +575,66 @@ func corpusReleaseJournal(t *testing.T, cfg *Config) []formatRecord {
 	return []formatRecord{corpusRec(t, "release-journal", "<state>/releases/<name>", releaseJournalPath(cfg, "demo"))}
 }
 
-// corpusStoreID: writeStoreID's three writes with its own newID replaced by a
-// fixed 32-hex value, so the records show the shape and the end state (the
-// store's id and the state's, one newline each, no pending marker left).
+// corpusStoreID drives writeStoreID. newID() chooses the id; the golden
+// keeps the line shape, not that run's hex.
 func corpusStoreID(t *testing.T, cfg *Config) []formatRecord {
-	id := strings.Repeat("5a", 16)
-	if err := writeAtomic(pendingIDPath(cfg), []byte(id+"\n")); err != nil {
+	if err := writeStoreID(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeAtomic(storeIDPath(cfg), []byte(id+"\n")); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(pendingIDPath(cfg)); err == nil {
+		t.Fatal("writeStoreID left store-id.pending; a finished write removes it")
 	}
-	if err := writeAtomic(recordedIDPath(cfg), []byte(id+"\n")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(pendingIDPath(cfg)); err != nil {
-		t.Fatal(err)
-	}
-	return []formatRecord{
-		corpusRec(t, "store-id", "<root>/.store-id", storeIDPath(cfg)),
-		corpusRec(t, "store-id-recorded", "<state>/store-id", recordedIDPath(cfg)),
-	}
+	store := corpusRec(t, "store-id", "<root>/.store-id", storeIDPath(cfg))
+	recorded := corpusRec(t, "store-id-recorded", "<state>/store-id", recordedIDPath(cfg))
+	store.volatileText, recorded.volatileText = "random-line", "random-line"
+	return []formatRecord{store, recorded}
 }
 
+// corpusStoreIDPending interrupts writeStoreID at killPoint storeid-pending.
+// killPoint is a no-op without -tags testhooks, so that build skips: the
+// golden is a Gaps row there, and the tagged build records the file the
+// real writer left.
 func corpusStoreIDPending(t *testing.T, cfg *Config) []formatRecord {
-	if err := writeAtomic(pendingIDPath(cfg), []byte(strings.Repeat("5a", 16)+"\n")); err != nil {
-		t.Fatal(err)
+	if !testHooksBuilt {
+		t.Skip("killPoint is a no-op without -tags testhooks; writeStoreID removes the pending file before it returns")
 	}
-	return []formatRecord{corpusRec(t, "store-id-pending", "<state>/store-id.pending", pendingIDPath(cfg))}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFormatCorpusStoreIDKill$", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"FORMAT_CORPUS_KILL_CHILD=1",
+		"BUILD_SNAPSHOTTER_TEST_KILL_AT=storeid-pending",
+		"FORMAT_CORPUS_KILL_ROOT="+cfg.Root,
+		"FORMAT_CORPUS_KILL_STATE="+cfg.State,
+	)
+	out, err := cmd.CombinedOutput()
+	if _, statErr := os.Stat(pendingIDPath(cfg)); statErr != nil {
+		t.Fatalf("writeStoreID did not leave store-id.pending (child: %v): %s", err, out)
+	}
+	if _, statErr := os.Stat(storeIDPath(cfg)); statErr == nil {
+		t.Fatalf("store id was written; killPoint did not stop writeStoreID after the pending write: %s", out)
+	}
+	rec := corpusRec(t, "store-id-pending", "<state>/store-id.pending", pendingIDPath(cfg))
+	rec.volatileText = "random-line"
+	return []formatRecord{rec}
 }
 
-// corpusBootID: resetBoot's write, with currentBootID's /proc read stood in
-// for by the fixed boot id the record names.
+// corpusBootID drives resetBoot. Under -tags testhooks, BUILD_SNAPSHOTTER_TEST_BOOT_ID
+// is what currentBootID returns (storeloss.go). A release build reads
+// /proc/sys/kernel/random/boot_id. Neither writes a "corpus-boot-" prefix.
+// The golden keeps the line shape; the testhooks build also checks the raw bytes.
 func corpusBootID(t *testing.T, cfg *Config) []formatRecord {
-	boot := "corpus-boot-" + formatCorpusBootUUID
-	if err := writeAtomic(bootIDPath(cfg), []byte(boot+"\n")); err != nil {
+	if testHooksBuilt {
+		t.Setenv("BUILD_SNAPSHOTTER_TEST_BOOT_ID", formatCorpusBootUUID)
+	}
+	if err := resetBoot(cfg); err != nil {
 		t.Fatal(err)
 	}
-	return []formatRecord{corpusRec(t, "boot-id", "<state>/boot-id", bootIDPath(cfg))}
+	raw := recData(t, bootIDPath(cfg))
+	if testHooksBuilt && string(raw) != formatCorpusBootUUID+"\n" {
+		t.Fatalf("resetBoot wrote %q, currentBootID should have returned the hook %q", raw, formatCorpusBootUUID)
+	}
+	rec := corpusRec(t, "boot-id", "<state>/boot-id", bootIDPath(cfg))
+	rec.volatileText = "boot-id"
+	return []formatRecord{rec}
 }
 
 // corpusAdmissionCounter records the counter after every admission of one
@@ -674,7 +712,9 @@ func corpusAuditLog(t *testing.T, cfg *Config) []formatRecord {
 	if bytes.Contains(logged, []byte("s3cret")) {
 		t.Fatalf("audit log holds the argv secret; redactingHandler should have replaced it:\n%s", logged)
 	}
-	return []formatRecord{corpusRec(t, "audit-log", "<log_file> (config log_file, under <log_dir>)", cfg.LogFile)}
+	rec := corpusRec(t, "audit-log", "<log_file> (config log_file, under <log_dir>)", cfg.LogFile)
+	rec.volatileKeys = []formatVolatileKey{{"time", "clock"}, {"pid", "pid"}, {"invocation", "short_id"}, {"request", "short_id"}, {"ref", "short_id"}}
+	return []formatRecord{rec}
 }
 
 // corpusStoreLosses: appendLoss's lines (the store-loss journal), including a
@@ -700,64 +740,20 @@ func corpusStoreLosses(t *testing.T, cfg *Config) []formatRecord {
 func formatGoldensDir() string { return filepath.Join("..", "..", "tests", "formats") }
 
 // formatCorpusNormalize rewrites DATA for the record: the temp directory and
-// the mount directory first (so the paths that hold them are stable), then
-// every rule of formatCorpusNorms in order.
-func formatCorpusNormalize(data []byte, tmp, mountBase string) []byte {
+// the mount directory first, then only the JSON keys and the whole-file rule
+// this record names. A value the case passed in is not in that set, so it
+// stays byte for byte (a sha256, a fixed timestamp, a lease pid).
+func formatCorpusNormalize(data []byte, tmp, mountBase string, rec formatRecord) []byte {
 	out := string(data)
-	out = strings.ReplaceAll(out, strings.TrimSpace(tmp), formatCorpusRoot)
+	if tmp != "" {
+		out = strings.ReplaceAll(out, strings.TrimSpace(tmp), formatCorpusRoot)
+	}
 	if mountBase != "" {
 		out = strings.ReplaceAll(out, strings.TrimSpace(mountBase), formatCorpusMountBase)
 	}
-	for _, n := range formatCorpusNorms() {
-		if n.placeholder == "<volatile:short_id>" {
-			out = replaceShortIDs(out)
-			continue
-		}
-		out = n.re.ReplaceAllString(out, n.placeholder)
-	}
+	out = string(replaceVolatileKeys([]byte(out), rec.volatileKeys))
+	out = applyVolatileText(out, rec.volatileText)
 	return []byte(out)
-}
-
-// replaceShortIDs replaces each 12-hex run that does not start the stand-in
-// boot id (a uuid ends in three more 12-hex groups, which are not ids). The
-// boot id's own first group is left alone.
-func replaceShortIDs(s string) string {
-	re := regexp.MustCompile(`\b[0-9a-f]{12}\b`)
-	m := re.FindAllStringIndex(s, -1)
-	var sb strings.Builder
-	last := 0
-	for _, loc := range m {
-		if strings.HasPrefix(s[loc[0]:], formatCorpusBootUUID) || isInBootUUID(s, loc[0]) {
-			continue
-		}
-		sb.WriteString(s[last:loc[0]])
-		sb.WriteString("<volatile:short_id>")
-		last = loc[1]
-	}
-	sb.WriteString(s[last:])
-	return sb.String()
-}
-
-// isInBootUUID reports whether the 12-hex run at I is one of the boot id's
-// later groups: the boot id starts at most 36 bytes before it.
-func isInBootUUID(s string, i int) bool {
-	lo := i - len(formatCorpusBootUUID) + 12
-	if lo < 0 {
-		lo = 0
-	}
-	return strings.Contains(s[lo:i+12], formatCorpusBootUUID)
-}
-
-// goldenBody is the part of a golden that is the engine's own bytes: the file
-// ends with the header's last line, and the recorded bytes follow it.
-const goldenBody = "\n# the engine wrote no other byte than these lines' content below\n"
-
-// gotAfterHeader is the body of a golden file.
-func gotAfterHeader(got []byte) []byte {
-	if i := bytes.Index(got, []byte(goldenBody)); i >= 0 {
-		return got[i+len(goldenBody):]
-	}
-	return got
 }
 
 // formatCorpusGolden is the golden's bytes: a header of '#' comment lines
@@ -767,9 +763,15 @@ func formatCorpusGolden(c formatCorpusCase, rec formatRecord, data []byte) []byt
 	fmt.Fprintf(&sb, "# golden %s.golden\n", rec.name)
 	fmt.Fprintf(&sb, "# path %s\n", rec.what)
 	fmt.Fprintf(&sb, "# writer %s\n", c.drives)
-	sb.WriteString("# what this record does NOT show is the Gaps section of tests/formats/README.md\n")
-	for _, n := range formatCorpusNorms() {
-		fmt.Fprintf(&sb, "# %s = %s\n", n.placeholder, n.what)
+	source := rec.source
+	if source == "" {
+		source = "real-writer"
+	}
+	fmt.Fprintf(&sb, "# source %s\n", source)
+	sb.WriteString("# placeholders below are only writer-filled fields; a case input is not rewritten\n")
+	for _, line := range formatCorpusRuleLines(rec) {
+		sb.WriteString(line)
+		sb.WriteByte('\n')
 	}
 	sb.WriteString("# the engine wrote no other byte than these lines' content below\n")
 	sb.Write(data)
@@ -833,7 +835,10 @@ func TestFormatCorpus(tt *testing.T) {
 					}
 				}
 				golden := filepath.Join(dir, rec.name+".golden")
-				want := formatCorpusGolden(c, rec, formatCorpusNormalize(data, tmpRoot, mountBase))
+				if rec.source == "" {
+					rec.source = "real-writer"
+				}
+				want := formatCorpusGolden(c, rec, formatCorpusNormalize(data, tmpRoot, mountBase, rec))
 				if update {
 					if err := os.MkdirAll(dir, 0755); err != nil {
 						t.Fatal(err)
@@ -847,11 +852,10 @@ func TestFormatCorpus(tt *testing.T) {
 				if err != nil {
 					t.Fatalf("no golden %s; record it with FORMAT_CORPUS_UPDATE=1: %v", golden, err)
 				}
-				// The golden's body is the engine's bytes with the volatile
-				// parts replaced (normalized here again, so its header too is
-				// checked against this run's); the '#' lines above it are this
-				// run's header, so an edited rule is a failure as well.
-				got = formatCorpusGolden(c, rec, formatCorpusNormalize(gotAfterHeader(got), tmpRoot, mountBase))
+				// The file is compared whole, header included: an edited
+				// source line or an edited placeholder rule fails here, and
+				// the body is the writer's bytes with only this record's
+				// volatile keys replaced.
 				if !bytes.Equal(got, want) {
 					t.Errorf("%s does not match tests/formats/%s.golden: %s", rec.name, rec.name, firstLineDifference(want, got))
 				}
@@ -908,22 +912,32 @@ func firstLineDifference(a, b []byte) string {
 // rule that stops matching (a changed regexp) is a failure here, not a silent
 // loss of normalization in a golden.
 func TestFormatCorpusNormalizeRules(t *testing.T) {
+	sha := strings.Repeat("a1", 32)
+	fixed := formatCorpusFixedTime
+	// No volatile keys: a case-input sha256 and a case-input clock stay.
+	in := `{"sha256":"` + sha + `","created":"` + fixed + `","pid":42}`
+	got := string(formatCorpusNormalize([]byte(in), "", "", formatRecord{}))
+	if got != in {
+		t.Fatalf("case inputs were rewritten: %s", got)
+	}
+	rec := formatRecord{volatileKeys: []formatVolatileKey{{"time", "clock"}, {"created", "unixns"}, {"pid", "pid"}, {"invocation", "short_id"}, {"ref", "random"}}}
 	cases := []struct{ in, want string }{
-		{`{"time":"2026-12-08T10:00:00.123456789Z"}`, `{"time":"<volatile:clock>"}`},
+		{`{"time":"2026-12-08T10:00:00.123456789Z","created":"` + fixed + `"}`, `{"time":"<volatile:clock>","created":"` + fixed + `"}`},
 		{`{"time":"2026-12-08T11:00:00+01:00"}`, `{"time":"<volatile:clock_offset>"}`},
-		{`"renewed":1796720460123456789`, `"renewed":<volatile:unixns>`},
-		{`store-.store-id-0123456789abcdef0123456789abcdef`, `store-.store-id-<volatile:random>`},
-		{`invocation="0123456789ab"`, `invocation="<volatile:short_id>"`},
-		{`corpus-boot-` + formatCorpusBootUUID, `corpus-boot-` + formatCorpusBootUUID},
-		{`"pid":4242`, `"pid":<volatile:pid>`},
+		{`{"created":1796720460123456789,"stamp":202612081000000000}`, `{"created":<volatile:unixns>,"stamp":202612081000000000}`},
+		{`{"invocation":"0123456789ab","label":"0123456789ab"}`, `{"invocation":"<volatile:short_id>","label":"0123456789ab"}`},
+		{`{"ref":"0123456789abcdef0123456789abcdef","sha256":"` + sha + `"}`, `{"ref":"<volatile:random>","sha256":"` + sha + `"}`},
+		{`{"pid":4242,"lease_pid":42}`, `{"pid":<volatile:pid>,"lease_pid":42}`},
 		{`/tmp/TestFormatCorpus123/x`, `/corpus/x`},
-		{`/tmp/TestFormatCorpus123/folders/fj`, `/corpus/folders/fj`},
-		{`/run/svc-folders/fj/tree`, `/run/svc-folders/fj/tree`},
 	}
 	for _, c := range cases {
-		got := string(formatCorpusNormalize([]byte(c.in), "/tmp/TestFormatCorpus123", "/tmp/TestFormatCorpus123/folders"))
+		got := string(formatCorpusNormalize([]byte(c.in), "/tmp/TestFormatCorpus123", "/tmp/TestFormatCorpus123/folders", rec))
 		if got != c.want {
 			t.Errorf("normalize(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+	boot := formatCorpusNormalize([]byte(formatCorpusBootUUID+"\n"), "", "", formatRecord{volatileText: "boot-id"})
+	if string(boot) != "<volatile:boot_id>\n" {
+		t.Fatalf("boot-id rule: %q", boot)
 	}
 }

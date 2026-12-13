@@ -1,0 +1,9 @@
+# golden format-migrations.golden
+# path <state>/format_migrations.log
+# writer internal/engine/identity.go:169 journalFormat
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:clock> = the migration line's time.RFC3339 UTC
+# <volatile:release> = the migration line's release= value (releaseID)
+# the engine wrote no other byte than these lines' content below
+<volatile:clock> release=<volatile:release> from=1 to=2 started

@@ -1,0 +1,27 @@
+# golden workspace-record.golden
+# path $XDG_STATE_HOME/overlayfs-pipeline/workspaces/<name>.json
+# writer internal/engine/workspace.go:163 saveWorkspaceRecord
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+{
+ "name": "corpus",
+ "uid": 1000,
+ "unit": "overlayfs-workspace-corpus.service",
+ "attachments": [
+  {
+   "kind": "git",
+   "git": "demo",
+   "target": "/workspace",
+   "folder": "fj"
+  }
+ ],
+ "caches": [
+  {
+   "cache": "ccache",
+   "target": "/cache",
+   "socket": "/run/corpus/ccache.sock"
+  }
+ ],
+ "control_socket": "/run/corpus/control.sock"
+}

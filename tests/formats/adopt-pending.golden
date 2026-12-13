@@ -1,0 +1,9 @@
+# golden adopt-pending.golden
+# path <state>/store-adopt-pending
+# writer internal/engine/storeloss.go:322 recoverStore (the adopt mark at :350)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:clock> = the adoption mark's time.RFC3339 UTC
+# <volatile:random> = the adoption mark's newID()
+# the engine wrote no other byte than these lines' content below
+<volatile:clock> <volatile:random>

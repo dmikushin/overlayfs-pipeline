@@ -1,0 +1,7 @@
+# golden format-version.golden
+# path <state>/format_version
+# writer internal/engine/identity.go:158 migrateState (writeAtomic of the format, when none is recorded)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+1

@@ -1,13 +1,8 @@
 # golden snapshot-metadata-txn.golden
 # path <root>/metadata.db
 # writer internal/engine/snapstore_txn.go:152 finishCreateLocked / :214 finishRemoveLocked (the document left by a kill before the transaction settles)
-# what this record does NOT show is the Gaps section of tests/formats/README.md
-# <volatile:clock> = an RFC3339Nano UTC timestamp (time.Now().UTC(), RFC3339Nano of the slog handler)
-# <volatile:clock_offset> = an RFC3339Nano timestamp in the host's zone
-# <volatile:unixns> = unix nanoseconds from time.Now() (a run in this century: 18 digits from 17, or 19)
-# <volatile:unixseconds> = unix seconds from time.Now() (a run in this century: 10 digits from 17)
-# <volatile:random> = the static part of a newID()-derived name, 32 lowercase hex (the audit-append sequence keeps its 1-6 hex suffix)
-# <volatile:short_id> = a 12-hex run anywhere but at a position where the boot id's remainder follows (the audit log's invocation and request id, newID()[:12]; lease labels and git refs are cut the same way)
-# "pid":<volatile:pid> = the process id, a JSON number (the key is part of the placeholder)
+# source hand-built
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:unixns> = the value of a writer-filled unix-nanosecond key (time.Now) (JSON key created)
 # the engine wrote no other byte than these lines' content below
 {"version":1,"next":2,"snaps":[{"id":"1","name":"base","parent":"","kind":"committed","size":0,"inodes":1,"created":<volatile:unixns>,"updated":<volatile:unixns>}],"txn":{"op":"create","id":"2","name":"doomed","parent":"base","kind":"active"}}

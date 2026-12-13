@@ -1,0 +1,10 @@
+# golden argv-log.golden
+# path <log_file> with -argv.jsonl in place of .jsonl
+# writer internal/engine/argv.go:104 argvSink.write (via setupLogging's redactingHandler)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:clock> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) ending in Z
+# <volatile:clock_offset> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) with a zone offset
+# <volatile:short_id> = the value of a writer-filled 12-hex key (newID()[:12]) (JSON key request)
+# the engine wrote no other byte than these lines' content below
+{"argv":["workspace","--token","s3cret"],"key":"argv","ref":"<volatile:short_id>","request":"<volatile:short_id>","time":"<volatile:clock_offset>"}

@@ -1,0 +1,7 @@
+# golden publication-head.golden
+# path <state>/head
+# writer internal/engine/publication.go:503 publishHead
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+published-1

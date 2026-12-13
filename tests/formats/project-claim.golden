@@ -1,0 +1,7 @@
+# golden project-claim.golden
+# path <projects>/<name>.claim
+# writer internal/engine/git_source.go:782 claim
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+["/corpus/projects/tree"]

@@ -1,0 +1,9 @@
+# golden space-view.golden
+# path <state>/space.json
+# writer internal/engine/spaceloop.go:617 publish
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:clock> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) ending in Z
+# <volatile:clock_offset> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) with a zone offset
+# the engine wrote no other byte than these lines' content below
+{"at":"<volatile:clock>","cgroup_delegation":"ok","daemon_memory_current":0,"daemon_memory_max":0,"fds":7,"filesystems":[{"e":52428,"e_inodes":50,"error":"","free":524288,"free_inodes":900,"high":209714,"high_inodes":200,"inodes":1000,"low":104857,"low_inodes":100,"paths":["/corpus/root"],"quota":false,"quota_limit":0,"quota_used":0,"reserved_q":4096,"size":1048576}],"fuse_mount_max":1000,"fuse_mounts":1,"jobs":[{"Kind":"folder","Project":"demo","Key":"fj","Basis":"folder cap","Reserve":4096,"Upper":0,"Booked":4096,"Admitted":true}],"mem_headroom":4096,"mem_source":"MemAvailable","mem_total":8192,"memory_short":false,"procs":3,"psi_cpu_some_avg10":0.25,"psi_memory_some_avg10":1.5,"reclaim_episodes":0,"reclaim_running":false,"swap_used":0}

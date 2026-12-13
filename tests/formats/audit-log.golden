@@ -1,14 +1,12 @@
 # golden audit-log.golden
 # path <log_file> (config log_file, under <log_dir>)
 # writer internal/engine/ops.go:82 setupLogging (the slog JSON handler and auditbound.go:306 dropNote)
-# what this record does NOT show is the Gaps section of tests/formats/README.md
-# <volatile:clock> = an RFC3339Nano UTC timestamp (time.Now().UTC(), RFC3339Nano of the slog handler)
-# <volatile:clock_offset> = an RFC3339Nano timestamp in the host's zone
-# <volatile:unixns> = unix nanoseconds from time.Now() (a run in this century: 18 digits from 17, or 19)
-# <volatile:unixseconds> = unix seconds from time.Now() (a run in this century: 10 digits from 17)
-# <volatile:random> = the static part of a newID()-derived name, 32 lowercase hex (the audit-append sequence keeps its 1-6 hex suffix)
-# <volatile:short_id> = a 12-hex run anywhere but at a position where the boot id's remainder follows (the audit log's invocation and request id, newID()[:12]; lease labels and git refs are cut the same way)
-# "pid":<volatile:pid> = the process id, a JSON number (the key is part of the placeholder)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:clock> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) ending in Z
+# <volatile:clock_offset> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) with a zone offset
+# <volatile:pid> = the value of a writer-filled pid key (os.Getpid) (JSON key pid)
+# <volatile:short_id> = the value of a writer-filled 12-hex key (newID()[:12]) (JSON key invocation)
 # the engine wrote no other byte than these lines' content below
 {"time":"<volatile:clock_offset>","level":"WARN","msg":"audit records dropped","component":"workspaced","audit_dropped_before":3,"pid":<volatile:pid>}
 {"time":"<volatile:clock_offset>","level":"INFO","msg":"folder created","component":"workspaced","op":"corpus","request":"<volatile:short_id>","invocation":"<volatile:short_id>","pid":<volatile:pid>,"folder":"fj","project":"demo","lowers":2,"bytes":4096,"clean":true}

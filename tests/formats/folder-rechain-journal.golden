@@ -1,13 +1,7 @@
 # golden folder-rechain-journal.golden
 # path <state>/folders/<id>.rechain
 # writer internal/engine/folder.go:1321 saveJournal
-# what this record does NOT show is the Gaps section of tests/formats/README.md
-# <volatile:clock> = an RFC3339Nano UTC timestamp (time.Now().UTC(), RFC3339Nano of the slog handler)
-# <volatile:clock_offset> = an RFC3339Nano timestamp in the host's zone
-# <volatile:unixns> = unix nanoseconds from time.Now() (a run in this century: 18 digits from 17, or 19)
-# <volatile:unixseconds> = unix seconds from time.Now() (a run in this century: 10 digits from 17)
-# <volatile:random> = the static part of a newID()-derived name, 32 lowercase hex (the audit-append sequence keeps its 1-6 hex suffix)
-# <volatile:short_id> = a 12-hex run anywhere but at a position where the boot id's remainder follows (the audit log's invocation and request id, newID()[:12]; lease labels and git refs are cut the same way)
-# "pid":<volatile:pid> = the process id, a JSON number (the key is part of the placeholder)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
 # the engine wrote no other byte than these lines' content below
-{"base":"0f1e2d3c","old_base":"0b0c0d0e","generation":"demo.1.git-0f1e2d3c","view":"folder-fj-4","old_view":"folder-fj-3","lowers":["demo.1.git-0f1e2d3c","demo.1.git-mid"],"started":"<volatile:clock>"}
+{"base":"0f1e2d3c","old_base":"0b0c0d0e","generation":"demo.1.git-0f1e2d3c","view":"folder-fj-4","old_view":"folder-fj-3","lowers":["demo.1.git-0f1e2d3c","demo.1.git-mid"],"started":"2026-12-08T10:00:00Z"}

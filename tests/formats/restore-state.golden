@@ -1,0 +1,7 @@
+# golden restore-state.golden
+# path <state>/restore/<name>.json
+# writer internal/engine/storeloss.go:513 persistRestore
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+{"since":"2026-12-08T10:00:00Z","failed":"generation missing","attempts":2,"next":"2026-12-08T11:00:00Z"}

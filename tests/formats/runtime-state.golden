@@ -1,0 +1,9 @@
+# golden runtime-state.golden
+# path <state>/runtime/<name>.json
+# writer internal/engine/storeloss.go:625 showRuntime
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:clock> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) ending in Z
+# <volatile:clock_offset> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) with a zone offset
+# the engine wrote no other byte than these lines' content below
+{"detail":"the store was cleared","state":"restoring","time":"<volatile:clock>"}

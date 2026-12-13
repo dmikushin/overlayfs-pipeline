@@ -1,0 +1,7 @@
+# golden archive-journal.golden
+# path <state>/archives/<id>.json
+# writer internal/engine/archive.go:206 beginArchive
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+{"partial":"/corpus/root/out.tar.partial-sample"}

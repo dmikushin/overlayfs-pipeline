@@ -1,0 +1,11 @@
+# golden daemon-record.golden
+# path <state>/daemon.json
+# writer internal/engine/identity.go:200 writeDaemonRecord
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# <volatile:pid> = the value of a writer-filled pid key (os.Getpid) (JSON key pid)
+# <volatile:clock> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) ending in Z
+# <volatile:clock_offset> = the value of a writer-filled timestamp key (RFC3339Nano, Z or a zone offset) with a zone offset
+# <volatile:release> = the value of a writer-filled release key (releaseID) (JSON key release)
+# the engine wrote no other byte than these lines' content below
+{"pid":<volatile:pid>,"started":"<volatile:clock>","release":"<volatile:release>"}

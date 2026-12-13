@@ -1,14 +1,8 @@
 # golden folder-record.golden
 # path <state>/folders/<id>.json
 # writer internal/engine/folder.go:268 saveFolder
-# what this record does NOT show is the Gaps section of tests/formats/README.md
-# <volatile:clock> = an RFC3339Nano UTC timestamp (time.Now().UTC(), RFC3339Nano of the slog handler)
-# <volatile:clock_offset> = an RFC3339Nano timestamp in the host's zone
-# <volatile:unixns> = unix nanoseconds from time.Now() (a run in this century: 18 digits from 17, or 19)
-# <volatile:unixseconds> = unix seconds from time.Now() (a run in this century: 10 digits from 17)
-# <volatile:random> = the static part of a newID()-derived name, 32 lowercase hex (the audit-append sequence keeps its 1-6 hex suffix)
-# <volatile:short_id> = a 12-hex run anywhere but at a position where the boot id's remainder follows (the audit log's invocation and request id, newID()[:12]; lease labels and git refs are cut the same way)
-# "pid":<volatile:pid> = the process id, a JSON number (the key is part of the placeholder)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
 # the engine wrote no other byte than these lines' content below
 {
  "id": "fj",
@@ -28,7 +22,7 @@
  "store": "/corpus/root/folders/fj",
  "max_upper_bytes": 1073741824,
  "trash_max_bytes": 268435456,
- "created": "<volatile:clock>",
+ "created": "2026-12-08T10:00:00Z",
  "build_dirs": [
   "build",
   "out"
@@ -48,14 +42,14 @@
   ]
  },
  "lost": {
-  "at": "<volatile:clock>",
+  "at": "2026-12-08T09:00:00Z",
   "reason": "the store's upper is gone",
   "store": "/store/root/folders/fj"
  },
  "restored": {
-  "at": "<volatile:clock>",
+  "at": "2026-12-08T09:05:00Z",
   "shadow": "999",
-  "shadow_taken": "<volatile:clock>",
+  "shadow_taken": "2026-12-08T08:00:00Z",
   "old_base": "0b0c0d0e",
   "base": "0f1e2d3c",
   "head": "0f1e2d3c",
@@ -75,7 +69,7 @@
   "start": 1000,
   "uid": 1000,
   "label": "agent",
-  "at": "<volatile:clock>",
+  "at": "2026-12-08T10:01:00Z",
   "renewed": 202612081000000000
  },
  "git": {
@@ -102,8 +96,8 @@
   },
   "shadow": {
    "commit": "555",
-   "taken": "<volatile:clock>",
-   "checked": "<volatile:clock>",
+   "taken": "2026-12-08T10:02:00Z",
+   "checked": "2026-12-08T10:03:00Z",
    "stamp": 202612081000000000,
    "clean": true,
    "ignored_work": [
@@ -116,19 +110,19 @@
    "bytes": 512
   },
   "shadow_refused": {
-   "at": "<volatile:clock>",
+   "at": "2026-12-08T10:04:00Z",
    "bytes": 1073741824,
    "cap": 1073741824,
    "reason": "cap"
   },
   "waiting": {
-   "at": "<volatile:clock>",
+   "at": "2026-12-08T10:05:00Z",
    "reason": "missing objects",
    "stamp": 202612081000000000,
    "base": "0f1e2d3c"
   },
   "waiting_rechain": {
-   "at": "<volatile:clock>",
+   "at": "2026-12-08T10:06:00Z",
    "reason": "missing objects",
    "base": "0f1e2d3c"
   }
