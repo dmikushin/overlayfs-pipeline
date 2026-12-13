@@ -129,10 +129,15 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_rechain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
 target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
@@ -145,6 +150,11 @@ endif()
 add_executable(wscore_control "${CMAKE_CURRENT_SOURCE_DIR}/control_main.cpp")
 target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
+add_executable(wscore_client "${CMAKE_CURRENT_SOURCE_DIR}/client_main.cpp")
+target_link_libraries(wscore_client PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+add_executable(wscore_snap_helper "${CMAKE_CURRENT_SOURCE_DIR}/snapstore_helper.cpp")
+target_link_libraries(wscore_snap_helper PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
 add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
 # The same link group the fork's own daemon uses for its two static libraries
 # (CMakeLists.txt of the fork, fuse-overlayfs target): libc holds weak
@@ -153,6 +163,11 @@ add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp
 # which nothing pulls atomic_write.cpp's section in. RESCAN searches wscore
 # again until an iteration adds nothing.
 target_link_libraries(wscore_samples PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# The rechain kill-point child. A fresh exec, so the kill hook reads this
+# process's environment and not a value the test process already cached.
+add_executable(wscore_rechain_child "${CMAKE_CURRENT_SOURCE_DIR}/rechain_child_main.cpp")
+target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -224,7 +239,11 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FOLDER_FUSE_WORK=\"${CMAKE_BINARY_DIR}/folder-fuse-work\""
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
+    "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
+    "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
+    "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
+    "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
@@ -232,5 +251,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
+    "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
     "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)

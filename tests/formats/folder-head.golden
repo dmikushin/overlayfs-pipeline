@@ -1,0 +1,7 @@
+# golden folder-head.golden
+# path <private>/<project>/shadows/<id>.git/overlayfs-pipeline-folder-head
+# writer internal/engine/folder_agent.go:1062 deliverClientPack (writeAtomic of overlayfs-pipeline-folder-head)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+9cc987b222373126ac736ccc3074cd4c86f1443c

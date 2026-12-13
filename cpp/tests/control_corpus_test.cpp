@@ -18,7 +18,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -216,11 +219,20 @@ public:
         if (::mkdir((dir_ + "/s").c_str(), 0700) != 0 && errno != EEXIST) {
             return false;
         }
+        const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ < 0) {
             return false;
         }
         if (pid_ == 0) {
+            // SIGKILL when the test process dies, whatever kills it: a failed
+            // assertion, ctest's timeout, SIGKILL from outside. Without it the
+            // server is reparented to the user's systemd and outlives the
+            // temp dir it serves from. prctl does not check whether the
+            // parent is still there, hence the getppid check after it.
+            if (!ws::test::set_parent_death_signal(ws::test::kChildDeathSignal) || ::getppid() != parent) {
+                ::_exit(127);
+            }
             const int logfd = ::open(log_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
             if (logfd >= 0) {
                 ::dup2(logfd, STDOUT_FILENO);
@@ -740,4 +752,45 @@ TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
     server.stop();
     // daemon.go SetUnlinkOnClose(false): stop leaves the socket file.
     EXPECT_EQ(::access(sock.c_str(), F_OK), 0);
+}
+
+TEST(ControlCorpus, ServerDiesWithTheTestProcessThatStartedIt) {
+    // R12 class, the C++ side: a test server outlived its test process for
+    // 4-12 minutes (17 servers, reparented to the user's systemd at 17:44).
+    // The child here is a test process that starts a Server the same way
+    // every ControlCorpus case does and is then SIGKILLed, which no destructor
+    // can run for; the server must still be gone within a second.
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string report = dir.path() + "/report";
+    const int out = ::open(report.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    ASSERT_GE(out, 0);
+    std::fflush(nullptr);
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        ::dup2(out, STDOUT_FILENO);
+        const std::string server_dir = dir.path() + "/server";
+        std::error_code ec;
+        std::filesystem::create_directories(server_dir, ec);
+        Server server(server_dir);
+        const pid_t server_pid = server.start() ? server.pid() : -1;
+        std::printf("%d\n", static_cast<int>(server_pid));
+        std::fflush(nullptr);
+        // An assertion failure aborts from the destructor's frame with
+        // SIGABRT; the test needs the harsher exit, so it signals itself.
+        ::kill(::getpid(), SIGKILL);
+        ::_exit(70);
+    }
+    ::close(out);
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFSIGNALED(status)) << "child status " << status;
+    ASSERT_EQ(WTERMSIG(status), SIGKILL);
+    const std::string line = ws::test::read_file(report);
+    ASSERT_FALSE(line.empty()) << "child reported no server pid";
+    const int server_pid = std::stoi(line);
+    ASSERT_GT(server_pid, 0) << "child's server did not start";
+    EXPECT_TRUE(ws::test::gone_within(server_pid, std::chrono::milliseconds(1000)))
+        << "server " << server_pid << " is still alive 1s after its test process was killed";
 }
