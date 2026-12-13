@@ -3,10 +3,10 @@
 // Journal files and the recovery pass (port of internal/engine/journal.go,
 // the archive journal in archive.go, CPPD-CRASH sections 0.4 and 1.3, ruling
 // R10). This slice owns the bytes and the order. The domain steps of
-// recoveryPass (purge, up, release, archive, folder, mount points, git locks,
-// quarantines) are registered hooks with no body: the slices that own those
-// actions fill them. The two sweeps that do not need a project or a store
-// (atomic-temp, incoming) are implemented here.
+// recoveryPass other than finishUps are registered hooks with no body: the
+// slices that own those actions fill them. finishUps is the up journal's
+// recovery (journal.go:195-236). The two sweeps that do not need a project
+// or a store (atomic-temp, incoming) are implemented here.
 
 #pragma once
 
@@ -88,12 +88,17 @@ std::expected<void, IoError> remove_purge_journal(const Layout &layout, std::str
 
 // --- up: state/ups/<name>.json --------------------------------------------
 //
-// Go's beginUpJournal marshals map[string]any, so encoding/json sorts the
-// keys: paths, pid, project. The flock beginUpJournal holds for the life of
-// the up is the up slice's step (finishUps); this writer publishes the
-// bytes through atomic_write, which is the contract R10 and this slice
-// share. PID is an argument so a test can pin it; the daemon passes
-// getpid().
+// Go's beginUpJournal (journal.go:166-185) marshals map[string]any, so
+// encoding/json sorts the keys: paths, pid, project. It writes those bytes
+// in place (Truncate, WriteAt, Sync) on the inode it flocks for the life of
+// the up. A rename would replace that inode, and finishUps could not tell a
+// live holder from a dead one (dd6c3b7 used atomic_write for every journal;
+// that reason does not apply to this file). PID is an argument so a test
+// can pin it; the daemon passes getpid().
+//
+// Destruction of the hold closes the fd and drops the flock. It does not
+// unlink: a process that dies without end() leaves the journal, which is
+// what finishUps probes. end() is endUpJournal (journal.go:187-193).
 
 struct UpJournal {
     std::string project;
@@ -102,9 +107,49 @@ struct UpJournal {
     bool operator==(const UpJournal &) const = default;
 };
 
-std::expected<void, IoError> write_up_journal(const Layout &layout, std::string_view name, int64_t pid);
+class UpJournalHold {
+public:
+    UpJournalHold() noexcept = default;
+    ~UpJournalHold();
+    UpJournalHold(UpJournalHold &&other) noexcept;
+    UpJournalHold &operator=(UpJournalHold &&other) noexcept;
+    UpJournalHold(const UpJournalHold &) = delete;
+    UpJournalHold &operator=(const UpJournalHold &) = delete;
+
+    /// Unlink the journal, then close. A second call does nothing.
+    void end();
+
+    bool held() const noexcept { return fd_ >= 0; }
+    const std::string &path() const noexcept { return path_; }
+
+private:
+    friend std::expected<UpJournalHold, IoError> write_up_journal(const Layout &layout,
+                                                                  std::string_view name, int64_t pid);
+    void close_fd() noexcept;
+
+    int fd_ = -1;
+    std::string path_;
+};
+
+/// Called after each step of write_up_journal, with one of "dir", "opened",
+/// "locked", "truncated", "written", "synced". Null in production. A test
+/// installs it so it can stop the writer between steps; the release and the
+/// testhooks builds both call it, and a null hook is not a kill point.
+using UpJournalStepFn = void (*)(std::string_view step);
+void set_up_journal_step_hook(UpJournalStepFn hook);
+
+std::expected<UpJournalHold, IoError> write_up_journal(const Layout &layout, std::string_view name,
+                                                       int64_t pid);
 std::expected<UpJournal, IoError> read_up_journal(const Layout &layout, std::string_view name);
 std::expected<void, IoError> remove_up_journal(const Layout &layout, std::string_view name);
+
+/// finishUps (journal.go:195-236). A journal whose flock is held is left.
+/// A free flock with no project record is rolled back (the five paths
+/// up_rollback_paths names, then the journal). A free flock with a project
+/// record is handed to finishExistingUp; that function's project load and
+/// restore are not in this slice, so the journal is left for the next round
+/// (Go's path when finishExistingUp returns an error, journal.go:208-211).
+void finish_ups(const Layout &layout);
 
 // --- release: state/releases/<name> ---------------------------------------
 //
@@ -145,9 +190,9 @@ void sweep_incoming(const Layout &layout, std::chrono::system_clock::time_point 
 // --- recoveryPass ----------------------------------------------------------
 //
 // The order is journal.go:51-62 and is not configurable. Each step is a
-// hook. This slice registers the two sweeps; every other step is a no-op
-// until the slice that owns the action replaces it with set_hook. A hook
-// is never reordered: set_hook replaces the callable at the step's index.
+// hook. This slice registers finishUps and the two sweeps; every other step
+// is a no-op until the slice that owns the action replaces it with set_hook.
+// A hook is never reordered: set_hook replaces the callable at the step's index.
 
 inline constexpr std::string_view kRecoveryOrder[] = {
     "finishPurges",     "finishArchives",    "finishUps",      "finishReleases",

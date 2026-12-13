@@ -2,13 +2,20 @@
 
 #include "core/journal.hpp"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <string>
 
+#include "core/audit.hpp"
 #include "core/json_go.hpp"
+#include "core/lock.hpp"
+#include "core/sysx.hpp"
+#include "sys/io.hpp"
 #include "sys/stdfs.hpp"
 
 namespace ws {
@@ -210,6 +217,200 @@ void append_module_mirrors(const Layout &layout, std::vector<std::string> &dirs)
 
 void noop_hook(const Layout &) {}
 
+UpJournalStepFn &up_journal_step_hook() {
+    static UpJournalStepFn hook = nullptr;
+    return hook;
+}
+
+void note_up_step(std::string_view step) {
+    if (up_journal_step_hook() != nullptr) {
+        up_journal_step_hook()(step);
+    }
+}
+
+// Measured 2026-12-13 from unix.Flock LOCK_EX|LOCK_NB on a held inode, wrapped
+// as beginUpJournal wraps it (journal.go:177): the %w text is Go's
+// syscall.EWOULDBLOCK string, not strerror (which capitalises the first letter).
+std::string another_up_running(std::string_view name, std::string_view path) {
+    std::string text = "project ";
+    text.append(name);
+    text += ": another up is running (journal ";
+    text.append(path);
+    text += "): resource temporarily unavailable";
+    return text;
+}
+
+std::string utc_rfc3339() {
+    const ws::sysx::Realtime rt = ws::sysx::realtime_clock();
+    const time_t sec = static_cast<time_t>(rt.sec);
+    struct tm utc {};
+    if (::gmtime_r(&sec, &utc) == nullptr) {
+        return "1970-01-01T00:00:00Z";
+    }
+    return format_rfc3339_nano(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+                               utc.tm_sec, 0, 0);
+}
+
+void warn_line(std::string_view msg, std::string_view project, std::string_view key1 = {},
+               std::string_view val1 = {}, std::string_view key2 = {}, std::string_view val2 = {}) {
+    // slog's text handler names the program. This slice has no slog logger;
+    // the line still names the component that decided, so a reader of stderr
+    // can tell finish_ups from a later slice.
+    std::fprintf(stderr, "component=workspaced level=WARN msg=\"%.*s\" project=%.*s",
+                 static_cast<int>(msg.size()), msg.data(), static_cast<int>(project.size()), project.data());
+    if (!key1.empty()) {
+        std::fprintf(stderr, " %.*s=%.*s", static_cast<int>(key1.size()), key1.data(),
+                     static_cast<int>(val1.size()), val1.data());
+    }
+    if (!key2.empty()) {
+        std::fprintf(stderr, " %.*s=%.*s", static_cast<int>(key2.size()), key2.data(),
+                     static_cast<int>(val2.size()), val2.data());
+    }
+    std::fprintf(stderr, "\n");
+}
+
+// os.RemoveAll: a missing path is success, a symlink is unlinked and not
+// followed, a directory is the tree. stdfs::remove_dir_all is not that: a
+// missing path is ENOENT and a regular file is ENOTDIR.
+std::expected<void, IoError> remove_all(const std::string &path) {
+    auto st = ovl::sys::stdfs::symlink_metadata(path);
+    if (!st) {
+        if (st.error() == ENOENT) {
+            return {};
+        }
+        return fail(st.error());
+    }
+    if (S_ISDIR(st->st_mode)) {
+        if (auto removed = ovl::sys::stdfs::remove_dir_all(path); !removed && removed.error() != ENOENT) {
+            return fail(removed.error());
+        }
+        return {};
+    }
+    if (auto removed = ovl::sys::stdfs::remove_file(path); !removed && removed.error() != ENOENT) {
+        return fail(removed.error());
+    }
+    return {};
+}
+
+bool under_projects(const Layout &layout, std::string_view path) {
+    if (layout.projects.empty() || path.empty()) {
+        return false;
+    }
+    const std::string prefix = layout.projects.back() == '/' ? layout.projects : layout.projects + "/";
+    return path.starts_with(prefix);
+}
+
+// upLock (project.go:1024-1048) with wait 0, through lock_within. The marker
+// is encoding/json of map[string]any, so the keys sort: pid, since, what.
+struct HeldUpLock {
+    ovl::sys::UniqueFd fd;
+    std::string marker;
+
+    HeldUpLock() = default;
+    HeldUpLock(HeldUpLock &&other) noexcept : fd(std::move(other.fd)), marker(std::move(other.marker)) {}
+    HeldUpLock &operator=(HeldUpLock &&other) noexcept {
+        if (this != &other) {
+            release();
+            fd = std::move(other.fd);
+            marker = std::move(other.marker);
+        }
+        return *this;
+    }
+    HeldUpLock(const HeldUpLock &) = delete;
+    HeldUpLock &operator=(const HeldUpLock &) = delete;
+    ~HeldUpLock() { release(); }
+
+    void release() {
+        if (!marker.empty()) {
+            (void)ovl::sys::stdfs::remove_file(marker);
+            marker.clear();
+        }
+        fd.reset();
+    }
+};
+
+std::expected<HeldUpLock, IoError> up_lock(const Layout &layout, std::string_view name,
+                                           std::string_view what) {
+    const std::string locks = join_path(layout.state, "locks");
+    if (auto made = mkdir_all_0700(locks); !made) {
+        return std::unexpected(made.error());
+    }
+    const std::string path = join_path(locks, std::string("project-") + std::string(name) + ".up.lock");
+    auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
+    if (!opened) {
+        return fail(opened.error());
+    }
+    const std::string what_text = std::string("project ") + std::string(name);
+    if (auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, std::chrono::milliseconds{0},
+                                  what_text, path);
+        !locked) {
+        return std::unexpected(locked.error());
+    }
+    const std::string marker = join_path(join_path(layout.state, "runtime"), std::string(name) + ".up.json");
+    if (auto made = mkdir_all_0700(directory_of(marker)); !made) {
+        return std::unexpected(made.error());
+    }
+    ws::json::Value body = ws::json::Value::object({
+        {"pid", ws::json::Value::integer(ws::sysx::get_pid())},
+        {"since", ws::json::Value::string(utc_rfc3339())},
+        {"what", ws::json::Value::string(std::string(what))},
+    });
+    if (auto wrote = atomic_write(marker, with_newline(body.dump())); !wrote) {
+        return std::unexpected(wrote.error());
+    }
+    HeldUpLock hold;
+    hold.fd = std::move(*opened);
+    hold.marker = marker;
+    return hold;
+}
+
+// probeLease (ops.go:347-363) through lock_within. A zero timeout's ETIMEDOUT
+// is lock_within's report that LOCK_NB did not get the lock; probeLease calls
+// that "held" and closes the fd.
+struct Probe {
+    bool held = false;
+    bool failed = false;
+    ovl::sys::UniqueFd fd;
+    std::string path;
+};
+
+Probe probe_lease(const std::string &path) {
+    Probe out;
+    out.path = path;
+    auto opened = ovl::sys::stdfs::open(path, O_RDWR, 0);
+    if (!opened) {
+        if (opened.error() != ENOENT) {
+            out.failed = true;
+        }
+        return out;
+    }
+    auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, std::chrono::milliseconds{0},
+                              "up journal", path);
+    if (!locked) {
+        if (locked.error().errno_value == ETIMEDOUT) {
+            out.held = true;
+            return out;
+        }
+        out.failed = true;
+        return out;
+    }
+    out.fd = std::move(*opened);
+    return out;
+}
+
+// finishExistingUp (journal.go:243-269) needs loadProject, stateLock, saveState
+// and restoreProject. None of those are in this slice. Returning an error is
+// Go's failure path: finishUps leaves the journal and retries next round. It
+// does not roll the paths back: those belong to a project that has a record.
+std::expected<void, IoError> finish_existing_up(const Layout &layout, std::string_view name) {
+    auto lock = up_lock(layout, name, "finishing a killed up");
+    if (!lock) {
+        return std::unexpected(lock.error());
+    }
+    lock->release();
+    return fail(ENOSYS, "finishExistingUp: project load and restore are not in this slice");
+}
+
 } // namespace
 
 bool atomic_temp_name(std::string_view name) {
@@ -308,14 +509,98 @@ std::expected<void, IoError> remove_purge_journal(const Layout &layout, std::str
     return remove_exact(purge_journal_path(layout, name));
 }
 
-std::expected<void, IoError> write_up_journal(const Layout &layout, std::string_view name, int64_t pid) {
+void UpJournalHold::close_fd() noexcept {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+UpJournalHold::~UpJournalHold() { close_fd(); }
+
+UpJournalHold::UpJournalHold(UpJournalHold &&other) noexcept
+    : fd_(other.fd_), path_(std::move(other.path_)) {
+    other.fd_ = -1;
+}
+
+UpJournalHold &UpJournalHold::operator=(UpJournalHold &&other) noexcept {
+    if (this != &other) {
+        close_fd();
+        fd_ = other.fd_;
+        path_ = std::move(other.path_);
+        other.fd_ = -1;
+    }
+    return *this;
+}
+
+void UpJournalHold::end() {
+    if (!path_.empty()) {
+        (void)ovl::sys::stdfs::remove_file(path_);
+        path_.clear();
+    }
+    close_fd();
+}
+
+void set_up_journal_step_hook(UpJournalStepFn hook) { up_journal_step_hook() = hook; }
+
+std::expected<UpJournalHold, IoError> write_up_journal(const Layout &layout, std::string_view name,
+                                                       int64_t pid) {
+    // beginUpJournal (journal.go:166-185). No temporary: the flock has to stay
+    // on the inode finishUps later opens by this path.
+    if (auto made = mkdir_all_0700(up_dir(layout)); !made) {
+        return std::unexpected(made.error());
+    }
+    note_up_step("dir");
+    const std::string path = up_journal_path(layout, name);
+    auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
+    if (!opened) {
+        return fail(opened.error());
+    }
+    note_up_step("opened");
+    // lock_within's zero timeout reports a busy LOCK_NB as ETIMEDOUT. Go's
+    // beginUpJournal does not use flockWithin: it wraps the flock errno.
+    // ETIMEDOUT here means that errno was EWOULDBLOCK, and the sentence is the
+    // one measured from that wrap.
+    if (auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, std::chrono::milliseconds{0},
+                                  "up journal", path);
+        !locked) {
+        if (locked.error().errno_value == ETIMEDOUT) {
+            return fail(EWOULDBLOCK, another_up_running(name, path));
+        }
+        return std::unexpected(locked.error());
+    }
+    note_up_step("locked");
     // Key order is encoding/json's sort of map keys, not struct order.
     ws::json::Value body = ws::json::Value::object({
         {"paths", ws::json::Value::strings(up_rollback_paths(layout, name))},
         {"pid", ws::json::Value::integer(pid)},
         {"project", ws::json::Value::string(std::string(name))},
     });
-    return write_exact(up_journal_path(layout, name), with_newline(body.dump()));
+    const std::string bytes = with_newline(body.dump());
+    // Go discards Truncate/WriteAt/Sync errors and still returns the file.
+    // This port returns them and does not hand back a hold: a caller that
+    // saw success would believe the golden bytes were published. The file, if
+    // O_CREATE made one, stays, with the flock released, so finishUps treats
+    // it as a dead up.
+    if (auto truncated = ovl::sys::ftruncate(opened->as_raw_fd(), 0); !truncated) {
+        return fail(truncated.error().err);
+    }
+    note_up_step("truncated");
+    if (auto at = ovl::sys::lseek(opened->as_raw_fd(), 0, SEEK_SET); !at) {
+        return fail(at.error().err);
+    }
+    if (auto wrote = ovl::sys::stdfs::write_all(opened->as_raw_fd(), bytes); !wrote) {
+        return fail(wrote.error());
+    }
+    note_up_step("written");
+    if (auto synced = ovl::sys::fsync(opened->as_raw_fd()); !synced) {
+        return fail(synced.error().err);
+    }
+    note_up_step("synced");
+    UpJournalHold hold;
+    hold.fd_ = opened->into_raw();
+    hold.path_ = path;
+    return hold;
 }
 
 std::expected<UpJournal, IoError> read_up_journal(const Layout &layout, std::string_view name) {
@@ -349,6 +634,64 @@ std::expected<UpJournal, IoError> read_up_journal(const Layout &layout, std::str
 
 std::expected<void, IoError> remove_up_journal(const Layout &layout, std::string_view name) {
     return remove_exact(up_journal_path(layout, name));
+}
+
+void finish_ups(const Layout &layout) {
+    // journal.go:195-236. ReadDir's error is ignored. A name that is not
+    // "<project>.json" is not an up journal.
+    auto entries = ovl::sys::stdfs::read_dir(up_dir(layout));
+    if (!entries) {
+        return;
+    }
+    for (const auto &entry : *entries) {
+        constexpr std::string_view kSuffix = ".json";
+        if (entry.name.size() < kSuffix.size() ||
+            entry.name.compare(entry.name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
+            continue;
+        }
+        const std::string name = entry.name.substr(0, entry.name.size() - kSuffix.size());
+        const std::string journal = up_journal_path(layout, name);
+        Probe probe = probe_lease(journal);
+        if (probe.failed || probe.held || !probe.fd) {
+            continue;
+        }
+        const std::string record = join_path(layout.projects, name + ".json");
+        auto present = ovl::sys::stdfs::exists(record);
+        if (present && *present) {
+            if (auto forward = finish_existing_up(layout, name); !forward) {
+                warn_line("finishing a killed up failed; retried next round", name, "error",
+                          forward.error().to_string());
+                continue;
+            }
+            (void)ovl::sys::stdfs::remove_file(probe.path);
+            continue;
+        }
+        auto lock = up_lock(layout, name, "rolling back a killed up");
+        if (!lock) {
+            continue;
+        }
+        for (const std::string &path : up_rollback_paths(layout, name)) {
+            // up_rollback_paths joins an empty projects as "/<name>....".
+            // Go's filepath.Join drops the empty element and the path is
+            // relative. Removing that absolute path would delete a host
+            // directory this function did not create. A path outside projects
+            // is refused and the pass stops, journal left, same as a
+            // RemoveAll error (journal.go:223-227 returns, it does not continue).
+            if (!under_projects(layout, path)) {
+                warn_line("rolling back a killed up failed; retried next round", name, "path", path,
+                          "error", "path is not under projects");
+                return;
+            }
+            if (auto removed = remove_all(path); !removed) {
+                warn_line("rolling back a killed up failed; retried next round", name, "path", path,
+                          "error", removed.error().to_string());
+                return;
+            }
+        }
+        warn_line("killed up of a new project rolled back", name);
+        (void)ovl::sys::stdfs::remove_file(probe.path);
+        lock->release();
+    }
 }
 
 std::expected<void, IoError> write_release_journal(const Layout &layout, std::string_view name) {
@@ -430,6 +773,7 @@ RecoveryPass::RecoveryPass(Layout layout) : layout_(std::move(layout)) {
     for (std::size_t i = 0; i < kRecoverySteps; ++i) {
         hooks_[i] = noop_hook;
     }
+    set_hook("finishUps", [](const Layout &layout) { finish_ups(layout); });
     set_hook("sweepAtomicTemps", [](const Layout &layout) {
         sweep_atomic_temps(layout, std::chrono::system_clock::now());
     });
