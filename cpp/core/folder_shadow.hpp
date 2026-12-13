@@ -40,6 +40,20 @@ struct ShadowGitCall {
     std::string stdin_bytes;
 };
 
+/// What shadow_exec_capture read from the child. code is the exit status, or
+/// -signal when a signal killed it, or -1 when the child was never started.
+struct ShadowCaptured {
+    int code = -1;
+    std::string out;
+    std::string err;
+};
+
+/// The process folder_shadow execs (git, unshare, fusermount3). ENV is the
+/// child's entire environment. The child chdirs to / and leads its own session
+/// (R13). exec_capture, which the job calls, is this function.
+ShadowCaptured shadow_exec_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env,
+                                   std::string_view in);
+
 /// shadowReport (folder_rechain_go.go). Lists are empty, never absent.
 /// modes is sorted by path, as encoding/json sorts a map.
 struct ShadowReport {

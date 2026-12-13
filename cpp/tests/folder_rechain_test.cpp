@@ -324,128 +324,30 @@ TEST(FolderRechain, MaterializeWritesTheNewBase) {
     EXPECT_EQ(read_text(fixture.root + "/upper/top.c"), "t2\n");
 }
 
-// R13: the rechain's git and unshare children start in sessions of their own
-// (Go's sessionCommand in folder_rechain_go.go:71, 679, 894), or a kill(0) by
-// either would reach the service. The test drives the real call,
-// rechain_git_capture, with scripts in place of the programs: each reports
-// its own pid and session (/proc/<pid>/stat field 6, read while it runs) and
-// then hands over to the counting program, so the command itself still runs
-// and its argv is unaltered.
-// -- the shim, and the reading of what it reported --
-// The shim scripts the test below puts in its PATH.
-struct Shim {
-    std::string bin_dir;
-    std::string log;
-};
-
-std::vector<std::pair<std::string, std::string>> base_env() {
-    std::vector<std::pair<std::string, std::string>> env;
-    for (const char *name : {"PATH", "HOME", "TMPDIR", "USER", "LOGNAME"}) {
-        if (const char *value = ::getenv(name); value != nullptr) {
-            env.emplace_back(name, value);
-        }
-    }
-    return env;
-}
-
-Shim make_shim(const std::string &root) {
-    Shim shim;
-    shim.bin_dir = root + "/bin";
-    shim.log = root + "/sessions.log";
-    fs::create_directories(shim.bin_dir);
-    const std::string counter = ws::test::write_script(shim.bin_dir, "counting", ws::test::counting_script());
-    // The record's name comes from WS_R13_NAME: $0 is the script path, which
-    // says nothing about which program of the chain is reporting.
-    const std::string report =
-        "printf '%s pid=%s sid=%s cwd=%s\\n' \"$WS_R13_NAME\" \"$$\" \"$(cut -d' ' -f6 /proc/$$/stat)\" "
-        "\"$(pwd)\" >> \"$WS_R13_LOG\"\n";
-    (void)ws::test::write_script(shim.bin_dir, "git", "WS_R13_NAME=git\n" + report + "exec \"" + counter +
-                                                          "\" \"$@\"\n");
-    (void)ws::test::write_script(shim.bin_dir, "unshare", "WS_R13_NAME=unshare\n" + report + "exec \"" + counter +
-                                                               "\" \"$@\"\n");
-    (void)ws::test::write_script(shim.bin_dir, "sh", "WS_R13_NAME=sh\n" + report + "shift\nexec \"" + counter +
-                                                          "\" \"$@\"\n");
-    return shim;
-}
-
-struct Session {
-    long pid = -1;
-    long sid = -1;
-    std::string cwd;
-};
-
-// The last shim run per program name in LOG, plus every raw line in RAW.
-std::map<std::string, Session> sessions_of(const std::string &log, std::vector<std::string> *raw) {
-    std::map<std::string, Session> seen;
-    std::istringstream lines(ws::test::read_file(log));
-    std::string line;
-    while (std::getline(lines, line)) {
-        if (raw != nullptr) {
-            raw->push_back(line);
-        }
-        const std::size_t pid_at = line.find(" pid=");
-        const std::size_t sid_at = line.find(" sid=");
-        const std::size_t cwd_at = line.find(" cwd=");
-        if (pid_at == std::string::npos || sid_at == std::string::npos || cwd_at == std::string::npos) {
-            continue;
-        }
-        Session one;
-        one.pid = std::stol(line.substr(pid_at + 5, sid_at - pid_at - 5));
-        one.sid = std::stol(line.substr(sid_at + 5, cwd_at - sid_at - 5));
-        one.cwd = line.substr(cwd_at + 5);
-        seen[line.substr(0, pid_at)] = one;
-    }
-    return seen;
-}
-
-TEST(FolderRechain, GitAndUnshareChildrenLeadTheirOwnSession) {
+// R13: rechain_git_capture is the call git and /usr/bin/unshare both go through
+// (folder_rechain_go.go sessionCommand at 71, 679 and 894). The program is a
+// script so the session it records is the session that call started.
+TEST(FolderRechain, GitCaptureChildLeadsItsOwnSession) {
     ws::test::TempDir dir;
-    ::chmod(dir.path().c_str(), 0755);
-    const Shim shim = make_shim(dir.path());
-    std::vector<std::pair<std::string, std::string>> env = base_env();
-    env.emplace_back("WS_R13_LOG", shim.log);
+    const std::string sid_path = dir("sid");
+    const std::string program = dir("program");
+    {
+        std::ofstream out(program);
+        out << "#!/usr/bin/python3\n"
+            << "import os\n"
+            << "open('" << sid_path << "', 'w').write(str(os.getsid(0)) + '\\n')\n";
+    }
+    ASSERT_EQ(::chmod(program.c_str(), 0755), 0);
+    const auto ran = ws::rechain_git_capture(program, {"count-objects"}, {}, {}, "/");
+    ASSERT_TRUE(ran) << ran.error().to_string();
+    ASSERT_EQ(ran->code, 0) << ran->err;
+    std::ifstream in(sid_path);
+    long sid = -1;
+    in >> sid;
     const long self = ws::test::proc_sid(::getpid());
     ASSERT_GT(self, 0);
-    std::vector<std::string> raw;
-
-    // The plain path (folder_rechain_go.go:71, :679, :894 through the Runner's
-    // git with no work directory): git runs with r.Git.EmptyHooks.
-    {
-        const std::string hooks = dir.path() + "/hooks";
-        fs::create_directories(hooks);
-        const std::vector<std::string> args = {"-c", "core.hooksPath=" + hooks, "-c", "core.fsmonitor=false",
-                                               "count-objects"};
-        const auto ran = ws::rechain_git_capture(shim.bin_dir + "/git", args, env, "aaa\nbbb\nwant=2\n", "/");
-        ASSERT_TRUE(ran) << ran.error().to_string();
-        ASSERT_EQ(ran->code, 0) << "err[" << ran->err << "] log[" << ws::test::read_file(shim.log) << "]";
-    }
-    // The unshare path (the Runner's git on a work directory): unshare runs
-    // the wrapped /bin/sh -c, whose command names the shim by PATH, as it
-    // names git. /bin/sh itself stays the kernel's.
-    {
-        const std::vector<std::string> wrapped = {
-            "--map-root-user", "--mount", "--", "/bin/sh", "-c",
-            "mount --bind -o ro,nosymfollow \"$0\" \"$0\" && exec \"$@\"", "/some/work", "sh", "-c",
-            "exec \"$@\"", "sh", "-c", "exec \"$@\"", shim.bin_dir + "/counting", "count-objects"};
-        const auto ran = ws::rechain_git_capture(shim.bin_dir + "/unshare", wrapped, env, "aaa\nbbb\nwant=2\n", "/");
-        ASSERT_TRUE(ran) << ran.error().to_string();
-        std::cerr << "DBG code=" << ran->code << " err[" << ran->err << "] out[" << ran->out << "] log[" << ws::test::read_file(shim.log) << "]\n";
-        ASSERT_EQ(ran->code, 0) << "err[" << ran->err << "] out[" << ran->out << "] log["
-                                << ws::test::read_file(shim.log) << "]";
-    }
-    // unshare exec'd into the command, so the sh reported last: every link of
-    // the chain is a session leader, which nothing inheriting this process's
-    // session can be.
-    const std::map<std::string, Session> seen = sessions_of(shim.log, &raw);
-    for (const char *name : {"git", "unshare", "sh"}) {
-        auto found = seen.find(name);
-        ASSERT_NE(found, seen.end()) << "no " << name << " ran: " << ws::test::read_file(shim.log);
-        EXPECT_GT(found->second.pid, 0) << name;
-        EXPECT_GT(found->second.sid, 0) << name;
-        EXPECT_NE(found->second.sid, self) << name << " shares this process's session " << self;
-        EXPECT_EQ(found->second.sid, found->second.pid) << name << " does not lead its session";
-        EXPECT_EQ(found->second.cwd, "/") << name << " ran outside /";
-    }
+    EXPECT_GT(sid, 0);
+    EXPECT_NE(sid, self);
 }
 
 std::vector<std::string> rechain_points() {

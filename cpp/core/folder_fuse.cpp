@@ -414,8 +414,8 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
     }
     // The child sets its stdout and stderr up, chdirs to /, gets the scrubbed
     // environment and closes every descriptor above 2 before the exec (R13:
-    // in its own session, as Go's sessionCommand's Setsid). Stdin stays the
-    // inherited one: the daemon mounts before it daemonizes.
+    // in its own session, as Go's sessionCommand's Setsid, via sysx). Stdin
+    // stays the inherited one: the daemon mounts before it daemonizes.
     // This process's environment, scrubbed as folderMount's unix.Exec third
     // argument: it lacks the test variables a release daemon must not see.
     std::vector<std::string> environment;
@@ -425,24 +425,11 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
         }
     }
     const std::vector<std::string> scrubbed = scrub_env(environment);
-    sysx::SessionSpawn spawn;
-    spawn.dup2_in = -1;
-    spawn.dup2_out[0] = 1;
-    spawn.dup2_out[1] = 2;
-    spawn.close_all_fds = true;
-    spawn.env_is_list = true;
-    spawn.cwd = "/";
-    spawn.search_path = false;
-    auto spawned = sysx::spawn_session(argv[0], std::vector<std::string>(argv.begin() + 1, argv.end()), scrubbed,
-                                             spawn);
+    auto spawned = sysx::spawn_scrubbed_session(argv, scrubbed);
     if (!spawned) {
         const int err = spawned.error();
-        std::string text = "folder_fuse: spawn of " + argv[0] + " failed (" + errno_text(err) + ")";
-        if (err == ENOMEM) {
-            // No child was forked: fork failed before it could report.
-            text = "folder_fuse: fork failed (" + errno_text(err) + ")";
-        }
-        return std::unexpected(fail(err, text));
+        const char *what = (err == ENOMEM || err == EAGAIN) ? "fork" : "pipe2";
+        return std::unexpected(fail(err, std::string("folder_fuse: ") + what + " failed (" + errno_text(err) + ")"));
     }
     const pid_t child = static_cast<pid_t>(spawned->pid);
     SpawnResult result;

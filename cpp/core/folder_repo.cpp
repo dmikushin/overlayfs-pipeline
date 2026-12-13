@@ -569,20 +569,11 @@ GitRan service_git_run(const std::vector<std::string> &argv_after, const std::ve
     git_argv_slot() = argv;
     // R13: the child is in its own session and process group, as Go's
     // sessionCommand (folder_repo.go:156 serviceGit, 279). It chdirs to / and
-    // gets ENV as it is, without the inherited environ.
-    sysx::SessionSpawn spawn;
-    spawn.pipes[0][1] = -1;
-    spawn.status_pipe[0] = -1;
-    spawn.status_pipe[1] = -1;
-    spawn.dup2_in = 0;
-    spawn.dup2_out[0] = 1;
-    spawn.dup2_out[1] = 2;
-    spawn.cwd = "/";
-    std::vector<std::string> args_after(argv_after.begin(), argv_after.end());
-    auto spawned = sysx::spawn_session("git", args_after, env, spawn);
+    // gets ENV as it is, without the inherited environ. A failed chdir or exec
+    // is the child's exit 127, which the wait below reports.
+    auto spawned = sysx::spawn_replaced_env_session("git", argv_after, env, "/", false, true);
     if (!spawned) {
-        ran.err = spawned.error() == ENOMEM ? "fork failed"
-                                            : "spawn git failed: " + std::to_string(spawned.error());
+        ran.err = (spawned.error() == ENOMEM || spawned.error() == EAGAIN) ? "fork failed" : "pipe2 failed";
         return ran;
     }
     std::size_t off = 0;

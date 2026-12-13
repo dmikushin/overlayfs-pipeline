@@ -160,4 +160,8 @@ std::string folder_lost_reason(const FolderRecord &record);
 /// store/lock.alive. No holder: fusermount3 -u -z only, no signal.
 std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record);
 
+/// capture_git: /usr/bin/git ARGS, stdout trimmed, stderr inherited. The child
+/// leads its own session (R13). published_commit calls this.
+std::expected<std::string, IoError> lifecycle_capture_git(const std::vector<std::string> &args);
+
 } // namespace ws
