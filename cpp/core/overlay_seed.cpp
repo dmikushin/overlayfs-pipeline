@@ -543,6 +543,7 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     if (auto made = mkdir_p(target, kOverlaySeedDirMode, "overlay seed: create the target directory"); !made) {
         return std::unexpected(made.error());
     }
+    fprintf(stderr, "DBG parent=[%s]\n", parent->c_str());
     auto prepared = store.prepare(key, *parent);
     if (!prepared) {
         return std::unexpected(err_text(prepared.error().errno_value, what + ": prepare the snapshot: " +
@@ -696,6 +697,7 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     if (auto committed = store.commit(key, key); !committed) {
         return fail(err_text(committed.error().errno_value, what + ": commit the snapshot: " + committed.error().text));
     }
+    fprintf(stderr, "DBG modes=%zu\n", modes.size());
     // Marked before the measurement below: from here a failure removes the
     // snapshot this call committed, so nothing it validated is left committed.
     committed = true;
