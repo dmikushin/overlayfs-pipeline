@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -421,6 +422,234 @@ TEST(JournalWrite, KillMidWriteLeavesOldOrNew) {
     EXPECT_EQ(status, 0);
     EXPECT_EQ(left, new_bytes);
 #endif
+}
+
+std::vector<std::string> dir_names(const std::string &dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return names;
+    }
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        names.push_back(entry.path().filename().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+void expect_ups(const std::string &dir, const std::vector<std::string> &want) {
+    const std::vector<std::string> got = dir_names(dir);
+    EXPECT_EQ(got, want) << dir;
+    for (const std::string &name : got) {
+        EXPECT_FALSE(name.starts_with('.') && ws::atomic_temp_name(name)) << dir << "/" << name;
+    }
+}
+
+// Kills only this pid. A destructor so an assertion failure does not leave
+// the child stopped.
+struct ChildPid {
+    pid_t pid = -1;
+    ~ChildPid() {
+        if (pid > 0) {
+            ::kill(pid, SIGKILL);
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+        }
+    }
+    void disarm() { pid = -1; }
+};
+
+const char *g_stop_step = nullptr;
+
+void stop_at_step(std::string_view step) {
+    if (g_stop_step != nullptr && step == g_stop_step) {
+        ::raise(SIGSTOP);
+    }
+}
+
+void make_rollback_tree(const ws::Layout &layout, const std::string &name) {
+    for (const std::string &path : ws::up_rollback_paths(layout, name)) {
+        if (path.ends_with(".claim") || path.ends_with(".new")) {
+            touch(path);
+        } else {
+            touch(path + "/marker");
+        }
+    }
+}
+
+TEST(UpJournal, InPlaceWriteHasNoTempAndTruncates) {
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    const std::string ups = ws::up_dir(layout);
+    const std::string path = ws::up_journal_path(layout, "demo");
+
+    {
+        auto hold = ws::write_up_journal(layout, "demo", 111111111);
+        ASSERT_TRUE(hold.has_value()) << hold.error().to_string();
+        EXPECT_TRUE(hold->held());
+        expect_ups(ups, {"demo.json"});
+    }
+    // The hold is gone, so the flock is free, and the file is still there
+    // (destruction is not endUpJournal). A shorter document must replace it:
+    // WriteAt without Truncate would leave the tail of the longer one, and
+    // read_up_journal would reject that.
+    auto again = ws::write_up_journal(layout, "demo", 1);
+    ASSERT_TRUE(again.has_value()) << again.error().to_string();
+    expect_ups(ups, {"demo.json"});
+    auto read = ws::read_up_journal(layout, "demo");
+    ASSERT_TRUE(read.has_value()) << read.error().to_string();
+    EXPECT_EQ(read->pid, 1);
+    again->end();
+    EXPECT_FALSE(std::filesystem::exists(path));
+    expect_ups(ups, {});
+}
+
+TEST(UpJournal, KillAtEachWriteStepLeavesNoTemp) {
+    const char *steps[] = {"dir", "opened", "locked", "truncated", "written", "synced"};
+    for (const char *step : steps) {
+        ws::test::TempDir dir;
+        const ws::Layout layout = layout_of(dir.path());
+        const std::string ups = ws::up_dir(layout);
+        const std::string path = ws::up_journal_path(layout, "demo");
+        ChildPid child;
+        child.pid = ::fork();
+        ASSERT_GE(child.pid, 0) << step;
+        if (child.pid == 0) {
+            g_stop_step = step;
+            ws::set_up_journal_step_hook(stop_at_step);
+            auto hold = ws::write_up_journal(layout, "demo", 7);
+            if (!hold) {
+                ::_exit(2);
+            }
+            ::_exit(3);
+        }
+        int status = 0;
+        const pid_t got = ::waitpid(child.pid, &status, WUNTRACED);
+        ASSERT_EQ(got, child.pid) << step;
+        ASSERT_TRUE(WIFSTOPPED(status)) << step << " status " << status;
+        if (std::string(step) == "dir") {
+            expect_ups(ups, {});
+        } else {
+            expect_ups(ups, {"demo.json"});
+        }
+        if (std::string(step) == "truncated") {
+            EXPECT_EQ(std::filesystem::file_size(path), 0u);
+        }
+        if (std::string(step) == "written" || std::string(step) == "synced") {
+            EXPECT_GT(std::filesystem::file_size(path), 0u);
+        }
+        ASSERT_EQ(::kill(child.pid, SIGKILL), 0);
+        int killed = 0;
+        ASSERT_EQ(::waitpid(child.pid, &killed, 0), child.pid);
+        child.disarm();
+        EXPECT_TRUE(WIFSIGNALED(killed));
+        EXPECT_EQ(WTERMSIG(killed), SIGKILL);
+        if (std::string(step) == "dir") {
+            expect_ups(ups, {});
+        } else {
+            expect_ups(ups, {"demo.json"});
+        }
+    }
+}
+
+TEST(UpJournal, LiveHolderIsLeftAndDeadHolderIsRolledBack) {
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    const std::string ups = ws::up_dir(layout);
+    const std::string journal = ws::up_journal_path(layout, "demo");
+    make_rollback_tree(layout, "demo");
+
+    int from_child[2] = {-1, -1};
+    int to_child[2] = {-1, -1};
+    ASSERT_EQ(::pipe(from_child), 0);
+    ASSERT_EQ(::pipe(to_child), 0);
+    ChildPid child;
+    child.pid = ::fork();
+    ASSERT_GE(child.pid, 0);
+    if (child.pid == 0) {
+        ::close(from_child[0]);
+        ::close(to_child[1]);
+        auto hold = ws::write_up_journal(layout, "demo", 99);
+        if (!hold) {
+            ::_exit(2);
+        }
+        const char ready = 'r';
+        if (::write(from_child[1], &ready, 1) != 1) {
+            ::_exit(4);
+        }
+        char cmd = 0;
+        if (::read(to_child[0], &cmd, 1) != 1) {
+            ::_exit(5);
+        }
+        if (cmd == 'e') {
+            hold->end();
+        }
+        ::_exit(0);
+    }
+    ::close(from_child[1]);
+    ::close(to_child[0]);
+    char ready = 0;
+    ASSERT_EQ(::read(from_child[0], &ready, 1), 1);
+    EXPECT_EQ(ready, 'r');
+    expect_ups(ups, {"demo.json"});
+
+    ws::finish_ups(layout);
+    EXPECT_TRUE(std::filesystem::exists(journal));
+    for (const std::string &path : ws::up_rollback_paths(layout, "demo")) {
+        EXPECT_TRUE(std::filesystem::exists(path)) << path;
+    }
+    ws::RecoveryPass pass(layout);
+    pass.run();
+    EXPECT_TRUE(std::filesystem::exists(journal)) << "registered finishUps removed a live journal";
+    expect_ups(ups, {"demo.json"});
+
+    auto second = ws::write_up_journal(layout, "demo", 100);
+    ASSERT_FALSE(second.has_value());
+    EXPECT_EQ(second.error().errno_value, EWOULDBLOCK);
+    const std::string refusal = "project demo: another up is running (journal " + journal +
+                                "): resource temporarily unavailable";
+    EXPECT_EQ(second.error().text, refusal);
+
+    ASSERT_EQ(::kill(child.pid, SIGKILL), 0);
+    int status = 0;
+    ASSERT_EQ(::waitpid(child.pid, &status, 0), child.pid);
+    child.disarm();
+    EXPECT_TRUE(WIFSIGNALED(status));
+    EXPECT_EQ(WTERMSIG(status), SIGKILL);
+    ::close(from_child[0]);
+    ::close(to_child[1]);
+
+    // The killed up published nothing: no projects/demo.json. Go rolls the
+    // five paths back and removes the journal.
+    ws::RecoveryPass after(layout);
+    after.run();
+    EXPECT_FALSE(std::filesystem::exists(journal));
+    for (const std::string &path : ws::up_rollback_paths(layout, "demo")) {
+        EXPECT_FALSE(std::filesystem::exists(path)) << path;
+    }
+    expect_ups(ups, {});
+    ws::finish_ups(layout);
+    expect_ups(ups, {});
+}
+
+TEST(UpJournal, RecordPresentIsNotRolledBack) {
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    const std::string journal = ws::up_journal_path(layout, "demo");
+    const std::string repo = layout.projects + "/demo.git";
+    {
+        auto hold = ws::write_up_journal(layout, "demo", 5);
+        ASSERT_TRUE(hold.has_value()) << hold.error().to_string();
+        // Drop the flock without end(): a killed up leaves the file.
+    }
+    touch(layout.projects + "/demo.json");
+    touch(repo + "/HEAD");
+    ws::finish_ups(layout);
+    EXPECT_TRUE(std::filesystem::exists(journal))
+        << "finishExistingUp is not in this slice; a record must keep the journal";
+    EXPECT_TRUE(std::filesystem::exists(repo + "/HEAD"))
+        << "finish_ups rolled back a project that has a record";
+    expect_ups(ws::up_dir(layout), {"demo.json"});
 }
 
 } // namespace
