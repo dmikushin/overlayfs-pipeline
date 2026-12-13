@@ -64,10 +64,10 @@ json::Value lost_json(const std::optional<FolderLost> &lost) {
 }
 
 std::string format_idle(double hours) {
-    // encoding/json's float is not reproduced here. Callers that compare a
-    // decision read TickEntry::idle_hours, not this text.
-    std::string text = std::to_string(hours);
-    return text;
+    // Go puts idle_hours into the printed map as a float64 and encoding/json
+    // writes it; json_float_text is that text (audit.hpp). std::to_string was
+    // "25.000000" where Go writes "25".
+    return json_float_text(hours);
 }
 
 json::Value entry_json(const TickEntry &entry) {
@@ -211,9 +211,12 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
         entry.text["lease"] = holder;
         if (hours > 0 && idle >= hours) {
             entry.text["reap"] = "kept: leased by " + holder;
+            // folderTickAfter's lease line: no project and no owner_uid, which
+            // folderReap's lines carry.
+            audit_reap_kept(world.audit, record, idle, hours, "leased by " + holder, false);
         }
     } else if (hours > 0 && idle >= hours) {
-        auto reaped = folder_reap(world, record, idle, hours);
+        auto reaped = folder_reap(world, record, idle, hours, world.audit);
         if (!reaped) {
             return std::unexpected(reaped.error());
         }

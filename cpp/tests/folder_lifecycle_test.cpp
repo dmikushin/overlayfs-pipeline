@@ -8,6 +8,7 @@
 #include "core/folder_rechain.hpp"
 #include "core/journal_points.hpp"
 #include "core/reaper.hpp"
+#include "core/folder_repo.hpp"
 
 #include "support.hpp"
 
@@ -509,6 +510,153 @@ TEST(FolderLifecycle, ReapRemovesACleanGitFolderAndKeepsADirtyOne) {
     EXPECT_EQ(removed->text, "removed");
     EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
     EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));
+}
+
+// A sink that keeps each call, and the line the production session writes for
+// it: the session's encoder is what the attributes have to survive, and the
+// test then reads the float attributes' bytes out of the JSON.
+struct RecordingSink final : ws::AuditRecordSink {
+    struct Call {
+        ws::Level level = ws::Level::Info;
+        std::string message;
+        std::vector<ws::Attr> attrs;
+    };
+    ws::AuditSession *session = nullptr;
+    std::vector<Call> calls;
+    void record(ws::Level level, std::string_view message, std::vector<ws::Attr> attrs) override {
+        if (session != nullptr) {
+            session->record(level, message, attrs);
+        }
+        calls.push_back(Call{level, std::string(message), std::move(attrs)});
+    }
+};
+
+// The attribute's key and value as the audit line holds them. A string is its
+// text, an int its digits, a float encoding/json's text (json_float_text).
+std::string attr_value(const ws::Attr &a) {
+    switch (a.kind) {
+    case ws::Attr::Kind::String:
+        return a.text;
+    case ws::Attr::Kind::Int:
+        return std::to_string(a.i);
+    case ws::Attr::Kind::Float:
+        return ws::json_float_text(a.f);
+    default:
+        return "<not a text attribute>";
+    }
+}
+
+std::vector<std::string> attr_keys(const std::vector<ws::Attr> &attrs) {
+    std::vector<std::string> keys;
+    for (const ws::Attr &a : attrs) {
+        keys.push_back(a.key);
+    }
+    return keys;
+}
+
+// folder_shadow.go's lines after a reap: the kept one carries reason, folder,
+// project, owner_uid, idle_reap_hours, idle_hours and the shadow's tip, in
+// Go's order; the reaped one carries the same plus shadow_repo and proof. The
+// session is the writer, so the float bytes in the file are the contract.
+TEST(FolderLifecycle, ReapWritesGoAuditLines) {
+    ws::test::TempDir dir;
+    Fixture fixture("reap-audit");
+    ws::LifecycleWorld world = fixture.world();
+    auto created = ws::folder_create(world, overlay_spec());
+    ASSERT_TRUE(created) << created.error().to_string();
+    (void)ws::stop_folder_daemon(created->record);
+
+    ws::FolderRecord folder = created->record;
+    folder.kind = "git";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = fixture.dir("norepo.git");
+    folder.git->shadow = ws::FolderShadow{};
+    folder.git->shadow->commit = "0123456789abcdef0123456789abcdef01234567";
+    folder.git->shadow->clean = false;
+    folder.build_dirs = {"build", ".cache"};
+    std::filesystem::create_directories(folder.git->repo);
+    std::filesystem::create_directories(folder.store + "/upper");
+    ASSERT_TRUE(ws::save_folder(fixture.layout, folder));
+    world.take_shadow = [](ws::FolderRecord &) -> std::expected<void, ws::IoError> { return {}; };
+
+    ws::LogConfig cfg;
+    cfg.log_file = dir("log") + "/audit.jsonl";
+    cfg.state_dir = dir("state");
+    auto session = ws::AuditSession::open(cfg, "corpus");
+    ASSERT_TRUE(session) << session.error().to_string();
+
+    // 25.5 and 24.0 are exact in binary64: Go writes 25.5 and 24, and
+    // std::to_string would have written 25.500000 and 24.000000.
+    RecordingSink sink;
+    sink.session = session->get();
+    auto kept = ws::folder_reap(world, folder, 25.5, 24.0, &sink);
+    if (!kept) {
+        (void)ws::stop_folder_daemon(folder);
+    }
+    ASSERT_TRUE(kept) << kept.error().to_string();
+    EXPECT_EQ(kept->text, "kept: uncommitted changes (index or working tree differ from HEAD, untracked files "
+                          "included)");
+    ASSERT_EQ(sink.calls.size(), 1u);
+    {
+        const RecordingSink::Call &call = sink.calls[0];
+        EXPECT_EQ(call.level, ws::Level::Info);
+        EXPECT_EQ(call.message, "folder reaper: idle folder kept");
+        EXPECT_EQ(attr_keys(call.attrs), (std::vector<std::string>{"folder", "project", "owner_uid", "idle_hours",
+                                                                   "idle_reap_hours", "reason", "shadow"}));
+        EXPECT_EQ(attr_value(call.attrs[0]), "f1");
+        EXPECT_EQ(attr_value(call.attrs[1]), "ov");
+        EXPECT_EQ(attr_value(call.attrs[2]), std::to_string(::getuid()));
+        EXPECT_EQ(attr_value(call.attrs[3]), "25.5");
+        EXPECT_EQ(attr_value(call.attrs[4]), "24");
+        EXPECT_EQ(attr_value(call.attrs[5]),
+                  "uncommitted changes (index or working tree differ from HEAD, untracked files included)");
+        EXPECT_EQ(attr_value(call.attrs[6]), "0123456789abcdef0123456789abcdef01234567");
+        EXPECT_EQ(call.attrs[3].kind, ws::Attr::Kind::Float);
+        EXPECT_EQ(call.attrs[4].kind, ws::Attr::Kind::Float);
+    }
+
+    (void)ws::stop_folder_daemon(folder);
+    folder.git->shadow->clean = true;
+    auto removed = ws::folder_reap(world, folder, 25.5, 24.0, &sink);
+    ASSERT_TRUE(removed) << removed.error().to_string();
+    EXPECT_EQ(removed->text, "removed");
+    ASSERT_EQ(sink.calls.size(), 2u);
+    {
+        const RecordingSink::Call &call = sink.calls[1];
+        EXPECT_EQ(call.level, ws::Level::Info);
+        EXPECT_EQ(call.message, "folder reaped");
+        EXPECT_EQ(attr_keys(call.attrs),
+                  (std::vector<std::string>{"folder", "project", "owner_uid", "idle_hours", "idle_reap_hours",
+                                            "shadow", "shadow_repo", "proof"}));
+        EXPECT_EQ(attr_value(call.attrs[0]), "f1");
+        EXPECT_EQ(attr_value(call.attrs[1]), "ov");
+        EXPECT_EQ(attr_value(call.attrs[2]), std::to_string(::getuid()));
+        EXPECT_EQ(attr_value(call.attrs[3]), "25.5");
+        EXPECT_EQ(attr_value(call.attrs[4]), "24");
+        EXPECT_EQ(attr_value(call.attrs[5]), "0123456789abcdef0123456789abcdef01234567");
+        EXPECT_EQ(attr_value(call.attrs[6]), ws::shadow_repo(folder));
+        EXPECT_EQ(attr_value(call.attrs[7]), "clean; no ignored work outside build:.cache");
+    }
+    EXPECT_FALSE(ws::load_folder(fixture.layout, "f1"));
+    EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));
+
+    // The bytes the session writes: the attributes' order and the float
+    // numbers as they are, not quoted.
+    sink.session = nullptr; // the lines are queued already; the file is read below
+    (*session)->flush();
+    session->reset();
+    const std::string logged = ws::test::read_file(cfg.log_file);
+    EXPECT_NE(logged.find("\"msg\":\"folder reaper: idle folder kept\",\"component\":\"workspaced\""), std::string::npos)
+        << logged;
+    EXPECT_NE(logged.find("\"folder\":\"f1\",\"project\":\"ov\",\"owner_uid\":" + std::to_string(::getuid()) +
+                          ",\"idle_hours\":25.5,\"idle_reap_hours\":24,\"reason\":\"uncommitted changes"),
+              std::string::npos)
+        << logged;
+    EXPECT_NE(logged.find("\"idle_hours\":25.5,\"idle_reap_hours\":24,\"shadow\":\"0123456789abcdef0123456789abcdef01234567\","
+                          "\"shadow_repo\":\"" +
+                          ws::shadow_repo(folder) + "\",\"proof\":\"clean; no ignored work outside build:.cache\""),
+              std::string::npos)
+        << logged;
 }
 
 // R13: lifecycle_capture_git execs /usr/bin/git. This process's child bind-mounts
