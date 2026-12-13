@@ -127,6 +127,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
@@ -142,6 +143,9 @@ endif()
 
 add_executable(wscore_control "${CMAKE_CURRENT_SOURCE_DIR}/control_main.cpp")
 target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+add_executable(wscore_snap_helper "${CMAKE_CURRENT_SOURCE_DIR}/snapstore_helper.cpp")
+target_link_libraries(wscore_snap_helper PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
 # The same link group the fork's own daemon uses for its two static libraries
@@ -222,6 +226,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FOLDER_FUSE_WORK=\"${CMAKE_BINARY_DIR}/folder-fuse-work\""
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
+    "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""

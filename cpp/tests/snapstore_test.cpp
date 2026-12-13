@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Port of internal/engine/snapstore_test.go, plus the format-corpus snapshot
+// goldens (tests/formats/snapshot-metadata*.golden) and a forked child killed
+// at each writeAtomic point save_meta reaches.
+
+#include <sys/stat.h>
+
+#include <regex>
+#include <string>
+
+#include "core/snapstore.hpp"
+#include "core/store_loss.hpp"
+#include "support.hpp"
+#include "sys/stdfs.hpp"
+
+#ifndef WS_FORMATS_DIR
+#error "WS_FORMATS_DIR: tests/formats of this source tree"
+#endif
+#ifndef WS_SNAP_HELPER
+#error "WS_SNAP_HELPER: the snapshot-store kill helper"
+#endif
+
+namespace {
+
+std::string golden_body(const std::string &name) {
+    const std::string path = std::string(WS_FORMATS_DIR) + "/" + name + ".golden";
+    const std::string raw = ws::test::read_file(path);
+    EXPECT_FALSE(raw.empty()) << "missing golden " << path;
+    std::string_view rest = raw;
+    while (rest.starts_with('#')) {
+        const std::size_t nl = rest.find('\n');
+        if (nl == std::string_view::npos) {
+            return {};
+        }
+        rest.remove_prefix(nl + 1);
+    }
+    return std::string(rest);
+}
+
+// replaceVolatileKeys for created/updated unixns (format_corpus_norm_test.go).
+std::string subst_unixns(const std::string &bytes) {
+    static const std::regex re(R"re("((?:created|updated))"\s*:\s*(1[7-9][0-9]{17}))re");
+    return std::regex_replace(bytes, re, "\"$1\":<volatile:unixns>");
+}
+
+std::string meta_path(const std::string &root) { return root + "/metadata.db"; }
+
+void expect_contains(const std::string &text, const std::string &needle) {
+    EXPECT_NE(text.find(needle), std::string::npos) << text;
+}
+
+struct FaultGuard {
+    ws::SnapFaultFn *slot;
+    ws::SnapFaultFn previous;
+    explicit FaultGuard(ws::SnapFaultFn *slot) : slot(slot), previous(*slot) {}
+    ~FaultGuard() { *slot = previous; }
+    FaultGuard(const FaultGuard &) = delete;
+    FaultGuard &operator=(const FaultGuard &) = delete;
+};
+
+ws::SnapshotStore must_open(const std::string &root) {
+    auto opened = ws::SnapshotStore::open_meta(root);
+    EXPECT_TRUE(opened) << (opened ? "" : opened.error().text);
+    if (!opened) {
+        return {};
+    }
+    return std::move(*opened);
+}
+
+} // namespace
+
+TEST(Snapstore, PrepareCommitViewRemove) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    ASSERT_TRUE(store.walk([](const ws::SnapInfo &) -> std::expected<void, ws::SnapError> { return {}; }));
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    ASSERT_EQ(mounts->size(), 1u);
+    EXPECT_EQ((*mounts)[0].type, "bind");
+    const std::string opts = [&] {
+        std::string joined;
+        for (const std::string &opt : (*mounts)[0].options) {
+            if (!joined.empty()) {
+                joined.push_back(',');
+            }
+            joined += opt;
+        }
+        return joined;
+    }();
+    EXPECT_NE(opts.find("rw"), std::string::npos) << opts;
+    ASSERT_TRUE(ovl::sys::stdfs::write(std::string((*mounts)[0].source) + "/a", "x"));
+    ASSERT_TRUE(store.commit("root", "active")) << store.commit("root", "active").error().text;
+    auto gone = store.stat("active");
+    EXPECT_FALSE(gone);
+    EXPECT_TRUE(gone.error().is_not_found());
+    auto info = store.stat("root");
+    ASSERT_TRUE(info) << info.error().text;
+    EXPECT_EQ(info->kind, ws::SnapKind::Committed);
+    EXPECT_EQ(info->parent, "");
+    auto child = store.prepare("child", "root");
+    ASSERT_TRUE(child) << child.error().text;
+    EXPECT_EQ((*child)[0].type, "overlay");
+    std::string joined;
+    for (const std::string &opt : (*child)[0].options) {
+        if (!joined.empty()) {
+            joined.push_back(',');
+        }
+        joined += opt;
+    }
+    EXPECT_NE(joined.find("lowerdir="), std::string::npos) << joined;
+    EXPECT_NE(joined.find("upperdir="), std::string::npos) << joined;
+    EXPECT_NE(joined.find("workdir="), std::string::npos) << joined;
+    auto blocked = store.remove("root");
+    EXPECT_FALSE(blocked);
+    EXPECT_TRUE(blocked.error().is_failed_precondition()) << blocked.error().text;
+    auto view = store.view("pin", "root");
+    ASSERT_TRUE(view) << view.error().text;
+    EXPECT_EQ((*view)[0].type, "bind");
+    EXPECT_EQ((*view)[0].source, (*mounts)[0].source);
+    ASSERT_TRUE(store.commit("root2", "child")) << store.commit("root2", "child").error().text;
+    auto chain = store.view("pin2", "root2");
+    ASSERT_TRUE(chain) << chain.error().text;
+    EXPECT_EQ((*chain)[0].type, "overlay");
+    std::string lowers;
+    for (const std::string &opt : (*chain)[0].options) {
+        constexpr std::string_view prefix = "lowerdir=";
+        if (opt.starts_with(prefix)) {
+            lowers = opt.substr(prefix.size());
+        }
+    }
+    int parts = lowers.empty() ? 0 : 1;
+    for (char c : lowers) {
+        if (c == ':') {
+            ++parts;
+        }
+    }
+    EXPECT_EQ(parts, 2) << lowers;
+    auto missing = store.remove("missing");
+    EXPECT_TRUE(!missing && missing.error().is_not_found());
+    ASSERT_TRUE(store.remove("pin"));
+    ASSERT_TRUE(store.remove("pin2"));
+    ASSERT_TRUE(store.remove("root2"));
+    ASSERT_TRUE(store.remove("root"));
+    int left = 0;
+    ASSERT_TRUE(store.walk([&](const ws::SnapInfo &) -> std::expected<void, ws::SnapError> {
+        ++left;
+        return {};
+    }));
+    EXPECT_EQ(left, 0);
+}
+
+TEST(Snapstore, KilledFirstPrepareMarkedOrphanIsCleanedAndIdNotReused) {
+    ws::test::TempDir dir;
+    {
+        auto store = must_open(dir.path());
+        store.close();
+    }
+    ASSERT_TRUE(ovl::sys::stdfs::create_dir_all(dir.path() + "/snapshots/1/fs"));
+    ASSERT_TRUE(ovl::sys::stdfs::write(
+        meta_path(dir.path()),
+        "{\"version\":1,\"next\":1,\"txn\":{\"op\":\"create\",\"id\":\"1\",\"name\":\"killed\",\"kind\":\"active\"}}\n"));
+    auto store = must_open(dir.path());
+    auto mounts = store.prepare("again", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    EXPECT_EQ((*mounts)[0].source.find("/snapshots/1/"), std::string::npos) << (*mounts)[0].source;
+    EXPECT_FALSE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1"));
+}
+
+TEST(Snapstore, OrphanIsCleanedAndNotReused) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    ASSERT_TRUE(ovl::sys::stdfs::create_dir_all(dir.path() + "/snapshots/1/fs"));
+    ASSERT_TRUE(ovl::sys::stdfs::write(
+        meta_path(dir.path()),
+        "{\"version\":1,\"next\":1,\"txn\":{\"op\":\"create\",\"id\":\"1\",\"name\":\"killed\",\"kind\":\"active\"}}\n"));
+    ASSERT_TRUE(store.prepare("a", ""));
+    ASSERT_TRUE(store.stat("a"));
+    auto mounts = store.mounts("a");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    EXPECT_EQ((*mounts)[0].source.find("/snapshots/1/"), std::string::npos) << (*mounts)[0].source;
+    ASSERT_TRUE(store.cleanup());
+    EXPECT_FALSE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1"));
+}
+
+TEST(Snapstore, UsageOfActiveWithMissingUpperIsNotCountedAsZero) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    auto removed = ovl::sys::stdfs::remove_dir_all((*mounts)[0].source);
+    ASSERT_TRUE(removed) << ovl::sys::stdfs::io_error_text(removed.error());
+    auto usage = store.usage("active");
+    EXPECT_FALSE(usage);
+    EXPECT_FALSE(usage.error().is_not_found()) << usage.error().text;
+    auto total = ws::backend_usage(store);
+    EXPECT_FALSE(total) << (total ? std::to_string(*total) : total.error().text);
+}
+
+TEST(Snapstore, PrepareKeepsDirNamedByDocumentWhenDirSyncFailsAfterRename) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    FaultGuard guard(&ws::snap_fault_after_rename);
+    struct Counter {
+        static int &slot() {
+            static int value = 0;
+            return value;
+        }
+    };
+    Counter::slot() = 0;
+    ws::snap_fault_after_rename = [](std::string_view path) -> std::string {
+        if (path.substr(path.rfind('/') + 1) != "metadata.db") {
+            return {};
+        }
+        int &writes = Counter::slot();
+        ++writes;
+        if (writes < 2) {
+            return {};
+        }
+        return "probe: directory fsync failed after rename";
+    };
+    auto prepared = store.prepare("active", "");
+    ASSERT_FALSE(prepared);
+    expect_contains(prepared.error().text, "fsync failed after rename");
+    const std::string doc = ws::test::read_file(meta_path(dir.path()));
+    expect_contains(doc, "\"name\":\"active\"");
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1/fs"));
+}
+
+TEST(Snapstore, PrepareDiscardsDirWhenSaveFailsBeforeRename) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    FaultGuard guard(&ws::snap_fault_before_rename);
+    ws::snap_fault_before_rename = [](std::string_view path) -> std::string {
+        if (path.substr(path.rfind('/') + 1) == "metadata.db") {
+            return "probe: rename not reached";
+        }
+        return {};
+    };
+    auto prepared = store.prepare("active", "");
+    ASSERT_FALSE(prepared);
+    expect_contains(prepared.error().text, "rename not reached");
+    const std::string doc = ws::test::read_file(meta_path(dir.path()));
+    EXPECT_EQ(doc.find("\"name\":\"active\""), std::string::npos) << doc;
+    EXPECT_TRUE(ws::test::list_dir(dir.path() + "/snapshots").empty());
+}
+
+TEST(Snapstore, OpenMetaRefusesMissingOrWhitespaceDocumentBesideSnapshots) {
+    for (const char *name : {"missing", "whitespace"}) {
+        ws::test::TempDir dir;
+        {
+            auto store = must_open(dir.path());
+            ASSERT_TRUE(store.prepare("active", ""));
+            ASSERT_TRUE(store.commit("kept", "active"));
+            store.close();
+        }
+        const std::string layer = dir.path() + "/snapshots/1/fs";
+        EXPECT_TRUE(ovl::sys::stdfs::path_exists(layer)) << name;
+        if (std::string(name) == "missing") {
+            ASSERT_TRUE(ovl::sys::stdfs::remove_file(meta_path(dir.path())));
+        } else {
+            ASSERT_TRUE(ovl::sys::stdfs::write(meta_path(dir.path()), " \n"));
+        }
+        const std::string before = ws::test::read_file(meta_path(dir.path()));
+        const bool missing = !ovl::sys::stdfs::path_exists(meta_path(dir.path()));
+        auto opened = ws::SnapshotStore::open_meta(dir.path());
+        ASSERT_FALSE(opened) << name;
+        expect_contains(opened.error().text, "refusing to");
+        auto checked = ws::check_metadata(dir.path());
+        EXPECT_FALSE(checked) << name;
+        const std::string after = ws::test::read_file(meta_path(dir.path()));
+        const bool still_missing = !ovl::sys::stdfs::path_exists(meta_path(dir.path()));
+        EXPECT_EQ(missing, still_missing);
+        EXPECT_EQ(before, after);
+        EXPECT_TRUE(ovl::sys::stdfs::path_exists(layer)) << name;
+    }
+}
+
+TEST(Snapstore, OpenMetaRefusesVersion1DocumentThatNamesNothing) {
+    const std::string docs[] = {
+        "{\"version\":1}\n",
+        "{\"version\":1,\"next\":0,\"snaps\":[]}\n",
+        "{\"version\":1,\"next\":0,\"snaps\":null}\n",
+        "{\n  \"version\": 1,\n  \"snaps\": []\n}\n",
+    };
+    for (const std::string &doc : docs) {
+        ws::test::TempDir dir;
+        {
+            auto store = must_open(dir.path());
+            ASSERT_TRUE(store.prepare("active", ""));
+            ASSERT_TRUE(store.commit("kept", "active"));
+            store.close();
+        }
+        const std::string layer = dir.path() + "/snapshots/1/fs";
+        ASSERT_TRUE(ovl::sys::stdfs::write(layer + "/kept", "x"));
+        ASSERT_TRUE(ovl::sys::stdfs::write(meta_path(dir.path()), doc));
+        auto opened = ws::SnapshotStore::open_meta(dir.path());
+        ASSERT_FALSE(opened) << doc << (opened ? "" : opened.error().text);
+        expect_contains(opened.error().text, "refusing to start");
+        auto shared = ws::SnapshotStore::open_shared(dir.path());
+        ASSERT_FALSE(shared);
+        expect_contains(shared.error().text, "refusing to start");
+        auto checked = ws::check_metadata(dir.path());
+        ASSERT_FALSE(checked);
+        expect_contains(checked.error().text, "refusing to start");
+        EXPECT_EQ(ws::test::read_file(meta_path(dir.path())), doc);
+        EXPECT_TRUE(ovl::sys::stdfs::path_exists(layer + "/kept"));
+    }
+}
+
+TEST(Snapstore, OpenMetaStillInitsAFreshStoreAndRefusesBolt) {
+    ws::test::TempDir fresh;
+    {
+        auto store = must_open(fresh.path());
+        store.close();
+    }
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(meta_path(fresh.path())));
+    EXPECT_TRUE(ws::test::list_dir(fresh.path() + "/snapshots").empty());
+
+    ws::test::TempDir dir;
+    ASSERT_TRUE(ovl::sys::stdfs::create_dir_all(dir.path() + "/snapshots/1/fs"));
+    const std::string bolt = "not-a-json-document";
+    ASSERT_TRUE(ovl::sys::stdfs::write(meta_path(dir.path()), bolt));
+    auto opened = ws::SnapshotStore::open_meta(dir.path());
+    ASSERT_FALSE(opened);
+    expect_contains(opened.error().text, "refusing to replace");
+    EXPECT_EQ(ws::test::read_file(meta_path(dir.path())), bolt);
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1"));
+}
+
+TEST(Snapstore, WholeBackendLossStillOpensAFreshStore) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.root = dir.path() + "/backend";
+    layout.state = dir.path() + "/state";
+    layout.projects = dir.path() + "/projects";
+    ASSERT_TRUE(ovl::sys::stdfs::create_dir_all(layout.root));
+    ASSERT_TRUE(ovl::sys::stdfs::create_dir_all(layout.state));
+    ASSERT_TRUE(ovl::sys::stdfs::create_dir_all(layout.projects));
+    ASSERT_TRUE(ws::write_store_id(layout));
+    ASSERT_TRUE(ovl::sys::stdfs::remove_dir_all(layout.root));
+    ASSERT_TRUE(ws::recover_store(layout)) << ws::recover_store(layout).error().to_string();
+    const auto trim = [](std::string s) {
+        while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) {
+            s.pop_back();
+        }
+        return s;
+    };
+    const std::string recorded = trim(ws::test::read_file(ws::recorded_id_path(layout)));
+    const std::string store_id = trim(ws::test::read_file(ws::store_id_path(layout)));
+    EXPECT_FALSE(recorded.empty());
+    EXPECT_EQ(recorded, store_id);
+    auto store = must_open(layout.root);
+    store.close();
+    ASSERT_TRUE(store.prepare("again", ""));
+}
+
+TEST(Snapstore, MetadataTempInSnapshotsDoesNotWedgeAPublishedStore) {
+    ws::test::TempDir dir;
+    {
+        auto store = must_open(dir.path());
+        ASSERT_TRUE(store.prepare("active", ""));
+        ASSERT_TRUE(store.commit("kept", "active"));
+        store.close();
+    }
+    const std::string kept = dir.path() + "/snapshots/1/fs/kept";
+    ASSERT_TRUE(ovl::sys::stdfs::write(kept, "x"));
+    ASSERT_TRUE(ovl::sys::stdfs::write(dir.path() + "/snapshots/.2.preparing-18446744073709551615", "x"));
+    const std::string before = ws::test::read_file(meta_path(dir.path()));
+    auto opened = ws::SnapshotStore::open_meta(dir.path());
+    ASSERT_TRUE(opened) << opened.error().text;
+    ASSERT_TRUE(ws::check_metadata(dir.path()));
+    EXPECT_EQ(ws::test::read_file(meta_path(dir.path())), before);
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(kept));
+}
+
+TEST(Snapstore, PrepareHoldsMetadataLockWhileUnpublished) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    ASSERT_TRUE(store.prepare("base", ""));
+    ASSERT_TRUE(store.commit("kept", "base"));
+    FaultGuard guard(&ws::snap_fault_after_rename);
+    const std::string root = dir.path();
+    ws::snap_fault_after_rename = [](std::string_view path) -> std::string {
+        if (path.substr(path.rfind('/') + 1) != "metadata.db") {
+            return {};
+        }
+        // The root is recovered from the path: metadata.db's parent.
+        const std::string store_root(path.substr(0, path.rfind('/')));
+        if (!ws::metadata_lock_busy(store_root)) {
+            return "metadata lock was not held";
+        }
+        return "probe: stop before publish rename";
+    };
+    (void)root;
+    auto prepared = store.prepare("child", "kept");
+    ASSERT_FALSE(prepared);
+    EXPECT_EQ(prepared.error().text.find("metadata lock was not held"), std::string::npos) << prepared.error().text;
+    expect_contains(prepared.error().text, "stop before publish");
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1/fs"));
+}
+
+TEST(Snapstore, RecoverTxnBumpsNextToTxnId) {
+    ws::test::TempDir dir;
+    ASSERT_TRUE(ovl::sys::stdfs::create_dir_all(dir.path() + "/snapshots/5/fs"));
+    ASSERT_TRUE(ovl::sys::stdfs::write(
+        meta_path(dir.path()),
+        "{\"version\":1,\"next\":1,\"txn\":{\"op\":\"create\",\"id\":\"5\",\"name\":\"late\",\"kind\":\"active\"}}\n"));
+    auto store = must_open(dir.path());
+    const std::string raw = ws::test::read_file(meta_path(dir.path()));
+    EXPECT_EQ(raw.find("\"txn\""), std::string::npos) << raw;
+    expect_contains(raw, "\"next\":5");
+    auto mounts = store.prepare("again", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    EXPECT_EQ((*mounts)[0].source.find("/snapshots/5/"), std::string::npos) << (*mounts)[0].source;
+}
+
+TEST(Snapstore, DiscardChmodsMode000Workdir) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    const std::string work = dir.path() + "/snapshots/1/work/work";
+    ASSERT_EQ(::mkdir(work.c_str(), 0700), 0) << work;
+    ASSERT_EQ(::chmod(work.c_str(), 0), 0);
+    ASSERT_TRUE(store.remove("active")) << store.remove("active").error().text;
+    EXPECT_FALSE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1"));
+}
+
+TEST(Snapstore, GoldensMatchWriterBytes) {
+    {
+        ws::test::TempDir dir;
+        auto store = must_open(dir.path());
+        EXPECT_EQ(ws::test::read_file(meta_path(dir.path())), golden_body("snapshot-metadata-empty"));
+    }
+    {
+        ws::test::TempDir dir;
+        auto store = must_open(dir.path());
+        ASSERT_TRUE(store.prepare("layer-a", ""));
+        ASSERT_TRUE(store.commit("base", "layer-a"));
+        ASSERT_TRUE(store.prepare("layer-b", "base"));
+        ASSERT_TRUE(store.commit("tip", "layer-b"));
+        ASSERT_TRUE(store.view("pin", "tip"));
+        EXPECT_EQ(subst_unixns(ws::test::read_file(meta_path(dir.path()))), golden_body("snapshot-metadata"))
+            << ws::test::read_file(meta_path(dir.path()));
+    }
+    {
+        ws::test::TempDir dir;
+        auto store = must_open(dir.path());
+        ASSERT_TRUE(store.prepare("layer-a", ""));
+        ASSERT_TRUE(store.commit("base", "layer-a"));
+        auto doc = store.read_doc();
+        ASSERT_TRUE(doc) << doc.error().text;
+        ASSERT_EQ(doc->next, 1) << "alloc_id raises next when the create takes its id";
+        doc->next = 2;
+        ws::MetaDoc settled = *doc;
+        doc->has_txn = true;
+        doc->txn = ws::TxnRecord{"create", "2", "doomed", "base", "active"};
+        ASSERT_TRUE(store.save_doc(*doc));
+        EXPECT_EQ(subst_unixns(ws::test::read_file(meta_path(dir.path()))), golden_body("snapshot-metadata-txn"))
+            << ws::test::read_file(meta_path(dir.path()));
+        settled.snaps_nil = true;
+        settled.snaps.clear();
+        settled.has_txn = true;
+        settled.txn = ws::TxnRecord{"remove", "1", "", "", ""};
+        ASSERT_TRUE(store.save_doc(settled));
+        EXPECT_EQ(ws::test::read_file(meta_path(dir.path())), golden_body("snapshot-metadata-txn-remove"))
+            << ws::test::read_file(meta_path(dir.path()));
+    }
+}
+
+#if defined(WS_TESTHOOKS)
+
+TEST(Snapstore, KilledAtEachWritePointConverges) {
+    const char *points[] = {"atomic-temp", "atomic-temp:metadata.db"};
+    for (const char *point : points) {
+        ws::test::TempDir dir;
+        {
+            auto store = must_open(dir.path());
+            store.close();
+        }
+        ws::test::Exec killed(WS_SNAP_HELPER, {dir.path(), "prepare", "active", ""},
+                              {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", point}});
+        EXPECT_EQ(killed.wait(), -SIGKILL) << point;
+        const std::string doc = ws::test::read_file(meta_path(dir.path()));
+        EXPECT_EQ(doc.find("\"name\":\"active\""), std::string::npos) << point << " " << doc;
+        auto store = must_open(dir.path());
+        auto mounts = store.prepare("again", "");
+        ASSERT_TRUE(mounts) << point << " " << mounts.error().text;
+        EXPECT_NE((*mounts)[0].source.find("/snapshots/1/"), std::string::npos) << point << " " << (*mounts)[0].source;
+        ASSERT_TRUE(store.cleanup());
+    }
+    ws::test::TempDir dir;
+    {
+        auto store = must_open(dir.path());
+        ASSERT_TRUE(store.prepare("active", ""));
+        ASSERT_TRUE(store.commit("kept", "active"));
+        store.close();
+    }
+    const std::string before = ws::test::read_file(meta_path(dir.path()));
+    ws::test::Exec killed(WS_SNAP_HELPER, {dir.path(), "remove", "kept"},
+                          {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", "atomic-temp:metadata.db"}});
+    EXPECT_EQ(killed.wait(), -SIGKILL);
+    EXPECT_EQ(ws::test::read_file(meta_path(dir.path())), before);
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1/fs"));
+    auto store = must_open(dir.path());
+    ASSERT_TRUE(store.remove("kept"));
+    EXPECT_FALSE(ovl::sys::stdfs::path_exists(dir.path() + "/snapshots/1"));
+}
+
+#endif
