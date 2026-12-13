@@ -1,0 +1,17 @@
+# golden git-config.golden
+# path <private>/<project>/folders/<id>.git/config
+# writer internal/engine/folder_repo.go:189 buildFolderRepo (HEAD, sanitizeFolderRepo's config and alternates, the upper .git file)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+	hooksPath = /corpus/projects/p/empty-hooks
+	fsmonitor = false
+[gc]
+	auto = 0
+[submodule]
+	active = .
