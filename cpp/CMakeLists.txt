@@ -129,6 +129,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${WS_HOOKS_SOURCE}"
@@ -230,5 +231,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
+    "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
     "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
