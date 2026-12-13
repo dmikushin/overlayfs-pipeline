@@ -153,6 +153,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_shadow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_lifecycle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_folder.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_tick.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
