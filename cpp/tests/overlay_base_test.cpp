@@ -635,6 +635,32 @@ TEST(OverlayBase, UpClosesTarAndReleasesAdmission) {
     ASSERT_TRUE(retry.has_value()) << retry.error().to_string();
 }
 
+TEST(OverlayBase, PurgeJournalBlocksUpBeforeAVersion) {
+    ws::test::TempDir dir;
+    ws::OverlayConfig cfg = config_of(dir.path());
+    ASSERT_TRUE(ws::write_purge_journal(cfg.layout, "ov", {dir.path() + "/projects/ov.json"}).has_value());
+    const std::string tar = ustar({{"a.txt", '0', "a.txt"}});
+    const std::string spec = "version: 1\nproject: ov\npath: " + dir.path() + "/paths/ov\n";
+    int fds[2];
+    ASSERT_EQ(::pipe(fds), 0);
+    ASSERT_EQ(::write(fds[1], tar.data(), tar.size()), static_cast<ssize_t>(tar.size()));
+    ::close(fds[1]);
+    const int sink = ::open(dir("sink").c_str(), O_CREAT | O_RDWR, 0600);
+    auto probe = ws::receive_overlay_tar(cfg, fds[0], static_cast<int64_t>(tar.size()), std::string(64, '0'), sink);
+    ::close(fds[0]);
+    ::close(sink);
+    const std::string prefix = "overlay create: the tar's sha256 is ";
+    const std::string sha = probe.error().to_string().substr(probe.error().to_string().find(prefix) + prefix.size(), 64);
+    auto up = ws::overlay_up(cfg, pipe_of(spec), pipe_of(tar), static_cast<int64_t>(tar.size()), sha,
+                             [](const ws::OverlayProject &, std::string_view, int64_t, std::string_view) {
+                                 return std::expected<void, ws::IoError>{};
+                             });
+    ASSERT_FALSE(up.has_value());
+    EXPECT_NE(up.error().to_string().find("purge journal"), std::string::npos) << up.error().to_string();
+    EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/ov.json"));
+    EXPECT_FALSE(std::filesystem::exists(ws::overlay_tar_path(cfg, "ov", 1)));
+}
+
 TEST(OverlayBase, UpFailsClosedOnUnreadableRecord) {
     ws::test::TempDir dir;
     ws::OverlayConfig cfg = config_of(dir.path());
