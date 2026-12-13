@@ -26,6 +26,10 @@ public:
     static Value null();
     static Value boolean(bool v);
     static Value integer(int64_t v);
+    /// A number of digits TEXT places exactly as given, no quotes: a uint64 past
+    /// int64's range (Go's uint64 marshals its digits), or a float64's
+    /// encoding/json text. TEXT is the caller's; this does not check it.
+    static Value number(std::string text);
     static Value string(std::string v);
     static Value array(std::vector<Value> v);
     static Value strings(const std::vector<std::string> &v);
@@ -38,6 +42,7 @@ public:
 
     bool boolean() const { return bool_; }
     int64_t integer() const { return int_; }
+    const std::string &number_text() const { return number_; }
     const std::string &str() const { return string_; }
     const std::vector<Value> &array() const { return array_; }
     const std::vector<std::pair<std::string, Value>> &object() const { return object_; }
@@ -53,6 +58,7 @@ private:
     Kind kind_ = Kind::Null;
     bool bool_ = false;
     int64_t int_ = 0;
+    std::string number_;
     std::string string_;
     std::vector<Value> array_;
     std::vector<std::pair<std::string, Value>> object_;
