@@ -12,13 +12,14 @@ namespace ws {
 
 std::vector<JournalPoint> journal_points() {
     const std::string env = journal_point_kill_env();
-    // Subsequence of journalPoints() (journalpoints.go:54 then :67). The
+    // Subsequence of journalPoints() (journalpoints.go:57, :67, :71). The
     // dynamic per-base hook is one exported name, as in Go; the call site
     // builds "atomic-temp:" + basename and is not a WS_KILL_POINT literal,
     // which the scanner is not required to see.
     return {
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
+        {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},
     };
 }
 

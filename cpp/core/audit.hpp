@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Audit log, argv JSONL, the preallocated drop counter, and the non-blocking
+// client writer (port of internal/engine/ops.go setupLogging / openRotatingPath /
+// asyncWriter, auditbound.go, argv.go redaction, reserve.go auditDrops).
+//
+// The JSON line is Go's slog JSON handler: key order time, level, msg, then the
+// With attributes (component, op, request, invocation, pid), then the record's
+// attributes. A duration is int64 nanoseconds (log/slog/json_handler.go
+// KindDuration), not time.Duration.String — that text is go_duration, and it is
+// what a lock refusal prints, not what the audit line holds. The golden
+// audit-log.golden pins waited as 1500000000.
+//
+// Rotation is openRotatingPath: under <path>.lock, a file already at
+// log_max_bytes is shifted to the lowest missing .<n> slot (a kill after some
+// renames left that slot free; shifting from log_keep again would drop one),
+// then WS_KILL_POINT("log-rotating"), then the live file becomes .1.
+//
+// The Go helper process (workspaced audit-append, SIGKILL past the request
+// bound) is not a separate binary here. The caller does not wait on the log
+// filesystem: records are queued and one thread appends them, and the flock
+// wait is lock_within. A write that the kernel does not return is still that
+// thread's, which is the part a helper exists to cut; this slice has no
+// workspaced to exec, and a fork from the worker is unsafe while other threads
+// exist.
+
+#pragma once
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "core/atomic_write.hpp"
+#include "sys/mod.hpp"
+
+namespace ws {
+
+/// The names the Go engine writes. R10: file name shapes and JSON field names
+/// stay. audit.jsonl is the caller's log_file; the rest are derived.
+inline constexpr std::string_view kProgramName = "workspaced";
+inline constexpr std::string_view kRequestEnv = "BUILD_SNAPSHOTTER_REQUEST";
+inline constexpr std::string_view kReserveDirName = ".reserve";
+inline constexpr std::string_view kReserveCounter = "audit-dropped";
+inline constexpr uint32_t kAuditLogMode = 0640;
+inline constexpr uint32_t kArgvFileMode = 0600;
+inline constexpr int64_t kReserveCounterBytes = 4096;
+inline constexpr int kDefaultLineMaxBytes = 1 << 20;
+
+/// time.RFC3339Nano for a civil time and a zone offset in seconds east of UTC.
+/// Fractional seconds drop trailing zeros; a zero fraction is omitted; a zero
+/// offset is "Z" (Go's AppendFormat of RFC3339Nano, measured).
+std::string format_rfc3339_nano(int year, int month, int day, int hour, int minute, int second,
+                                int nsec, int offset_seconds);
+
+/// A quoted JSON string as slog's JSON handler writes it (HTML escaping off).
+/// go1.27.1 has jsonv2 on by default: an invalid UTF-8 byte, a surrogate
+/// included, is the raw bytes of U+FFFD (EF BF BD), not the \ufffd escape.
+std::string slog_json_string(std::string_view s);
+
+/// A quoted JSON string as encoding/json.Marshal writes it (HTML escaping on:
+/// & < > become \u0026 \u003c \u003e). Same invalid-UTF-8 rule as slog_json_string.
+std::string argv_json_string(std::string_view s);
+
+/// encoding/json of a float64 (jsonwire.AppendFloat): shortest round-trip,
+/// fixed form when 1e-6 <= abs < 1e21, scientific otherwise, one leading zero
+/// stripped from a negative exponent. -0 stays -0.
+std::string json_float_text(double value);
+
+/// <log_file> with ".jsonl" stripped and "-argv.jsonl" added (argv.go argvFile).
+std::string argv_file_path(std::string_view log_file);
+
+/// <state>/.reserve/audit-dropped.
+std::string reserve_counter_path(std::string_view state_dir);
+
+/// Open PATH for append with the audit log's rotation. MODE is the mode the
+/// file is left at (0640 for the audit log, 0600 for the argv file). The
+/// <path>.lock flock is held only for the rotation and the open, as
+/// openRotatingPath releases it on return. LOCK_TIMEOUT is the lock_within
+/// bound; an uncontended lock returns at once.
+std::expected<ovl::sys::UniqueFd, IoError>
+open_rotating_path(std::string_view path, int64_t max_bytes, int keep, uint32_t mode,
+                   std::chrono::milliseconds lock_timeout);
+
+/// The preallocated counter of refused audit records (reserve.go auditDrops).
+/// The file is 4096 bytes from fallocate; the value is the first 32 bytes,
+/// "%-31d\n".
+class AuditDrops {
+public:
+    AuditDrops() = default;
+
+    /// Create <state>/.reserve and the counter file if it has no allocated
+    /// block yet. An existing full counter is left as it is (fillReserve).
+    static std::expected<AuditDrops, IoError>
+    fill(std::string_view state_dir, std::chrono::milliseconds lock_timeout);
+
+    const std::string &path() const { return path_; }
+
+    /// Rewrite the counter under an exclusive flock. The function sees the
+    /// current value and returns the new one.
+    std::expected<int, IoError> update(const std::function<int(int)> &change);
+
+    /// The value, and false when the counter is missing or has no block
+    /// (count only reads, shared lock).
+    std::pair<int, bool> count() const;
+
+private:
+    explicit AuditDrops(std::string path, std::chrono::milliseconds lock_timeout)
+        : path_(std::move(path)), lock_timeout_(lock_timeout) {}
+
+    std::string path_;
+    std::chrono::milliseconds lock_timeout_{5000};
+};
+
+enum class Level { Debug, Info, Warn, Error };
+
+/// One attribute of a record. A list is an argv/args value: the audit line
+/// gets the redacted group, the argv file gets the full list.
+struct Attr {
+    enum class Kind { String, Int, Uint, Float, Bool, Duration, List };
+
+    std::string key;
+    Kind kind = Kind::String;
+    std::string text;
+    int64_t i = 0;
+    uint64_t u = 0;
+    double f = 0;
+    bool b = false;
+    std::vector<std::string> list;
+
+    static Attr str(std::string key, std::string value);
+    static Attr integer(std::string key, int64_t value);
+    static Attr uinteger(std::string key, uint64_t value);
+    static Attr floating(std::string key, double value);
+    static Attr boolean(std::string key, bool value);
+    static Attr duration(std::string key, std::chrono::nanoseconds value);
+    static Attr argv(std::string key, std::vector<std::string> words);
+};
+
+/// What setupLogging attaches to every record of one process.
+struct LogIdentity {
+    std::string component{kProgramName};
+    std::string op;
+    std::string request; ///< empty when op is "daemon" (the daemon names each request itself)
+    std::string invocation;
+    int pid = 0;
+    bool has_request = true;
+};
+
+struct LogConfig {
+    std::string log_file;
+    std::string state_dir;
+    int64_t log_max_bytes = 16LL << 20;
+    int log_keep = 4;
+    std::chrono::milliseconds lock_timeout{5000};
+    /// How long flush and the destructor wait for an append. Go's flushAudit
+    /// and Close wait fsTimeout()+2s (auditbound.go); 5s+2s is the corpus bound.
+    std::chrono::milliseconds append_bound{7000};
+};
+
+/// Test seam: the append thread calls FN after taking a batch and before
+/// writing. Null in production. A test blocks here to make flush time out.
+void set_audit_append_block(void (*fn)());
+
+/// The audit log's sink. record() queues one JSON line and returns; flush()
+/// waits until that line has been appended or counted as dropped.
+class AuditSession {
+public:
+    static std::expected<std::unique_ptr<AuditSession>, IoError> open(LogConfig config,
+                                                                     std::string_view op);
+
+    AuditSession(const AuditSession &) = delete;
+    AuditSession &operator=(const AuditSession &) = delete;
+    ~AuditSession();
+
+    const LogIdentity &identity() const { return identity_; }
+    std::string argv_path() const { return argv_file_path(config_.log_file); }
+
+    void record(Level level, std::string_view message, std::vector<Attr> attrs);
+    /// Returns when the records queued so far are appended, or when
+    /// append_bound elapses. On the bound, the un-drained queue and the batch
+    /// the append thread is inside are counted in .reserve/audit-dropped, as
+    /// Close does when its wait expires (auditbound.go).
+    void flush();
+
+private:
+    struct Item {
+        std::string line;
+        bool argv = false;
+    };
+    struct Impl;
+
+    AuditSession(LogConfig config, LogIdentity identity, std::shared_ptr<Impl> impl);
+
+    static void audit_thread(std::shared_ptr<Impl> impl);
+    static void append_batch(Impl &impl, std::vector<std::string> records, std::vector<std::string> argvs);
+    static int take_undrained(Impl &impl);
+    static void count_drop(AuditDrops &drops, int n);
+
+    void enqueue(Item item);
+
+    LogConfig config_;
+    LogIdentity identity_;
+    std::shared_ptr<Impl> impl_;
+    std::thread thread_;
+};
+
+/// The client's stderr writer (ops.go asyncWriter). write() never waits for
+/// the reader: a full queue drops the segment and counts it. A line that
+/// reaches line_max and continues is followed, in the stream, by
+/// "[line truncated after N bytes]\n"; the line's own bytes are not removed.
+class ClientWriter {
+public:
+    ClientWriter(std::string name, std::function<void(std::string_view)> out, int depth = 256);
+    ClientWriter(const ClientWriter &) = delete;
+    ClientWriter &operator=(const ClientWriter &) = delete;
+    ~ClientWriter();
+
+    void set_line_max(int n);
+    void write(std::string_view bytes);
+    void flush();
+    int64_t dropped() const;
+
+private:
+    void queue_or_drop(std::string segment);
+    void emit_line(const std::string &line);
+    void run();
+
+    std::string name_;
+    std::function<void(std::string_view)> out_;
+    int depth_;
+    int line_max_ = kDefaultLineMaxBytes;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::string> queue_;
+    std::string partial_;
+    std::vector<std::string> decisive_;
+    int64_t dropped_ = 0;
+    bool closed_ = false;
+    bool flushed_ = false;
+    std::thread thread_;
+};
+
+} // namespace ws

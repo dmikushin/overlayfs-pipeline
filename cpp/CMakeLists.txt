@@ -83,7 +83,8 @@ endif()
 # ---------------------------------------------------------------------------
 
 # The fork modules compiled here so that libc is reached only through ovl::sys
-# (the fork's own boundary rule, stdfs.hpp):
+# (the fork's own boundary rule, stdfs.hpp) or, for the calls ovl::sys does not
+# wrap (getpid, clock_gettime, localtime_r, getenv), through our core/sysx:
 #   error.cpp  the ovl::FsError definitions (sys/io.cpp and stdfs.cpp return
 #              FsError, which is ovl::FsError{errno})
 #   util.cpp   io_error_display, which FsError::to_string uses
@@ -115,6 +116,8 @@ endif()
 
 add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/atomic_write.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/audit.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/sysx.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env.cpp"
     "${WS_CHILD_ENV_SOURCE}"
@@ -191,5 +194,8 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
-    "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\"")
+    "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
+    "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
+    "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
+    "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)

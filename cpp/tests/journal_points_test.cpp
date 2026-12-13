@@ -104,7 +104,9 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
     const std::string want = "daemon-purge\tatomic-temp\t" + env +
                              "\tatomic_write.cpp:ws::atomic_write\n"
                              "daemon-store\tatomic-temp:<base>\t" +
-                             env + "\tatomic_write.cpp:ws::atomic_write\n";
+                             env + "\tatomic_write.cpp:ws::atomic_write\n"
+                             "daemon-rejection\tlog-rotating\t" +
+                             env + "\taudit.cpp:ws::open_rotating_path\n";
     EXPECT_EQ(tsv, want);
 
     std::vector<std::string> points;
