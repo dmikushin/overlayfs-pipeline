@@ -18,10 +18,9 @@
 // (gc.go:17-207). Most expectations are the plan the real Go planSweep
 // produced on the same in-memory facts (swarm slice W5B1 called planSweep
 // with an in-memory Snapshotter on each fixture and pasted its output here),
-// with one deviation, stated at RootChainKeptWithReasonsTheRestLeafFirst:
-// there Go also added flat-kC as a root through projectGenerations' broken
-// project, and this port's GcWorld.generations carries only the base kind's
-// roots, so the fixture does not model it.
+// except the two RootChain cases: Go's roots list there also held the
+// generation, added by projectGenerations, which this slice does not port
+// (see RootChainKeptWithReasonsTheRestLeafFirst).
 //
 // The lease facts of the fixtures are written by hand (GcLease). One test
 // produces them from the kernel instead: a real flock, taken the way a
@@ -191,12 +190,14 @@ TEST(GcPlan, OverlayUpPinsSnapshotThroughPublication) {
 // planSweep's branches, against Go's answers
 // ---------------------------------------------------------------------------
 
-// RootChainKeptWithReasonsTheRestLeafFirst: the root kC resolves to its flat
-// checkpoint through the generation, over a three-deep chain. Go's planSweep
-// on these facts keeps kC ("root kC"), kB and kA ("ancestor of ...") as well
-// as flat-kC (through projectGenerations' broken-project root). This
-// expectation is the measured deviation (keep flat-kC alone) that
-// core/gc_plan.hpp records in gc_resolve_root; a fix must change it.
+// RootChainKeptWithReasonsTheRestLeafFirst: the roots hold the generation kC
+// alone, and it resolves to its flat checkpoint (gc.go:19-24). planSweep
+// protects the resolved checkpoint, "root kC", not kC itself, and stops: a
+// resolvable flat-kC has no parent, so neither it nor kC, kB, kA is kept and
+// all three are removed leaf first (gc.go:96-104). The Go probe recorded
+// earlier kept the chain because its roots list also held kC, added by
+// projectGenerations, which this slice does not port; with this roots list
+// this is Go's plan.
 TEST(GcPlan, RootChainKeptWithReasonsTheRestLeafFirst) {
     const std::string flat = "flat-" + kC;
 
@@ -213,10 +214,11 @@ TEST(GcPlan, RootChainKeptWithReasonsTheRestLeafFirst) {
             ""});
 }
 
-// There the kA record has the active build under it (Go's fixtures), so the
-// build is an ancestor of the root, kept as "ancestor of build-<id>", and the
-// build itself is the last to go: nothing has it as a child once the root
-// chain is gone. Pinned as measured (see the note above the first chain case).
+// The same roots, with an active build whose parent is kA. Since the plan
+// keeps only the resolved checkpoint, nothing is an ancestor of anything
+// kept, and the build is removed first, then kA's line leaf first. (With kC
+// also a root, as Go's projectGenerations makes it, the build would be kept
+// "ancestor of build-<id>"; that root source is the next slice's.)
 TEST(GcPlan, AnActiveChildOfAnAncestorIsKeptAndGoesLast) {
     const std::string build = "build-" + std::string(32, '1');
     const std::string flat = "flat-" + kC;

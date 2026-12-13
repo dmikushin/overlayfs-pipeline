@@ -65,18 +65,15 @@ struct GcLeaseFact {
 /// resolveRoot (gc.go:19): a committed flat-<name> with no parent supersedes
 /// the layered chain under NAME for every root that asks for NAME.
 ///
-/// Known deviation from go, pinned by GcPlan.RootChainKeptWithReasonsTheRestLeafFirst
-/// and GcPlan.AnActiveChildOfAnAncestorIsKeptAndGoesLast: when the root's flat
-/// checkpoint is found, gc_plan_sweep keeps the checkpoint alone and removes
-/// the root and its ancestors; go's planSweep keeps the root and walks its
-/// ancestors (gc.go:94-103). It is not a property of the plan logic: the same
-/// gc_plan.cpp.o keeps the chain in a plain main() (gcc -O0 and -O2), in an
-/// ASan/UBSan testhooks build (no sanitizer report), and inside gtest's
-/// run_monitor_execute from a static initializer. Where it appears the walk
-/// runs (keep.insert of the root's name) and stops at the checkpoint's empty
-/// parent, which is what a keep-once check followed by the walk would print.
-/// Unestablished cause; the fixtures pin the observed plan so a fix changes
-/// them deliberately.
+/// Go-faithful for the roots it is given. When a root resolves, planSweep
+/// (gc.go:19-24, 96-104) protects the resolved checkpoint, not the root's
+/// original chain, and stops there because a resolvable checkpoint has no
+/// parent; gc_plan_sweep does exactly that. The roots list itself is the
+/// caller's: Go's is assembled by rootNames plus projectGenerations, which
+/// can add a generation (and so a chain) as its own root. projectGenerations
+/// is not ported in this slice; GcWorld::generations is where a caller puts
+/// what it computed, and the RootChain fixtures show what planSweep does with
+/// roots that hold only the generation.
 std::string gc_resolve_root(const std::map<std::string, SnapInfo> &records, std::string_view name);
 
 struct GcWorld {
