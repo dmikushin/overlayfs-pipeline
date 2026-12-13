@@ -13,9 +13,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <optional>
 
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
@@ -496,24 +498,63 @@ bool local_path(std::string_view path) {
     return true;
 }
 
+// archive/tar parseOctal: trim leading and trailing NUL and space, then the
+// remainder is an octal integer. A non-digit is a header error (-1).
 int64_t parse_octal(const char *field, std::size_t n) {
+    std::size_t begin = 0;
+    std::size_t end = n;
+    while (begin < end && (field[begin] == '\0' || field[begin] == ' ')) {
+        ++begin;
+    }
+    while (end > begin && (field[end - 1] == '\0' || field[end - 1] == ' ')) {
+        --end;
+    }
+    if (begin == end) {
+        return 0;
+    }
     int64_t v = 0;
-    bool any = false;
-    for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t i = begin; i < end; ++i) {
         const char c = field[i];
-        if (c == '\0' || c == ' ') {
-            if (any) {
-                break;
-            }
-            continue;
-        }
         if (c < '0' || c > '7') {
             return -1;
         }
-        any = true;
+        if (v > (INT64_MAX >> 3)) {
+            return -1;
+        }
         v = (v << 3) + (c - '0');
     }
-    return any ? v : 0;
+    return v;
+}
+
+// archive/tar parseNumeric: high bit set means base-256 two's complement,
+// big-endian, the first byte's low 7 bits included. Otherwise octal.
+std::optional<int64_t> parse_numeric(const char *field, std::size_t n) {
+    if (n > 0 && (static_cast<unsigned char>(field[0]) & 0x80) != 0) {
+        const unsigned char inv = (static_cast<unsigned char>(field[0]) & 0x40) != 0 ? 0xff : 0x00;
+        uint64_t x = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(field[i]) ^ inv;
+            if (i == 0) {
+                c = static_cast<unsigned char>(c & 0x7f);
+            }
+            if ((x >> 56) > 0) {
+                return std::nullopt;
+            }
+            x = (x << 8) | c;
+        }
+        if ((x >> 63) > 0) {
+            return std::nullopt;
+        }
+        if (inv == 0xff) {
+            return static_cast<int64_t>(~x);
+        }
+        return static_cast<int64_t>(x);
+    }
+    const int64_t octal = parse_octal(field, n);
+    if (octal < 0) {
+        return std::nullopt;
+    }
+    return octal;
 }
 
 bool tar_checksum_ok(const char header[512]) {
@@ -545,6 +586,138 @@ struct TarMember {
     char typeflag = '0';
 };
 
+IoError tar_read_error(std::string why) {
+    return err_text(EINVAL, "overlay create: read the tar: " + std::move(why));
+}
+
+// Skip N bytes with a fixed buffer. A declared size is never an allocation:
+// a truncated member returns on the first short read, it does not walk N.
+std::expected<void, IoError> skip_exact(int fd, int64_t n) {
+    char buf[1 << 16];
+    while (n > 0) {
+        const std::size_t chunk = static_cast<std::size_t>(std::min<int64_t>(n, static_cast<int64_t>(sizeof buf)));
+        const ssize_t got = ::read(fd, buf, chunk);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(tar_read_error(IoError{errno}.to_string()));
+        }
+        if (got == 0) {
+            return std::unexpected(tar_read_error("unexpected EOF"));
+        }
+        n -= got;
+    }
+    return {};
+}
+
+std::expected<std::string, IoError> read_meta(int fd, int64_t size) {
+    // Pax and GNU long-name bodies are the header's metadata, not the member.
+    // A declared size past this cap is refused without an allocation of that
+    // size. Go's readSpecialFile would read it; a base does not need a
+    // multi-megabyte extended header, and the refusal is the same class as a
+    // header Go cannot use.
+    constexpr int64_t kMetaCap = 1 << 20;
+    if (size > kMetaCap) {
+        return std::unexpected(tar_read_error("extended header too large"));
+    }
+    std::string body(static_cast<std::size_t>(size), '\0');
+    std::size_t filled = 0;
+    while (filled < body.size()) {
+        const ssize_t n = ::read(fd, body.data() + filled, body.size() - filled);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(tar_read_error(IoError{errno}.to_string()));
+        }
+        if (n == 0) {
+            return std::unexpected(tar_read_error("unexpected EOF"));
+        }
+        filled += static_cast<std::size_t>(n);
+    }
+    const int64_t pad = (512 - (size % 512)) % 512;
+    if (auto skipped = skip_exact(fd, pad); !skipped) {
+        return std::unexpected(skipped.error());
+    }
+    return body;
+}
+
+// parsePAXRecord (strconv.go). Returns false when the record is not one Go accepts.
+bool parse_pax_record(std::string_view text, std::string &key, std::string &value, std::string_view &rest) {
+    const std::size_t sp = text.find(' ');
+    if (sp == std::string_view::npos || sp == 0) {
+        return false;
+    }
+    int64_t n = 0;
+    for (std::size_t i = 0; i < sp; ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+        n = n * 10 + (text[i] - '0');
+    }
+    if (n < 5 || static_cast<std::size_t>(n) > text.size()) {
+        return false;
+    }
+    const std::string_view rec = text.substr(0, static_cast<std::size_t>(n));
+    if (rec.back() != '\n') {
+        return false;
+    }
+    const std::string_view body = rec.substr(sp + 1, rec.size() - sp - 2);
+    const std::size_t eq = body.find('=');
+    if (eq == std::string_view::npos || eq == 0) {
+        return false;
+    }
+    key = std::string(body.substr(0, eq));
+    value = std::string(body.substr(eq + 1));
+    rest = text.substr(static_cast<std::size_t>(n));
+    return true;
+}
+
+std::expected<void, IoError> apply_pax(std::string_view text, std::string &pending_name, bool &have_name,
+                                       std::optional<int64_t> &pending_size) {
+    while (!text.empty()) {
+        std::string key;
+        std::string value;
+        std::string_view rest;
+        if (!parse_pax_record(text, key, value, rest)) {
+            return std::unexpected(tar_read_error("invalid header"));
+        }
+        text = rest;
+        if (value.empty()) {
+            continue;
+        }
+        if (key == "path") {
+            pending_name = value;
+            have_name = true;
+        } else if (key == "size") {
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                return std::unexpected(tar_read_error("invalid header"));
+            }
+            int64_t n = 0;
+            for (char c : value) {
+                if (n > (INT64_MAX - (c - '0')) / 10) {
+                    return std::unexpected(tar_read_error("invalid header"));
+                }
+                n = n * 10 + (c - '0');
+            }
+            pending_size = n;
+        }
+    }
+    return {};
+}
+
+std::string gnu_special_name(std::string body) {
+    const std::size_t nul = body.find('\0');
+    if (nul != std::string::npos) {
+        body.resize(nul);
+    }
+    return body;
+}
+
+// One pass, the shape of archive/tar Reader.Next. A member body is skipped
+// with skip_exact when the next header is read, never stored. Type and path
+// are decided before that skip, which is when Go's Next returns the header.
 std::expected<std::vector<TarMember>, IoError> read_tar_members(std::string_view path) {
     auto opened = ovl::sys::stdfs::open(path, O_RDONLY, 0);
     if (!opened) {
@@ -552,9 +725,21 @@ std::expected<std::vector<TarMember>, IoError> read_tar_members(std::string_view
     }
     const int fd = opened->as_raw_fd();
     std::vector<TarMember> members;
+    int64_t pending_skip = 0;
     std::string pending_name;
-    bool have_pending = false;
+    bool have_name = false;
+    std::optional<int64_t> pending_size;
     for (;;) {
+        if (pending_skip > 0) {
+            if (auto skipped = skip_exact(fd, pending_skip); !skipped) {
+                return std::unexpected(skipped.error());
+            }
+            const int64_t pad = (512 - (pending_skip % 512)) % 512;
+            if (auto skipped = skip_exact(fd, pad); !skipped) {
+                return std::unexpected(skipped.error());
+            }
+            pending_skip = 0;
+        }
         char header[512];
         std::size_t got = 0;
         while (got < 512) {
@@ -563,13 +748,13 @@ std::expected<std::vector<TarMember>, IoError> read_tar_members(std::string_view
                 if (errno == EINTR) {
                     continue;
                 }
-                return std::unexpected(err_text(errno, "overlay create: read the tar: " + IoError{errno}.to_string()));
+                return std::unexpected(tar_read_error(IoError{errno}.to_string()));
             }
             if (n == 0) {
                 if (got == 0) {
                     return members;
                 }
-                return std::unexpected(err_text(EINVAL, "overlay create: read the tar: unexpected EOF"));
+                return std::unexpected(tar_read_error("unexpected EOF"));
             }
             got += static_cast<std::size_t>(n);
         }
@@ -584,97 +769,59 @@ std::expected<std::vector<TarMember>, IoError> read_tar_members(std::string_view
             return members;
         }
         if (!tar_checksum_ok(header)) {
-            return std::unexpected(err_text(EINVAL, "overlay create: read the tar: invalid header checksum"));
+            return std::unexpected(tar_read_error("invalid header checksum"));
         }
-        const char typeflag = header[156] == '\0' ? '0' : header[156];
-        const int64_t size = parse_octal(header + 124, 12);
-        if (size < 0) {
-            return std::unexpected(err_text(EINVAL, "overlay create: read the tar: invalid size"));
+        char typeflag = header[156] == '\0' ? '0' : header[156];
+        const auto size = parse_numeric(header + 124, 12);
+        if (!size || *size < 0) {
+            return std::unexpected(tar_read_error("invalid size"));
         }
-        std::string body;
-        if (size > 0) {
-            body.resize(static_cast<std::size_t>(size));
-            std::size_t filled = 0;
-            while (filled < body.size()) {
-                const ssize_t n = ::read(fd, body.data() + filled, body.size() - filled);
-                if (n < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    return std::unexpected(err_text(errno, "overlay create: read the tar: " + IoError{errno}.to_string()));
-                }
-                if (n == 0) {
-                    return std::unexpected(err_text(EINVAL, "overlay create: read the tar: unexpected EOF"));
-                }
-                filled += static_cast<std::size_t>(n);
+        // 'x' is a pax extended header for the next member. 'L' and 'K' are
+        // GNU long name and long link; neither is a member validateOverlayTar
+        // sees. 'g' is yielded, and that type is not one a base takes.
+        if (typeflag == 'x' || typeflag == 'X') {
+            auto body = read_meta(fd, *size);
+            if (!body) {
+                return std::unexpected(body.error());
             }
-        }
-        const int64_t padded = (size + 511) & ~int64_t{511};
-        int64_t skip = padded - size;
-        while (skip > 0) {
-            char pad[512];
-            const ssize_t n = ::read(fd, pad, static_cast<std::size_t>(std::min<int64_t>(skip, 512)));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return std::unexpected(err_text(errno, "overlay create: read the tar: " + IoError{errno}.to_string()));
-            }
-            if (n == 0) {
-                return std::unexpected(err_text(EINVAL, "overlay create: read the tar: unexpected EOF"));
-            }
-            skip -= n;
-        }
-        if (typeflag == 'x' || typeflag == 'X' || typeflag == 'g') {
-            std::size_t at = 0;
-            while (at < body.size()) {
-                std::size_t sp = body.find(' ', at);
-                if (sp == std::string::npos) {
-                    break;
-                }
-                int len = 0;
-                for (std::size_t k = at; k < sp; ++k) {
-                    if (body[k] < '0' || body[k] > '9') {
-                        len = -1;
-                        break;
-                    }
-                    len = len * 10 + (body[k] - '0');
-                }
-                if (len <= 0 || at + static_cast<std::size_t>(len) > body.size()) {
-                    break;
-                }
-                const std::string rec = body.substr(sp + 1, static_cast<std::size_t>(len) - (sp + 1 - at));
-                const std::size_t eq = rec.find('=');
-                if (eq != std::string::npos && rec.substr(0, eq) == "path") {
-                    pending_name = rec.substr(eq + 1);
-                    if (!pending_name.empty() && pending_name.back() == '\n') {
-                        pending_name.pop_back();
-                    }
-                    have_pending = true;
-                }
-                at += static_cast<std::size_t>(len);
+            if (auto applied = apply_pax(*body, pending_name, have_name, pending_size); !applied) {
+                return std::unexpected(applied.error());
             }
             continue;
         }
-        if (typeflag == 'L') {
-            pending_name = body;
-            if (!pending_name.empty() && pending_name.back() == '\0') {
-                pending_name.pop_back();
+        if (typeflag == 'L' || typeflag == 'K') {
+            auto body = read_meta(fd, *size);
+            if (!body) {
+                return std::unexpected(body.error());
             }
-            have_pending = true;
+            if (typeflag == 'L') {
+                pending_name = gnu_special_name(std::move(*body));
+                have_name = true;
+            }
             continue;
         }
+        std::string name = have_name ? pending_name : tar_name(header);
+        if (typeflag == '0' && !name.empty() && name.back() == '/') {
+            typeflag = '5';
+        }
+        const int64_t logical = pending_size ? *pending_size : *size;
+        if (logical < 0) {
+            return std::unexpected(tar_read_error("invalid size"));
+        }
+        have_name = false;
+        pending_name.clear();
+        pending_size.reset();
         TarMember member;
         member.typeflag = typeflag;
-        member.name = have_pending ? pending_name : tar_name(header);
-        have_pending = false;
-        pending_name.clear();
+        member.name = std::move(name);
         members.push_back(std::move(member));
+        pending_skip = logical;
     }
 }
 
 std::expected<ovl::sys::UniqueFd, IoError> lock_file(const OverlayConfig &cfg, std::string_view name,
-                                                     std::string_view what) {
+                                                     std::string_view what,
+                                                     std::chrono::milliseconds timeout) {
     const std::string locks = join_path(cfg.layout.state, "locks");
     if (auto made = mkdir_all_0700(locks); !made) {
         return std::unexpected(made.error());
@@ -685,11 +832,15 @@ std::expected<ovl::sys::UniqueFd, IoError> lock_file(const OverlayConfig &cfg, s
         return std::unexpected(err_text(opened.error(), "open " + std::string(what) + " lock: " +
                                                             IoError{opened.error()}.to_string()));
     }
-    if (auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, cfg.lock_timeout, what, path);
-        !locked) {
+    if (auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, timeout, what, path); !locked) {
         return std::unexpected(locked.error());
     }
     return std::move(*opened);
+}
+
+std::expected<ovl::sys::UniqueFd, IoError> lock_file(const OverlayConfig &cfg, std::string_view name,
+                                                     std::string_view what) {
+    return lock_file(cfg, name, what, cfg.lock_timeout);
 }
 
 std::string byte_refusal(int64_t declared, std::string_view dir, int64_t byte_limit) {
@@ -903,6 +1054,7 @@ std::expected<void, IoError> save_project(const OverlayConfig &cfg, const Overla
 struct ParsedFile {
     std::string project;
     std::string path;
+    std::string restart;
     int64_t version = 0;
 };
 
@@ -911,6 +1063,7 @@ std::expected<ParsedFile, IoError> parse_project_file(std::string_view text) {
     bool saw_project = false;
     bool saw_path = false;
     bool saw_version = false;
+    bool saw_restart = false;
     std::size_t i = 0;
     while (i < text.size()) {
         std::size_t nl = text.find('\n', i);
@@ -949,14 +1102,16 @@ std::expected<ParsedFile, IoError> parse_project_file(std::string_view text) {
                 out.version = out.version * 10 + (c - '0');
             }
             saw_version = true;
-        } else if (key == "restart" || key == "folder") {
-            // Nested YAML (folder:) is not this slice's parser. A bare scalar
-            // is accepted so a file the engine would accept is not refused
-            // here for a key this slice does not act on.
+        } else if (key == "restart") {
+            out.restart = std::string(value);
+            saw_restart = true;
+        } else if (key == "folder") {
+            // Nested YAML is not this slice's parser. A bare scalar is accepted
+            // so a file the engine would accept is not refused for a key this
+            // slice does not act on.
             if (value.empty()) {
                 return std::unexpected(err_text(
-                    EINVAL, "up: project file: nested key " + std::string(key) +
-                                " is not parsed by the overlay slice"));
+                    EINVAL, "up: project file: nested key folder is not parsed by the overlay slice"));
             }
         } else {
             return std::unexpected(err_text(EINVAL, "up: project file: field " + std::string(key) + " not found"));
@@ -965,9 +1120,22 @@ std::expected<ParsedFile, IoError> parse_project_file(std::string_view text) {
     if (!saw_project || !saw_path || !saw_version) {
         return std::unexpected(err_text(EINVAL, "up: project file must name version, project and path"));
     }
+    if (!saw_version || out.version != 1) {
+        return std::unexpected(err_text(EINVAL, "version must be 1, got " + std::to_string(out.version)));
+    }
+    if (saw_restart && out.restart != "no" && out.restart != "unless-stopped") {
+        return std::unexpected(err_text(EINVAL, "restart must be no or unless-stopped, got \"" +
+                                                    clip_client(out.restart) + "\""));
+    }
     if (!project_name_ok(out.project)) {
         return std::unexpected(err_text(EINVAL, "project " + clip_client(out.project) +
                                                     " must match ^[a-z0-9][a-z0-9-]{0,63}$"));
+    }
+    for (const std::string_view prefix : {"flat-", "build-", "ckpt-", "arch-", "rest-"}) {
+        if (out.project.starts_with(prefix)) {
+            return std::unexpected(err_text(EINVAL, "project \"" + clip_client(out.project) + "\" starts with " +
+                                                        std::string(prefix) + ", a reserved snapshot prefix"));
+        }
     }
     if (out.path.empty() || out.path.front() != '/') {
         return std::unexpected(err_text(EINVAL, "path " + clip_client(out.path) + " must be an absolute canonical path"));
@@ -1737,10 +1905,10 @@ UpLock &UpLock::operator=(UpLock &&other) noexcept {
     return *this;
 }
 
-std::expected<UpLock, IoError> acquire_up_lock(const OverlayConfig &cfg, std::string_view name,
-                                               std::string_view what) {
+std::expected<UpLock, IoError> acquire_up_lock_within(const OverlayConfig &cfg, std::string_view name,
+                                                      std::string_view what, std::chrono::milliseconds timeout) {
     auto opened = lock_file(cfg, std::string("project-") + std::string(name) + ".up.lock",
-                            std::string("project ") + std::string(name));
+                            std::string("project ") + std::string(name), timeout);
     if (!opened) {
         if (opened.error().errno_value != ETIMEDOUT) {
             return std::unexpected(opened.error());
@@ -1784,6 +1952,11 @@ std::expected<UpLock, IoError> acquire_up_lock(const OverlayConfig &cfg, std::st
     hold.fd_ = std::move(*opened);
     hold.marker_ = marker;
     return hold;
+}
+
+std::expected<UpLock, IoError> acquire_up_lock(const OverlayConfig &cfg, std::string_view name,
+                                               std::string_view what) {
+    return acquire_up_lock_within(cfg, name, what, std::chrono::milliseconds{0});
 }
 
 std::expected<OverlayUpResult, IoError> overlay_up(const OverlayConfig &cfg, int file_fd, int tar_fd,
@@ -1830,7 +2003,7 @@ std::expected<OverlayUpResult, IoError> overlay_up(const OverlayConfig &cfg, int
     if (auto members = validate_overlay_tar(stage_path); !members) {
         return std::unexpected(members.error());
     }
-    auto up = acquire_up_lock(cfg, spec->project, "bringing up");
+    auto up = acquire_up_lock_within(cfg, spec->project, "bringing up", cfg.lock_timeout);
     if (!up) {
         return std::unexpected(up.error());
     }

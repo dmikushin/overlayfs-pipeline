@@ -232,9 +232,13 @@ void finish_archives(const Layout &layout);
 /// state/leases/<leaseKey>.lease, Go's leasePath.
 std::string lease_path(const Layout &layout, std::string_view name);
 
-/// Exclusive flock on the up lock, wait 0, and the runtime marker. Destruction
-/// drops the flock and unlinks the marker. A busy lock is ETIMEDOUT with Go's
+/// Exclusive flock on the up lock and the runtime marker. Destruction drops
+/// the flock and unlinks the marker. A busy lock is ETIMEDOUT with Go's
 /// refusal text when the marker can be read.
+///
+/// acquire_up_lock waits 0 (Go's upLock). reclaim_overlay_archives uses that
+/// so a busy base is skipped, not stalled for lock_timeout. overlay_up uses
+/// acquire_up_lock_within with lock_timeout (Go's upLockWithin).
 class UpLock {
 public:
     UpLock() = default;
@@ -247,12 +251,17 @@ public:
     bool held() const noexcept { return fd_.is_valid(); }
 
 private:
-    friend std::expected<UpLock, IoError> acquire_up_lock(const OverlayConfig &cfg, std::string_view name,
-                                                          std::string_view what);
+    friend std::expected<UpLock, IoError> acquire_up_lock_within(const OverlayConfig &cfg, std::string_view name,
+                                                                 std::string_view what,
+                                                                 std::chrono::milliseconds timeout);
     ovl::sys::UniqueFd fd_;
     std::string marker_;
 };
 
+std::expected<UpLock, IoError> acquire_up_lock_within(const OverlayConfig &cfg, std::string_view name,
+                                                      std::string_view what, std::chrono::milliseconds timeout);
+
+/// upLock: wait 0. A busy base is a refusal now, not after lock_timeout.
 std::expected<UpLock, IoError> acquire_up_lock(const OverlayConfig &cfg, std::string_view name,
                                                std::string_view what);
 

@@ -6,7 +6,9 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -845,3 +847,246 @@ TEST(OverlayBase, ConstantsAreTheGoBudget) {
     EXPECT_EQ(ws::kOverlayArchiveByteLimit, 32LL << 30);
     EXPECT_EQ(ws::kOverlayArchiveEntryLimit, 4096);
 }
+
+unsigned header_checksum(const unsigned char *header) {
+    unsigned sum = 0;
+    for (int i = 0; i < 512; ++i) {
+        sum += (i >= 148 && i < 156) ? static_cast<unsigned>(' ') : header[i];
+    }
+    return sum;
+}
+
+std::string raw_header(std::string_view name, char typeflag, const unsigned char size_field[12]) {
+    unsigned char header[512]{};
+    std::memcpy(header, name.data(), std::min(name.size(), std::size_t{100}));
+    std::memcpy(header + 100, "0000644", 7);
+    std::memcpy(header + 124, size_field, 12);
+    std::memset(header + 148, ' ', 8);
+    header[156] = static_cast<unsigned char>(typeflag);
+    std::memcpy(header + 257, "ustar", 5);
+    const unsigned sum = header_checksum(header);
+    std::snprintf(reinterpret_cast<char *>(header + 148), 8, "%06o", sum);
+    header[154] = '\0';
+    header[155] = ' ';
+    return std::string(reinterpret_cast<char *>(header), 512);
+}
+
+std::string pax_record(std::string_view key, std::string_view value) {
+    const std::string payload = std::string(key) + "=" + std::string(value) + "\n";
+    for (int n = static_cast<int>(payload.size()) + 3; n < 10000; ++n) {
+        const std::string prefix = std::to_string(n) + " ";
+        if (prefix.size() + payload.size() == static_cast<std::size_t>(n)) {
+            return prefix + payload;
+        }
+    }
+    return {};
+}
+
+TEST(OverlayBase, Base256SizeIsAcceptedAndAHugeMemberIsNotBuffered) {
+    unsigned char size5[12]{};
+    size5[0] = 0x80;
+    size5[11] = 5;
+    std::string tar = raw_header("a.txt", '0', size5);
+    tar += "hello";
+    tar.append(512 - 5, '\0');
+    tar.append(1024, '\0');
+    ws::test::TempDir dir;
+    write_file(dir("small.tar"), tar);
+    EXPECT_TRUE(ws::validate_overlay_tar(dir("small.tar")).has_value());
+
+    unsigned char huge[12]{};
+    huge[0] = 0x80;
+    const uint64_t nine_gib = 9ULL << 30;
+    for (int i = 0; i < 8; ++i) {
+        huge[4 + i] = static_cast<unsigned char>(nine_gib >> (56 - 8 * i));
+    }
+    ws::test::TempDir huge_dir;
+    write_file(huge_dir("huge.tar"), raw_header("a.txt", '0', huge));
+    struct rusage before {};
+    ASSERT_EQ(::getrusage(RUSAGE_SELF, &before), 0);
+    auto err = ws::validate_overlay_tar(huge_dir("huge.tar"));
+    struct rusage after {};
+    ASSERT_EQ(::getrusage(RUSAGE_SELF, &after), 0);
+    ASSERT_FALSE(err.has_value());
+    EXPECT_NE(err.error().to_string().find("unexpected EOF"), std::string::npos) << err.error().to_string();
+    EXPECT_EQ(err.error().to_string().find("invalid size"), std::string::npos) << err.error().to_string();
+    EXPECT_LT(after.ru_maxrss - before.ru_maxrss, 64L * 1024) << "validate allocated the declared member";
+}
+
+TEST(OverlayBase, PaxPathAndSizeAndGnuLongLinkMatchGo) {
+    ws::test::TempDir dir;
+    unsigned char zero_size[12]{};
+    const std::string escape = pax_record("path", "../out");
+    ASSERT_FALSE(escape.empty());
+    unsigned char pax_size[12]{};
+    const std::string octal = ustar_octal(static_cast<uint64_t>(escape.size()), 12);
+    std::memcpy(pax_size, octal.data(), 12);
+    std::string bad = raw_header("./PaxHeaders.0", 'x', pax_size);
+    bad += escape;
+    bad.append((512 - (escape.size() % 512)) % 512, '\0');
+    bad += raw_header("a.txt", '0', zero_size);
+    bad.append(1024, '\0');
+    write_file(dir("escape.tar"), bad);
+    auto refused = ws::validate_overlay_tar(dir("escape.tar"));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().to_string().find("leaves the tree"), std::string::npos) << refused.error().to_string();
+
+    const std::string sized = pax_record("size", "5");
+    unsigned char sized_field[12]{};
+    const std::string sized_octal = ustar_octal(static_cast<uint64_t>(sized.size()), 12);
+    std::memcpy(sized_field, sized_octal.data(), 12);
+    std::string sized_tar = raw_header("./PaxHeaders.0", 'x', sized_field);
+    sized_tar += sized;
+    sized_tar.append((512 - (sized.size() % 512)) % 512, '\0');
+    sized_tar += raw_header("a.txt", '0', zero_size);
+    sized_tar += "hello";
+    sized_tar.append(512 - 5, '\0');
+    sized_tar.append(1024, '\0');
+    write_file(dir("sized.tar"), sized_tar);
+    auto sized_ok = ws::validate_overlay_tar(dir("sized.tar"));
+    EXPECT_TRUE(sized_ok.has_value()) << (sized_ok ? "" : sized_ok.error().to_string());
+
+    const std::string link = "somewhere-long";
+    unsigned char link_size[12]{};
+    const std::string link_octal = ustar_octal(static_cast<uint64_t>(link.size()), 12);
+    std::memcpy(link_size, link_octal.data(), 12);
+    std::string gnu = raw_header("././@LongLink", 'K', link_size);
+    gnu += link;
+    gnu.append((512 - (link.size() % 512)) % 512, '\0');
+    gnu += raw_header("l", '2', zero_size);
+    gnu.append(1024, '\0');
+    write_file(dir("longlink.tar"), gnu);
+    auto link_ok = ws::validate_overlay_tar(dir("longlink.tar"));
+    EXPECT_TRUE(link_ok.has_value()) << (link_ok ? "" : link_ok.error().to_string());
+}
+
+TEST(OverlayBase, ReservedPrefixVersionAndRestartAreRefused) {
+    ws::test::TempDir dir;
+    ws::OverlayConfig cfg = config_of(dir.path());
+    std::string name = "arch-";
+    name += std::string(32, 'a');
+    const std::string spec = "version: 1\nproject: " + name + "\npath: " + dir.path() + "/paths/ov\n";
+    auto reserved = ws::overlay_up(cfg, pipe_of(spec), pipe_of("x"), 1, std::string(64, '0'),
+                                   [](const ws::OverlayProject &, std::string_view, int64_t, std::string_view) {
+                                       return std::expected<void, ws::IoError>{};
+                                   });
+    ASSERT_FALSE(reserved.has_value());
+    EXPECT_NE(reserved.error().to_string().find("reserved snapshot prefix"), std::string::npos)
+        << reserved.error().to_string();
+    EXPECT_FALSE(std::filesystem::exists(ws::overlay_base_dir(cfg, name)));
+
+    const std::string version = "version: 2\nproject: ov\npath: " + dir.path() + "/paths/ov\n";
+    auto bad_version = ws::overlay_up(cfg, pipe_of(version), pipe_of("x"), 1, std::string(64, '0'),
+                                      [](const ws::OverlayProject &, std::string_view, int64_t, std::string_view) {
+                                          return std::expected<void, ws::IoError>{};
+                                      });
+    ASSERT_FALSE(bad_version.has_value());
+    EXPECT_NE(bad_version.error().to_string().find("version must be 1"), std::string::npos);
+
+    const std::string restart = "version: 1\nproject: ov\npath: " + dir.path() + "/paths/ov\nrestart: always\n";
+    auto bad_restart = ws::overlay_up(cfg, pipe_of(restart), pipe_of("x"), 1, std::string(64, '0'),
+                                      [](const ws::OverlayProject &, std::string_view, int64_t, std::string_view) {
+                                          return std::expected<void, ws::IoError>{};
+                                      });
+    ASSERT_FALSE(bad_restart.has_value());
+    EXPECT_NE(bad_restart.error().to_string().find("restart must be no or unless-stopped"), std::string::npos)
+        << bad_restart.error().to_string();
+}
+
+TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
+    ws::test::TempDir dir;
+    ws::OverlayConfig cfg = config_of(dir.path());
+    cfg.lock_timeout = std::chrono::seconds{2};
+    auto write_base = [&](const std::string &name) {
+        write_file(cfg.layout.projects + "/" + name + ".json",
+                   "{\"file\":\"x\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n");
+        ws::OverlayVersions versions;
+        versions.versions_null = false;
+        versions.versions.push_back({1, ws::overlay_version_key(name, 1, 1), "", 0});
+        versions.versions.push_back({2, ws::overlay_version_key(name, 1, 2), "", 0});
+        ASSERT_TRUE(ws::save_overlay_versions(cfg, name, versions).has_value());
+        write_file(ws::overlay_tar_path(cfg, name, 1), "abc");
+        write_file(ws::overlay_tar_path(cfg, name, 2), "abc");
+    };
+    write_base("busy");
+    write_base("free");
+    auto held = ws::acquire_up_lock(cfg, "busy", "holding the base");
+    ASSERT_TRUE(held.has_value()) << held.error().to_string();
+    MissingStore store;
+    const auto started = std::chrono::steady_clock::now();
+    auto reclaimed = ws::reclaim_overlay_archives(cfg, store);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    ASSERT_TRUE(reclaimed.has_value()) << reclaimed.error().to_string();
+    EXPECT_LT(elapsed, std::chrono::milliseconds{400}) << "reclaim waited on a busy up lock";
+    EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "busy", 1)));
+    EXPECT_FALSE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 1)));
+    EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 2)));
+}
+
+#if defined(WS_TESTHOOKS)
+
+TEST(OverlayBase, KillPointsDieInAForkedChild) {
+    const std::string tar = ustar({{"a.txt", '0', "a.txt"}});
+    ws::test::TempDir probe_dir;
+    ws::OverlayConfig probe = config_of(probe_dir.path());
+    int fds[2];
+    ASSERT_EQ(::pipe(fds), 0);
+    ASSERT_EQ(::write(fds[1], tar.data(), tar.size()), static_cast<ssize_t>(tar.size()));
+    ::close(fds[1]);
+    const int sink = ::open(probe_dir("sink").c_str(), O_CREAT | O_RDWR, 0600);
+    auto mismatch =
+        ws::receive_overlay_tar(probe, fds[0], static_cast<int64_t>(tar.size()), std::string(64, '0'), sink);
+    ::close(fds[0]);
+    ::close(sink);
+    const std::string prefix = "overlay create: the tar's sha256 is ";
+    ASSERT_FALSE(mismatch.has_value());
+    const std::string sha =
+        mismatch.error().to_string().substr(mismatch.error().to_string().find(prefix) + prefix.size(), 64);
+
+    const char *points[] = {"overlay-record", "overlay-tar", "overlay-seeded", "overlay-version"};
+    for (const char *point : points) {
+        ws::test::TempDir one;
+        const pid_t pid = ::fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point, 1);
+            ws::OverlayConfig cfg;
+            cfg.layout.root = one.path() + "/root";
+            cfg.layout.state = one.path() + "/state";
+            cfg.layout.projects = one.path() + "/projects";
+            cfg.request_timeout = std::chrono::seconds{5};
+            for (const std::string &d : {cfg.layout.root, cfg.layout.state, cfg.layout.projects, one.path() + "/paths"}) {
+                ::mkdir(d.c_str(), 0700);
+            }
+            const std::string spec = "version: 1\nproject: ov\npath: " + one.path() + "/paths/ov\n";
+            auto up = ws::overlay_up(cfg, pipe_of(spec), pipe_of(tar), static_cast<int64_t>(tar.size()), sha,
+                                     [](const ws::OverlayProject &, std::string_view, int64_t, std::string_view) {
+                                         return std::expected<void, ws::IoError>{};
+                                     });
+            ::_exit(up ? 0 : 1);
+        }
+        int status = 0;
+        ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+        EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) << point << " status " << status;
+        const std::string projects = one.path() + "/projects";
+        const bool record = std::filesystem::exists(projects + "/ov.json");
+        const bool archived = std::filesystem::exists(projects + "/ov.overlay/1.tar");
+        const bool seeded = std::filesystem::exists(projects + "/ov.overlay/1.seeded");
+        const bool versions = std::filesystem::exists(projects + "/ov.overlay/versions.json");
+        if (std::string(point) == "overlay-record") {
+            EXPECT_TRUE(record);
+            EXPECT_FALSE(archived);
+        } else if (std::string(point) == "overlay-tar") {
+            EXPECT_TRUE(archived);
+            EXPECT_FALSE(seeded);
+            EXPECT_FALSE(versions);
+        } else if (std::string(point) == "overlay-seeded") {
+            EXPECT_TRUE(seeded);
+            EXPECT_FALSE(versions);
+        } else {
+            EXPECT_TRUE(versions);
+        }
+    }
+}
+
+#endif
