@@ -40,6 +40,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <cstdio>
 
 #include "core/gc_plan.hpp"
 #include "core/lock.hpp"
@@ -190,16 +191,16 @@ TEST(GcPlan, OverlayUpPinsSnapshotThroughPublication) {
 // planSweep's branches, against Go's answers
 // ---------------------------------------------------------------------------
 
-// RootChainKeptWithReasonsTheRestLeafFirst: fixture of the branch case with
-// the root kC resolved to its flat checkpoint through the generation, and a
-// three-deep chain under it. The gtest binary's plan keeps flat-kC only and
-// removes kC, kB, kA leaf first; go's plan for the same facts also kept
-// flat-kC (through projectGenerations' broken-project root) but kept the
-// chain as ancestors. The keep flat-kC line is Go's; the missing chain is
-// the divergence core/gc_plan.hpp records as unexplained, pinned here so the
-// fix has to change this expectation.
+// RootChainKeptWithReasonsTheRestLeafFirst: the root kC resolves to its flat
+// checkpoint through the generation, over a three-deep chain. Go's planSweep
+// on these facts keeps kC ("root kC"), kB and kA ("ancestor of ...") as well
+// as flat-kC (through projectGenerations' broken-project root); the plan in
+// this binary keeps flat-kC only. The difference is the divergence
+// core/gc_plan.hpp records, pinned here as measured so a fix has to change
+// this expectation.
 TEST(GcPlan, RootChainKeptWithReasonsTheRestLeafFirst) {
     const std::string flat = "flat-" + kC;
+
     GcWorld world = world_of({{kA, rec(kA, SnapKind::Committed)},
                               {kB, rec(kB, SnapKind::Committed, kA)},
                               {kC, rec(kC, SnapKind::Committed, kB)},
@@ -216,7 +217,7 @@ TEST(GcPlan, RootChainKeptWithReasonsTheRestLeafFirst) {
 // There the kA record has the active build under it (Go's fixtures), so the
 // build is an ancestor of the root, kept as "ancestor of build-<id>", and the
 // build itself is the last to go: nothing has it as a child once the root
-// chain is gone. The same unexplained divergence as above.
+// chain is gone. Pinned as measured (see the note above the first chain case).
 TEST(GcPlan, AnActiveChildOfAnAncestorIsKeptAndGoesLast) {
     const std::string build = "build-" + std::string(32, '1');
     const std::string flat = "flat-" + kC;

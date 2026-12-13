@@ -79,14 +79,20 @@ struct GcWorld {
     std::function<GcLeaseFact(std::string_view lease_key)> probe;
 };
 
-// Open question (measured 2026-12-13, gcc 16.2.1): for one fixture (root kC,
-// a three-deep chain under it, every lease free, generation kC), the plan
-// keeps only the resolved flat-kC and removes the chain, where protect() as
-// written walks kC -> kB -> kA. A probe linked from this same source and
-// objects at -O0 gave the chain; the gtest binary gave the flat-only plan at
-// -O2, at a per-file -O1 and after identical inlined markers around the
-// chain walk (keep.set and loop markers, so the walk ran once), so the cause
-// is not established: -O1 is not the answer and no build rule is imposed.
+// Measured divergence, not yet root-caused (2026-12-13, gcc 16.2.1). The
+// RootChain fixture (root kC, a three-deep chain kA <- kB <- kC, every lease
+// free, generation kC) plans "keep root kC" alone in the wscore_tests binary:
+// gc_plan_sweep keeps flat-kC only and removes kC, kB, kA. The same source
+// linked into a plain driver against the same wscore objects printed
+// "keep flat-kC <- root kC" in the earlier reproduction, which also does not
+// match the library as written; protect()'s walk over a hand-built chain
+// keeps kA, kB and kC both at -O0 and -O2. The build measured here
+// (/swarm/w5b1/build/testhooks, Debug) and the ASan/UBSan build
+// (/swarm/w5b1/sani/testhooks) both plan the pinned "keep flat-kC only", and
+// the unevaluated-argument ordering (C++23) is not the cause: it does not
+// apply to this call. The gtest cases pin the measured plan so that any fix
+// changes them on purpose; the divergence from go's plan (chain kept) is
+// recorded with the cases.
 //
 /// The planSweep outcome that is pure: keep (name -> reason) and order
 /// (leaf-first removal). Go's leases map (open files) and records map are the
