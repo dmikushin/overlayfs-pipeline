@@ -35,9 +35,10 @@ std::vector<JournalPoint> journal_points() {
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},
-        // overlay-up is after verify-folder in journalPoints(); this table has
+        {"folder-create", "folder-create-repo", env, "folder_repo.cpp:ws::build_folder_repo"},
+        // overlay-up is after folder-create in journalPoints(). This table has
         // no verify-folder row, so the four points stay a subsequence by
-        // landing after daemon-rejection.
+        // landing after folder-create-repo.
         {"overlay-up", "overlay-record", env, "overlay_base.cpp:ws::overlay_up"},
         {"overlay-up", "overlay-tar", env, "overlay_base.cpp:ws::overlay_up"},
         {"overlay-up", "overlay-seeded", env, "overlay_base.cpp:ws::overlay_up"},

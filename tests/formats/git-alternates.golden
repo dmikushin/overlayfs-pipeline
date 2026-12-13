@@ -1,0 +1,7 @@
+# golden git-alternates.golden
+# path <private>/<project>/folders/<id>.git/objects/info/alternates
+# writer internal/engine/folder_repo.go:189 buildFolderRepo (HEAD, sanitizeFolderRepo's config and alternates, the upper .git file)
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+/git-store/objects

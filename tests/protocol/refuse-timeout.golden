@@ -1,0 +1,9 @@
+argv: 
+fds: 
+quiet: false
+framing: timeout
+reply.request: <request-id>
+reply.exit: 2
+reply.error: read request: read unix <tmpdir>/s/control.sock->@: i/o timeout
+stdout: 
+stderr: 

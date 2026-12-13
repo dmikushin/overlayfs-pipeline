@@ -9,12 +9,15 @@
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
+#include "core/lock.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
+#include <cstddef>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -53,6 +56,47 @@ std::string errno_text(int err) {
         text[0] = static_cast<char>(text[0] - 'A' + 'a');
     }
     return text;
+}
+
+// syscall_linux.go anyToSockaddr: a leading NUL is an abstract or unnamed
+// address, rewritten as "@" for display. A pathname stops at the first NUL.
+std::string unix_display(const sockaddr_un &addr, socklen_t len) {
+    constexpr socklen_t off = offsetof(sockaddr_un, sun_path);
+    if (len < off) {
+        return "@";
+    }
+    const socklen_t path_len = len - off;
+    if (path_len == 0 || addr.sun_path[0] == '\0') {
+        std::string name = "@";
+        for (socklen_t i = 1; i < path_len && addr.sun_path[i] != '\0'; ++i) {
+            name.push_back(addr.sun_path[i]);
+        }
+        return name;
+    }
+    socklen_t n = 0;
+    while (n < path_len && addr.sun_path[n] != '\0') {
+        ++n;
+    }
+    return std::string(addr.sun_path, n);
+}
+
+std::string socket_addr(int fd, bool local, const std::string &fallback) {
+    sockaddr_un addr {};
+    socklen_t len = sizeof addr;
+    const int rc = local ? ::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len)
+                         : ::getpeername(fd, reinterpret_cast<sockaddr *>(&addr), &len);
+    if (rc != 0 || addr.sun_family != AF_UNIX) {
+        return local ? fallback : "@";
+    }
+    return unix_display(addr, len);
+}
+
+// net.OpError for UnixConn.ReadMsgUnix (net/unixsock.go): op "read", net "unix",
+// source the local path, addr the peer. daemon.go wraps that as "read request: %w".
+// Measured with go1.27.1 on an unnamed client: "read unix <path>->@: i/o timeout".
+std::string read_op_error(int fd, const std::string &fallback_path, const std::string &underlying) {
+    return "read request: read unix " + socket_addr(fd, true, fallback_path) + "->" + socket_addr(fd, false, "@") +
+           ": " + underlying;
 }
 
 struct Peer {
@@ -106,7 +150,7 @@ void take_rights(msghdr &msg, std::vector<int> &fds) {
     }
 }
 
-ReadResult read_request(int fd) {
+ReadResult read_request(int fd, const std::string &socket_path) {
     ReadResult out;
     std::string data;
     alignas(cmsghdr) char control[CMSG_LEN(kMaxDescriptors * 4)];
@@ -126,7 +170,10 @@ ReadResult read_request(int fd) {
                 continue;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                out.error = "read request: i/o timeout";
+                // SO_RCVTIMEO surfaces as EAGAIN. Go's SetReadDeadline is
+                // os.ErrDeadlineExceeded, whose text is "i/o timeout", not
+                // strerror(EAGAIN).
+                out.error = read_op_error(fd, socket_path, "i/o timeout");
                 return out;
             }
             if (errno == ECONNRESET) {
@@ -135,7 +182,7 @@ ReadResult read_request(int fd) {
                             "): connection reset by peer";
                 return out;
             }
-            out.error = "read request: " + errno_text(errno);
+            out.error = read_op_error(fd, socket_path, errno_text(errno));
             return out;
         }
         if (msg.msg_controllen > 0) {
@@ -494,7 +541,7 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
     const std::string request_id = new_request_id();
     set_timeout(fd, SO_RCVTIMEO, options.request_timeout_seconds);
-    ReadResult read = read_request(fd);
+    ReadResult read = read_request(fd, options.socket_path);
     set_timeout(fd, SO_RCVTIMEO, 0);
     struct FdCloser {
         std::vector<int> *fds;
@@ -679,6 +726,33 @@ int serve(const ServerOptions &options) {
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
 
+    // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
+    // path, so a second process cannot remove the live socket and then fail.
+    // Held until this function returns (Go defers lock.Close); O_CLOEXEC so a
+    // request child does not keep the lock after exec.
+    const std::string lock_path = options.socket_path + ".lock";
+    struct LockHold {
+        int fd = -1;
+        ~LockHold() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } instance_lock;
+    instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (instance_lock.fd < 0) {
+        // os.OpenFile's PathError: "open <path>: <errno>".
+        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), errno_text(errno).c_str());
+        return 1;
+    }
+    if (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
+        const ws::Holders held = ws::lock_holders(instance_lock.fd);
+        const std::string pids = !held.why.empty() ? held.why : (held.pids.empty() ? "none-visible" : held.pids);
+        std::fprintf(stderr, "daemon: another daemon holds %s (pids %s): %s\n", lock_path.c_str(), pids.c_str(),
+                     errno_text(errno).c_str());
+        return 1;
+    }
+
     std::string error;
     const int listen_fd = listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
@@ -785,7 +859,9 @@ int serve(const ServerOptions &options) {
             }
         }
     }
-    ::unlink(options.socket_path.c_str());
+    // daemon.go:349-352 SetUnlinkOnClose(false). The socket file may be shared
+    // with a handover successor; closing must not remove it. A later start
+    // replaces a stale file itself, after it holds control+".lock".
     ::close(pipes[0]);
     ::close(pipes[1]);
     g_stop_pipe = -1;

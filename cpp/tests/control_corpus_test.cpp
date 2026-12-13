@@ -18,7 +18,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -87,6 +90,7 @@ std::vector<Case> corpus_cases() {
         {"refuse-malformed", {}, {}, false, "malformed", false},
         {"refuse-truncated", {}, {}, false, "truncated", false},
         {"refuse-busy", {}, {}, false, "busy", false},
+        {"refuse-timeout", {}, {}, false, "timeout", false},
     };
 }
 
@@ -182,7 +186,7 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
     }
     field(b, "argv", argv);
     std::string fds;
-    if (c.framing != "busy") {
+    if (c.framing != "busy" && c.framing != "timeout") {
         fds = "stdin stdout stderr";
         for (const std::string &name : c.extra) {
             fds += " " + name;
@@ -215,17 +219,27 @@ public:
         if (::mkdir((dir_ + "/s").c_str(), 0700) != 0 && errno != EEXIST) {
             return false;
         }
+        const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ < 0) {
             return false;
         }
         if (pid_ == 0) {
+            // SIGKILL when the test process dies, whatever kills it: a failed
+            // assertion, ctest's timeout, SIGKILL from outside. Without it the
+            // server is reparented to the user's systemd and outlives the
+            // temp dir it serves from. prctl does not check whether the
+            // parent is still there, hence the getppid check after it.
+            if (!ws::test::set_parent_death_signal(ws::test::kChildDeathSignal) || ::getppid() != parent) {
+                ::_exit(127);
+            }
             const int logfd = ::open(log_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
             if (logfd >= 0) {
                 ::dup2(logfd, STDOUT_FILENO);
                 ::dup2(logfd, STDERR_FILENO);
             }
-            std::string timeout = "5";
+            // refuse-timeout waits this long. Other cases send at once.
+            std::string timeout = "1";
             std::string cleanup = std::to_string(cleanup_);
             const char *argv[] = {WS_CONTROL,
                                   "--control",
@@ -368,6 +382,36 @@ std::string read_line(int fd) {
 
 Wire round_trip(const Server &server, const Case &c) {
     Wire wire;
+    if (c.framing == "timeout") {
+        const int fd = connect_sock(server.sock());
+        if (fd < 0) {
+            wire.fail = "timeout connect";
+            return wire;
+        }
+        // Server request timeout is 1s; read_line waits 3s, so this is the daemon's reply.
+        const std::string line = read_line(fd);
+        ::close(fd);
+        wire.raw = line;
+        if (line.empty()) {
+            wire.fail = "timeout reply empty";
+            return wire;
+        }
+        auto parsed = ws::json::parse(line);
+        if (!parsed || !parsed->is_object()) {
+            wire.fail = "timeout reply not json: " + line;
+            return wire;
+        }
+        if (const ws::json::Value *exit_code = parsed->field("exit")) {
+            wire.exit_code = static_cast<int>(exit_code->integer());
+        }
+        if (const ws::json::Value *error = parsed->field("error"); error != nullptr && !error->is_null()) {
+            wire.error = error->str();
+        }
+        if (const ws::json::Value *request = parsed->field("request"); request != nullptr && !request->is_null()) {
+            wire.request = request->str();
+        }
+        return wire;
+    }
     if (c.framing == "busy") {
         const int hold = connect_sock(server.sock());
         if (hold < 0) {
@@ -590,7 +634,7 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
         EXPECT_TRUE(wire.stderr_text.empty()) << c.name << " " << wire.stderr_text;
         ++framed;
     }
-    EXPECT_EQ(passed_refusals, 16);
+    EXPECT_EQ(passed_refusals, 17);
     EXPECT_EQ(framed, 13);
 
     Case missing = {"missing-fds", {"status"}, {}, false, "", false};
@@ -658,4 +702,95 @@ TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
     EXPECT_EQ(parsed->field("exit")->integer(), 128 + SIGKILL);
     EXPECT_EQ(parsed->field("request")->str().size(), 12u);
     EXPECT_TRUE(parsed->field("error") == nullptr);
+}
+
+TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    Server server(dir.path());
+    ASSERT_TRUE(server.start()) << server.log();
+    struct stat before {};
+    ASSERT_EQ(::stat(server.sock().c_str(), &before), 0);
+
+    const std::string log_path = dir.path() + "/second.log";
+    const pid_t second = ::fork();
+    ASSERT_GE(second, 0);
+    if (second == 0) {
+        const int logfd = ::open(log_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+        if (logfd >= 0) {
+            ::dup2(logfd, STDOUT_FILENO);
+            ::dup2(logfd, STDERR_FILENO);
+        }
+        const char *argv[] = {WS_CONTROL, "--control", server.sock().c_str(), nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(second, &status, 0), second);
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+    const std::string err = read_file(log_path);
+    const std::string prefix = "daemon: another daemon holds " + server.sock() + ".lock (pids ";
+    EXPECT_EQ(err.find(prefix), 0u) << err;
+    EXPECT_NE(err.find(std::to_string(server.pid())), std::string::npos) << err;
+    EXPECT_NE(err.find("): resource temporarily unavailable\n"), std::string::npos) << err;
+
+    struct stat after {};
+    ASSERT_EQ(::stat(server.sock().c_str(), &after), 0);
+    EXPECT_EQ(before.st_dev, after.st_dev);
+    EXPECT_EQ(before.st_ino, after.st_ino);
+
+    const Case probe = {"status", {"status"}, {}, false, "", true};
+    const Wire wire = round_trip(server, probe);
+    ASSERT_TRUE(wire.fail.empty()) << wire.fail << "\n" << server.log();
+    EXPECT_EQ(wire.exit_code, 0) << wire.raw;
+    auto report = ws::json::parse(wire.stdout_text);
+    ASSERT_TRUE(report.has_value()) << wire.stdout_text;
+    EXPECT_EQ(report->field("daemon")->str(), std::to_string(server.pid()));
+
+    const std::string sock = server.sock();
+    server.stop();
+    // daemon.go SetUnlinkOnClose(false): stop leaves the socket file.
+    EXPECT_EQ(::access(sock.c_str(), F_OK), 0);
+}
+
+TEST(ControlCorpus, ServerDiesWithTheTestProcessThatStartedIt) {
+    // R12 class, the C++ side: a test server outlived its test process for
+    // 4-12 minutes (17 servers, reparented to the user's systemd at 17:44).
+    // The child here is a test process that starts a Server the same way
+    // every ControlCorpus case does and is then SIGKILLed, which no destructor
+    // can run for; the server must still be gone within a second.
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string report = dir.path() + "/report";
+    const int out = ::open(report.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    ASSERT_GE(out, 0);
+    std::fflush(nullptr);
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        ::dup2(out, STDOUT_FILENO);
+        const std::string server_dir = dir.path() + "/server";
+        std::error_code ec;
+        std::filesystem::create_directories(server_dir, ec);
+        Server server(server_dir);
+        const pid_t server_pid = server.start() ? server.pid() : -1;
+        std::printf("%d\n", static_cast<int>(server_pid));
+        std::fflush(nullptr);
+        // An assertion failure aborts from the destructor's frame with
+        // SIGABRT; the test needs the harsher exit, so it signals itself.
+        ::kill(::getpid(), SIGKILL);
+        ::_exit(70);
+    }
+    ::close(out);
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFSIGNALED(status)) << "child status " << status;
+    ASSERT_EQ(WTERMSIG(status), SIGKILL);
+    const std::string line = ws::test::read_file(report);
+    ASSERT_FALSE(line.empty()) << "child reported no server pid";
+    const int server_pid = std::stoi(line);
+    ASSERT_GT(server_pid, 0) << "child's server did not start";
+    EXPECT_TRUE(ws::test::gone_within(server_pid, std::chrono::milliseconds(1000)))
+        << "server " << server_pid << " is still alive 1s after its test process was killed";
 }

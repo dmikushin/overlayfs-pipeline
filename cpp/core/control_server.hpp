@@ -32,8 +32,10 @@ struct ServerOptions {
 };
 
 /// Listen, answer, and return when the process is asked to stop (SIGTERM or
-/// SIGINT on the self-pipe). Returns 0 on a clean stop, 2 if it refused to
-/// bind (the live socket, or a path that is not absolute).
+/// SIGINT on the self-pipe). Returns 0 on a clean stop, 1 if the instance lock
+/// or listen failed, 2 if it refused to bind (the live socket, or a path that
+/// is not absolute). The socket file is left in place: a successor may already
+/// have the name (daemon.go SetUnlinkOnClose(false)).
 int serve(const ServerOptions &options);
 
 /// `--request-stub` / `--request-stub-hold`. Returns the process exit code.
