@@ -33,7 +33,9 @@ std::vector<JournalPoint> journal_points() {
         {"daemon-purge", "storeid-pending", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "storeid-store", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
+        {"daemon-project", "canonical-staged", env, "git_source.cpp:ws::create_git_source_repository"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
+        {"daemon-pins", "modules-ref-created", env, "modules.cpp:ws::receive_modules"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},
         // Subsequence of journalPoints() folder-rechain (journalpoints.go:75-80).
         // Restore's second site of the same points is not this slice.
