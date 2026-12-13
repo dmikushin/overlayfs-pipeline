@@ -33,11 +33,12 @@ TEST(ChildEnv, NamesContainingTestAreDropped) {
     EXPECT_EQ(scrubbed, env) << "the testhooks build passes the environment unchanged";
 #else
     // A name without the substring "_TEST_" keeps its variable, however
-    // test-like it looks: TESTING has none; SOME_TESTED_THING has none either
-    // (TEST followed by ED, not by an underscore round on both sides).
+    // test-like it looks: MY_TEST (no trailing underscore), TESTING and
+    // SOME_TESTED_THING have none. The expected list is Go scrubEnv's output on
+    // this input (hooks_release.go:24-33, run on the same nine variables).
     std::string joined;
     for (const std::string &kv : scrubbed) { joined += kv; joined += '|'; }
-    EXPECT_EQ(joined, "PATH=/usr/bin|TESTING=1|HOME=/home/x|");
+    EXPECT_EQ(joined, "PATH=/usr/bin|MY_TEST=1|TESTING=1|SOME_TESTED_THING=1|HOME=/home/x|");
 #endif
 }
 
