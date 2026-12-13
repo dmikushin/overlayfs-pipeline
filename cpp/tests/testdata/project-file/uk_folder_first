@@ -1,0 +1,5 @@
+version: 1
+project: demo
+folder:
+  bad_key: 1
+  lease_idle_seconds: 300

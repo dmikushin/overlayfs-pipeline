@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 
+#include "core/audit.hpp"
 #include "core/folder_lifecycle.hpp"
 #include "core/snapstore.hpp"
 
@@ -49,13 +50,30 @@ struct ReapResult {
     std::string text; ///< "removed" or "kept: ..."
 };
 
+/// The lines folderReap and folderTickAfter write (folder_shadow.go). A null
+/// sink writes nothing, as a test's logger is absent.
+///
+/// kept_line: "folder reaper: idle folder kept" with folder, then project and
+/// owner_uid when with_project (folderReap's lines; folderTickAfter's lease
+/// line has neither), then idle_hours, idle_reap_hours, reason, and shadow,
+/// the tip Git recorded when the folder has a shadow.
+void audit_reap_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours,
+                     const std::string &reason, bool with_project);
+
+/// reaped_line: "folder reaped" with folder, project, owner_uid, idle_hours,
+/// idle_reap_hours, shadow (the tip the clean proof read) and shadow_repo, then
+/// proof "clean; no ignored work outside " + the build directories joined by
+/// ':'. Go has no line and panics on a nil shadow here, because the clean proof
+/// that reaches it read one.
+void audit_reaped(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours);
+
 /// folderReap. Stops the mount, asks take_shadow when the folder has a
 /// repository, then removes only a clean git folder. Anything else is
 /// remounted and kept. folder_tick (folderTickAfter) is what compares idle with
-/// the project's hours and calls this only after that choice. hours is for the
-/// caller's audit line.
+/// the project's hours and calls this only after that choice. idle and hours
+/// are the two audit attributes; neither decides anything.
 std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle,
-                                               double hours);
+                                               double hours, AuditRecordSink *sink = nullptr);
 
 struct SnapReapResult {
     int walked = 0;

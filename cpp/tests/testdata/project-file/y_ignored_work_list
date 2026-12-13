@@ -1,0 +1,6 @@
+version: 1
+project: demo
+folder:
+  ignored_work:
+    - '*.o'
+    - build/*.tmp

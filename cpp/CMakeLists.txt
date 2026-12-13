@@ -80,6 +80,11 @@ if(WS_CCACHE)
 endif()
 
 find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(YAML yaml-0.1 REQUIRED)
+if(NOT YAML_FOUND)
+    message(FATAL_ERROR "wscore: libyaml (pkg-config yaml-0.1) is required for project-file parsing (ruling R14)")
+endif()
 
 add_compile_options(-Wall -Wextra -Werror)
 if(WS_SANITIZE)
@@ -139,9 +144,14 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_base.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/project_claim.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/project.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/project_yaml.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/space_ledger.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_plan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
@@ -163,9 +173,9 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/handover.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
-target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
+target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src" PRIVATE ${YAML_INCLUDE_DIRS})
+target_link_libraries(wscore PUBLIC Threads::Threads ${YAML_LIBRARIES})
 target_compile_features(wscore PUBLIC cxx_std_23)
-target_link_libraries(wscore PUBLIC Threads::Threads)
 if(WS_TESTHOOKS)
     target_compile_definitions(wscore PUBLIC WS_TESTHOOKS=1)
 endif()
