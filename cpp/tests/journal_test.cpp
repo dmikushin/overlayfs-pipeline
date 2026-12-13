@@ -8,6 +8,7 @@
 // atomicTempName, regular files only, only in the directories journal.go
 // lists.
 
+#include <type_traits>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -800,3 +801,5 @@ TEST(UpJournal, EmptyProjectsRefusesRollbackAndDeletesNothing) {
 }
 
 } // namespace
+
+static_assert(std::is_base_of_v<ws::AuditRecordSink, ws::AuditSession>, "the daemon passes its AuditSession to finish_ups");

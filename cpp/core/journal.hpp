@@ -23,15 +23,6 @@
 
 namespace ws {
 
-/// The audit log finishUps writes to, as Go's auditLogger does (journal.go:230,
-/// 266). AuditSession is the production sink. A narrow interface, not the
-/// session: a test hands a recorder that keeps the line and the keys, and
-/// finish_ups / RecoveryPass do not need a log file, a state dir or a thread.
-class AuditRecordSink {
-public:
-    virtual ~AuditRecordSink() = default;
-    virtual void record(Level level, std::string_view message, std::vector<Attr> attrs) = 0;
-};
 
 /// The directories a journal path is built from. Empty projects or control
 /// means unset, the same as a Go Config field left empty (sweepAtomicTemps

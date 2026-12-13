@@ -171,9 +171,19 @@ struct LogConfig {
 /// writing. Null in production. A test blocks here to make flush time out.
 void set_audit_append_block(void (*fn)());
 
+/// Where an audit record goes, as Go's auditLogger: finishUps writes through it
+/// (journal.go:230, 266). AuditSession is the production sink; a test hands a
+/// recorder that keeps the line and the keys, so finish_ups / RecoveryPass need
+/// no log file, state dir or thread there.
+class AuditRecordSink {
+public:
+    virtual ~AuditRecordSink() = default;
+    virtual void record(Level level, std::string_view message, std::vector<Attr> attrs) = 0;
+};
+
 /// The audit log's sink. record() queues one JSON line and returns; flush()
 /// waits until that line has been appended or counted as dropped.
-class AuditSession {
+class AuditSession final : public AuditRecordSink {
 public:
     static std::expected<std::unique_ptr<AuditSession>, IoError> open(LogConfig config,
                                                                      std::string_view op);
@@ -185,7 +195,7 @@ public:
     const LogIdentity &identity() const { return identity_; }
     std::string argv_path() const { return argv_file_path(config_.log_file); }
 
-    void record(Level level, std::string_view message, std::vector<Attr> attrs);
+    void record(Level level, std::string_view message, std::vector<Attr> attrs) override;
     /// Returns when the records queued so far are appended, or when
     /// append_bound elapses. On the bound, the un-drained queue and the batch
     /// the append thread is inside are counted in .reserve/audit-dropped, as
