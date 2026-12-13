@@ -2,8 +2,8 @@
 //
 // Folder shadow. The commit, the refs and the git argv are the Go job's
 // (folder_rechain_go.go takeShadow / runShadowGo, folder_shadow.go
-// folderShadowJob). The git view and the masked mount are private stand-ins
-// for W4B and W4G; see folder_shadow.hpp.
+// folderShadowJob). The git view comes from folder_repo and the masked mount
+// from folder_overlay / folder_rechain.
 
 #include "core/folder_shadow.hpp"
 
