@@ -197,6 +197,25 @@ TEST(Snapstore, UsageOfActiveWithMissingUpperIsNotCountedAsZero) {
     EXPECT_FALSE(total) << (total ? std::to_string(*total) : total.error().text);
 }
 
+// Go's diskUsage fails on any walk error (snapstore.go ~752-778); an entry the
+// walk cannot read must fail the usage, not be skipped. This guards the
+// failed-entry branch with EACCES (tests run as a non-root uid). It does NOT
+// pin the removed ENOENT skip: the old code failed on EACCES too, and a
+// mid-walk ENOENT cannot be produced deterministically.
+TEST(Snapstore, UsageFailsOnAnUnreadableEntryLikeGo) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    const std::string secret = (*mounts)[0].source + "/secret";
+    ASSERT_EQ(::mkdir(secret.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir((secret + "/inner").c_str(), 0700), 0);
+    ASSERT_EQ(::chmod(secret.c_str(), 0), 0);
+    auto usage = store.usage("active");
+    ::chmod(secret.c_str(), 0700);
+    EXPECT_FALSE(usage) << "usage counted past an unreadable directory";
+}
+
 TEST(Snapstore, PrepareKeepsDirNamedByDocumentWhenDirSyncFailsAfterRename) {
     ws::test::TempDir dir;
     auto store = must_open(dir.path());
