@@ -100,12 +100,6 @@ void append_string(std::string &out, std::string_view s) {
     out.push_back('"');
 }
 
-void append_int(std::string &out, int64_t v) {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
-    out.append(buf);
-}
-
 struct Parser {
     std::string_view in;
     std::size_t i = 0;
@@ -364,7 +358,7 @@ void dump_into(std::string &out, const Value &v) {
         out.append(v.boolean() ? "true" : "false");
         return;
     case Value::Kind::Int:
-        append_int(out, v.integer());
+        out.append(v.number_text());
         return;
     case Value::Kind::String:
         append_string(out, v.str());
@@ -400,6 +394,71 @@ void dump_into(std::string &out, const Value &v) {
     }
 }
 
+void indent_newline(std::string &out, std::string_view prefix, std::string_view indent, int depth) {
+    out.push_back('\n');
+    out.append(prefix);
+    for (int i = 0; i < depth; ++i) {
+        out.append(indent);
+    }
+}
+
+// encoding/json Indent of a value, not of a byte stream: empty containers stay
+// on one line, a colon gains one space, and a nested value is indented one
+// step deeper than its parent. The same bytes MarshalIndent emits for the
+// compact dump of this value.
+void indent_into(std::string &out, const Value &v, std::string_view prefix, std::string_view indent, int depth) {
+    switch (v.kind()) {
+    case Value::Kind::Null:
+        out.append("null");
+        return;
+    case Value::Kind::Bool:
+        out.append(v.boolean() ? "true" : "false");
+        return;
+    case Value::Kind::Int:
+        out.append(std::to_string(v.integer()));
+        return;
+    case Value::Kind::String:
+        append_string(out, v.str());
+        return;
+    case Value::Kind::Array: {
+        if (v.array().empty()) {
+            out.append("[]");
+            return;
+        }
+        out.push_back('[');
+        for (std::size_t i = 0; i < v.array().size(); ++i) {
+            indent_newline(out, prefix, indent, depth + 1);
+            indent_into(out, v.array()[i], prefix, indent, depth + 1);
+            if (i + 1 != v.array().size()) {
+                out.push_back(',');
+            }
+        }
+        indent_newline(out, prefix, indent, depth);
+        out.push_back(']');
+        return;
+    }
+    case Value::Kind::Object: {
+        if (v.object().empty()) {
+            out.append("{}");
+            return;
+        }
+        out.push_back('{');
+        for (std::size_t i = 0; i < v.object().size(); ++i) {
+            indent_newline(out, prefix, indent, depth + 1);
+            append_string(out, v.object()[i].first);
+            out.append(": ");
+            indent_into(out, v.object()[i].second, prefix, indent, depth + 1);
+            if (i + 1 != v.object().size()) {
+                out.push_back(',');
+            }
+        }
+        indent_newline(out, prefix, indent, depth);
+        out.push_back('}');
+        return;
+    }
+    }
+}
+
 } // namespace
 
 Value Value::null() { return Value{}; }
@@ -415,6 +474,16 @@ Value Value::integer(int64_t v) {
     Value out;
     out.kind_ = Kind::Int;
     out.int_ = v;
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
+    out.number_ = buf;
+    return out;
+}
+
+Value Value::number(std::string text) {
+    Value out;
+    out.kind_ = Kind::Int;
+    out.number_ = std::move(text);
     return out;
 }
 
@@ -463,6 +532,12 @@ const Value *Value::field(std::string_view key) const {
 std::string Value::dump() const {
     std::string out;
     dump_into(out, *this);
+    return out;
+}
+
+std::string Value::dump_indent(std::string_view prefix, std::string_view indent) const {
+    std::string out;
+    indent_into(out, *this, prefix, indent, 0);
     return out;
 }
 

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The runtime state record the daemon shows to request processes (port of
+// internal/engine/storeloss.go showRuntime, storeloss.go:623-638, ruling R10,
+// tests/formats/runtime-state.golden). Display only, never a gate: status and
+// `worktree ls` read it (git_source.go:650).
+//
+// The up marker is not here: journal.cpp's up_lock writes
+// state/runtime/<name>.up.json when it takes the up lock (project.go:1028).
+
+#pragma once
+
+#include <chrono>
+#include <expected>
+#include <string>
+#include <string_view>
+
+#include "core/atomic_write.hpp"
+#include "core/journal.hpp"
+
+namespace ws {
+
+/// Go's runtimeStatePath (storeloss.go:66-70).
+std::string runtime_state_path(const Layout &layout, std::string_view name);
+
+/// What showRuntime reads back before it writes: the previous record's state
+/// and time. A missing file is an empty record, not an error.
+struct RuntimeState {
+    std::string state;
+    std::string detail;
+    std::string time;
+    bool operator==(const RuntimeState &) const = default;
+};
+
+std::expected<RuntimeState, IoError> read_runtime_state(const Layout &layout, std::string_view name);
+
+/// showRuntime for a project whose state begins NOW, the form Go's callers
+/// use (they have no earlier state to keep).
+std::expected<RuntimeState, IoError> show_runtime(const Layout &layout, std::string_view name,
+                                                  std::string_view state, std::string_view detail,
+                                                  std::chrono::system_clock::time_point now);
+
+/// showRuntime with the record the caller read before it decided STATE. When
+/// that record has the same state and a non-empty time, its time is kept:
+/// the file says when this state was FIRST seen, not when it was last
+/// written (storeloss.go:628-631). Any other record starts the series now.
+std::expected<RuntimeState, IoError> show_runtime(const Layout &layout, std::string_view name,
+                                                  std::string_view state, std::string_view detail,
+                                                  std::chrono::system_clock::time_point now,
+                                                  const std::expected<RuntimeState, IoError> &old);
+
+/// time.RFC3339 of a UTC instant, to the second and no fraction:
+/// "2006-01-02T15:04:05Z". NOT RFC3339Nano, although the goldens' header names
+/// that shape: showRuntime calls time.Now().UTC().Format(time.RFC3339)
+/// (storeloss.go:627), and RFC3339's layout has no fractional-second element,
+/// so Go truncates the nanoseconds. nanosecond 0 means the clock read failed;
+/// the instant is then the Unix epoch rather than a guess.
+std::string utc_rfc3339_seconds(int64_t unix_sec, int32_t nanosecond);
+
+} // namespace ws

@@ -342,20 +342,45 @@ std::expected<MetaDoc, SnapError> doc_from_json(const json::Value &value, const 
     return doc;
 }
 
-std::expected<void, SnapError> chmod_to(const std::string &path, mode_t mode) {
-    if (::chmod(path.c_str(), mode) != 0) {
-        return std::unexpected(
-            err_io(errno, "snapshot store: chmod " + path + ": " + ovl::sys::stdfs::io_error_text(errno)));
-    }
-    return {};
-}
-
+// Go's os.MkdirAll(path, mode): mode is mkdir(2)'s mode, so umask applies to a
+// directory this call creates, and an existing one keeps the mode it has. The
+// modes are 0700, which 0027 leaves at 0700, so Go's resulting mode equals the
+// argument. A chmod after the mkdir is deliberately not done: it would rewrite
+// the mode of a store root someone else opened (Go's withLock never does).
 std::expected<void, SnapError> mkdir_mode(const std::string &path, mode_t mode) {
-    if (auto made = ovl::sys::stdfs::create_dir_all(path); !made) {
-        return std::unexpected(
-            err_io(made.error(), "snapshot store: mkdir " + path + ": " + ovl::sys::stdfs::io_error_text(made.error())));
+    if (path.empty()) {
+        return {};
     }
-    return chmod_to(path, mode);
+    for (;;) {
+        if (::mkdir(path.c_str(), mode) == 0) {
+            return {};
+        }
+        const int made_errno = errno;
+        if (made_errno == EEXIST) {
+            auto st = ovl::sys::stdfs::metadata(path);
+            if (!st) {
+                return std::unexpected(err_io(st.error(), "snapshot store: mkdir " + path + ": " +
+                                                             ovl::sys::stdfs::io_error_text(st.error())));
+            }
+            if (S_ISDIR(st->st_mode)) {
+                return {};
+            }
+            return std::unexpected(err_io(EEXIST, "snapshot store: mkdir " + path + ": " +
+                                                      ovl::sys::stdfs::io_error_text(EEXIST)));
+        }
+        if (made_errno != ENOENT) {
+            return std::unexpected(
+                err_io(made_errno, "snapshot store: mkdir " + path + ": " + ovl::sys::stdfs::io_error_text(made_errno)));
+        }
+        const std::string parent = path.substr(0, path.rfind('/'));
+        if (parent.empty()) {
+            return std::unexpected(err_io(ENOENT, "snapshot store: mkdir " + path + ": " +
+                                                      ovl::sys::stdfs::io_error_text(ENOENT)));
+        }
+        if (auto made = mkdir_mode(parent, mode); !made) {
+            return made;
+        }
+    }
 }
 
 std::expected<SnapUsage, SnapError> disk_usage(const std::string &root) {
@@ -383,9 +408,9 @@ std::expected<SnapUsage, SnapError> disk_usage(const std::string &root) {
         }
         for (const auto &entry : *entries) {
             if (!entry.ok()) {
-                if (entry.metadata.error() == ENOENT) {
-                    continue;
-                }
+                // Go's filepath.Walk passes any lstat error to the walk function,
+                // which returns it: diskUsage fails the whole usage, it does not
+                // skip the entry.
                 return std::unexpected(err_io(entry.metadata.error(),
                                               "lstat " + entry.path + ": " +
                                                   ovl::sys::stdfs::io_error_text(entry.metadata.error())));
@@ -622,42 +647,6 @@ std::expected<void, SnapError> SnapshotStore::recover_txn() {
     return save_doc(*loaded);
 }
 
-std::expected<bool, SnapError> SnapshotStore::id_named(std::string_view id) const {
-    const std::string path = join_path(root_, kMetaName);
-    auto bytes = ovl::sys::stdfs::read(path);
-    if (!bytes) {
-        if (bytes.error() == ENOENT) {
-            return false;
-        }
-        return std::unexpected(err_io(bytes.error(), ovl::sys::stdfs::io_error_text(bytes.error())));
-    }
-    const std::string text(bytes->begin(), bytes->end());
-    if (trim_space(text).empty()) {
-        return false;
-    }
-    auto parsed = json::parse(text);
-    if (!parsed) {
-        return std::unexpected(err_io(EINVAL, parsed.error()));
-    }
-    if (!parsed->is_object()) {
-        return std::unexpected(err_io(EINVAL, "not an object"));
-    }
-    const json::Value *snaps = parsed->field("snaps");
-    if (snaps == nullptr || snaps->is_null() || !snaps->is_array()) {
-        return false;
-    }
-    for (const json::Value &item : snaps->array()) {
-        if (!item.is_object()) {
-            continue;
-        }
-        const json::Value *field = item.field("id");
-        if (field != nullptr && field->kind() == json::Value::Kind::String && field->str() == id) {
-            return true;
-        }
-    }
-    return false;
-}
-
 std::expected<std::string, SnapError> SnapshotStore::alloc_id(MetaDoc &doc) const {
     int64_t max = doc.next;
     for (const SnapRecord &rec : doc.snaps) {
@@ -685,26 +674,21 @@ std::expected<std::string, SnapError> SnapshotStore::alloc_id(MetaDoc &doc) cons
 std::expected<void, SnapError> SnapshotStore::place_dir(std::string_view id, SnapKind kind) const {
     const std::string dest = join_path(join_path(root_, "snapshots"), id);
     const std::string fs = join_path(dest, "fs");
-    if (auto made = ovl::sys::stdfs::create_dir_all(fs); !made) {
-        return std::unexpected(err_io(made.error(), "snapshot store: create snapshot directory " + std::string(id) + ": " +
-                                                         ovl::sys::stdfs::io_error_text(made.error())));
-    }
-    if (auto mode = chmod_to(dest, 0755); !mode) {
-        return std::unexpected(err_io(mode.error().errno_value, "snapshot store: create snapshot directory " + std::string(id) +
-                                                                     ": " + mode.error().text));
-    }
-    if (auto mode = chmod_to(fs, 0755); !mode) {
-        return std::unexpected(err_io(mode.error().errno_value, "snapshot store: create snapshot directory " + std::string(id) +
-                                                                     ": " + mode.error().text));
+    // Both Go calls pass their mode to mkdir(2), so umask applies to each
+    // directory created (os.MkdirAll and os.Mkdir in Go's open_dir_unix.go).
+    // The daemon runs with umask 0027 (main.go serviceUmask), so a created
+    // directory ends at 0750 and 0710; an existing one keeps its mode. The
+    // explicit chmod to 0755 and 0711 this used to do made the port
+    // world-readable where Go does not.
+    if (auto made = mkdir_mode(fs, 0755); !made) {
+        return std::unexpected(err_io(made.error().errno_value, "snapshot store: create snapshot directory " +
+                                                                     std::string(id) + ": " + made.error().text));
     }
     if (kind == SnapKind::Active) {
         const std::string work_dir = join_path(dest, "work");
-        auto made = ovl::sys::stdfs::create_dir(work_dir);
-        if (!made && made.error() != EEXIST) {
-            return std::unexpected(err_io(made.error(), ovl::sys::stdfs::io_error_text(made.error())));
-        }
-        if (auto mode = chmod_to(work_dir, 0711); !mode) {
-            return mode;
+        if (::mkdir(work_dir.c_str(), 0711) != 0 && errno != EEXIST) {
+            return std::unexpected(err_io(errno, "snapshot store: create snapshot directory " + std::string(id) + ": " +
+                                                   ovl::sys::stdfs::io_error_text(errno)));
         }
     }
     if (auto synced = ovl::sys::sync_dir(join_path(root_, "snapshots")); !synced) {
@@ -872,8 +856,8 @@ std::expected<std::vector<SnapMount>, SnapError> SnapshotStore::finish_create(Sn
         return std::unexpected(mounts.error());
     }
     if (auto saved = save_doc(*doc); !saved) {
-        // The rename may already have published the name. id_named reads the
-        // file, not the in-memory doc. Either way the directory stays: a named
+        // The rename may already have published the name, in the file rather
+        // than in the in-memory doc. Either way the directory stays: a named
         // directory must not be deleted, and an unnamed one is the transaction
         // recovery deletes on the next locked open.
         return std::unexpected(saved.error());
