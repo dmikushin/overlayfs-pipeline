@@ -94,19 +94,29 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
     ASSERT_EQ(tsv.back(), '\n');
 
     const std::string env = ws::journal_point_kill_env();
+    const std::string store = ws::journal_point_store_kill_env();
 #if defined(WS_TESTHOOKS)
     EXPECT_EQ(env, "BUILD_SNAPSHOTTER_TEST_KILL_AT");
+    EXPECT_EQ(store, "BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT");
 #else
     EXPECT_EQ(env, "none-in-release");
+    EXPECT_EQ(store, "none-in-release");
 #endif
 
     // Subsequence of journalPoints(), in that function's order.
-    const std::string want = "daemon-purge\tatomic-temp\t" + env +
-                             "\tatomic_write.cpp:ws::atomic_write\n"
-                             "daemon-store\tatomic-temp:<base>\t" +
-                             env + "\tatomic_write.cpp:ws::atomic_write\n"
-                             "daemon-rejection\tlog-rotating\t" +
-                             env + "\taudit.cpp:ws::open_rotating_path\n";
+    // storeKillPoint rows carry STORE_KILL_AT; killPoint rows carry KILL_AT.
+    const std::string want =
+        "store-boot\tboot-reset\t" + store + "\tstore_loss.cpp:ws::reset_boot\n"
+        "store-boot\tboot-id\t" + store + "\tstore_loss.cpp:ws::reset_boot\n"
+        "store-adoption\tadopt-marked\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-adoption\tadopted-id\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\trecord\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\tquota\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "daemon-purge\tstoreid-pending\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
+        "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
+        "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n";
     EXPECT_EQ(tsv, want);
 
     std::vector<std::string> points;
@@ -128,7 +138,8 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         for (const std::string &field : fields) {
             EXPECT_FALSE(field.empty()) << line;
         }
-        EXPECT_EQ(fields[2], env);
+        const bool store_family = fields[0].rfind("store-", 0) == 0;
+        EXPECT_EQ(fields[2], store_family ? store : env);
         points.push_back(fields[1]);
     }
 

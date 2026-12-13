@@ -39,9 +39,15 @@ std::vector<JournalPoint> journal_points();
 /// is no extra blank line. Same four columns as printJournalPoints.
 std::string format_journal_points();
 
-/// The ENV column. The release library returns "none-in-release" and does
-/// not compile the variable name in (Go hooks_release.go testHookEnv). The
-/// testhooks library returns BUILD_SNAPSHOTTER_TEST_KILL_AT.
+/// The ENV column of a killPoint row. The release library returns
+/// "none-in-release" and does not compile the variable name in (Go
+/// hooks_release.go testHookEnv). The testhooks library returns
+/// BUILD_SNAPSHOTTER_TEST_KILL_AT.
 std::string journal_point_kill_env();
+
+/// The ENV column of a storeKillPoint row. Release: "none-in-release", and
+/// the variable name is not compiled in. Testhooks:
+/// BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT (journalpoints.go envDaemon).
+std::string journal_point_store_kill_env();
 
 } // namespace ws

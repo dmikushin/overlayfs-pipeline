@@ -12,11 +12,22 @@ namespace ws {
 
 std::vector<JournalPoint> journal_points() {
     const std::string env = journal_point_kill_env();
-    // Subsequence of journalPoints() (journalpoints.go:57, :67, :71). The
-    // dynamic per-base hook is one exported name, as in Go; the call site
-    // builds "atomic-temp:" + basename and is not a WS_KILL_POINT literal,
-    // which the scanner is not required to see.
+    const std::string store = journal_point_store_kill_env();
+    // Subsequence of journalPoints(), in that function's order
+    // (journalpoints.go:41-42, :44, :54, :57, :67, :71). storeKillPoint rows
+    // use STORE_KILL_AT; killPoint rows use KILL_AT. The dynamic per-base hook
+    // is one exported name, as in Go; the call site builds "atomic-temp:" +
+    // basename and is not a WS_KILL_POINT literal, which the scanner is not
+    // required to see. "reset" and "id" are not in this slice.
     return {
+        {"store-boot", "boot-reset", store, "store_loss.cpp:ws::reset_boot"},
+        {"store-boot", "boot-id", store, "store_loss.cpp:ws::reset_boot"},
+        {"store-adoption", "adopt-marked", store, "store_loss.cpp:ws::recover_store"},
+        {"store-adoption", "adopted-id", store, "store_loss.cpp:ws::recover_store"},
+        {"store-recovery", "record", store, "store_loss.cpp:ws::recover_store"},
+        {"store-recovery", "quota", store, "store_loss.cpp:ws::recover_store"},
+        {"daemon-purge", "storeid-pending", env, "store_loss.cpp:ws::write_store_id"},
+        {"daemon-purge", "storeid-store", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},

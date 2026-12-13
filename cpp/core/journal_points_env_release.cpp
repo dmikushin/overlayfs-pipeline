@@ -11,4 +11,6 @@ namespace ws {
 
 std::string journal_point_kill_env() { return "none-in-release"; }
 
+std::string journal_point_store_kill_env() { return "none-in-release"; }
+
 } // namespace ws

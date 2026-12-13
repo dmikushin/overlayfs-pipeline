@@ -57,6 +57,12 @@ std::string_view configured_kill_at() {
     return cache.point;
 }
 
+std::string configured_boot_id() {
+    // Not cached: resetBoot reads it once per call, and a test may change the
+    // variable between calls of one process. The name lives only in this file.
+    return read_env("BUILD_SNAPSHOTTER_TEST_BOOT_ID");
+}
+
 std::string_view configured_store_kill_at() {
     // Same per-process cache as configured_kill_at().
     // thread_local, not a shared static: the store may be read from several
@@ -109,6 +115,16 @@ void die(std::string_view point) noexcept {
         return;
     }
     if (!claim_once(point)) {
+        return;
+    }
+    ::kill(::getpid(), SIGKILL);
+    ::_exit(137);
+}
+
+void die_store(std::string_view point) noexcept {
+    // storeKillPoint does not consult KILL_ONCE (storeloss.go:126-129).
+    const char *const value = std::getenv("BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT");
+    if (value == nullptr || std::string_view(value) != point) {
         return;
     }
     ::kill(::getpid(), SIGKILL);
