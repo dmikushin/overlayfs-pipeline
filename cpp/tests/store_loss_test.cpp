@@ -385,6 +385,74 @@ TEST(StoreLoss, KillAtRecordThenRerunWritesNoSecondLoss) {
     EXPECT_NE(ws::test::read_file(ws::store_id_path(layout)), std::string(kIdB) + "\n");
 }
 
+TEST(StoreLoss, KillAtResetThenRerunWritesNoSecondLoss) {
+    ws::test::TempDir dir;
+    ws::Layout layout = layout_of(dir.path());
+    make_layout(layout);
+    write_text(ws::boot_id_path(layout), std::string("same-boot") + "\n");
+    write_text(ws::recorded_id_path(layout), std::string(kIdA) + "\n");
+    write_text(ws::store_id_path(layout), std::string(kIdB) + "\n");
+    write_text(layout.state + "/head", "tip\n");
+    EXPECT_EQ(run_store("recover", layout,
+                        {{"BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT", "reset"},
+                         {"BUILD_SNAPSHOTTER_TEST_BOOT_ID", "same-boot"}}),
+              -SIGKILL);
+    const std::string journal = loss_text_of(layout);
+    EXPECT_FALSE(std::filesystem::exists(layout.state + "/head"))
+        << "reset is after the head removal, unlike record";
+    EXPECT_EQ(ws::test::read_file(ws::recorded_id_path(layout)), std::string(kIdA) + "\n");
+    EXPECT_EQ(ws::test::read_file(ws::store_id_path(layout)), std::string(kIdB) + "\n")
+        << "reset is before write_store_id, unlike id";
+    EXPECT_TRUE(ws::test::read_file(ws::pending_id_path(layout)).empty());
+
+    ASSERT_EQ(::setenv("BUILD_SNAPSHOTTER_TEST_BOOT_ID", "same-boot", 1), 0);
+    ASSERT_TRUE(ws::recover_store(layout));
+    ::unsetenv("BUILD_SNAPSHOTTER_TEST_BOOT_ID");
+    EXPECT_EQ(loss_text_of(layout), journal) << "a rerun appended a second record";
+    EXPECT_FALSE(std::filesystem::exists(layout.state + "/head"));
+    expect_ids_match(layout);
+    EXPECT_NE(ws::test::read_file(ws::store_id_path(layout)), std::string(kIdA) + "\n");
+    EXPECT_NE(ws::test::read_file(ws::store_id_path(layout)), std::string(kIdB) + "\n");
+    auto losses = ws::read_losses(layout);
+    ASSERT_TRUE(losses);
+    EXPECT_EQ(losses->size(), 1u);
+}
+
+TEST(StoreLoss, KillAtIdKeepsTheWrittenId) {
+    ws::test::TempDir dir;
+    ws::Layout layout = layout_of(dir.path());
+    make_layout(layout);
+    write_text(ws::boot_id_path(layout), std::string("same-boot") + "\n");
+    write_text(ws::recorded_id_path(layout), std::string(kIdA) + "\n");
+    write_text(ws::store_id_path(layout), std::string(kIdB) + "\n");
+    write_text(layout.state + "/head", "tip\n");
+    EXPECT_EQ(run_store("recover", layout,
+                        {{"BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT", "id"},
+                         {"BUILD_SNAPSHOTTER_TEST_BOOT_ID", "same-boot"}}),
+              -SIGKILL);
+    const std::string journal = loss_text_of(layout);
+    const std::string written = ws::test::read_file(ws::store_id_path(layout));
+    EXPECT_FALSE(std::filesystem::exists(layout.state + "/head"));
+    EXPECT_EQ(written, ws::test::read_file(ws::recorded_id_path(layout)));
+    EXPECT_TRUE(std::regex_match(written, std::regex("^[0-9a-f]{32}\n$"))) << written;
+    EXPECT_NE(written, std::string(kIdA) + "\n");
+    EXPECT_NE(written, std::string(kIdB) + "\n");
+    EXPECT_TRUE(ws::test::read_file(ws::pending_id_path(layout)).empty());
+    auto killed = ws::read_losses(layout);
+    ASSERT_TRUE(killed);
+    ASSERT_EQ(killed->size(), 1u);
+    EXPECT_EQ(killed->front().recorded_id, kIdA);
+    EXPECT_EQ(killed->front().store_id, kIdB);
+
+    ASSERT_EQ(::setenv("BUILD_SNAPSHOTTER_TEST_BOOT_ID", "same-boot", 1), 0);
+    ASSERT_TRUE(ws::recover_store(layout));
+    ::unsetenv("BUILD_SNAPSHOTTER_TEST_BOOT_ID");
+    EXPECT_EQ(loss_text_of(layout), journal) << "a finished id write was taken for a second loss";
+    EXPECT_EQ(ws::test::read_file(ws::store_id_path(layout)), written);
+    EXPECT_EQ(ws::test::read_file(ws::recorded_id_path(layout)), written);
+    EXPECT_TRUE(ws::test::read_file(ws::pending_id_path(layout)).empty());
+}
+
 TEST(StoreLoss, KillAtQuotaThenRerunWritesNoSecondLoss) {
     ws::test::TempDir dir;
     ws::Layout layout = layout_of(dir.path());

@@ -2,9 +2,11 @@
 //
 // Option A (CPPD-CRASH 1.2): the rows are written here, and
 // cpp/tests/journal_points_test.cpp fails unless every WS_KILL_POINT("...")
-// literal under cpp/**/*.cpp is one of these points. A linker section
-// (option B) would not give a reviewer that grep. The site is the qualified
-// name of the function that holds the hook, not a regex over the signature.
+// literal and every die_store("...") literal under cpp/**/*.cpp is one of
+// these points. A store-channel literal must be exported with the STORE env
+// column. A linker section (option B) would not give a reviewer that grep.
+// The site is the qualified name of the function that holds the hook, not a
+// regex over the signature.
 
 #include "core/journal_points.hpp"
 
@@ -18,14 +20,16 @@ std::vector<JournalPoint> journal_points() {
     // use STORE_KILL_AT; killPoint rows use KILL_AT. The dynamic per-base hook
     // is one exported name, as in Go; the call site builds "atomic-temp:" +
     // basename and is not a WS_KILL_POINT literal, which the scanner is not
-    // required to see. "reset" and "id" are not in this slice.
+    // required to see. store-recovery is record, reset, quota, id, Go's order.
     return {
         {"store-boot", "boot-reset", store, "store_loss.cpp:ws::reset_boot"},
         {"store-boot", "boot-id", store, "store_loss.cpp:ws::reset_boot"},
         {"store-adoption", "adopt-marked", store, "store_loss.cpp:ws::recover_store"},
         {"store-adoption", "adopted-id", store, "store_loss.cpp:ws::recover_store"},
         {"store-recovery", "record", store, "store_loss.cpp:ws::recover_store"},
+        {"store-recovery", "reset", store, "store_loss.cpp:ws::recover_store"},
         {"store-recovery", "quota", store, "store_loss.cpp:ws::recover_store"},
+        {"store-recovery", "id", store, "store_loss.cpp:ws::recover_store"},
         {"daemon-purge", "storeid-pending", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "storeid-store", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
