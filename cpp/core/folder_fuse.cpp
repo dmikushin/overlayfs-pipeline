@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -47,18 +48,69 @@ std::string go_join(std::string left, std::string_view right) {
     return left;
 }
 
-std::string go_dir(std::string path) {
-    while (path.size() > 1 && path.back() == '/') {
-        path.pop_back();
+// filepath.Clean (path/path.go): no trailing slash (except "/"), no repeated
+// slash, no "." element, and a ".." drops the element before it (it cannot
+// climb above the root). Go's Dir applies Clean to the prefix it slices off;
+// measured against go1.27: Dir("/a/folders/x.git/") is "/a/folders/x.git",
+// Dir(Dir(...)) is "/a/folders", and Dir(Dir("/a/../b/c.git")) is "/".
+std::string go_clean(const std::string &path) {
+    const bool rooted = !path.empty() && path[0] == '/';
+    std::vector<std::string_view> elements;
+    std::size_t start = 0;
+    while (start < path.size()) {
+        const auto slash = path.find('/', start);
+        const auto stop = slash == std::string::npos ? path.size() : slash;
+        const std::string_view element(path.data() + start, stop - start);
+        if (element.empty() || element == ".") {
+            // A repeated separator or a "." drops on its own.
+        } else if (element == "..") {
+            if (!elements.empty() && elements.back() != "..") {
+                elements.pop_back();
+            } else if (!rooted) {
+                elements.push_back(element);
+            }
+        } else {
+            elements.push_back(element);
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
     }
-    const auto slash = path.rfind('/');
-    if (slash == std::string::npos) {
+    std::string out = rooted ? "/" : "";
+    for (std::size_t i = 0; i < elements.size(); ++i) {
+        if (i != 0) {
+            out.push_back('/');
+        }
+        out.append(elements[i]);
+    }
+    if (out.empty()) {
         return ".";
     }
-    if (slash == 0) {
-        return "/";
+    return out;
+}
+
+// filepath.Dir (internal/filepathlite/path.go): the separator scan starts at
+// the LAST byte and walks back to a separator, so a trailing slash IS the
+// separator that ends the last element: Dir("/a/b/") is "/a/b", and Dir twice
+// on "/a/folders/x.git/" gives "/a/folders", not "/a". Popping the trailing
+// slash first (the earlier form of this function) made the scan land on the
+// separator before the element and removed two components in one call.
+// Clean of the prefix (which also collapses "//" and "/./") is the second
+// part of Go's Dir: the slice before the scan is cleaned.
+std::string go_dir(std::string path) {
+    if (path.empty()) {
+        return ".";
     }
-    return path.substr(0, slash);
+    std::size_t cut = path.size() - 1;
+    while (cut > 0 && path[cut] != '/') {
+        --cut;
+    }
+    const std::string dir = path.substr(0, cut);
+    if (dir.empty()) {
+        return ".";
+    }
+    return go_clean(dir);
 }
 
 std::string join_colon(const std::vector<std::string> &parts) {
@@ -162,6 +214,60 @@ std::string proc_stack(pid_t pid) {
 }
 
 bool proc_alive(pid_t pid) { return pid > 0 && ::access(("/proc/" + std::to_string(pid)).c_str(), F_OK) == 0; }
+
+// emptyDir (folder.go:1887-1902): remove every entry below dir, keep dir. The
+// fork at 0b11d53a8dab leaves every removed directory in the workdir as work/N
+// and restarts N at each mount, so a mkdir after a remount fails with EEXIST
+// (design D4); a workdir holds nothing between mounts. Go's os.RemoveAll is
+// recursive, so a work/N that is a directory with contents goes whole.
+std::expected<void, IoError> empty_dir(const std::string &dir) {
+    const std::string name = go_clean(dir);
+    const int fd = ::open(name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::unexpected(fail(errno, "folder_fuse: empty " + name +
+                                               " failed: the directory cannot be opened (" + errno_text(errno) + ")"));
+    }
+    DIR *listing = ::fdopendir(fd);
+    if (listing == nullptr) {
+        const int err = errno;
+        ::close(fd);
+        return std::unexpected(fail(err, "folder_fuse: empty " + name + " failed: fdopendir (" + errno_text(err) + ")"));
+    }
+    std::vector<std::string> entries;
+    // The directory is read to the end before anything is removed, as Go's
+    // ReadDir does; a readdir error would silently truncate the list. readdir
+    // signals the end of the stream with NULL and sets nothing, so errno must
+    // be cleared before each call: the only course that sets it is a failure.
+    int read_err = 0;
+    while (true) {
+        errno = 0;
+        const dirent *entry = ::readdir(listing);
+        if (entry == nullptr) {
+            read_err = errno;
+            break;
+        }
+        const std::string_view entry_name = entry->d_name;
+        if (entry_name == "." || entry_name == "..") {
+            continue;
+        }
+        entries.emplace_back(entry_name);
+    }
+    ::closedir(listing);
+    if (read_err != 0) {
+        return std::unexpected(fail(read_err, "folder_fuse: empty " + name + " failed: readdir (" +
+                                                 errno_text(read_err) + ")"));
+    }
+    for (const std::string &entry : entries) {
+        const std::string path = go_join(name, entry);
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        if (ec) {
+            return std::unexpected(fail(ec.value(), "folder_fuse: empty " + name + " failed: remove " + path +
+                                                         " (" + ec.message() + ")"));
+        }
+    }
+    return {};
+}
 
 } // namespace
 
@@ -489,6 +595,13 @@ std::expected<FolderMountHealth, IoError> folder_mount_health(std::string_view l
 
 std::expected<SupervisedMount, IoError> start_folder_mount(const std::string &binary,
                                                            const FolderMountRequest &request) {
+    // folderMount empties the workdir after folderDirs and before the exec
+    // (folder.go:1990). The caller makes the store directories; this step
+    // runs here, so that no daemon ever sees a workdir a previous mount left.
+    const auto emptied = empty_dir(go_join(request.store, "work"));
+    if (!emptied) {
+        return std::unexpected(emptied.error());
+    }
     const std::vector<std::string> argv = folder_mount_argv(binary, request);
     auto ran = spawn_scrubbed(argv);
     if (!ran) {
