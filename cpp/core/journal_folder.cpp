@@ -717,4 +717,14 @@ std::expected<void, IoError> remove_folder_restore_journal(const Layout &layout,
     return remove_exact(folder_restore_path(layout, id));
 }
 
+std::string folder_record_compact_json(const FolderRecord &record) { return record_json(record).dump(); }
+
+std::expected<FolderRecord, IoError> parse_folder_record_json(std::string_view bytes, std::string_view path) {
+    auto obj = parse_object(bytes, path);
+    if (!obj) {
+        return std::unexpected(obj.error());
+    }
+    return record_from(*obj, path);
+}
+
 } // namespace ws
