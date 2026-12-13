@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include "core/atomic_write.hpp"
+#include "core/journal.hpp"
 #include "core/killpoint.hpp"
 
 namespace {
@@ -35,6 +36,15 @@ int helper_main(int argc, char **argv) {
     if (mode == "--write-kill" && argc == 5) {
         setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", argv[4], 1);
         const auto r = ws::atomic_write(argv[2], argv[3]);
+        return r ? 0 : 1;
+    }
+    // Journal write through write_purge_journal, so the kill is inside the
+    // journal writer's atomic_write, not a bare write. argv: STATE NEWPATH POINT.
+    if (mode == "--purge-kill" && argc == 5) {
+        setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", argv[4], 1);
+        ws::Layout layout;
+        layout.state = argv[2];
+        const auto r = ws::write_purge_journal(layout, "demo", {argv[3]});
         return r ? 0 : 1;
     }
     if (mode.rfind("--gtest", 0) == 0 || mode.rfind("-", 0) != 0) {

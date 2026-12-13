@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Option A scanner (CPPD-CRASH 1.2): every WS_KILL_POINT("literal") in
+// cpp/**/*.cpp is a point of the exported table. The site column is not
+// parsed out of the signature; the row states it, and a reviewer greps the
+// function. A linker section (option B) would not fail this test when a
+// new literal is added and forgotten in the table.
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "core/journal_points.hpp"
+#include "support.hpp"
+
+#ifndef WS_CPP_DIR
+#error "WS_CPP_DIR: the cpp/ source directory"
+#endif
+
+namespace {
+
+// A hook is WS_KILL_POINT("literal") outside a comment. Comments are skipped
+// so a sentence that names the call form is not a hook; string arguments of
+// the call itself are not skipped, or the literal would be gone before the
+// match.
+std::vector<std::string> kill_literals(const std::string &text) {
+    std::vector<std::string> out;
+    const std::string key = "WS_KILL_POINT";
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            i += 2;
+            while (i < text.size() && text[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+        if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) {
+                ++i;
+            }
+            i = std::min(i + 2, text.size());
+            continue;
+        }
+        if (i + key.size() < text.size() && text.compare(i, key.size(), key) == 0) {
+            const bool ident = i > 0 && (std::isalnum(static_cast<unsigned char>(text[i - 1])) ||
+                                         text[i - 1] == '_');
+            if (!ident) {
+                std::size_t j = i + key.size();
+                while (j < text.size() && std::isspace(static_cast<unsigned char>(text[j]))) {
+                    ++j;
+                }
+                if (j < text.size() && text[j] == '(') {
+                    ++j;
+                    while (j < text.size() && std::isspace(static_cast<unsigned char>(text[j]))) {
+                        ++j;
+                    }
+                    if (j < text.size() && text[j] == '"') {
+                        ++j;
+                        std::string lit;
+                        while (j < text.size() && text[j] != '"') {
+                            lit.push_back(text[j]);
+                            ++j;
+                        }
+                        out.push_back(lit);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        ++i;
+    }
+    return out;
+}
+
+std::vector<std::string> cpp_files() {
+    std::vector<std::string> out;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(WS_CPP_DIR)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+            out.push_back(entry.path().string());
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
+    const std::string tsv = ws::format_journal_points();
+    ASSERT_FALSE(tsv.empty());
+    ASSERT_EQ(tsv.back(), '\n');
+
+    const std::string env = ws::journal_point_kill_env();
+#if defined(WS_TESTHOOKS)
+    EXPECT_EQ(env, "BUILD_SNAPSHOTTER_TEST_KILL_AT");
+#else
+    EXPECT_EQ(env, "none-in-release");
+#endif
+
+    // Subsequence of journalPoints(), in that function's order.
+    const std::string want = "daemon-purge\tatomic-temp\t" + env +
+                             "\tatomic_write.cpp:ws::atomic_write\n"
+                             "daemon-store\tatomic-temp:<base>\t" +
+                             env + "\tatomic_write.cpp:ws::atomic_write\n";
+    EXPECT_EQ(tsv, want);
+
+    std::vector<std::string> points;
+    std::stringstream lines(tsv);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::vector<std::string> fields;
+        std::size_t i = 0;
+        while (i <= line.size()) {
+            const std::size_t tab = line.find('\t', i);
+            if (tab == std::string::npos) {
+                fields.push_back(line.substr(i));
+                break;
+            }
+            fields.push_back(line.substr(i, tab - i));
+            i = tab + 1;
+        }
+        ASSERT_EQ(fields.size(), 4u) << line;
+        for (const std::string &field : fields) {
+            EXPECT_FALSE(field.empty()) << line;
+        }
+        EXPECT_EQ(fields[2], env);
+        points.push_back(fields[1]);
+    }
+
+    int literals = 0;
+    for (const std::string &file : cpp_files()) {
+        for (const std::string &lit : kill_literals(ws::test::read_file(file))) {
+            ++literals;
+            EXPECT_NE(std::find(points.begin(), points.end(), lit), points.end())
+                << file << " has WS_KILL_POINT(\"" << lit << "\") and the export does not";
+        }
+    }
+    EXPECT_GT(literals, 0) << "the scanner found no WS_KILL_POINT literal; it is not looking at cpp/";
+}
+
+} // namespace

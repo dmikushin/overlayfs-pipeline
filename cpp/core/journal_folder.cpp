@@ -1,0 +1,720 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "core/journal_folder.hpp"
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/json_go.hpp"
+
+namespace ws {
+namespace {
+
+using Field = std::pair<std::string, json::Value>;
+using Fields = std::vector<Field>;
+
+void put_string(Fields &out, const char *key, const std::string &value, bool omitempty) {
+    if (omitempty && value.empty()) {
+        return;
+    }
+    out.emplace_back(key, json::Value::string(value));
+}
+
+void put_int(Fields &out, const char *key, int64_t value, bool omitempty) {
+    if (omitempty && value == 0) {
+        return;
+    }
+    out.emplace_back(key, json::Value::integer(value));
+}
+
+void put_bool(Fields &out, const char *key, bool value, bool omitempty) {
+    if (omitempty && !value) {
+        return;
+    }
+    out.emplace_back(key, json::Value::boolean(value));
+}
+
+void put_strings(Fields &out, const char *key, const std::vector<std::string> &value, bool omitempty) {
+    // encoding/json omitempty treats a nil slice and an empty slice as empty.
+    // This writer has no nil slice: an empty vector is `[]` when the field
+    // has no omitempty, and is dropped when it does. The goldens' non-empty
+    // slices and the minimal rechain (lowers absent) both match.
+    if (omitempty && value.empty()) {
+        return;
+    }
+    out.emplace_back(key, json::Value::strings(value));
+}
+
+IoError err_at(std::string_view path, std::string_view why) {
+    return IoError{EINVAL, std::string(path) + ": " + std::string(why)};
+}
+
+// Converts to whatever std::expected<T, IoError> the caller returns, so a
+// parse failure does not have to name T at every site.
+struct Refuse {
+    std::string text;
+    template <typename T>
+    operator std::expected<T, IoError>() const {
+        return std::unexpected(IoError{EINVAL, text});
+    }
+};
+
+Refuse bad(std::string_view path, std::string_view why) {
+    return Refuse{std::string(path) + ": " + std::string(why)};
+}
+
+std::expected<json::Value, IoError> parse_object(std::string_view bytes, std::string_view path) {
+    auto parsed = json::parse(bytes);
+    if (!parsed) {
+        return std::unexpected(err_at(path, parsed.error()));
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(err_at(path, "journal is not a JSON object"));
+    }
+    return std::move(*parsed);
+}
+
+const json::Value *field(const json::Value &obj, std::string_view key) { return obj.field(key); }
+
+std::expected<std::string, IoError> take_string(const json::Value &obj, const char *key,
+                                                std::string_view path) {
+    const json::Value *v = field(obj, key);
+    if (v == nullptr || v->is_null()) {
+        return std::string{};
+    }
+    if (v->kind() != json::Value::Kind::String) {
+        return std::unexpected(err_at(path, std::string(key) + " is not a string"));
+    }
+    return v->str();
+}
+
+std::expected<int64_t, IoError> take_int(const json::Value &obj, const char *key, std::string_view path) {
+    const json::Value *v = field(obj, key);
+    if (v == nullptr || v->is_null()) {
+        return 0;
+    }
+    if (v->kind() != json::Value::Kind::Int) {
+        return std::unexpected(err_at(path, std::string(key) + " is not an integer"));
+    }
+    return v->integer();
+}
+
+std::expected<bool, IoError> take_bool(const json::Value &obj, const char *key, std::string_view path) {
+    const json::Value *v = field(obj, key);
+    if (v == nullptr || v->is_null()) {
+        return false;
+    }
+    if (v->kind() != json::Value::Kind::Bool) {
+        return std::unexpected(err_at(path, std::string(key) + " is not a bool"));
+    }
+    return v->boolean();
+}
+
+std::expected<std::vector<std::string>, IoError> take_strings(const json::Value &obj, const char *key,
+                                                              std::string_view path) {
+    const json::Value *v = field(obj, key);
+    if (v == nullptr || v->is_null()) {
+        return std::vector<std::string>{};
+    }
+    if (!v->is_array()) {
+        return std::unexpected(err_at(path, std::string(key) + " is not an array"));
+    }
+    std::vector<std::string> out;
+    for (const json::Value &item : v->array()) {
+        if (item.kind() != json::Value::Kind::String) {
+            return std::unexpected(err_at(path, std::string(key) + " holds a non-string"));
+        }
+        out.push_back(item.str());
+    }
+    return out;
+}
+
+json::Value pending_json(const FolderPending &p) {
+    Fields f;
+    put_string(f, "op", p.op, false);
+    put_strings(f, "paths", p.paths, true);
+    put_string(f, "base", p.base, true);
+    put_string(f, "old_base", p.old_base, true);
+    put_strings(f, "new_lowers", p.new_lowers, true);
+    return json::Value::object(std::move(f));
+}
+
+json::Value lost_json(const FolderLost &p) {
+    return json::Value::object({
+        {"at", json::Value::string(p.at)},
+        {"reason", json::Value::string(p.reason)},
+        {"store", json::Value::string(p.store)},
+    });
+}
+
+json::Value restored_json(const FolderRestored &p) {
+    Fields f;
+    put_string(f, "at", p.at, false);
+    put_string(f, "shadow", p.shadow, false);
+    put_string(f, "shadow_taken", p.shadow_taken, false);
+    put_string(f, "old_base", p.old_base, false);
+    put_string(f, "base", p.base, false);
+    put_string(f, "head", p.head, false);
+    put_int(f, "written", p.written, false);
+    put_strings(f, "conflicts", p.conflicts, true);
+    put_strings(f, "kept", p.kept, false);
+    put_strings(f, "lost", p.lost, false);
+    return json::Value::object(std::move(f));
+}
+
+json::Value lease_json(const FolderLease &p) {
+    Fields f;
+    put_int(f, "pid", p.pid, false);
+    put_int(f, "start", p.start, false);
+    put_int(f, "uid", p.uid, false);
+    put_string(f, "label", p.label, true);
+    put_string(f, "at", p.at, false);
+    put_int(f, "renewed", p.renewed, false);
+    return json::Value::object(std::move(f));
+}
+
+json::Value cleaned_json(const FolderCleaned &p) {
+    return json::Value::object({
+        {"base", json::Value::string(p.base)},
+        {"files", json::Value::integer(p.files)},
+        {"bytes", json::Value::integer(p.bytes)},
+    });
+}
+
+json::Value shadow_json(const FolderShadow &p) {
+    Fields f;
+    put_string(f, "commit", p.commit, false);
+    put_string(f, "taken", p.taken, false);
+    put_string(f, "checked", p.checked, false);
+    put_int(f, "stamp", p.stamp, false);
+    put_bool(f, "clean", p.clean, false);
+    put_strings(f, "ignored_work", p.ignored_work, true);
+    put_strings(f, "git_work", p.git_work, true);
+    put_string(f, "gitstate", p.gitstate, true);
+    put_int(f, "bytes", p.bytes, true);
+    return json::Value::object(std::move(f));
+}
+
+json::Value refused_json(const FolderShadowRefused &p) {
+    return json::Value::object({
+        {"at", json::Value::string(p.at)},
+        {"bytes", json::Value::integer(p.bytes)},
+        {"cap", json::Value::integer(p.cap)},
+        {"reason", json::Value::string(p.reason)},
+    });
+}
+
+json::Value waiting_json(const FolderWaiting &p) {
+    Fields f;
+    put_string(f, "at", p.at, false);
+    put_string(f, "reason", p.reason, false);
+    put_int(f, "stamp", p.stamp, true);
+    put_string(f, "base", p.base, true);
+    return json::Value::object(std::move(f));
+}
+
+json::Value git_json(const FolderGit &p) {
+    Fields f;
+    put_string(f, "base", p.base, false);
+    put_string(f, "gen_commit", p.gen_commit, false);
+    put_string(f, "head", p.head, false);
+    put_strings(f, "materialized", p.materialized, true);
+    put_strings(f, "conflicts", p.conflicts, true);
+    put_string(f, "sent_objects", p.sent_objects, true);
+    put_string(f, "repo", p.repo, false);
+    put_string(f, "repo_parent", p.repo_parent, false);
+    put_string(f, "repo_mount", p.repo_mount, false);
+    put_string(f, "empty_hooks", p.empty_hooks, false);
+    put_string(f, "canonical", p.canonical, false);
+    put_int(f, "rechains", p.rechains, false);
+    if (p.cleaned) {
+        f.emplace_back("cleaned", cleaned_json(*p.cleaned));
+    }
+    if (p.shadow) {
+        f.emplace_back("shadow", shadow_json(*p.shadow));
+    }
+    if (p.shadow_refused) {
+        f.emplace_back("shadow_refused", refused_json(*p.shadow_refused));
+    }
+    if (p.waiting) {
+        f.emplace_back("waiting", waiting_json(*p.waiting));
+    }
+    if (p.waiting_rechain) {
+        f.emplace_back("waiting_rechain", waiting_json(*p.waiting_rechain));
+    }
+    return json::Value::object(std::move(f));
+}
+
+json::Value record_json(const FolderRecord &r) {
+    Fields f;
+    put_string(f, "id", r.id, false);
+    put_string(f, "project", r.project, false);
+    put_int(f, "owner_uid", r.owner_uid, false);
+    put_int(f, "owner_gid", r.owner_gid, false);
+    put_string(f, "kind", r.kind, true);
+    put_string(f, "generation", r.generation, false);
+    put_strings(f, "lowers", r.lowers, false);
+    put_string(f, "view", r.view, false);
+    put_int(f, "views", r.views, false);
+    put_string(f, "mount", r.mount, false);
+    put_string(f, "parent", r.parent, false);
+    put_string(f, "path_in_container", r.path_in_container, false);
+    put_string(f, "store", r.store, false);
+    put_int(f, "max_upper_bytes", r.max_upper_bytes, false);
+    put_int(f, "trash_max_bytes", r.trash_max_bytes, false);
+    put_string(f, "created", r.created, false);
+    put_strings(f, "build_dirs", r.build_dirs, true);
+    put_strings(f, "ignored_work", r.ignored_work, true);
+    if (r.pending) {
+        f.emplace_back("pending", pending_json(*r.pending));
+    }
+    if (r.lost) {
+        f.emplace_back("lost", lost_json(*r.lost));
+    }
+    if (r.restored) {
+        f.emplace_back("restored", restored_json(*r.restored));
+    }
+    if (r.lease) {
+        f.emplace_back("lease", lease_json(*r.lease));
+    }
+    if (r.git) {
+        f.emplace_back("git", git_json(*r.git));
+    } else {
+        f.emplace_back("git", json::Value::null());
+    }
+    return json::Value::object(std::move(f));
+}
+
+std::expected<FolderPending, IoError> pending_from(const json::Value &obj, std::string_view path) {
+    FolderPending p;
+    auto op = take_string(obj, "op", path);
+    auto paths = take_strings(obj, "paths", path);
+    auto base = take_string(obj, "base", path);
+    auto old_base = take_string(obj, "old_base", path);
+    auto new_lowers = take_strings(obj, "new_lowers", path);
+    if (!op || !paths || !base || !old_base || !new_lowers) {
+        return bad(path, "pending");
+    }
+    p.op = std::move(*op);
+    p.paths = std::move(*paths);
+    p.base = std::move(*base);
+    p.old_base = std::move(*old_base);
+    p.new_lowers = std::move(*new_lowers);
+    return p;
+}
+
+std::expected<FolderLost, IoError> lost_from(const json::Value &obj, std::string_view path) {
+    FolderLost p;
+    auto at = take_string(obj, "at", path);
+    auto reason = take_string(obj, "reason", path);
+    auto store = take_string(obj, "store", path);
+    if (!at || !reason || !store) {
+        return bad(path, "lost");
+    }
+    p.at = std::move(*at);
+    p.reason = std::move(*reason);
+    p.store = std::move(*store);
+    return p;
+}
+
+std::expected<FolderRestored, IoError> restored_from(const json::Value &obj, std::string_view path) {
+    FolderRestored p;
+    auto at = take_string(obj, "at", path);
+    auto shadow = take_string(obj, "shadow", path);
+    auto shadow_taken = take_string(obj, "shadow_taken", path);
+    auto old_base = take_string(obj, "old_base", path);
+    auto base = take_string(obj, "base", path);
+    auto head = take_string(obj, "head", path);
+    auto written = take_int(obj, "written", path);
+    auto conflicts = take_strings(obj, "conflicts", path);
+    auto kept = take_strings(obj, "kept", path);
+    auto lost = take_strings(obj, "lost", path);
+    if (!at || !shadow || !shadow_taken || !old_base || !base || !head || !written || !conflicts || !kept ||
+        !lost) {
+        return bad(path, "restored");
+    }
+    p.at = std::move(*at);
+    p.shadow = std::move(*shadow);
+    p.shadow_taken = std::move(*shadow_taken);
+    p.old_base = std::move(*old_base);
+    p.base = std::move(*base);
+    p.head = std::move(*head);
+    p.written = *written;
+    p.conflicts = std::move(*conflicts);
+    p.kept = std::move(*kept);
+    p.lost = std::move(*lost);
+    return p;
+}
+
+std::expected<FolderLease, IoError> lease_from(const json::Value &obj, std::string_view path) {
+    FolderLease p;
+    auto pid = take_int(obj, "pid", path);
+    auto start = take_int(obj, "start", path);
+    auto uid = take_int(obj, "uid", path);
+    auto label = take_string(obj, "label", path);
+    auto at = take_string(obj, "at", path);
+    auto renewed = take_int(obj, "renewed", path);
+    if (!pid || !start || !uid || !label || !at || !renewed) {
+        return bad(path, "lease");
+    }
+    p.pid = *pid;
+    p.start = *start;
+    p.uid = *uid;
+    p.label = std::move(*label);
+    p.at = std::move(*at);
+    p.renewed = *renewed;
+    return p;
+}
+
+std::expected<FolderCleaned, IoError> cleaned_from(const json::Value &obj, std::string_view path) {
+    FolderCleaned p;
+    auto base = take_string(obj, "base", path);
+    auto files = take_int(obj, "files", path);
+    auto bytes = take_int(obj, "bytes", path);
+    if (!base || !files || !bytes) {
+        return bad(path, "cleaned");
+    }
+    p.base = std::move(*base);
+    p.files = *files;
+    p.bytes = *bytes;
+    return p;
+}
+
+std::expected<FolderShadow, IoError> shadow_from(const json::Value &obj, std::string_view path) {
+    FolderShadow p;
+    auto commit = take_string(obj, "commit", path);
+    auto taken = take_string(obj, "taken", path);
+    auto checked = take_string(obj, "checked", path);
+    auto stamp = take_int(obj, "stamp", path);
+    auto clean = take_bool(obj, "clean", path);
+    auto ignored = take_strings(obj, "ignored_work", path);
+    auto git_work = take_strings(obj, "git_work", path);
+    auto gitstate = take_string(obj, "gitstate", path);
+    auto bytes = take_int(obj, "bytes", path);
+    if (!commit || !taken || !checked || !stamp || !clean || !ignored || !git_work || !gitstate || !bytes) {
+        return bad(path, "shadow");
+    }
+    p.commit = std::move(*commit);
+    p.taken = std::move(*taken);
+    p.checked = std::move(*checked);
+    p.stamp = *stamp;
+    p.clean = *clean;
+    p.ignored_work = std::move(*ignored);
+    p.git_work = std::move(*git_work);
+    p.gitstate = std::move(*gitstate);
+    p.bytes = *bytes;
+    return p;
+}
+
+std::expected<FolderShadowRefused, IoError> refused_from(const json::Value &obj, std::string_view path) {
+    FolderShadowRefused p;
+    auto at = take_string(obj, "at", path);
+    auto bytes = take_int(obj, "bytes", path);
+    auto cap = take_int(obj, "cap", path);
+    auto reason = take_string(obj, "reason", path);
+    if (!at || !bytes || !cap || !reason) {
+        return bad(path, "shadow_refused");
+    }
+    p.at = std::move(*at);
+    p.bytes = *bytes;
+    p.cap = *cap;
+    p.reason = std::move(*reason);
+    return p;
+}
+
+std::expected<FolderWaiting, IoError> waiting_from(const json::Value &obj, std::string_view path) {
+    FolderWaiting p;
+    auto at = take_string(obj, "at", path);
+    auto reason = take_string(obj, "reason", path);
+    auto stamp = take_int(obj, "stamp", path);
+    auto base = take_string(obj, "base", path);
+    if (!at || !reason || !stamp || !base) {
+        return bad(path, "waiting");
+    }
+    p.at = std::move(*at);
+    p.reason = std::move(*reason);
+    p.stamp = *stamp;
+    p.base = std::move(*base);
+    return p;
+}
+
+template <typename T>
+std::expected<std::optional<T>, IoError> optional_object(const json::Value &obj, const char *key,
+                                                         std::string_view path,
+                                                         std::expected<T, IoError> (*from)(const json::Value &,
+                                                                                           std::string_view)) {
+    const json::Value *v = field(obj, key);
+    if (v == nullptr || v->is_null()) {
+        return std::optional<T>{};
+    }
+    if (!v->is_object()) {
+        return bad(path, std::string(key) + " is not an object");
+    }
+    auto parsed = from(*v, path);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    return std::optional<T>{std::move(*parsed)};
+}
+
+std::expected<FolderGit, IoError> git_from(const json::Value &obj, std::string_view path) {
+    FolderGit p;
+    auto base = take_string(obj, "base", path);
+    auto gen = take_string(obj, "gen_commit", path);
+    auto head = take_string(obj, "head", path);
+    auto materialized = take_strings(obj, "materialized", path);
+    auto conflicts = take_strings(obj, "conflicts", path);
+    auto sent = take_string(obj, "sent_objects", path);
+    auto repo = take_string(obj, "repo", path);
+    auto repo_parent = take_string(obj, "repo_parent", path);
+    auto repo_mount = take_string(obj, "repo_mount", path);
+    auto hooks = take_string(obj, "empty_hooks", path);
+    auto canonical = take_string(obj, "canonical", path);
+    auto rechains = take_int(obj, "rechains", path);
+    if (!base || !gen || !head || !materialized || !conflicts || !sent || !repo || !repo_parent || !repo_mount ||
+        !hooks || !canonical || !rechains) {
+        return bad(path, "git");
+    }
+    auto cleaned = optional_object<FolderCleaned>(obj, "cleaned", path, cleaned_from);
+    auto shadow = optional_object<FolderShadow>(obj, "shadow", path, shadow_from);
+    auto refused = optional_object<FolderShadowRefused>(obj, "shadow_refused", path, refused_from);
+    auto waiting = optional_object<FolderWaiting>(obj, "waiting", path, waiting_from);
+    auto waiting_rechain = optional_object<FolderWaiting>(obj, "waiting_rechain", path, waiting_from);
+    if (!cleaned || !shadow || !refused || !waiting || !waiting_rechain) {
+        return bad(path, "git");
+    }
+    p.base = std::move(*base);
+    p.gen_commit = std::move(*gen);
+    p.head = std::move(*head);
+    p.materialized = std::move(*materialized);
+    p.conflicts = std::move(*conflicts);
+    p.sent_objects = std::move(*sent);
+    p.repo = std::move(*repo);
+    p.repo_parent = std::move(*repo_parent);
+    p.repo_mount = std::move(*repo_mount);
+    p.empty_hooks = std::move(*hooks);
+    p.canonical = std::move(*canonical);
+    p.rechains = *rechains;
+    p.cleaned = std::move(*cleaned);
+    p.shadow = std::move(*shadow);
+    p.shadow_refused = std::move(*refused);
+    p.waiting = std::move(*waiting);
+    p.waiting_rechain = std::move(*waiting_rechain);
+    return p;
+}
+
+std::expected<FolderRecord, IoError> record_from(const json::Value &obj, std::string_view path) {
+    FolderRecord r;
+    auto id = take_string(obj, "id", path);
+    auto project = take_string(obj, "project", path);
+    auto owner_uid = take_int(obj, "owner_uid", path);
+    auto owner_gid = take_int(obj, "owner_gid", path);
+    auto kind = take_string(obj, "kind", path);
+    auto generation = take_string(obj, "generation", path);
+    auto lowers = take_strings(obj, "lowers", path);
+    auto view = take_string(obj, "view", path);
+    auto views = take_int(obj, "views", path);
+    auto mount = take_string(obj, "mount", path);
+    auto parent = take_string(obj, "parent", path);
+    auto path_in = take_string(obj, "path_in_container", path);
+    auto store = take_string(obj, "store", path);
+    auto max_upper = take_int(obj, "max_upper_bytes", path);
+    auto trash = take_int(obj, "trash_max_bytes", path);
+    auto created = take_string(obj, "created", path);
+    auto build_dirs = take_strings(obj, "build_dirs", path);
+    auto ignored = take_strings(obj, "ignored_work", path);
+    if (!id || !project || !owner_uid || !owner_gid || !kind || !generation || !lowers || !view || !views ||
+        !mount || !parent || !path_in || !store || !max_upper || !trash || !created || !build_dirs || !ignored) {
+        return bad(path, "folder record");
+    }
+    auto pending = optional_object<FolderPending>(obj, "pending", path, pending_from);
+    auto lost = optional_object<FolderLost>(obj, "lost", path, lost_from);
+    auto restored = optional_object<FolderRestored>(obj, "restored", path, restored_from);
+    auto lease = optional_object<FolderLease>(obj, "lease", path, lease_from);
+    if (!pending || !lost || !restored || !lease) {
+        return bad(path, "folder record");
+    }
+    const json::Value *git = field(obj, "git");
+    std::optional<FolderGit> git_value;
+    if (git != nullptr && !git->is_null()) {
+        if (!git->is_object()) {
+            return bad(path, "git is not an object");
+        }
+        auto parsed = git_from(*git, path);
+        if (!parsed) {
+            return std::unexpected(parsed.error());
+        }
+        git_value = std::move(*parsed);
+    }
+    r.id = std::move(*id);
+    r.project = std::move(*project);
+    r.owner_uid = *owner_uid;
+    r.owner_gid = *owner_gid;
+    r.kind = std::move(*kind);
+    r.generation = std::move(*generation);
+    r.lowers = std::move(*lowers);
+    r.view = std::move(*view);
+    r.views = *views;
+    r.mount = std::move(*mount);
+    r.parent = std::move(*parent);
+    r.path_in_container = std::move(*path_in);
+    r.store = std::move(*store);
+    r.max_upper_bytes = *max_upper;
+    r.trash_max_bytes = *trash;
+    r.created = std::move(*created);
+    r.build_dirs = std::move(*build_dirs);
+    r.ignored_work = std::move(*ignored);
+    r.pending = std::move(*pending);
+    r.lost = std::move(*lost);
+    r.restored = std::move(*restored);
+    r.lease = std::move(*lease);
+    r.git = std::move(git_value);
+    return r;
+}
+
+std::string with_newline(std::string body) {
+    body.push_back('\n');
+    return body;
+}
+
+std::expected<void, IoError> write_record(std::string_view path, const FolderRecord &record) {
+    return write_exact(path, with_newline(record_json(record).dump()));
+}
+
+std::expected<FolderRecord, IoError> read_record(std::string_view path) {
+    auto bytes = read_exact(path);
+    if (!bytes) {
+        return std::unexpected(bytes.error());
+    }
+    auto obj = parse_object(*bytes, path);
+    if (!obj) {
+        return std::unexpected(obj.error());
+    }
+    return record_from(*obj, path);
+}
+
+} // namespace
+
+std::string folder_create_path(const Layout &layout, std::string_view id) {
+    return folder_state_dir(layout) + "/" + std::string(id) + ".create";
+}
+std::string folder_remove_path(const Layout &layout, std::string_view id) {
+    return folder_state_dir(layout) + "/" + std::string(id) + ".remove";
+}
+std::string folder_rechain_path(const Layout &layout, std::string_view id) {
+    return folder_state_dir(layout) + "/" + std::string(id) + ".rechain";
+}
+std::string folder_restore_path(const Layout &layout, std::string_view id) {
+    return folder_state_dir(layout) + "/" + std::string(id) + ".restore";
+}
+
+std::expected<void, IoError> write_folder_create_journal(const Layout &layout, const FolderRecord &record) {
+    return write_record(folder_create_path(layout, record.id), record);
+}
+std::expected<FolderRecord, IoError> read_folder_create_journal(const Layout &layout, std::string_view id) {
+    return read_record(folder_create_path(layout, id));
+}
+std::expected<void, IoError> remove_folder_create_journal(const Layout &layout, std::string_view id) {
+    return remove_exact(folder_create_path(layout, id));
+}
+
+std::expected<void, IoError> write_folder_remove_journal(const Layout &layout, const FolderRecord &record) {
+    return write_record(folder_remove_path(layout, record.id), record);
+}
+std::expected<FolderRecord, IoError> read_folder_remove_journal(const Layout &layout, std::string_view id) {
+    return read_record(folder_remove_path(layout, id));
+}
+std::expected<void, IoError> remove_folder_remove_journal(const Layout &layout, std::string_view id) {
+    return remove_exact(folder_remove_path(layout, id));
+}
+
+std::expected<void, IoError> write_folder_rechain_journal(const Layout &layout, std::string_view id,
+                                                         const FolderRechainJournal &journal) {
+    Fields f;
+    put_string(f, "base", journal.base, false);
+    put_string(f, "old_base", journal.old_base, false);
+    put_string(f, "generation", journal.generation, false);
+    put_string(f, "view", journal.view, false);
+    put_string(f, "old_view", journal.old_view, false);
+    put_strings(f, "lowers", journal.lowers, true);
+    put_string(f, "started", journal.started, false);
+    return write_exact(folder_rechain_path(layout, id), with_newline(json::Value::object(std::move(f)).dump()));
+}
+
+std::expected<FolderRechainJournal, IoError> read_folder_rechain_journal(const Layout &layout,
+                                                                         std::string_view id) {
+    const std::string path = folder_rechain_path(layout, id);
+    auto bytes = read_exact(path);
+    if (!bytes) {
+        return std::unexpected(bytes.error());
+    }
+    auto obj = parse_object(*bytes, path);
+    if (!obj) {
+        return std::unexpected(obj.error());
+    }
+    FolderRechainJournal j;
+    auto base = take_string(*obj, "base", path);
+    auto old_base = take_string(*obj, "old_base", path);
+    auto generation = take_string(*obj, "generation", path);
+    auto view = take_string(*obj, "view", path);
+    auto old_view = take_string(*obj, "old_view", path);
+    auto lowers = take_strings(*obj, "lowers", path);
+    auto started = take_string(*obj, "started", path);
+    if (!base || !old_base || !generation || !view || !old_view || !lowers || !started) {
+        return bad(path, "rechain journal");
+    }
+    j.base = std::move(*base);
+    j.old_base = std::move(*old_base);
+    j.generation = std::move(*generation);
+    j.view = std::move(*view);
+    j.old_view = std::move(*old_view);
+    j.lowers = std::move(*lowers);
+    j.started = std::move(*started);
+    return j;
+}
+
+std::expected<void, IoError> remove_folder_rechain_journal(const Layout &layout, std::string_view id) {
+    return remove_exact(folder_rechain_path(layout, id));
+}
+
+std::expected<void, IoError> write_folder_restore_journal(const Layout &layout, std::string_view id,
+                                                         const FolderRestoreJournal &journal) {
+    Fields f;
+    put_string(f, "why", journal.why, false);
+    if (journal.restored) {
+        f.emplace_back("restored", restored_json(*journal.restored));
+    }
+    return write_exact(folder_restore_path(layout, id), with_newline(json::Value::object(std::move(f)).dump()));
+}
+
+std::expected<FolderRestoreJournal, IoError> read_folder_restore_journal(const Layout &layout,
+                                                                         std::string_view id) {
+    const std::string path = folder_restore_path(layout, id);
+    auto bytes = read_exact(path);
+    if (!bytes) {
+        return std::unexpected(bytes.error());
+    }
+    auto obj = parse_object(*bytes, path);
+    if (!obj) {
+        return std::unexpected(obj.error());
+    }
+    FolderRestoreJournal j;
+    auto why = take_string(*obj, "why", path);
+    if (!why) {
+        return bad(path, "restore journal");
+    }
+    auto restored = optional_object<FolderRestored>(*obj, "restored", path, restored_from);
+    if (!restored) {
+        return std::unexpected(restored.error());
+    }
+    j.why = std::move(*why);
+    j.restored = std::move(*restored);
+    return j;
+}
+
+std::expected<void, IoError> remove_folder_restore_journal(const Layout &layout, std::string_view id) {
+    return remove_exact(folder_restore_path(layout, id));
+}
+
+} // namespace ws
