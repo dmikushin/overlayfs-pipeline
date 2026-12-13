@@ -354,17 +354,6 @@ std::expected<std::vector<Plan::Entry>, IoError> parse_diff(const std::string &r
 
 bool contains_mode(const std::string &mode, const char *needle) { return mode.find(needle) != std::string::npos; }
 
-std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &target, const std::string &opts) {
-    auto ran = spawn_scrubbed({fuse, "-o", opts, target});
-    if (!ran) {
-        return std::unexpected(ran.error());
-    }
-    if (ran->exit_code != 0) {
-        return std::unexpected(fail(EIO, "mount " + target + ": " + trim(ran->err.empty() ? ran->out : ran->err)));
-    }
-    return {};
-}
-
 struct Mounted {
     std::string path;
     ~Mounted() {
@@ -1240,6 +1229,21 @@ std::expected<void, IoError> roll_back(RechainWorld &world, FolderRecord &record
 }
 
 } // namespace
+
+std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &target, const std::string &opts) {
+    auto ran = spawn_scrubbed({fuse, "-o", opts, target});
+    if (!ran) {
+        return std::unexpected(ran.error());
+    }
+    if (ran->exit_code != 0) {
+        std::string detail = ran->err.empty() ? ran->out : ran->err;
+        while (!detail.empty() && (detail.back() == '\n' || detail.back() == '\r' || detail.back() == ' ')) {
+            detail.pop_back();
+        }
+        return std::unexpected(IoError(EIO, "mount " + target + ": " + detail));
+    }
+    return {};
+}
 
 std::string RechainReport::json() const {
     return json::Value::object({

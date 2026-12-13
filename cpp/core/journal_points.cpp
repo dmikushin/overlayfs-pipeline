@@ -49,9 +49,16 @@ std::vector<JournalPoint> journal_points() {
         {"folder-rechain", "folder-recorded", env, "folder_rechain.cpp:finish_rechain"},
         {"folder-rechain", "folder-old-view-removed", env, "folder_rechain.cpp:finish_rechain"},
         {"folder-create", "folder-create-repo", env, "folder_repo.cpp:ws::build_folder_repo"},
-        // overlay-up is after folder-create in journalPoints(). This table has
-        // no verify-folder row, so the four points stay a subsequence by
-        // landing after folder-create-repo.
+        // folder_shadow.go removeFolder / folderRestoreLost, in journalPoints()'s
+        // order. folder-remove-job-store lives in folder.go and is not this slice.
+        {"folder-remove", "folder-remove-journaled", env, "folder_shadow.cpp:ws::remove_folder"},
+        {"folder-remove", "folder-remove-store-removed", env, "folder_shadow.cpp:ws::remove_folder"},
+        {"folder-remove", "folder-remove-record-removed", env, "folder_shadow.cpp:ws::remove_folder"},
+        {"folder-restore", "folder-restore-journaled", env, "folder_shadow.cpp:ws::restore_lost"},
+        {"folder-restore", "folder-restore-view", env, "folder_shadow.cpp:ws::restore_lost"},
+        {"folder-restore", "folder-restore-recorded", env, "folder_shadow.cpp:ws::restore_lost"},
+        // overlay-up is after folder-restore in journalPoints(). This table has
+        // no verify-folder row, so the four points stay a subsequence.
         {"overlay-up", "overlay-record", env, "overlay_base.cpp:ws::overlay_up"},
         {"overlay-up", "overlay-tar", env, "overlay_base.cpp:ws::overlay_up"},
         {"overlay-up", "overlay-seeded", env, "overlay_base.cpp:ws::overlay_up"},
