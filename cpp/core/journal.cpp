@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/journal.hpp"
+#include "core/project.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -351,19 +352,6 @@ Probe probe_lease(const std::string &path) {
     return out;
 }
 
-// finishExistingUp (journal.go:243-269) needs loadProject, stateLock, saveState
-// and restoreProject. None of those are in this slice. Returning an error is
-// Go's failure path: finishUps leaves the journal and retries next round. It
-// does not roll the paths back: those belong to a project that has a record.
-std::expected<void, IoError> finish_existing_up(const Layout &layout, std::string_view name) {
-    auto lock = up_lock(layout, name, "finishing a killed up");
-    if (!lock) {
-        return std::unexpected(lock.error());
-    }
-    lock->release();
-    return fail(ENOSYS, "finishExistingUp: project load and restore are not in this slice");
-}
-
 } // namespace
 
 UpLockHold::~UpLockHold() { release(); }
@@ -683,7 +671,7 @@ void finish_ups(const Layout &layout, AuditRecordSink *audit) {
         const std::string record = join_path(layout.projects, name + ".json");
         auto present = ovl::sys::stdfs::exists(record);
         if (present && *present) {
-            if (auto forward = finish_existing_up(layout, name); !forward) {
+            if (auto forward = finish_existing_up(layout, name, audit); !forward) {
                 warn_line("finishing a killed up failed; retried next round", name, "error",
                           forward.error().to_string());
                 continue;
@@ -799,7 +787,9 @@ RecoveryPass::RecoveryPass(Layout layout, AuditRecordSink *audit)
     for (std::size_t i = 0; i < kRecoverySteps; ++i) {
         hooks_[i] = noop_hook;
     }
+    set_hook("finishPurges", [](const Layout &layout) { finish_purges(layout); });
     set_hook("finishUps", [audit = audit_](const Layout &layout) { finish_ups(layout, audit); });
+    set_hook("finishReleases", [](const Layout &layout) { finish_releases(layout); });
     set_hook("sweepAtomicTemps", [](const Layout &layout) {
         sweep_atomic_temps(layout, std::chrono::system_clock::now());
     });

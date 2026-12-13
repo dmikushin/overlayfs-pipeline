@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Port of the git project lifecycle cases that do not need the Go daemon:
+// parseProjectFile (fixture, retired keys, the skill example's folder key,
+// the bounded-refusal cases), purgeRefusal, down's owner check, saveState
+// against the project-state goldens, and an up -> down -> up -> down -purge
+// sequence on a real git source. The kill points of git_source.go up/down
+// and journal.go runPurge are killed in a forked child; the parent runs the
+// recovery those points converge through.
+
+#include "core/project.hpp"
+
+#include "core/git_source.hpp"
+#include "core/json_go.hpp"
+#include "core/killpoint.hpp"
+#include "core/snapstore.hpp"
+#include "support.hpp"
+
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <string>
+
+#ifndef WS_FORMATS_DIR
+#error "WS_FORMATS_DIR"
+#endif
+
+namespace {
+
+std::string golden_body(const std::string &name) {
+    const std::string raw = ws::test::read_file(std::string(WS_FORMATS_DIR) + "/" + name + ".golden");
+    EXPECT_TRUE(raw.starts_with("# golden "));
+    std::string_view rest = raw;
+    while (rest.starts_with('#')) {
+        const auto nl = rest.find('\n');
+        if (nl == std::string_view::npos) {
+            return {};
+        }
+        rest.remove_prefix(nl + 1);
+    }
+    return std::string(rest);
+}
+
+ws::ProjectConfig config_of(const std::string &root) {
+    ws::ProjectConfig cfg;
+    cfg.layout.root = root + "/root";
+    cfg.layout.state = root + "/state";
+    cfg.layout.projects = root + "/projects";
+    cfg.layout.control = root + "/run/control.sock";
+    cfg.view = root + "/view";
+    cfg.project_paths = {root};
+    cfg.lock_wait = std::chrono::seconds{5};
+    cfg.lock_timeout = std::chrono::seconds{5};
+    for (const std::string &dir : {cfg.layout.root, cfg.layout.state, cfg.layout.projects, cfg.view, root + "/run"}) {
+        std::filesystem::create_directories(dir);
+    }
+    return cfg;
+}
+
+struct EnvGuard {
+    std::string name;
+    std::string old;
+    bool had = false;
+    EnvGuard(const char *n, const std::string &value) : name(n) {
+        if (const char *cur = std::getenv(n)) {
+            had = true;
+            old = cur;
+        }
+        ::setenv(n, value.c_str(), 1);
+    }
+    ~EnvGuard() {
+        if (had) {
+            ::setenv(name.c_str(), old.c_str(), 1);
+        } else {
+            ::unsetenv(name.c_str());
+        }
+    }
+};
+
+std::string git(const std::vector<std::string> &args, std::string_view input = {}) {
+    const auto ran = ws::git_capture(args, input);
+    EXPECT_EQ(ran.code, 0) << ran.err;
+    std::string out = ran.out;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::string pack_of(const std::string &src, const std::string &oid) {
+    const auto ran = ws::git_capture({"pack-objects", "--stdout", "-q", "--revs"}, oid + "\n",
+                                     {{"GIT_DIR", src + "/.git"},
+                                      {"GIT_CONFIG_GLOBAL", "/dev/null"},
+                                      {"GIT_CONFIG_SYSTEM", "/dev/null"}});
+    EXPECT_EQ(ran.code, 0) << ran.err;
+    return ran.out;
+}
+
+std::string make_source(const std::string &src) {
+    std::filesystem::create_directories(src);
+    git({"-C", src, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "init", "-q"});
+    git({"-C", src, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base",
+         "--allow-empty"});
+    return git({"-C", src, "rev-parse", "HEAD"});
+}
+
+} // namespace
+
+TEST(ProjectState, GoldensByteEqual) {
+    const std::string full = ws::project_state_bytes("project: demo\nversion: 1\npath: /srv/demo\n", 3, false, 1000, "overlay");
+    EXPECT_EQ(full, golden_body("project-state"));
+    const std::string minimal = ws::project_state_bytes("project: old\nversion: 1\n", 1, true, 0, "");
+    EXPECT_EQ(minimal, golden_body("project-state-minimal"));
+}
+
+TEST(ProjectFile, FixtureAcceptedAndLandingRefused) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    const std::string path = dir.path() + "/warm/warm";
+    const std::string harness = "version: 1\nproject: p\npath: " + path + "\n";
+    auto ok = ws::parse_project_file(cfg, harness);
+    ASSERT_TRUE(ok) << ok.error().to_string();
+    EXPECT_EQ(ok->project, "p");
+    auto refused = ws::parse_project_file(cfg, "version: 1\nproject: p\nlanding: " + path + "\n");
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().to_string().find("field landing not found"), std::string::npos) << refused.error().to_string();
+}
+
+TEST(ProjectFile, SkillFolderAndRetiredKeys) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    const std::string documented =
+        "version: 1\nproject: p\nfolder:\n  lease_idle_seconds: 300           # optional\n";
+    auto parsed = ws::parse_project_file(cfg, documented);
+    ASSERT_TRUE(parsed) << parsed.error().to_string();
+    ASSERT_TRUE(parsed->folder.lease_idle_seconds);
+    EXPECT_EQ(*parsed->folder.lease_idle_seconds, 300.0);
+    auto sandbox = ws::parse_project_file(cfg, "version: 1\nproject: p\nsandbox:\n  network: false\n");
+    ASSERT_FALSE(sandbox);
+    EXPECT_NE(sandbox.error().to_string().find("sandbox"), std::string::npos);
+    auto worktree = ws::parse_project_file(cfg, "version: 1\nproject: p\nworktree:\n  root: /x\n  name: w-{name}\n");
+    ASSERT_FALSE(worktree);
+    EXPECT_NE(worktree.error().to_string().find("field worktree not found"), std::string::npos) << worktree.error().to_string();
+    auto negative = ws::parse_project_file(cfg, "version: 1\nproject: p\nfolder:\n  lease_idle_seconds: -1\n");
+    EXPECT_FALSE(negative);
+}
+
+TEST(ProjectFile, ReservedPrefixAndVersion) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    auto reserved = ws::parse_project_file(cfg, "version: 1\nproject: build-demo\n");
+    ASSERT_FALSE(reserved);
+    EXPECT_NE(reserved.error().to_string().find("reserved snapshot prefix"), std::string::npos);
+    auto version = ws::parse_project_file(cfg, "version: 2\nproject: demo\n");
+    ASSERT_FALSE(version);
+    EXPECT_NE(version.error().to_string().find("version must be 1, got 2"), std::string::npos);
+}
+
+TEST(PurgeRefusal, WhoMayPurge) {
+    struct Case {
+        const char *name;
+        int64_t owner;
+        int uid;
+        bool client;
+        const char *want;
+    };
+    const Case cases[] = {
+        {"owner", 1000, 1000, true, ""},
+        {"other uid", 1000, 1001, true, "created by uid 1000"},
+        {"no recorded owner", 0, 1000, true, "has no recorded owner, so only the operator"},
+        {"operator", 1000, 0, false, ""},
+        {"operator, no owner", 0, 0, false, ""},
+    };
+    for (const Case &c : cases) {
+        auto err = ws::purge_refusal("base", c.owner, c.uid, c.client);
+        if (c.want[0] == '\0') {
+            EXPECT_TRUE(err) << c.name << " " << (err ? "" : err.error().to_string());
+        } else {
+            ASSERT_FALSE(err) << c.name;
+            EXPECT_NE(err.error().to_string().find(c.want), std::string::npos) << c.name << " " << err.error().to_string();
+            EXPECT_EQ(err.error().errno_value, EINVAL) << c.name;
+        }
+    }
+}
+
+TEST(ProjectDown, RefusesOtherOwnersPurge) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    ws::ProjectRecord record;
+    record.name = "base";
+    record.file_text = "version: 1\nproject: base\n";
+    record.epoch = 1;
+    record.owner = 4242;
+    record.kind = "git";
+    ASSERT_TRUE(ws::save_project_state(cfg, record));
+    EnvGuard peer("BUILD_SNAPSHOTTER_PEER_UID", "1000");
+    auto refused = ws::project_down(cfg, "base", true);
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().to_string().find("created by uid 4242"), std::string::npos) << refused.error().to_string();
+    EXPECT_NE(refused.error().to_string().find("your uid 1000"), std::string::npos);
+    auto loaded = ws::load_project(cfg, "base");
+    ASSERT_TRUE(loaded);
+    EXPECT_FALSE(loaded->down);
+    EXPECT_EQ(loaded->owner, 4242);
+    ::setenv("BUILD_SNAPSHOTTER_PEER_UID", "4242", 1);
+    // Go's next failure is "no plugin". This slice opens the local store, so
+    // the owner's purge completes. Either way the owner check must not refuse.
+    auto owner = ws::project_down(cfg, "base", true);
+    if (!owner) {
+        EXPECT_EQ(owner.error().to_string().find("only that uid"), std::string::npos) << owner.error().to_string();
+    } else {
+        EXPECT_NE(owner->line.find("purged"), std::string::npos) << owner->line;
+    }
+}
+
+TEST(ProjectLifecycle, UpDownUpPurgeOnARealGitSource) {
+    ws::test::TempDir dir;
+    EnvGuard tmp("TMPDIR", dir.path());
+    auto cfg = config_of(dir.path());
+    const std::string src = dir.path() + "/src";
+    const std::string tip = make_source(src);
+    const std::string pack = pack_of(src, tip);
+    const std::string file = "version: 1\nproject: demo\n";
+    auto up = ws::project_up(cfg, file, pack, nullptr, tip);
+    ASSERT_TRUE(up) << up.error().to_string();
+    EXPECT_EQ(up->epoch, 1);
+    EXPECT_EQ(up->published, tip);
+    EXPECT_NE(up->line.find("project demo is up"), std::string::npos) << up->line;
+    EXPECT_TRUE(std::filesystem::exists(cfg.layout.projects + "/demo.git/refs/heads/published"));
+    EXPECT_EQ(ws::test::read_file(cfg.layout.projects + "/demo.git/refs/heads/published"), tip + "\n");
+    auto record = ws::load_project(cfg, "demo");
+    ASSERT_TRUE(record) << record.error().to_string();
+    EXPECT_FALSE(record->down);
+    EXPECT_EQ(record->kind, "git");
+    EXPECT_EQ(record->file_text, file);
+
+    auto down = ws::project_down(cfg, "demo", false);
+    ASSERT_TRUE(down) << down.error().to_string();
+    EXPECT_NE(down->line.find("nothing deleted"), std::string::npos) << down->line;
+    record = ws::load_project(cfg, "demo");
+    ASSERT_TRUE(record);
+    EXPECT_TRUE(record->down);
+    EXPECT_TRUE(std::filesystem::exists(cfg.layout.projects + "/demo.git"));
+
+    auto again = ws::project_up(cfg, file, {}, nullptr, {});
+    ASSERT_TRUE(again) << again.error().to_string();
+    EXPECT_NE(again->line.find("seeded false"), std::string::npos) << again->line;
+    record = ws::load_project(cfg, "demo");
+    ASSERT_TRUE(record);
+    EXPECT_FALSE(record->down);
+
+    auto purged = ws::project_down(cfg, "demo", true);
+    ASSERT_TRUE(purged) << purged.error().to_string();
+    EXPECT_NE(purged->line.find("is purged"), std::string::npos) << purged->line;
+    EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.git"));
+    EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.json"));
+    EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.claim"));
+    auto gone = ws::load_project(cfg, "demo");
+    EXPECT_FALSE(gone);
+    EXPECT_EQ(gone.error().errno_value, ENOENT);
+}
+
+TEST(ProjectRecovery, FinishExistingUpClearsDown) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    ws::set_project_recovery_config(cfg);
+    ws::ProjectRecord record;
+    record.name = "demo";
+    record.file_text = "version: 1\nproject: demo\n";
+    record.epoch = 4;
+    record.down = true;
+    record.kind = "git";
+    ASSERT_TRUE(ws::save_project_state(cfg, record));
+    {
+        auto hold = ws::write_up_journal(cfg.layout, "demo", 9);
+        ASSERT_TRUE(hold) << hold.error().to_string();
+    }
+    struct Sink : ws::AuditRecordSink {
+        std::string message;
+        int64_t epoch = 0;
+        void record(ws::Level, std::string_view message, std::vector<ws::Attr> attrs) override {
+            this->message = std::string(message);
+            for (const ws::Attr &attr : attrs) {
+                if (attr.key == "epoch") {
+                    epoch = attr.i;
+                }
+            }
+        }
+    } sink;
+    ws::finish_ups(cfg.layout, &sink);
+    EXPECT_FALSE(std::filesystem::exists(ws::up_journal_path(cfg.layout, "demo")));
+    auto loaded = ws::load_project(cfg, "demo");
+    ASSERT_TRUE(loaded) << loaded.error().to_string();
+    EXPECT_FALSE(loaded->down);
+    EXPECT_EQ(loaded->epoch, 4);
+    EXPECT_EQ(sink.message, "killed up rolled forward: project up");
+    EXPECT_EQ(sink.epoch, 4);
+    ws::set_project_recovery_config(std::nullopt);
+}
+
+#if defined(WS_TESTHOOKS)
+
+TEST(ProjectKillPoints, ForkedChildConverges) {
+    const char *points[] = {"up-journaled", "up-canonical", "up-seeded", "up-state-saved",
+                            "down-state-saved", "down-released-one", "purge-journaled", "purge-removing"};
+    for (const char *point : points) {
+        ws::test::TempDir dir;
+        EnvGuard tmp("TMPDIR", dir.path());
+        auto cfg = config_of(dir.path());
+        const std::string src = dir.path() + "/src";
+        const std::string tip = make_source(src);
+        const std::string pack = pack_of(src, tip);
+        const std::string file = "version: 1\nproject: demo\n";
+        const bool fresh = std::string(point) == "up-journaled" || std::string(point) == "up-canonical";
+        if (!fresh) {
+            auto up = ws::project_up(cfg, file, pack, nullptr, tip);
+            ASSERT_TRUE(up) << point << " " << up.error().to_string();
+            if (std::string(point) == "down-released-one" || std::string(point) == "purge-journaled" ||
+                std::string(point) == "purge-removing") {
+                auto store = ws::SnapshotStore::open_meta(cfg.layout.root);
+                ASSERT_TRUE(store) << point << " " << store.error().text;
+                const std::string parent = "demo.1.git-" + std::string(40, 'a');
+                const std::string child = "demo.1.git-" + std::string(40, 'b');
+                ASSERT_TRUE(store->prepare("active", "")) << store->prepare("active", "").error().text;
+                ASSERT_TRUE(store->commit(parent, "active")) << store->commit(parent, "active").error().text;
+                ASSERT_TRUE(store->prepare("active2", parent));
+                ASSERT_TRUE(store->commit(child, "active2"));
+                store->close();
+            }
+            if (std::string(point) == "up-seeded" || std::string(point) == "up-state-saved") {
+                auto down = ws::project_down(cfg, "demo", false);
+                ASSERT_TRUE(down) << down.error().to_string();
+            }
+        }
+        const pid_t pid = ::fork();
+        ASSERT_GE(pid, 0) << point;
+        if (pid == 0) {
+            ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point, 1);
+            std::expected<ws::ProjectOutcome, ws::IoError> ran = std::unexpected(ws::IoError{0});
+            if (std::string(point) == "up-journaled" || std::string(point) == "up-canonical" ||
+                std::string(point) == "up-seeded" || std::string(point) == "up-state-saved") {
+                const std::string objects = fresh ? pack : std::string{};
+                const std::string tip_arg = fresh ? tip : std::string{};
+                ran = ws::project_up(cfg, file, objects, nullptr, tip_arg);
+            } else {
+                ran = ws::project_down(cfg, "demo", point[0] != 'd' || std::string(point) != "down-state-saved");
+            }
+            ::_exit(ran ? 0 : 2);
+        }
+        int status = 0;
+        ASSERT_EQ(::waitpid(pid, &status, 0), pid) << point;
+        EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) << point << " status " << status;
+
+        if (std::string(point) == "up-journaled" || std::string(point) == "up-canonical") {
+            if (std::string(point) == "up-journaled") {
+                const std::string journal = ws::test::read_file(ws::up_journal_path(cfg.layout, "demo"));
+                std::string body = golden_body("up-journal");
+                const auto pid_at = body.find("<volatile:pid>");
+                ASSERT_NE(pid_at, std::string::npos);
+                auto parsed = ws::json::parse(journal);
+                ASSERT_TRUE(parsed) << journal;
+                body.replace(pid_at, std::string("<volatile:pid>").size(), std::to_string(parsed->field("pid")->integer()));
+                std::string got = journal;
+                const std::string from = cfg.layout.projects;
+                for (std::size_t at = 0; (at = got.find(from, at)) != std::string::npos; at += std::string("/corpus/projects").size()) {
+                    got.replace(at, from.size(), "/corpus/projects");
+                }
+                EXPECT_EQ(got, body) << point;
+            }
+            ws::finish_ups(cfg.layout, nullptr);
+            EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.git")) << point;
+            EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.json")) << point;
+            EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.claim")) << point;
+            EXPECT_FALSE(std::filesystem::exists(ws::up_journal_path(cfg.layout, "demo"))) << point;
+            auto restored = ws::project_up(cfg, file, pack, nullptr, tip);
+            EXPECT_TRUE(restored) << point << " " << restored.error().to_string();
+        } else if (std::string(point) == "up-seeded" || std::string(point) == "up-state-saved") {
+            ws::set_project_recovery_config(cfg);
+            ws::finish_ups(cfg.layout, nullptr);
+            ws::set_project_recovery_config(std::nullopt);
+            auto loaded = ws::load_project(cfg, "demo");
+            ASSERT_TRUE(loaded) << point << " " << loaded.error().to_string();
+            EXPECT_FALSE(loaded->down) << point;
+            EXPECT_FALSE(std::filesystem::exists(ws::up_journal_path(cfg.layout, "demo"))) << point;
+        } else if (std::string(point) == "down-state-saved") {
+            auto loaded = ws::load_project(cfg, "demo");
+            ASSERT_TRUE(loaded) << loaded.error().to_string();
+            EXPECT_TRUE(loaded->down);
+            EXPECT_TRUE(std::filesystem::exists(cfg.layout.projects + "/demo.git"));
+        } else if (std::string(point) == "down-released-one") {
+            EXPECT_TRUE(std::filesystem::exists(ws::release_journal_path(cfg.layout, "demo"))) << point;
+            ws::finish_releases(cfg.layout);
+            EXPECT_FALSE(std::filesystem::exists(ws::release_journal_path(cfg.layout, "demo")));
+            auto store = ws::SnapshotStore::open_meta(cfg.layout.root);
+            ASSERT_TRUE(store);
+            auto left = store->walk([&](const ws::SnapInfo &info) -> std::expected<void, ws::SnapError> {
+                EXPECT_FALSE(info.name.starts_with("demo.")) << info.name;
+                return {};
+            });
+            EXPECT_TRUE(left) << left.error().text;
+            store->close();
+        } else {
+            EXPECT_TRUE(std::filesystem::exists(ws::purge_journal_path(cfg.layout, "demo"))) << point;
+            if (std::string(point) == "purge-journaled") {
+                const std::string journal = ws::test::read_file(ws::purge_journal_path(cfg.layout, "demo"));
+                auto parsed = ws::json::parse(journal);
+                ASSERT_TRUE(parsed) << journal;
+                EXPECT_EQ(parsed->field("project")->str(), "demo");
+            }
+            ws::finish_purges(cfg.layout);
+            EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.git")) << point;
+            EXPECT_FALSE(std::filesystem::exists(cfg.layout.projects + "/demo.json")) << point;
+            EXPECT_FALSE(std::filesystem::exists(ws::purge_journal_path(cfg.layout, "demo"))) << point;
+            auto restored = ws::project_up(cfg, file, pack, nullptr, tip);
+            EXPECT_TRUE(restored) << point << " " << restored.error().to_string();
+        }
+    }
+}
+
+#endif

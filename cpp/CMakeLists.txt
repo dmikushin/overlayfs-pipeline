@@ -139,6 +139,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/project_claim.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/project.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"

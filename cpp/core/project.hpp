@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Git project lifecycle (internal/engine/project.go load/save/parse and
+// git_source.go up/down/releaseProjectSnapshots, journal.go runPurge and
+// finishExistingUp). Composes the landed writers: the up journal and its
+// lock, the purge and release journals, the claim file, the canonical
+// repository, and the snapshot store.
+//
+// A project file without a path does not seed a snapshot. A path needs the
+// seed function the caller registers (ProjectConfig::seed): the snapshot
+// checkout command is not this slice. finish_existing_up clears Down and,
+// when the file names a path, calls ProjectConfig::restore when one is
+// registered. An unregistered restore is an error, and finish_ups leaves the
+// journal for the next round, which is Go's path when restoreProject fails.
+
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/atomic_write.hpp"
+#include "core/audit.hpp"
+#include "core/journal.hpp"
+
+namespace ws {
+
+inline constexpr std::string_view kGitKind = "git";
+inline constexpr int kMaxProjectName = 64;
+
+/// The project file (project.go projectFile). Pointer-valued folder fields are
+/// nullopt when the key was absent, so a stored 0 is distinct from absent.
+struct FolderSpec {
+    std::string max_upper_bytes;
+    std::string trash_max_bytes;
+    std::vector<std::string> build_dirs;
+    std::vector<std::string> ignored_work;
+    std::optional<double> idle_reap_hours;
+    std::optional<double> lease_idle_seconds;
+};
+
+struct ProjectFile {
+    int version = 0;
+    std::string project;
+    std::string path;
+    std::string restart{"unless-stopped"};
+    bool has_folder = false;
+    FolderSpec folder;
+};
+
+/// projectState (project.go:225). owner 0 and an empty kind are omitted on
+/// write (omitempty). The bytes are tests/formats/project-state*.golden.
+struct ProjectRecord {
+    std::string name;
+    std::string repo;
+    std::string file_text;
+    ProjectFile file;
+    int64_t epoch = 0;
+    bool down = false;
+    int64_t owner = 0;
+    std::string kind;
+};
+
+struct ProjectOutcome {
+    /// The line Go writes to clientStdout, including the trailing newline.
+    std::string line;
+    int64_t epoch = 0;
+    std::string published;
+    bool seeded = false;
+    int released = 0;
+};
+
+/// What up needs that is not on Layout. project_paths is config project_paths.
+/// seed is prepareSourceSnapshotCommand's stand-in: called when the file names
+/// a path and the published tip has no checkout yet. restore is restoreProject's
+/// stand-in, used by finish_existing_up. Null means the step is not registered.
+struct ProjectConfig {
+    Layout layout;
+    std::vector<std::string> project_paths;
+    std::string view;
+    std::string socket;
+    std::string log_file;
+    std::string config_path;
+    std::chrono::milliseconds lock_wait{5000};
+    std::chrono::milliseconds lock_timeout{5000};
+    std::function<std::expected<void, IoError>(const ProjectRecord &, int64_t epoch, std::string_view tip)> seed;
+    std::function<std::expected<void, IoError>(const ProjectConfig &, std::string_view name)> restore;
+};
+
+/// The config finish_ups uses when it rolls an existing project forward.
+/// Unset: a config whose layout is the one finish_ups was given and whose
+/// project_paths is empty, so a stored file that names a path fails to load
+/// and the journal stays. The daemon sets this to the config it serves.
+void set_project_recovery_config(std::optional<ProjectConfig> cfg);
+
+/// encoding/json of projectState, plus the newline saveState appends.
+std::string project_state_bytes(std::string_view file, int64_t epoch, bool down, int64_t owner,
+                                std::string_view kind);
+
+/// parseProjectFile. The error text starts with "project file: ".
+std::expected<ProjectFile, IoError> parse_project_file(const ProjectConfig &cfg, std::string_view data);
+
+std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std::string_view name);
+std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const ProjectRecord &record);
+
+/// git_source.go up. FILE is the project file. OBJECTS is the client's pack
+/// (empty: no --source). MODULES is the submodule tar, or nullptr. TIP is the
+/// full commit id --source names.
+std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std::string_view file,
+                                                  std::string_view objects, const std::string *modules,
+                                                  std::string_view tip);
+
+/// git_source.go down. PURGE is -purge. A client (BUILD_SNAPSHOTTER_PEER_UID
+/// set) may purge only a base whose owner is that uid (ruling R2).
+std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, std::string_view name, bool purge);
+
+/// purgeRefusal. CLIENT false is the operator and is never refused here.
+std::expected<void, IoError> purge_refusal(std::string_view name, int64_t owner, int uid, bool client);
+
+/// gitBase.PurgePaths, in Go's order.
+std::vector<std::string> git_purge_paths(const ProjectConfig &cfg, std::string_view name);
+
+/// runPurge. A missing journal is success. The kill point purge-removing fires
+/// after the first path is removed.
+std::expected<void, IoError> run_purge(const Layout &layout, std::string_view name);
+
+/// releaseProjectSnapshots. Opens the snapshot store at layout.root. The kill
+/// point down-released-one fires after each snapshot this call removes.
+std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name);
+
+/// finishExistingUp. A record that does not load is an error (the journal
+/// stays). A record with Down set is saved with Down cleared, under the state
+/// lock. A file that names a path is then handed to the registered restore.
+std::expected<void, IoError> finish_existing_up(const Layout &layout, std::string_view name,
+                                                AuditRecordSink *audit);
+
+void finish_purges(const Layout &layout);
+void finish_releases(const Layout &layout);
+
+} // namespace ws
