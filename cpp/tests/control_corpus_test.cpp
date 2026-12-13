@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -204,9 +205,9 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
 
 class Server {
 public:
-    explicit Server(std::string dir, bool hold = false, int cleanup = 1)
+    explicit Server(std::string dir, bool hold = false, int cleanup = 1, int request_timeout = 5)
         : dir_(std::move(dir)), sock_(dir_ + "/s/control.sock"), ready_(dir_ + "/ready"), log_(dir_ + "/server.log"),
-          hold_(hold), cleanup_(cleanup) {}
+          hold_(hold), cleanup_(cleanup), request_timeout_(request_timeout) {}
     ~Server() { stop(); }
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;
@@ -225,7 +226,7 @@ public:
                 ::dup2(logfd, STDOUT_FILENO);
                 ::dup2(logfd, STDERR_FILENO);
             }
-            std::string timeout = "5";
+            std::string timeout = std::to_string(request_timeout_);
             std::string cleanup = std::to_string(cleanup_);
             const char *argv[] = {WS_CONTROL,
                                   "--control",
@@ -289,6 +290,7 @@ private:
     std::string log_;
     bool hold_;
     int cleanup_;
+    int request_timeout_;
     pid_t pid_ = -1;
 };
 
@@ -341,9 +343,9 @@ bool send_with_fds(int fd, const std::string &bytes, const std::vector<int> &rig
     return ::sendmsg(fd, &msg, 0) == static_cast<ssize_t>(bytes.size());
 }
 
-std::string read_line(int fd) {
+std::string read_line(int fd, int timeout_seconds = 3) {
     timeval tv {};
-    tv.tv_sec = 3;
+    tv.tv_sec = timeout_seconds;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     std::string out;
     char buf[1024];
@@ -609,6 +611,55 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
     EXPECT_EQ(over_json->field("exit")->integer(), 2);
     EXPECT_EQ(over_json->field("error")->str(),
               "request line too long: 65537 bytes without a newline (limit 65536)");
+}
+
+// daemon.go sets one absolute deadline for the whole request read. A client
+// that dribbles one byte per slow-write interval must be cut at that deadline,
+// not kept alive by each byte restarting a per-recvmsg wait: with request
+// timeout 1 s and 8 bytes every 300 ms, a per-recvmsg bound alone would answer
+// only after ~2.4 s (or never, at a dribble slower than the timeout).
+TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    Server server(dir.path(), false, 1, 1);
+    ASSERT_TRUE(server.start()) << server.log();
+    const int fd = connect_sock(server.sock());
+    ASSERT_GE(fd, 0);
+    // The clock starts here and stops at the refusal; the bound below is 2 s
+    // for a 1 s deadline, so scheduling jitter of a few hundred ms neither
+    // hides a per-recvmsg bound (which answers at earliest after a full
+    // 300 ms tick past 1 s) nor fails a correct one.
+    const auto start = std::chrono::steady_clock::now();
+    ssize_t sent = 0;
+    bool readable = false;
+    const std::string bytes = request_line({"status"}, false, false) + "\n";
+    for (std::size_t i = 0; i < bytes.size() && !readable; ++i) {
+        if (::send(fd, bytes.data() + i, 1, MSG_NOSIGNAL) != 1) {
+            break;
+        }
+        ++sent;
+        pollfd one {};
+        one.fd = fd;
+        one.events = POLLIN;
+        readable = ::poll(&one, 1, 0) > 0;
+        if (!readable) {
+            ::usleep(300000);
+        }
+    }
+    // Bounded even on a regression, so a server that never answers fails the
+    // elapsed assertion below instead of hanging the suite.
+    const std::string reply = read_line(fd, 3);
+    const long elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    ::close(fd);
+    std::fprintf(stderr, "dribble: refusal after %ld ms, %zd of %zu bytes sent\n", elapsed_ms, sent, bytes.size());
+    EXPECT_LT(static_cast<std::size_t>(sent), bytes.size()) << "every byte was accepted; saw " << reply;
+    EXPECT_LT(elapsed_ms, 2000) << "refusal took " << elapsed_ms << " ms with request timeout 1 s";
+    auto parsed = ws::json::parse(reply);
+    ASSERT_TRUE(parsed.has_value()) << reply << " after " << elapsed_ms << " ms\n" << server.log();
+    EXPECT_EQ(parsed->field("exit")->integer(), 2);
+    EXPECT_EQ(parsed->field("error")->str(), "read request: i/o timeout");
+    EXPECT_EQ(parsed->field("request")->str().size(), 12u);
 }
 
 TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {

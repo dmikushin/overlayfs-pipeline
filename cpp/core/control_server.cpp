@@ -30,6 +30,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -108,6 +109,9 @@ void take_rights(msghdr &msg, std::vector<int> &fds) {
 
 ReadResult read_request(int fd) {
     ReadResult out;
+    std::string data;
+    alignas(cmsghdr) char control[CMSG_LEN(kMaxDescriptors * 4)];
+    char buf[kMaxRequest];
     std::string data;
     alignas(cmsghdr) char control[CMSG_LEN(kMaxDescriptors * 4)];
     char buf[kMaxRequest];
@@ -491,11 +495,40 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
     signal_group(pid, SIGKILL);
 }
 
-void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
+void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
+                       std::mutex &conns_mu, std::vector<int> &conns, int handoff_fd) {
     const std::string request_id = new_request_id();
-    set_timeout(fd, SO_RCVTIMEO, options.request_timeout_seconds);
-    ReadResult read = read_request(fd);
+    // The connection is out of the unread stage the moment its request is read,
+    // whatever its outcome, so the accept loop's next admission.connect() sees
+    // the slot free. A connection that ends before its request is read is
+    // released on whichever path returns from here early.
+    //
+    // This differs from Go deliberately. daemon.go:handle releases before
+    // runRequest, whose first act is admit(); the pair then emits no request id
+    // when the request line is not read or not parsed, so the order carries no
+    // information, but a connection admitted in between is refused "busy: ...
+    // not read yet" against a server that is not busy. Measured on the parent
+    // tree: 28 of 300 runs of
+    // ControlCorpus.RefusalsMatchGoldensAndAllowedRequestsAreFramed.
+    auto leave_unread = [&] {
+        unread.release();
+        const char byte = 1;
+        const ssize_t woke = ::write(handoff_fd, &byte, 1);
+        (void)woke;
+    };
+    struct LeaveOnDestruction {
+        bool armed = true;
+        std::function<void()> leave;
+        ~LeaveOnDestruction() {
+            if (armed) {
+                leave();
+            }
+        }
+    } unread_released{true, leave_unread};
+    ReadResult read = read_request(fd, options.request_timeout_seconds);
     set_timeout(fd, SO_RCVTIMEO, 0);
+    unread_released.armed = false;
+    leave_unread();
     struct FdCloser {
         std::vector<int> *fds;
         ~FdCloser() { close_fds(*fds); }
@@ -503,6 +536,23 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     auto reply = [&](Reply body) {
         body.request = request_id;
         write_reply(fd, body, options.request_timeout_seconds);
+        // The reply is the end of this connection (daemon.go closes it after
+        // the reply; the client sends nothing after its request). Dropped from
+        // the stop list under conns_mu before close, so a concurrent stop()
+        // cannot shut down an fd number a new connection already holds. The
+        // connection also leaves the unread stage here, not at the worker's
+        // return: a client that never closes must not hold the next client's
+        // slot as "not read yet".
+        {
+            std::lock_guard lock(conns_mu);
+            for (int &one : conns) {
+                if (one == fd) {
+                    one = -1;
+                }
+            }
+        }
+        leave_unread();
+        ::close(fd);
     };
     if (!read.ok) {
         reply(Reply{kExitUsage, read.error, {}});
@@ -512,7 +562,6 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         reply(Reply{kExitUsage, why, {}});
         return;
     }
-    unread.release();
     const bool read_only = !read.request.argv.empty() && read_only_command(read.request.argv[0]);
     Admission::Hold slot = admission.admit(peer.uid, read_only);
     if (!slot.why.empty()) {
@@ -543,6 +592,9 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             terminate_group(child.pid, options.cleanup_timeout_seconds);
         }
     });
+    // The watcher stops only when the reply closes the connection, so joining
+    // it is the sign that the client has had the whole reply.
+    std::atomic<bool> replied{false};
     std::thread watcher([&] {
         char byte = 0;
         for (;;) {
@@ -551,9 +603,11 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
                 continue;
             }
             if (n <= 0) {
-                const char hang = 'h';
-                const ssize_t w = ::write(hangup[1], &hang, 1);
-                (void)w;
+                if (!replied.load()) {
+                    const char hang = 'h';
+                    const ssize_t w = ::write(hangup[1], &hang, 1);
+                    (void)w;
+                }
                 return;
             }
         }
@@ -571,11 +625,11 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     const int code = wait_status(status);
     reply(Reply{code, {}, {}});
     // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
+    replied.store(true);
     ::shutdown(fd, SHUT_RDWR);
     watcher.join();
     ::close(hangup[0]);
     ::close(hangup[1]);
-    (void)slot;
 }
 
 int listen_socket(const std::string &path, std::string &error) {
@@ -700,7 +754,11 @@ int serve(const ServerOptions &options) {
     std::mutex conns_mu;
     std::vector<int> conns;
     std::atomic<bool> stopping{false};
+    std::atomic<bool> stopped{false};
     auto stop = [&] {
+        if (stopped.exchange(true)) {
+            return;
+        }
         stopping.store(true);
         ::shutdown(listen_fd, SHUT_RDWR);
         ::close(listen_fd);
@@ -712,6 +770,28 @@ int serve(const ServerOptions &options) {
         }
         kill_children();
     };
+    // Every exit path runs this: SIGTERM and SIGINT, a poll or accept error, and
+    // a thread that fails to start (std::bad_alloc). A worker left unjoined
+    // would destroy a joinable std::thread, which calls std::terminate and
+    // leaves the listening socket and the children behind.
+    struct OnExit {
+        std::function<void()> stop;
+        std::mutex *mu;
+        std::vector<std::thread> *threads;
+        ~OnExit() {
+            stop();
+            std::lock_guard lock(*mu);
+            for (std::thread &worker : *threads) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        }
+    } on_exit{stop, &threads_mu, &threads};
+    // Set by a worker when a request left the unread stage: admission.connect()
+    // runs only in this loop, so taking the turn through this pipe before the
+    // next accept makes every later connection observe every completed read.
+    const int handoff_fd = ::dup(pipes[0]);
     for (;;) {
         pollfd pfds[2] {};
         pfds[0].fd = listen_fd;
@@ -725,7 +805,17 @@ int serve(const ServerOptions &options) {
             }
             break;
         }
-        if ((pfds[1].revents & POLLIN) != 0 || stopping.load()) {
+        if ((pfds[1].revents & POLLIN) != 0) {
+            // The stop self-pipe: the signal handler wrote the byte. Drain it
+            // before the break so the pipe does not stay readable.
+            char drain[64];
+            const ssize_t n = ::read(pipes[0], drain, sizeof drain);
+            (void)n;
+            if (stopping.load()) {
+                break;
+            }
+        }
+        if (stopping.load()) {
             break;
         }
         if ((pfds[0].revents & POLLIN) == 0) {
@@ -761,30 +851,23 @@ int serve(const ServerOptions &options) {
             std::lock_guard lock(conns_mu);
             conns.push_back(fd);
         }
-        std::thread worker([&, fd, cred, hold = std::move(unread)]() mutable {
-            handle_connection(options, fd, *cred, admission, std::move(hold));
-            {
-                std::lock_guard lock(conns_mu);
-                for (int &one : conns) {
-                    if (one == fd) {
-                        one = -1;
-                    }
-                }
-            }
-            ::close(fd);
-        });
-        std::lock_guard lock(threads_mu);
-        threads.push_back(std::move(worker));
-    }
-    stop();
-    {
-        std::lock_guard lock(threads_mu);
-        for (std::thread &worker : threads) {
-            if (worker.joinable()) {
-                worker.join();
-            }
+        // Stored under the lock the exit path joins under, so a worker created
+        // as the loop is stopping is joined and not left joinable. A thread
+        // that cannot start leaves no child behind: the server stops, and the
+        // exit path kills this connection's child with the rest.
+        try {
+            std::lock_guard lock(threads_mu);
+            threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
+                // reply() answers every path and closes fd itself; the worker
+                // only exits, so no second close can hit a reused descriptor.
+                handle_connection(options, fd, *cred, admission, std::move(hold), conns_mu, conns, handoff_fd);
+            });
+        } catch (const std::system_error &error) {
+            std::fprintf(stderr, "control: stopping: worker thread: %s\n", error.what());
+            break;
         }
     }
+    ::close(handoff_fd);
     ::unlink(options.socket_path.c_str());
     ::close(pipes[0]);
     ::close(pipes[1]);
