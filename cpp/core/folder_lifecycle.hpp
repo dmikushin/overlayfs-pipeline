@@ -31,6 +31,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/audit.hpp"
 #include "core/folder_fuse.hpp"
 #include "core/journal_folder.hpp"
 #include "core/snapstore.hpp"
@@ -110,6 +111,9 @@ struct LifecycleWorld {
     double lease_idle_seconds = 300;
     bool check_linger = true;
     ShadowTake take_shadow;
+    /// The folder pass's audit sink (folderTickAfter, folderReap). Null writes
+    /// nothing: the daemon passes its session, a test a recorder.
+    AuditRecordSink *audit = nullptr;
 };
 
 struct FolderCreateResult {

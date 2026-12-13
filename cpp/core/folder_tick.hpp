@@ -11,6 +11,10 @@
 // This slice does not load project YAML. now_ns 0 is CLOCK_REALTIME, which is
 // what Go's time.Now is; a test passes the clock so the same record decides
 // the same branch Go's comparison would.
+//
+// idle_hours is printed as a float64 (format_idle, json_float_text), and the
+// lease keep and folderReap's outcome go to world.audit (folderTickAfter's
+// logger.Info lines); a null sink writes nothing.
 
 #pragma once
 

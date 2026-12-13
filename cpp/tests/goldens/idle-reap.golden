@@ -1,0 +1,54 @@
+# recorded by cpp/tests/goldens/idle_reap_probe.go
+# toolchain go1.27.1-X:nodwarf5
+json 4038fffffffece94 24.99999999972222
+slog 4038fffffffece94 24.99999999972222
+json 4038fffffffece95 24.999999999722224
+slog 4038fffffffece95 24.999999999722224
+json 0000000000000000 0
+slog 0000000000000000 0
+json 3ff8000000000000 1.5
+slog 3ff8000000000000 1.5
+json 4039000000000000 25
+slog 4039000000000000 25
+json 3fb999999999999a 0.1
+slog 3fb999999999999a 0.1
+json 3e7ad7f29abcaf48 1e-7
+slog 3e7ad7f29abcaf48 1e-7
+json 3eb0c6f7a0b5ed8d 0.000001
+slog 3eb0c6f7a0b5ed8d 0.000001
+json 444b1ae4d6e2ef50 1e+21
+slog 444b1ae4d6e2ef50 1e+21
+json 4415af1d78b58c40 100000000000000000000
+slog 4415af1d78b58c40 100000000000000000000
+json 441ac53a7e04bcda 123456789012345680000
+slog 441ac53a7e04bcda 123456789012345680000
+json 8000000000000000 -0
+slog 8000000000000000 -0
+json 0000000000000001 5e-324
+slog 0000000000000001 5e-324
+json 7fefffffffffffff 1.7976931348623157e+308
+slog 7fefffffffffffff 1.7976931348623157e+308
+json 7ff0000000000000 refused json: unsupported value: +Inf
+slog 7ff0000000000000 "!ERROR:json: unsupported value: +Inf"
+json fff0000000000000 refused json: unsupported value: -Inf
+slog fff0000000000000 "!ERROR:json: unsupported value: -Inf"
+json 7ff8000000000001 refused json: unsupported value: NaN
+slog 7ff8000000000001 "!ERROR:json: unsupported value: NaN"
+# round trip: the idle the printed line holds after stamp + idle * 3600.0 * 1e9 ns
+roundtrip 4038fffffffece95 24.999999999722224
+roundtrip 4038fffffffece95 24.999999999722224
+roundtrip 0000000000000000 0
+roundtrip 3ff8000000000000 1.5
+roundtrip 4039000000000000 25
+roundtrip 3fb999999999999a 0.1
+roundtrip 3e7ad7edb7bcb611 9.999972222222222e-8
+roundtrip 3eb0c6f7a0b5ed8d 0.000001
+roundtrip c1438bffe4ddaebe -2562047.7880152157
+roundtrip c1438bffe4ddaebe -2562047.7880152157
+roundtrip c1438bffe4ddaebe -2562047.7880152157
+roundtrip 0000000000000000 0
+roundtrip 0000000000000000 0
+roundtrip c1438bffe4ddaebe -2562047.7880152157
+roundtrip c1438bffe4ddaebe -2562047.7880152157
+roundtrip c1438bffe4ddaebe -2562047.7880152157
+roundtrip c1438bffe4ddaebe -2562047.7880152157
