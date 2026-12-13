@@ -1,0 +1,11 @@
+argv: sweep
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 1
+reply.error: 
+stdout: kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=false
+stderr: |
+  workspaced: request <request-id> (explain: workspaced explain <request-id>)
+  time=<time> level=ERROR msg="sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything" component=workspaced op=sweep request=<request-id> invocation=<invocation> pid=<pid> exit=1

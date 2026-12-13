@@ -1,0 +1,9 @@
+argv: folder -op create -project alpha -objects-fd 3
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: folder: 0 descriptors sent for 1 descriptor flags (not allowed)
+stdout: 
+stderr: 

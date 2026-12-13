@@ -1,0 +1,11 @@
+argv: up -file-fd 3
+fds: stdin stdout stderr project-file
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request <request-id> (explain: workspaced explain <request-id>)
+  time=<time> level=ERROR msg="project file: path \"<tmpdir>/src/alpha\" overlaps the pipeline's directory <tmpdir>" component=workspaced op=up request=<request-id> invocation=<invocation> pid=<pid> exit=2

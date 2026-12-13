@@ -1,0 +1,9 @@
+argv: down -- -project
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: down: "--" is not allowed here through the control socket
+stdout: 
+stderr: 

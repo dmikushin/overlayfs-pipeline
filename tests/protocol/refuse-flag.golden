@@ -1,0 +1,9 @@
+argv: ps -verbose
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: ps: flag "-verbose" is not allowed through the control socket
+stdout: 
+stderr: 

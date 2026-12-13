@@ -1,0 +1,9 @@
+argv: ps
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 0
+reply.error: 
+stdout: PROJECT	STATE	EPOCH	PUBLISHED	GENERATION
+stderr: workspaced: request <request-id> (explain: workspaced explain <request-id>)

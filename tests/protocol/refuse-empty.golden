@@ -1,0 +1,9 @@
+argv: 
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: empty request
+stdout: 
+stderr: 

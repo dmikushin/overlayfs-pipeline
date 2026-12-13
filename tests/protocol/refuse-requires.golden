@@ -1,0 +1,9 @@
+argv: down
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: down requires -project (not allowed without it)
+stdout: 
+stderr: 

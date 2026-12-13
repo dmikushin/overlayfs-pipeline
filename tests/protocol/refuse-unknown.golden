@@ -1,0 +1,9 @@
+argv: frobnicate
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: command "frobnicate" is not allowed through the control socket (allowed: up down ps config logs explain project status list head sweep folder); operators run it as the service user with -config
+stdout: 
+stderr: 
