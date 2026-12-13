@@ -6,9 +6,6 @@
 #include "core/audit.hpp"
 
 #include <fcntl.h>
-#include <time.h>
-
-#include <unistd.h>
 
 #include <algorithm>
 #include <charconv>
@@ -19,6 +16,7 @@
 
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
+#include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
 #include "sys/stdfs.hpp"
@@ -370,18 +368,13 @@ std::string json_float(double value) {
 }
 
 std::string now_rfc3339() {
-    struct timespec ts {};
-    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) {
-        ts.tv_sec = 0;
-        ts.tv_nsec = 0;
-    }
-    struct tm local {};
-    if (::localtime_r(&ts.tv_sec, &local) == nullptr) {
+    const sysx::Realtime ts = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(ts.sec);
+    if (!local.ok) {
         return format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
     }
-    return format_rfc3339_nano(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour,
-                               local.tm_min, local.tm_sec, static_cast<int>(ts.tv_nsec),
-                               static_cast<int>(local.tm_gmtoff));
+    return format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute, local.second,
+                               ts.nsec, local.offset_seconds);
 }
 
 std::string level_string(Level level) {
@@ -848,11 +841,11 @@ std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(LogConf
     identity.component = std::string(kProgramName);
     identity.op = std::string(op);
     identity.invocation = new_id12();
-    identity.pid = ::getpid();
-    const char *request = std::getenv(std::string(kRequestEnv).c_str());
+    identity.pid = sysx::get_pid();
+    const std::string request = sysx::get_env(kRequestEnv);
     if (op == "daemon") {
         identity.has_request = false;
-    } else if (request != nullptr && request[0] != '\0') {
+    } else if (!request.empty()) {
         identity.request = request;
     } else {
         identity.request = identity.invocation;
