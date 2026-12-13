@@ -101,6 +101,35 @@ std::expected<std::string, IoError> service_git_output(const FolderRecord &folde
                                                       std::string_view gitdir,
                                                       const std::vector<std::string> &args);
 
+/// The same run with the folder's alternates replaced by ALTERNATES (the
+/// environment Go's folderGitEnv builds; restore_alternates names the plan's
+/// object store first). Trimmed stdout, the error text above.
+std::expected<std::string, IoError> service_git_output_at(const FolderRecord &folder,
+                                                         std::string_view gitdir,
+                                                         const std::vector<std::string> &alternates,
+                                                         const std::vector<std::string> &args);
+
+/// The same run that keeps the exit status, untrimmed, as Go's
+/// restoreRunner.merge reads it (merge-tree exits 1 on a conflict and its
+/// stdout is still the answer).
+struct ServiceGitRun {
+    int code = 0;
+    std::string out;
+    std::string err;
+};
+std::expected<ServiceGitRun, IoError> service_git_output_status(const FolderRecord &folder,
+                                                               std::string_view gitdir,
+                                                               const std::vector<std::string> &alternates,
+                                                               const std::vector<std::string> &args);
+
+/// copyObjects: loose objects and packs, never info/ or a quarantine. Creates
+/// DST when it is missing, as filepath.WalkDir needs.
+std::expected<void, IoError> copy_objects_to(std::string_view src, std::string_view dst);
+
+/// keepPlanObjects: the plan's objects into the folder's shadow repository,
+/// under its objects lock. Nothing when the plan has no objects.
+std::expected<void, IoError> keep_plan_objects(const FolderRecord &folder);
+
 /// The argv of the last git this process exec'd (program name first). Tests
 /// compare it to the builder. Empty before any run.
 const std::vector<std::string> &last_git_argv();

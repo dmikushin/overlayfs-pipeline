@@ -19,6 +19,7 @@
 
 #include <fcntl.h>
 #include <linux/openat2.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -1242,14 +1243,22 @@ std::expected<void, IoError> sanitize_folder_repo(std::string_view repo, std::st
     return {};
 }
 
-std::expected<std::string, IoError> service_git_output(const FolderRecord &folder, std::string_view gitdir,
-                                                      const std::vector<std::string> &args) {
-    auto env = folder_git_env(gitdir, folder_alternates(folder));
+std::expected<ServiceGitRun, IoError> service_git_output_status(const FolderRecord &folder, std::string_view gitdir,
+                                                               const std::vector<std::string> &alternates,
+                                                               const std::vector<std::string> &args) {
+    // The environment is set, not appended (as Go's exec.Cmd.Env replaces the
+    // environment): a GIT_INDEX_FILE this process inherited -- the test binary
+    // that seeds a fixture and then runs the job in it -- must not reach git,
+    // or write-tree and read-tree act on the test's index instead of the
+    // view's. Measured: FolderRestore.Differential failed every fixture with
+    // "read index" (or git's "exit status 128") because the plan's git runs
+    // read the test process's GIT_INDEX_FILE.
+    auto env = folder_git_env(gitdir, alternates);
     env.push_back("GIT_NO_LAZY_FETCH=1");
     env.push_back("GIT_NO_REPLACE_OBJECTS=1");
     const auto argv = service_git_argv(folder, args);
     const auto ran = run_git(argv, env, {});
-    if (ran.code != 0) {
+    if (ran.code < 0) {
         std::string joined;
         for (std::size_t i = 0; i < args.size(); ++i) {
             if (i != 0) {
@@ -1257,11 +1266,68 @@ std::expected<std::string, IoError> service_git_output(const FolderRecord &folde
             }
             joined.append(args[i]);
         }
-        return std::unexpected(fail(ran.code < 0 ? EIO : ran.code,
-                                    "folder " + folder.id + ": git " + joined + ": exit status " +
-                                        std::to_string(ran.code) + ": " + trim_space(ran.err)));
+        return std::unexpected(
+            fail(EIO, "folder " + folder.id + ": git " + joined + ": exit status " + std::to_string(ran.code) + ": " +
+                          trim_space(ran.err)));
     }
-    return trim_space(ran.out);
+    return ServiceGitRun{ran.code, ran.out, ran.err};
+}
+
+std::expected<std::string, IoError> service_git_output_at(const FolderRecord &folder, std::string_view gitdir,
+                                                         const std::vector<std::string> &alternates,
+                                                         const std::vector<std::string> &args) {
+    auto ran = service_git_output_status(folder, gitdir, alternates, args);
+    if (!ran) {
+        return std::unexpected(ran.error());
+    }
+    if (ran->code != 0) {
+        std::string joined;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (i != 0) {
+                joined.push_back(' ');
+            }
+            joined.append(args[i]);
+        }
+        return std::unexpected(fail(ran->code < 0 ? EIO : ran->code,
+                                    "folder " + folder.id + ": git " + joined + ": exit status " +
+                                        std::to_string(ran->code) + ": " + trim_space(ran->err)));
+    }
+    return trim_space(ran->out);
+}
+
+std::expected<std::string, IoError> service_git_output(const FolderRecord &folder, std::string_view gitdir,
+                                                      const std::vector<std::string> &args) {
+    return service_git_output_at(folder, gitdir, folder_alternates(folder), args);
+}
+
+std::expected<void, IoError> copy_objects_to(std::string_view src, std::string_view dst) {
+    return copy_objects(std::string(src), std::string(dst));
+}
+
+std::expected<void, IoError> keep_plan_objects(const FolderRecord &folder) {
+    const std::string src = join_path(join_path(folder.store, "rechain-plan"), "objects");
+    if (!file_exists(src)) {
+        return {};
+    }
+    if (auto ensured = ensure_shadow_repo(folder); !ensured) {
+        return ensured;
+    }
+    // lockShadowObjects: flock of <repo>.objects-lock, held to the end of the
+    // copy (folder_agent.go:865). Keep it in this function's scope only.
+    const std::string lock_path = shadow_repo(folder) + ".objects-lock";
+    const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return std::unexpected(fail(errno, "lock " + lock_path));
+    }
+    if (::flock(fd, LOCK_EX) != 0) {
+        const int e = errno;
+        ::close(fd);
+        return std::unexpected(fail(e, "lock " + lock_path));
+    }
+    auto copied = copy_objects(src, join_path(shadow_repo(folder), "objects"));
+    ::flock(fd, LOCK_UN);
+    ::close(fd);
+    return copied;
 }
 
 std::expected<void, IoError> build_folder_repo(const FolderRecord &folder, std::string_view base) {
@@ -1465,7 +1531,10 @@ std::expected<void, IoError> sync_back_folder_git_view(const FolderRecord &folde
     }
     Fd root(rootfd);
     for (const char *name : {"HEAD", "index"}) {
-        auto want = ovl::sys::stdfs::read_to_string(join_path(view, name));
+        // Absent is read's ENOENT (Go's errors.Is(err, os.ErrNotExist)); read
+        // is not read_to_string, whose EINVAL for a byte that is not UTF-8
+        // would refuse an index git wrote.
+        auto want = ovl::sys::stdfs::read(join_path(view, name));
         if (!want) {
             if (want.error() == ENOENT) {
                 continue;
@@ -1476,10 +1545,11 @@ std::expected<void, IoError> sync_back_folder_git_view(const FolderRecord &folde
         if (!have) {
             return std::unexpected(have.error());
         }
-        if (have->second && have->first == *want) {
+        const std::string want_bytes(reinterpret_cast<const char *>(want->data()), want->size());
+        if (have->second && have->first == want_bytes) {
             continue;
         }
-        if (auto wrote = write_beneath(folder.git->repo, rootfd, name, *want); !wrote) {
+        if (auto wrote = write_beneath(folder.git->repo, rootfd, name, want_bytes); !wrote) {
             return wrote;
         }
     }

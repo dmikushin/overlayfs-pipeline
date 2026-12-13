@@ -1011,43 +1011,13 @@ std::expected<RechainReport, IoError> rechain_apply(const Runner &runner, const 
         }
     }
     std::set<std::string> skip(ignored->begin(), ignored->end());
-    auto files = upper_files(upper_of(runner.record));
-    if (!files) {
-        return std::unexpected(files.error());
-    }
-    std::vector<std::string> touched;
-    const auto now = ws::sysx::realtime_clock();
-    timespec ts[2] = {};
-    ts[0].tv_sec = now.sec;
-    ts[0].tv_nsec = now.nsec;
-    ts[1] = ts[0];
-    for (const std::string &path : *files) {
-        if (skip.count(path) != 0) {
-            continue;
-        }
-        auto parts = split_rel(path);
-        if (!parts || parts->empty()) {
-            return std::unexpected(fail(EINVAL, "touch " + path));
-        }
-        std::string parent = upper_of(runner.record);
-        for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
-            parent = join_path(parent, (*parts)[i]);
-        }
-        const int fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0) {
-            return std::unexpected(fail(errno, "open " + parent));
-        }
-        if (::utimensat(fd, parts->back().c_str(), ts, AT_SYMLINK_NOFOLLOW) != 0) {
-            const int err = errno;
-            ::close(fd);
-            return std::unexpected(fail(err, "utimensat " + path));
-        }
-        ::close(fd);
-        touched.push_back(path);
+    auto touched = touch_upper_files(upper_of(runner.record), skip);
+    if (!touched) {
+        return std::unexpected(touched.error());
     }
     WS_KILL_POINT("folder-applied");
     return rechain_report(std::move(written), std::move(deleted), std::move(skipped), std::move(deleted_build),
-                          std::move(dropped), std::move(touched), bytes);
+                          std::move(dropped), std::move(*touched), bytes);
 }
 
 json::Value git_json(const FolderGit &git) {
@@ -1396,6 +1366,45 @@ std::expected<std::vector<std::string>, IoError> upper_files(const std::string &
     }
     std::sort(out.begin(), out.end());
     return out;
+}
+
+std::expected<std::vector<std::string>, IoError> touch_upper_files(const std::string &upper,
+                                                                  const std::set<std::string> &skip) {
+    auto files = upper_files(upper);
+    if (!files) {
+        return std::unexpected(files.error());
+    }
+    std::vector<std::string> touched;
+    const auto now = ws::sysx::realtime_clock();
+    timespec ts[2] = {};
+    ts[0].tv_sec = now.sec;
+    ts[0].tv_nsec = now.nsec;
+    ts[1] = ts[0];
+    for (const std::string &path : *files) {
+        if (skip.count(path) != 0) {
+            continue;
+        }
+        auto parts = split_rel(path);
+        if (!parts || parts->empty()) {
+            return std::unexpected(fail(EINVAL, "touch " + path));
+        }
+        std::string parent = upper;
+        for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
+            parent = join_path(parent, (*parts)[i]);
+        }
+        const int fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            return std::unexpected(fail(errno, "open " + parent));
+        }
+        if (::utimensat(fd, parts->back().c_str(), ts, AT_SYMLINK_NOFOLLOW) != 0) {
+            const int err = errno;
+            ::close(fd);
+            return std::unexpected(fail(err, "utimensat " + path));
+        }
+        ::close(fd);
+        touched.push_back(path);
+    }
+    return touched;
 }
 
 std::expected<void, IoError> unmount_quiet(const std::string &path) {

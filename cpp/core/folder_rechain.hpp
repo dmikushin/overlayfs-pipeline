@@ -10,6 +10,7 @@
 #pragma once
 
 #include <expected>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,13 @@ std::vector<std::string> build_outputs(const std::vector<std::string> &ignored,
 
 /// Files of the upper, not directories, not .git, not whiteouts. Sorted.
 std::expected<std::vector<std::string>, IoError> upper_files(const std::string &upper);
+
+/// Every file upper_files names, its mtime set to now (utimensat,
+/// AT_SYMLINK_NOFOLLOW), except the paths in SKIP: the report's touched list,
+/// in upper_files' order. Go's apply loop's last pass, shared with the
+/// restore's apply_restore.
+std::expected<std::vector<std::string>, IoError> touch_upper_files(const std::string &upper,
+                                                                  const std::set<std::string> &skip);
 
 /// fuse-overlayfs -o OPTS TARGET. The parent exits when the mount is up.
 std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &target, const std::string &opts);

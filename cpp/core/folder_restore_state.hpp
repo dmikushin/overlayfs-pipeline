@@ -22,9 +22,10 @@
 //   divergence). The refusal's reason is the job's stderr line and the job
 //   exits 3 (the Python's read_shadow contract).
 //
-// Not this slice: the restore's execution (plan entries, apply, HEAD/index in
-// the git view), the daemon's in-memory tuning of a series (running, cancel,
-// done) and what a restore does after a store loss changed the shadow.
+// The restore's execution in C++ is core/folder_restore.hpp (planRestore,
+// applyRestore, runRestoreGoWith). Not this slice: the daemon's in-memory
+// tuning of a series (running, cancel, done) and what a restore does after a
+// store loss changed the shadow.
 
 #pragma once
 
