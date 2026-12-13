@@ -26,8 +26,6 @@ namespace ws {
 
 namespace {
 
-// project_name_ok (project.cpp:182) decides which stored files are projects:
-// one whose base name it refuses is no project of the engine.
 
 // The managed transient prefixes and the 32 hex digits after them that
 // ops.go:282 managedName matches: ^(build|ckpt|arch|rest)-[0-9a-f]{32}
@@ -189,8 +187,13 @@ project_generations_impl(const OverlayConfig &cfg, const std::map<std::string, S
                 continue;
             }
             const std::string name = entry.name.substr(0, entry.name.size() - 5);
+            // Go's projectNames lists every *.json and loadProject refuses an
+            // invalid name with a usage error, which loadProjectsForPass
+            // counts as broken (not ErrNotExist): its snapshots stay roots.
             if (project_name_ok(name)) {
                 projects.emplace_back(name, load_project(projects_cfg, name));
+            } else {
+                projects.emplace_back(name, std::unexpected(IoError{EINVAL}));
             }
         }
     } else if (listing.error() != ENOENT) {
