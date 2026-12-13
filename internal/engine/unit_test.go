@@ -35,6 +35,12 @@ func TestMain(m *testing.M) {
 	// a release and started as PREFIX/current/workspaced.
 	handoverFakeDaemon()
 	fsReadTestHelper()
+	// Direct hold: this process is the one that mounts. A driver SIGKILLs it
+	// and checks the daemon. Checked before the memory-cap re-exec so the
+	// killed PID is the parent the daemon was forked from.
+	if os.Getenv("ENGINE_FUSE_HOLD") == "direct" {
+		fuseHoldUntilKilled()
+	}
 	limit := os.Getenv("BS_TEST_MEMORY_MAX")
 	if limit == "" {
 		limit = "8G"
@@ -58,6 +64,11 @@ func TestMain(m *testing.M) {
 			fmt.Fprintf(os.Stderr, "unit_test TestMain: systemd-run --user unavailable; only a soft memory limit of %s applies\n", limit)
 			debug.SetMemoryLimit(int64(n))
 		}
+	}
+	// After the memory-cap re-exec: the process go test's timeout kills is
+	// systemd-run, which tears the scope down. This hold is that inner process.
+	if os.Getenv("ENGINE_FUSE_HOLD") == "after-reexec" {
+		fuseHoldUntilKilled()
 	}
 	code := m.Run()
 	if left := testFuseLeftovers(); len(left) > 0 {

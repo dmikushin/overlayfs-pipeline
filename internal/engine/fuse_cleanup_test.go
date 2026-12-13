@@ -14,10 +14,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 )
 
@@ -72,17 +74,99 @@ func testFuseMount(t testingT, bin, opts, mnt string) {
 	}
 }
 
+// fuseHoldUntilKilled mounts through testTrackedFuse and waits until SIGKILL.
+// ENGINE_FUSE_BIN, ENGINE_FUSE_LOWER, ENGINE_FUSE_MNT and ENGINE_FUSE_READY
+// name the pinned fork, the lower dir, the mountpoint and the file that
+// receives "pid=<daemon>\nmnt=<mount>\n" once the mount is up. TestMain calls
+// it; a driver outside this process kills it.
+func fuseHoldUntilKilled() {
+	bin := os.Getenv("ENGINE_FUSE_BIN")
+	lower := os.Getenv("ENGINE_FUSE_LOWER")
+	mnt := os.Getenv("ENGINE_FUSE_MNT")
+	ready := os.Getenv("ENGINE_FUSE_READY")
+	if bin == "" || lower == "" || mnt == "" || ready == "" {
+		fmt.Fprintf(os.Stderr, "fuseHoldUntilKilled: ENGINE_FUSE_BIN/LOWER/MNT/READY must all be set\n")
+		os.Exit(2)
+	}
+	if err := testTrackedFuse(bin, "lowerdir="+lower, mnt); err != nil {
+		fmt.Fprintf(os.Stderr, "fuseHoldUntilKilled: %v\n", err)
+		os.Exit(1)
+	}
+	fuseHeldState.mu.Lock()
+	var pid int
+	for _, h := range fuseHeldState.held {
+		if h.mnt == mnt {
+			pid = h.pid
+		}
+	}
+	fuseHeldState.mu.Unlock()
+	if pid == 0 {
+		fmt.Fprintf(os.Stderr, "fuseHoldUntilKilled: mount %s came up with no tracked pid\n", mnt)
+		os.Exit(1)
+	}
+	if err := os.WriteFile(ready, []byte(fmt.Sprintf("pid=%d\nmnt=%s\n", pid, mnt)), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "fuseHoldUntilKilled: ready file: %v\n", err)
+		os.Exit(1)
+	}
+	select {}
+}
+
+type fuseStartReq struct {
+	cmd *exec.Cmd
+	err chan error
+}
+
+var (
+	fuseStarterOnce sync.Once
+	fuseStarterCh   chan fuseStartReq
+)
+
+// startFuseOnLockedThread forks from one OS thread that lives until this
+// process exits. See testTrackedFuse for the measurement that required it.
+func startFuseOnLockedThread(cmd *exec.Cmd) error {
+	fuseStarterOnce.Do(func() {
+		fuseStarterCh = make(chan fuseStartReq)
+		go func() {
+			runtime.LockOSThread()
+			for req := range fuseStarterCh {
+				req.err <- req.cmd.Start()
+			}
+		}()
+	})
+	errCh := make(chan error, 1)
+	fuseStarterCh <- fuseStartReq{cmd: cmd, err: errCh}
+	return <-errCh
+}
+
 // testTrackedFuse is the test replacement for startFolderFuseDaemon. -f keeps
 // the process we Start as the daemon, so the PID we wait for is that process
 // and not the short-lived parent a daemonizing start reparents away.
 func testTrackedFuse(bin, opts, target string) error {
 	cmd := exec.Command(bin, "-f", "-o", opts, target)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// -f keeps this process as the daemon (a daemonizing start would reparent
+	// the grandchild to init, and PR_SET_PDEATHSIG would not follow it).
+	// Pdeathsig is delivered when the OS thread that forked exits. On
+	// 7.2.2 a non-main thread exiting did not deliver it while the process
+	// lived (measured: thread_gone=true, child_alive=true), and SIGKILL of
+	// the process did. The starter thread is locked and never returns so a
+	// kernel that does signal on thread exit cannot kill a daemon mid-test,
+	// and so the thread that forked is one that dies with this process.
+	//
+	// A private mount namespace was measured and not adopted. unshare --mount
+	// alone is EPERM (no host CAP_SYS_ADMIN). unshare --user --map-current-user
+	// --mount drops supplementary groups, and fuse-overlayfs then fails
+	// fusermount3 with EPERM; giving the child ambient CAP_SYS_ADMIN makes
+	// mount(2) succeed and hides the mount from the host, but the package is
+	// not green there: fusermount3 -u returns EINVAL (TestRechainSafepathShapes)
+	// and setfacl returns EINVAL (TestOverlayPrepareReportsAndMakesTheStoreDirs).
+	// Log: ~/scratch/overlayfs-pipeline/swarm/r12/ns-eval.log. A daemon death
+	// therefore still leaves a stale host mount until fusermount3 -u.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Env = scrubEnv(os.Environ())
 	var out syncBuf
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
+	if err := startFuseOnLockedThread(cmd); err != nil {
 		return err
 	}
 	pid := cmd.Process.Pid
@@ -288,4 +372,94 @@ func testFuseLeftovers() []string {
 	}
 	sort.Strings(left)
 	return left
+}
+
+// TestFuseDaemonDiesOnSIGKILL is the SIGKILL leak: go test's timeout kills
+// the test process, t.Cleanup does not run, and a daemon in its own session
+// used to keep the mount. The child is this test binary, holding one mount
+// started by testTrackedFuse.
+func TestFuseDaemonDiesOnSIGKILL(t *testing.T) {
+	fov := testFuseOverlayfs(t)
+	base := t.TempDir()
+	lower := filepath.Join(base, "lower")
+	mnt := filepath.Join(base, "mnt")
+	ready := filepath.Join(base, "ready")
+	for _, d := range []string{lower, mnt} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(lower, "f"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self, "-test.run=^$")
+	cmd.Env = append(os.Environ(),
+		"ENGINE_FUSE_HOLD=direct",
+		"BS_TEST_MEMORY_CAPPED=1",
+		"ENGINE_FUSE_BIN="+fov,
+		"ENGINE_FUSE_LOWER="+lower,
+		"ENGINE_FUSE_MNT="+mnt,
+		"ENGINE_FUSE_READY="+ready,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil && pidAlive(cmd.Process.Pid) {
+			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+		}
+		if mountPresent(mnt) {
+			out, uerr := exec.Command("fusermount3", "-u", mnt).CombinedOutput()
+			if uerr != nil && mountPresent(mnt) {
+				t.Errorf("cleanup fusermount3 -u %s: %v: %s", mnt, uerr, strings.TrimSpace(string(out)))
+			}
+		}
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	var daemon int
+	for {
+		data, rerr := os.ReadFile(ready)
+		if rerr == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				if n, scanErr := fmt.Sscanf(line, "pid=%d", &daemon); n == 1 && scanErr == nil {
+					break
+				}
+			}
+			if daemon != 0 {
+				break
+			}
+		}
+		if !pidAlive(cmd.Process.Pid) {
+			t.Fatalf("hold process exited before ready: %s", strings.TrimSpace(stderr.String()))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("hold process did not mount within 2s: %s", strings.TrimSpace(stderr.String()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !pidAlive(daemon) {
+		t.Fatalf("daemon %d was not alive before SIGKILL", daemon)
+	}
+	if !mountPresent(mnt) {
+		t.Fatalf("mount %s was not present before SIGKILL", mnt)
+	}
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for pidAlive(daemon) {
+		if time.Now().After(deadline) {
+			t.Fatalf("fuse daemon %d still alive after SIGKILL of test process %d", daemon, cmd.Process.Pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mountPresent(mnt) {
+		t.Logf("mount %s still present after daemon death (stale until unmount; mount namespace did not hide it)", mnt)
+	}
 }
