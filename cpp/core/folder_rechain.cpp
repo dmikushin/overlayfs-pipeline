@@ -121,16 +121,19 @@ std::string shadow_repo_of(const FolderRecord &record) {
     return join_path(join_path(grand, "shadows"), record.id + ".git");
 }
 
-struct GitOut {
-    int code = 0;
-    std::string out;
-    std::string err;
-};
+using GitOut = RechainGitOut;
 
-std::expected<GitOut, IoError> git_capture(const std::string &program, const std::vector<std::string> &args,
-                                           const std::vector<std::pair<std::string, std::string>> &env,
-                                           std::string_view input, std::string_view cwd) {
-    auto spawned = ovl::sys::spawn_piped(program, args, env, cwd);
+} // namespace
+
+// R13: every git and unshare the rechain runs (folder_rechain_go.go's
+// sessionCommand at 71, 679 and 894) goes through here, so tests can drive
+// the real call path with a program of their choosing.
+std::expected<RechainGitOut, IoError> rechain_git_capture(const std::string &program, const std::vector<std::string> &args,
+                                                   const std::vector<std::pair<std::string, std::string>> &env,
+                                                   std::string_view input, std::string_view cwd) {
+    // In a session of its own: ovl::sys::spawn_piped does not call setsid and
+    // the fork is not edited (R9), so spawn_piped_session is used.
+    auto spawned = sysx::spawn_piped_session(program, args, env, cwd);
     if (!spawned) {
         return std::unexpected(fail(spawned.error(), "spawn " + program));
     }
@@ -197,6 +200,8 @@ std::expected<GitOut, IoError> git_capture(const std::string &program, const std
     result.code = *waited;
     return result;
 }
+
+namespace {
 
 std::string trim(std::string text) {
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
@@ -272,14 +277,14 @@ struct Runner {
                                        std::string_view input = {}) const {
         const auto env = git_env(obj, work, "");
         if (work.empty()) {
-            return git_capture("git", git_args(args), env, input, "/");
+            return rechain_git_capture("git", git_args(args), env, input, "/");
         }
         // noSymFollow(work) then git. The shell's $0 is the mountpoint.
         std::vector<std::string> wrapped = {"--map-root-user", "--mount", "--", "/bin/sh", "-c",
                                             "mount --bind -o ro,nosymfollow \"$0\" \"$0\" && exec \"$@\"", work, "git"};
         auto more = git_args(args);
         wrapped.insert(wrapped.end(), more.begin(), more.end());
-        return git_capture("/usr/bin/unshare", wrapped, env, input, "/");
+        return rechain_git_capture("/usr/bin/unshare", wrapped, env, input, "/");
     }
 
     std::expected<std::string, IoError> git_ok(const std::string &work, const std::string &obj,
@@ -495,7 +500,7 @@ std::expected<Plan, IoError> make_plan(const Runner &runner) {
         }
         auto env = runner.git_env(obj, view, idx);
         auto run = [&](const std::vector<std::string> &args) -> std::expected<std::string, IoError> {
-            auto ran = git_capture("git", runner.git_args(args), env, {}, "/");
+            auto ran = rechain_git_capture("git", runner.git_args(args), env, {}, "/");
             if (!ran) {
                 return std::unexpected(ran.error());
             }
@@ -773,7 +778,7 @@ std::expected<void, IoError> ensure_shadow_repo(const FolderRecord &record) {
     if (!made) {
         return std::unexpected(fail(made.error(), "mkdir shadows"));
     }
-    auto init = git_capture("git", {"init", "-q", "--bare", tmp},
+    auto init = rechain_git_capture("git", {"init", "-q", "--bare", tmp},
                             {{"GIT_CONFIG_NOSYSTEM", "1"}, {"GIT_CONFIG_GLOBAL", "/dev/null"}}, {}, "/");
     if (!init || init->code != 0) {
         return std::unexpected(fail(EIO, "git init shadow: " + (init ? trim(init->err) : init.error().to_string())));
@@ -782,7 +787,7 @@ std::expected<void, IoError> ensure_shadow_repo(const FolderRecord &record) {
     if (!alt) {
         return alt;
     }
-    auto cfg = git_capture("git", {"--git-dir=" + tmp, "config", "gc.auto", "0"},
+    auto cfg = rechain_git_capture("git", {"--git-dir=" + tmp, "config", "gc.auto", "0"},
                            {{"GIT_CONFIG_NOSYSTEM", "1"}, {"GIT_CONFIG_GLOBAL", "/dev/null"}}, {}, "/");
     if (!cfg || cfg->code != 0) {
         return std::unexpected(fail(EIO, "git config shadow"));
@@ -869,7 +874,7 @@ std::expected<std::vector<std::string>, IoError> ignored_paths(const Runner &run
     }
     // check-ignore in Go does not go through noSymFollow; GIT_WORK_TREE is the mount.
     auto env = runner.git_env("", mnt, "");
-    auto ran = git_capture("git", runner.git_args({"check-ignore", "--stdin", "-z"}), env, input, "/");
+    auto ran = rechain_git_capture("git", runner.git_args({"check-ignore", "--stdin", "-z"}), env, input, "/");
     if (!ran) {
         return std::unexpected(ran.error());
     }

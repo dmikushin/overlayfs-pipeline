@@ -190,4 +190,48 @@ inline std::vector<std::string> list_dir(const std::string &dir) {
 /// variable name would be if it were compiled in.
 std::vector<std::string> strings_of(const std::string &path);
 
+/// Field NUMBER of /proc/<pid>/stat, by the kernel's 1-based numbering (the
+/// field after ")" is 3); 0 when the file cannot be read or holds no such
+/// field.
+long proc_stat_field(pid_t pid, int number);
+
+/// The session id of PID: /proc/<pid>/stat field 6, or -1 when unreadable.
+long proc_sid(pid_t pid);
+
+/// The counting program: counts stdin's lines and exits 0 only when the last
+/// one is want=N with n N; otherwise says why on stderr and exits 1. A git
+/// shim execs it, so the command a caller runs keeps its real arguments and
+/// is judged by how much it wrote to stdin.
+std::string counting_script();
+
+/// Fork and exec PROGRAM (searched on PATH) with ARGV_AFTER (starting at
+/// argv[1], as a caller's argv does), ENV plus PATH, stdin the pipe carrying
+/// STDIN_TEXT (closed after), stdout to OUT_PATH and stderr to ERR_PATH. The
+/// inherited environment is kept, with ENV and PATH last. CWD is skipped when
+/// empty. Returns the exit code, or -1 when it did not exit normally.
+int counting_child(const std::string &program, const std::vector<std::string> &argv_after,
+                   const std::vector<std::pair<std::string, std::string>> &env, const std::string &stdin_text,
+                   const std::string &path, const std::string &cwd, const std::string &out_path,
+                   const std::string &err_path);
+
+/// counting_child in a process of its own, waited for; *PID_OUT is that
+/// process, whose /proc/<pid>/stat the caller reads. Files as above.
+int run_counting(pid_t *pid_out, const std::string &program, const std::vector<std::string> &argv_after,
+                 const std::vector<std::pair<std::string, std::string>> &env, const std::string &stdin_text,
+                 const std::string &path, const std::string &cwd, const std::string &out_path,
+                 const std::string &err_path);
+
+/// An executable script NAME in DIR whose body is BODY. Its shebang is bash,
+/// because the kernel hands a script to its interpreter, not to sh's -c.
+std::string write_script(const std::string &dir, const std::string &name, const std::string &body);
+
+/// bash, running SCRIPT once with ARGS: arguments 2, 3, ... of the script, no
+/// -c. The script inherits stdin; stdout goes to LOG and stderr to
+/// SCRIPT+".err". Under ENV, then REPLACE_ENV (later entries override). The
+/// child chdirs to CWD (skipped when empty). Exit code = the script's.
+int run_shell_script(const std::string &script, const std::vector<std::string> &args,
+                     const std::vector<std::pair<std::string, std::string>> &env,
+                     const std::vector<std::pair<std::string, std::string>> &replace_env, const std::string &cwd,
+                     const std::string &log);
+
 } // namespace ws::test

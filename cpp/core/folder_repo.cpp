@@ -556,66 +556,38 @@ std::vector<std::string> &git_argv_slot() {
     return slot;
 }
 
-struct GitRan {
-    int code = -1;
-    std::string out;
-    std::string err;
-};
+} // namespace
 
-GitRan run_git(const std::vector<std::string> &argv_after, const std::vector<std::string> &env,
-               std::string_view stdin_bytes) {
+// run_git's body, reachable by the tests so that the process the service
+// really starts is the one they look at (R13).
+GitRan service_git_run(const std::vector<std::string> &argv_after, const std::vector<std::string> &env,
+                       std::string_view stdin_bytes) {
     GitRan ran;
     std::vector<std::string> argv;
     argv.emplace_back("git");
     argv.insert(argv.end(), argv_after.begin(), argv_after.end());
     git_argv_slot() = argv;
-    int in_pipe[2] = {-1, -1};
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (::pipe2(in_pipe, O_CLOEXEC) != 0 || ::pipe2(out_pipe, O_CLOEXEC) != 0 ||
-        ::pipe2(err_pipe, O_CLOEXEC) != 0) {
-        ran.err = "pipe2 failed";
+    // R13: the child is in its own session and process group, as Go's
+    // sessionCommand (folder_repo.go:156 serviceGit, 279). It chdirs to / and
+    // gets ENV as it is, without the inherited environ.
+    sysx::SessionSpawn spawn;
+    spawn.pipes[0][1] = -1;
+    spawn.status_pipe[0] = -1;
+    spawn.status_pipe[1] = -1;
+    spawn.dup2_in = 0;
+    spawn.dup2_out[0] = 1;
+    spawn.dup2_out[1] = 2;
+    spawn.cwd = "/";
+    std::vector<std::string> args_after(argv_after.begin(), argv_after.end());
+    auto spawned = sysx::spawn_session("git", args_after, env, spawn);
+    if (!spawned) {
+        ran.err = spawned.error() == ENOMEM ? "fork failed"
+                                            : "spawn git failed: " + std::to_string(spawned.error());
         return ran;
     }
-    const pid_t child = ::fork();
-    if (child < 0) {
-        ran.err = "fork failed";
-        return ran;
-    }
-    if (child == 0) {
-        ::dup2(in_pipe[0], STDIN_FILENO);
-        ::dup2(out_pipe[1], STDOUT_FILENO);
-        ::dup2(err_pipe[1], STDERR_FILENO);
-        ::close(in_pipe[0]);
-        ::close(in_pipe[1]);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        ::setsid();
-        if (::chdir("/") != 0) {
-            ::_exit(127);
-        }
-        std::vector<char *> envp;
-        envp.reserve(env.size() + 1);
-        for (const std::string &e : env) {
-            envp.push_back(const_cast<char *>(e.c_str()));
-        }
-        envp.push_back(nullptr);
-        std::vector<char *> args;
-        for (const std::string &a : argv) {
-            args.push_back(const_cast<char *>(a.c_str()));
-        }
-        args.push_back(nullptr);
-        ::execvpe(args[0], args.data(), envp.data());
-        ::_exit(127);
-    }
-    ::close(in_pipe[0]);
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
     std::size_t off = 0;
     while (off < stdin_bytes.size()) {
-        const ssize_t n = ::write(in_pipe[1], stdin_bytes.data() + off, stdin_bytes.size() - off);
+        const ssize_t n = ::write(spawned->stdin_write.as_raw_fd(), stdin_bytes.data() + off, stdin_bytes.size() - off);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -624,13 +596,13 @@ GitRan run_git(const std::vector<std::string> &argv_after, const std::vector<std
         }
         off += static_cast<std::size_t>(n);
     }
-    ::close(in_pipe[1]);
-    auto out = read_fd(out_pipe[0]);
-    auto err = read_fd(err_pipe[0]);
-    ::close(out_pipe[0]);
-    ::close(err_pipe[0]);
+    spawned->stdin_write.reset();
+    auto out = read_fd(spawned->stdout_read.as_raw_fd());
+    auto err = read_fd(spawned->stderr_read.as_raw_fd());
+    spawned->stdout_read.reset();
+    spawned->stderr_read.reset();
     int status = 0;
-    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    while (::waitpid(static_cast<pid_t>(spawned->pid), &status, 0) < 0 && errno == EINTR) {
     }
     ran.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (out) {
@@ -640,6 +612,13 @@ GitRan run_git(const std::vector<std::string> &argv_after, const std::vector<std
         ran.err = std::move(*err);
     }
     return ran;
+}
+
+namespace {
+
+GitRan run_git(const std::vector<std::string> &argv_after, const std::vector<std::string> &env,
+               std::string_view stdin_bytes) {
+    return service_git_run(argv_after, env, stdin_bytes);
 }
 
 std::vector<std::string> scrubbed_environ() {
