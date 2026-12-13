@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Folder shadow (CPPD-GIT S5): the folder's HEAD, index, working tree and refs
+// as one commit under refs/overlayfs-pipeline/shadow/<id>, plus the cap, the
+// refusal and the collection (folder_shadow.go folderShadowJob,
+// folder_rechain_go.go runShadowGo / takeShadow).
+//
+// git stays an external program. Every argv this slice execs is the slice Go
+// builds (serviceGit, shadowGit, noSymFollow). last_shadow_git_calls() is that
+// list for the last run_shadow / folder_shadow_job, program name first.
+//
+// Narrow interfaces this file does not own (parallel slices, not on this base):
+//   W4B swarm/W4B  build_folder_git_view, ensure_shadow_repo, shadow_git_argv,
+//                  service_git_argv, folder_git_env. The private stand-ins
+//                  below are the calls those names satisfy. A merge deletes the
+//                  stand-ins and calls the public functions; it does not keep
+//                  both.
+//   W4G rechain    the masked read-only view mount and upperFiles. Same rule.
+//   folderGitState folder_gitstate_go.go. folder_shadow_job calls GitStateFn.
+//                  A null function is "no git state" (the goldens drive
+//                  run_shadow, which does not call it). This slice does not
+//                  invent a second git-state implementation.
+
+#pragma once
+
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "core/atomic_write.hpp"
+#include "core/journal_folder.hpp"
+
+namespace ws {
+
+inline constexpr std::string_view kShadowRefPrefix = "refs/overlayfs-pipeline/shadow/";
+inline constexpr std::string_view kShadowHeadRef = "refs/overlayfs-pipeline/head/";
+inline constexpr std::string_view kGitStateRef = "refs/overlayfs-pipeline/gitstate/";
+inline constexpr std::string_view kPublishedRef = "refs/heads/published";
+
+/// One git exec of the last shadow run. argv[0] is the program.
+struct ShadowGitCall {
+    std::vector<std::string> argv;
+    std::string stdin_bytes;
+};
+
+/// shadowReport (folder_rechain_go.go). Lists are empty, never absent.
+/// modes is sorted by path, as encoding/json sorts a map.
+struct ShadowReport {
+    std::string mode = "shadow";
+    std::string head;
+    std::string head_tree;
+    std::string index_tree;
+    std::string w_tree;
+    bool clean = false;
+    std::vector<std::string> ignored_work;
+    std::vector<std::string> ignored_work_not_stored;
+    int ignored_build = 0;
+    std::vector<std::pair<std::string, std::string>> modes;
+    std::string commit;
+    bool unchanged = false;
+    std::string taken;
+    std::string waiting;
+    double seconds = 0;
+};
+
+/// A shadow refused because the repository would exceed its cap (ruling F5).
+struct ShadowRefused {
+    std::uint64_t bytes = 0;
+    std::uint64_t cap = 0;
+    std::uint64_t after = 0;
+};
+
+/// folderGitState's answer. waiting non-empty rolls the refs back.
+struct GitStateResult {
+    std::vector<std::string> work;
+    std::string commit;
+    std::string waiting;
+};
+
+using GitStateFn = std::function<std::expected<GitStateResult, IoError>(const FolderRecord &folder,
+                                                                        std::string_view fuse_bin)>;
+
+/// Inputs of runShadowGo. store is the canonical objects directory
+/// (filepath.Join(canonical, "objects") when empty). base is the folder's own
+/// base (the record). published is the pack boundary (Pending.Base).
+struct ShadowRun {
+    FolderRecord folder;
+    std::string fuse_bin;
+    std::string store;
+    std::string base;
+    std::string published;
+};
+
+/// folderShadowJob's combined report. waiting set means nothing else was
+/// committed (the refs are the previous shadow). refused set means the refs
+/// were rolled back and the repository collected.
+struct ShadowJobReport {
+    ShadowReport shadow;
+    std::vector<std::string> git_work;
+    std::string gitstate;
+    std::string waiting;
+    bool refused = false;
+    ShadowRefused refusal;
+    std::uint64_t shadow_bytes = 0;
+    std::uint64_t shadow_cap = 0;
+};
+
+/// The git calls of the last run_shadow or folder_shadow_job, in order.
+const std::vector<ShadowGitCall> &last_shadow_git_calls();
+
+/// runShadowGo. The scratch is removed before return, including on error.
+/// A waiting folder writes no shadow ref.
+std::expected<ShadowReport, IoError> run_shadow(const ShadowRun &run);
+
+/// folderShadowJob. git_state null skips the git-state commit (the caller owns
+/// folderGitState). The cap, the head ref, the rollback and the collection
+/// are this function.
+std::expected<ShadowJobReport, IoError> folder_shadow_job(const ShadowRun &run, const GitStateFn &git_state = {});
+
+/// The commit, the record (message JSON, "taken" kept) and the commit's own
+/// tree of refs/overlayfs-pipeline/shadow/<id>, or an error naming why it
+/// cannot be used (shadowRecordOf / readShadowRecord).
+struct ShadowCommit {
+    std::string commit;
+    std::string tree;
+    std::string record_json;
+};
+
+std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder);
+
+/// argv after the program name, as shadowGit builds it
+/// (folder_shadow.go shadowGit). W4B's shadow_git_argv is this slice.
+std::vector<std::string> shadow_git_args(const std::vector<std::string> &args);
+
+} // namespace ws

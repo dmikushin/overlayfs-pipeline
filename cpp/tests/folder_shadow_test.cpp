@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Shadow differential goldens (tests/engine/testdata/shadow) and the Go cases
+// TestShadowMatchesRecorded, TestShadowWaitsAsRecorded,
+// TestShadowExcludesThePublishedLineNotTheBase,
+// TestFolderShadowBoundaryIsThePublishedTip.
+
+#include "core/folder_shadow.hpp"
+#include "core/json_go.hpp"
+#include "support.hpp"
+
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <tuple>
+
+#ifndef WS_FUSE_BIN
+#error "WS_FUSE_BIN"
+#endif
+#ifndef WS_CPP_DIR
+#error "WS_CPP_DIR"
+#endif
+
+namespace {
+
+const char *kFuse = WS_FUSE_BIN;
+const std::string kGold = std::string(WS_CPP_DIR) + "/../tests/engine/testdata/shadow";
+
+void require_fuse() {
+    struct stat st {};
+    ASSERT_EQ(::lstat(kFuse, &st), 0) << kFuse;
+    ASSERT_TRUE(S_ISREG(st.st_mode)) << kFuse;
+    ASSERT_FALSE(S_ISLNK(st.st_mode));
+}
+
+std::string git_id(const std::string &dir, const std::vector<std::string> &args) {
+    int in_pipe[2];
+    int out_pipe[2];
+    int err_pipe[2];
+    EXPECT_EQ(::pipe(out_pipe), 0);
+    EXPECT_EQ(::pipe(err_pipe), 0);
+    EXPECT_EQ(::pipe(in_pipe), 0);
+    const pid_t pid = ::fork();
+    EXPECT_GE(pid, 0);
+    if (pid == 0) {
+        ::dup2(out_pipe[1], 1);
+        ::dup2(err_pipe[1], 2);
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(err_pipe[0]);
+        std::vector<std::string> argv = {"git", "-C", dir};
+        argv.insert(argv.end(), args.begin(), args.end());
+        std::vector<char *> av;
+        for (auto &a : argv) {
+            av.push_back(a.data());
+        }
+        av.push_back(nullptr);
+        ::setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+        ::setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+        ::setenv("GIT_AUTHOR_NAME", "agent", 1);
+        ::setenv("GIT_AUTHOR_EMAIL", "agent@x", 1);
+        ::setenv("GIT_COMMITTER_NAME", "agent", 1);
+        ::setenv("GIT_COMMITTER_EMAIL", "agent@x", 1);
+        ::setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z", 1);
+        ::setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z", 1);
+        ::unsetenv("GIT_DIR");
+        ::unsetenv("GIT_WORK_TREE");
+        ::unsetenv("GIT_OBJECT_DIRECTORY");
+        ::unsetenv("GIT_INDEX_FILE");
+        ::unsetenv("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+        ::execvp(av[0], av.data());
+        _exit(127);
+    }
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+    std::string out, err;
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = ::read(out_pipe[0], buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    for (;;) {
+        const ssize_t n = ::read(err_pipe[0], buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        err.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(out_pipe[0]);
+    ::close(err_pipe[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << err << " git " << dir;
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+void write_file(const std::string &path, const std::string &data, mode_t mode) {
+    const auto slash = path.rfind('/');
+    if (slash != std::string::npos) {
+        std::filesystem::create_directories(path.substr(0, slash));
+    }
+    {
+        std::ofstream out(path, std::ios::binary);
+        ASSERT_TRUE(out) << path;
+        out << data;
+    }
+    ASSERT_EQ(::chmod(path.c_str(), mode), 0) << path;
+}
+
+struct UmaskGuard {
+    mode_t old;
+    explicit UmaskGuard(mode_t mask) : old(::umask(mask)) {}
+    ~UmaskGuard() { ::umask(old); }
+};
+
+struct Fixture {
+    std::string root;
+    ws::FolderRecord folder;
+    std::string published;
+    std::string base;
+};
+
+void shadow_fixture(const std::string &root, Fixture &f) {
+    UmaskGuard umask_guard(0022);
+    f.root = root;
+    const std::string store = root + "/p/folders/f";
+    const std::string repo = root + "/p/folders/f.git";
+    const std::string canon = root + "/p/canon.git";
+    const std::string hooks = root + "/hooks";
+    const std::string work = root + "/work";
+    std::filesystem::create_directories(store);
+    std::filesystem::create_directories(std::filesystem::path(repo).parent_path());
+    std::filesystem::create_directories(hooks);
+    std::filesystem::create_directories(work);
+    git_id(work, {"init", "-q", "-b", "main"});
+    write_file(work + "/.gitignore", "*.o\n*.local\ncache/\n", 0644);
+    write_file(work + "/src/f.c", "int f(void) { return 1; }\n", 0644);
+    write_file(work + "/base.txt", "base\n", 0644);
+    write_file(work + "/tool.sh", "#!/bin/sh\necho tool\n", 0755);
+    write_file(work + "/secret.txt", "s\n", 0644);
+    write_file(work + "/sub/.gitignore", "*.o\n", 0644);
+    write_file(work + "/sub/keep.c", "int k(void) { return 0; }\n", 0644);
+    git_id(work, {"add", "-A"});
+    const std::string sub = root + "/sub-src";
+    std::filesystem::create_directories(sub);
+    git_id(sub, {"init", "-q", "-b", "main"});
+    write_file(sub + "/keep.c", "int k(void) { return 0; }\n", 0644);
+    git_id(sub, {"add", "-A"});
+    git_id(sub, {"commit", "-qm", "sub"});
+    const std::string sub_head = git_id(sub, {"rev-parse", "HEAD"});
+    git_id(work, {"update-index", "--add", "--replace", "--cacheinfo", "160000," + sub_head + ",sub"});
+    git_id(work, {"commit", "-qm", "base"});
+    f.base = git_id(work, {"rev-parse", "HEAD"});
+    write_file(work + "/advanced.txt", "advanced on the published line\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-q", "-m", "published advances"});
+    git_id(work, {"checkout", "-q", f.base, "--", "."});
+    f.published = git_id(work, {"rev-parse", "HEAD"});
+    write_file(work + "/src/f.c", "int f(void) { return 2; }\n", 0644);
+    write_file(work + "/notes.txt", "agent notes\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "agent"});
+    const std::string agent = git_id(work, {"rev-parse", "HEAD"});
+    git_id(work, {"branch", "topic"});
+    git_id(work, {"tag", "t1"});
+    write_file(work + "/topic.txt", "topic\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "topic"});
+    git_id(work, {"checkout", "-q", "main"});
+    git_id(work, {"reset", "-q", "--soft", agent});
+    write_file(work + "/staged.txt", "staged\n", 0644);
+    git_id(work, {"add", "staged.txt"});
+    std::filesystem::create_directories(canon);
+    git_id(canon, {"init", "-q", "--bare"});
+    git_id(work, {"push", "-q", canon, f.published + ":refs/heads/published"});
+    std::filesystem::copy(work + "/.git", repo, std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks);
+    const std::string shadow = root + "/p/shadows/f.git";
+    std::filesystem::create_directories(shadow);
+    git_id(shadow, {"init", "-q", "--bare"});
+    write_file(shadow + "/objects/info/alternates", canon + "/objects\n", 0600);
+    for (const auto &ent : std::filesystem::directory_iterator(repo + "/objects")) {
+        const auto dest = std::filesystem::path(shadow + "/objects") / ent.path().filename();
+        std::filesystem::copy(ent.path(), dest,
+                             std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing |
+                                 std::filesystem::copy_options::copy_symlinks);
+    }
+    const std::string sub_mod = repo + "/modules/sub";
+    std::filesystem::remove_all(sub_mod);
+    std::filesystem::create_directories(sub_mod);
+    git_id(sub_mod, {"init", "-q", "--bare"});
+    std::filesystem::remove_all(sub_mod + "/objects");
+    std::filesystem::copy(sub + "/.git/objects", sub_mod + "/objects",
+                         std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks);
+    git_id(sub_mod, {"update-ref", "refs/heads/main", sub_head});
+    const std::string l1 = root + "/l1";
+    const std::string l0 = root + "/l0";
+    std::filesystem::create_directories(l1);
+    std::filesystem::create_directories(l0);
+    const std::string tar = git_id(repo, {"archive", "--format=tar", "HEAD"});
+    // git_id trims and captures text; archive is binary. Use a direct pipe below.
+    (void)tar;
+    {
+        int pipefd[2];
+        ASSERT_EQ(::pipe(pipefd), 0);
+        const pid_t arch = ::fork();
+        ASSERT_GE(arch, 0);
+        if (arch == 0) {
+            ::dup2(pipefd[1], 1);
+            ::close(pipefd[0]);
+            ::setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+            ::setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+            ::execlp("git", "git", "-C", repo.c_str(), "archive", "--format=tar", "HEAD", nullptr);
+            _exit(127);
+        }
+        ::close(pipefd[1]);
+        const pid_t untar = ::fork();
+        ASSERT_GE(untar, 0);
+        if (untar == 0) {
+            ::dup2(pipefd[0], 0);
+            ::execlp("tar", "tar", "-x", "-C", l1.c_str(), nullptr);
+            _exit(127);
+        }
+        ::close(pipefd[0]);
+        int st = 0;
+        ::waitpid(arch, &st, 0);
+        ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        ::waitpid(untar, &st, 0);
+        ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    ASSERT_EQ(::chmod((l1 + "/tool.sh").c_str(), 0755), 0);
+    write_file(l1 + "/sub/.gitignore", "*.o\n", 0644);
+    write_file(l1 + "/sub/keep.c", "int k(void) { return 0; }\n", 0644);
+    write_file(l1 + "/gone.txt", "gone\n", 0644);
+    write_file(store + "/upper/.wh.gone.txt", "", 0600);
+    write_file(store + "/upper/src/f.c", "int f(void) { return 3; }\n", 0644);
+    write_file(store + "/upper/staged.txt", "staged\n", 0644);
+    write_file(store + "/upper/untracked.txt", "untracked\n", 0644);
+    write_file(store + "/upper/build/out.o", "obj\n", 0644);
+    write_file(store + "/upper/build/keep.local", "work in a build dir\n", 0644);
+    write_file(store + "/upper/notes.local", "work\n", 0644);
+    write_file(store + "/upper/sub/x.o", "submodule object\n", 0644);
+    write_file(store + "/upper/secret.txt", "s\n", 0640);
+    f.folder.id = "f";
+    f.folder.project = "p";
+    f.folder.store = store;
+    f.folder.lowers = {l0, l1};
+    f.folder.build_dirs = {"build"};
+    f.folder.ignored_work = {"*.local"};
+    f.folder.max_upper_bytes = 64 << 20;
+    ws::FolderGit git;
+    git.repo = repo;
+    git.canonical = canon;
+    git.empty_hooks = hooks;
+    git.base = f.base;
+    f.folder.git = git;
+}
+
+ws::ShadowRun make_run(const Fixture &f) {
+    ws::ShadowRun run;
+    run.folder = f.folder;
+    run.fuse_bin = kFuse;
+    run.store = f.folder.git->canonical + "/objects";
+    run.base = f.folder.git->base;
+    run.published = f.published;
+    return run;
+}
+
+const ws::json::Value *field(const ws::json::Value &obj, const char *key) {
+    const ws::json::Value *v = obj.field(key);
+    EXPECT_NE(v, nullptr) << key;
+    return v;
+}
+
+TEST(FolderShadow, MatchesRecordedGolden) {
+    require_fuse();
+    ws::test::TempDir dir;
+    Fixture f;
+    shadow_fixture(dir.path(), f);
+    auto rep = ws::run_shadow(make_run(f));
+    ASSERT_TRUE(rep) << rep.error().to_string();
+    if (!rep->waiting.empty()) {
+        FAIL() << rep->waiting;
+    }
+    const std::string golden_text = ws::test::read_file(kGold + "/take.json");
+    auto want = ws::json::parse(golden_text);
+    ASSERT_TRUE(want) << want.error();
+    EXPECT_EQ(rep->mode, "shadow");
+    EXPECT_EQ(rep->clean, field(*want, "clean")->boolean());
+    EXPECT_EQ(rep->head, field(*want, "head")->str());
+    EXPECT_EQ(rep->head_tree, field(*want, "head_tree")->str());
+    EXPECT_EQ(rep->index_tree, field(*want, "index_tree")->str());
+    EXPECT_EQ(rep->w_tree, field(*want, "w_tree")->str());
+    EXPECT_EQ(rep->ignored_build, field(*want, "ignored_build")->integer());
+    EXPECT_EQ(rep->unchanged, false);
+    std::vector<std::string> work;
+    for (const auto &v : field(*want, "ignored_work")->array()) {
+        work.push_back(v.str());
+    }
+    EXPECT_EQ(rep->ignored_work, work);
+    std::vector<std::string> unstored;
+    for (const auto &v : field(*want, "ignored_work_not_stored")->array()) {
+        unstored.push_back(v.str());
+    }
+    EXPECT_EQ(rep->ignored_work_not_stored, unstored);
+    const ws::json::Value *modes = field(*want, "modes");
+    ASSERT_NE(modes, nullptr);
+    EXPECT_EQ(rep->modes.size(), 1u);
+    if (!rep->modes.empty()) {
+        EXPECT_EQ(rep->modes[0].first, "secret.txt");
+        EXPECT_EQ(rep->modes[0].second, modes->field("secret.txt")->str());
+    }
+    auto state = ws::read_shadow_commit(f.folder);
+    ASSERT_TRUE(state) << state.error().to_string();
+    const std::string state_text = ws::test::read_file(kGold + "/state.json");
+    auto state_want = ws::json::parse(state_text);
+    ASSERT_TRUE(state_want);
+    EXPECT_EQ(state->tree, state_want->field("tree")->str());
+    auto rec = ws::json::parse(state->record_json);
+    ASSERT_TRUE(rec) << state->record_json;
+    EXPECT_EQ(rec->field("base")->str(), state_want->field("record")->field("base")->str());
+    EXPECT_EQ(rec->field("head")->str(), state_want->field("record")->field("head")->str());
+    EXPECT_EQ(rec->field("index_tree")->str(), state_want->field("record")->field("index_tree")->str());
+    EXPECT_EQ(rec->field("folder")->str(), "f");
+    // Parents' trees, sorted, against the golden.
+    const std::string parents = git_id(f.root + "/p/shadows/f.git", {"rev-list", "--parents", "-n", "1", state->commit});
+    std::istringstream ps(parents);
+    std::vector<std::string> trees;
+    std::string tok;
+    ps >> tok;
+    while (ps >> tok) {
+        trees.push_back(git_id(f.root + "/p/shadows/f.git", {"rev-parse", tok + "^{tree}"}));
+    }
+    std::sort(trees.begin(), trees.end());
+    std::vector<std::string> want_trees;
+    for (const auto &v : state_want->field("parent_trees")->array()) {
+        want_trees.push_back(v.str());
+    }
+    EXPECT_EQ(trees, want_trees);
+    // Pack boundary is the published tip, not the folder base.
+    bool saw_pack = false;
+    for (const auto &call : ws::last_shadow_git_calls()) {
+        for (const std::string &a : call.argv) {
+            if (a == "pack-objects") {
+                saw_pack = true;
+                EXPECT_NE(call.stdin_bytes.find("^" + f.published), std::string::npos) << call.stdin_bytes;
+                EXPECT_EQ(call.stdin_bytes.find("^" + f.base), std::string::npos) << call.stdin_bytes;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_pack);
+    bool saw_unshare = false;
+    for (const auto &call : ws::last_shadow_git_calls()) {
+        if (!call.argv.empty() && call.argv[0] == "/usr/bin/unshare") {
+            saw_unshare = true;
+            ASSERT_GE(call.argv.size(), 8u);
+            EXPECT_EQ(call.argv[1], "--map-root-user");
+            EXPECT_EQ(call.argv[2], "--mount");
+            EXPECT_EQ(call.argv[5], "-c");
+            EXPECT_NE(call.argv[6].find("mount --bind -o ro,nosymfollow"), std::string::npos);
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_unshare);
+    auto again = ws::run_shadow(make_run(f));
+    ASSERT_TRUE(again) << again.error().to_string();
+    EXPECT_TRUE(again->unchanged);
+    EXPECT_EQ(again->commit, rep->commit);
+}
+
+TEST(FolderShadow, WaitsAsRecorded) {
+    require_fuse();
+    auto want = ws::json::parse(ws::test::read_file(kGold + "/waiting.json"));
+    ASSERT_TRUE(want);
+    ws::test::TempDir dir;
+    const std::string elsewhere = dir.path() + "/elsewhere";
+    std::filesystem::create_directories(elsewhere);
+    git_id(elsewhere, {"init", "-q", "-b", "main"});
+    write_file(elsewhere + "/x.txt", "x\n", 0644);
+    git_id(elsewhere, {"add", "-A"});
+    git_id(elsewhere, {"commit", "-qm", "foreign"});
+    const std::string foreign = git_id(elsewhere, {"rev-parse", "HEAD"});
+    ASSERT_EQ(foreign, want->field("foreign")->str()) << "the fixture moved";
+    Fixture f;
+    shadow_fixture(dir.path() + "/go", f);
+    write_file(f.folder.git->repo + "/refs/heads/main", foreign + "\n", 0600);
+    auto rep = ws::run_shadow(make_run(f));
+    ASSERT_TRUE(rep) << rep.error().to_string();
+    EXPECT_EQ(rep->waiting, want->field("waiting")->str());
+    auto commit = ws::read_shadow_commit(f.folder);
+    EXPECT_FALSE(commit) << "a waiting shadow wrote a ref";
+}
+
+std::string git_stdin(const std::string &git_dir, const std::string &input, const std::vector<std::string> &args) {
+    int in_pipe[2];
+    int out_pipe[2];
+    int err_pipe[2];
+    EXPECT_EQ(::pipe(in_pipe), 0);
+    EXPECT_EQ(::pipe(out_pipe), 0);
+    EXPECT_EQ(::pipe(err_pipe), 0);
+    const pid_t pid = ::fork();
+    EXPECT_GE(pid, 0);
+    if (pid == 0) {
+        ::dup2(in_pipe[0], 0);
+        ::dup2(out_pipe[1], 1);
+        ::dup2(err_pipe[1], 2);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(err_pipe[0]);
+        ::setenv("GIT_DIR", git_dir.c_str(), 1);
+        ::setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+        ::setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+        ::setenv("GIT_AUTHOR_NAME", "a", 1);
+        ::setenv("GIT_AUTHOR_EMAIL", "a@b", 1);
+        ::setenv("GIT_COMMITTER_NAME", "a", 1);
+        ::setenv("GIT_COMMITTER_EMAIL", "a@b", 1);
+        ::unsetenv("GIT_WORK_TREE");
+        ::unsetenv("GIT_OBJECT_DIRECTORY");
+        std::vector<char *> av;
+        av.push_back(const_cast<char *>("git"));
+        std::vector<std::string> store = args;
+        for (auto &a : store) {
+            av.push_back(a.data());
+        }
+        av.push_back(nullptr);
+        ::execvp(av[0], av.data());
+        _exit(127);
+    }
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+    std::size_t off = 0;
+    while (off < input.size()) {
+        const ssize_t n = ::write(in_pipe[1], input.data() + off, input.size() - off);
+        if (n < 0) {
+            break;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    ::close(in_pipe[1]);
+    std::string out, err;
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = ::read(out_pipe[0], buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    for (;;) {
+        const ssize_t n = ::read(err_pipe[0], buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        err.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(out_pipe[0]);
+    ::close(err_pipe[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << err;
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::string mk_commit(const std::string &canon, const std::string &scratch,
+                      const std::vector<std::tuple<std::string, std::string, std::string>> &files,
+                      const std::string &msg, const std::vector<std::string> &parents) {
+    std::string spec;
+    for (const auto &f : files) {
+        const std::string blob_path = scratch + "/" + std::get<0>(f);
+        write_file(blob_path, std::get<2>(f), 0644);
+        const std::string oid = git_id(canon, {"hash-object", "-w", blob_path});
+        spec += std::get<1>(f) + " blob " + oid + "\t" + std::get<0>(f) + "\n";
+    }
+    const std::string tree = git_stdin(canon, spec, {"mktree"});
+    std::vector<std::string> args = {"commit-tree", tree, "-m", msg};
+    for (const std::string &p : parents) {
+        args.push_back("-p");
+        args.push_back(p);
+    }
+    return git_id(canon, args);
+}
+
+TEST(FolderShadow, ExcludesPublishedLineNotTheBase) {
+    require_fuse();
+    ws::test::TempDir dir;
+    const std::string d = dir.path();
+    const std::string canon = d + "/canon.git";
+    std::filesystem::create_directories(canon);
+    git_id(canon, {"init", "-q", "--bare"});
+    const std::string rootc =
+        mk_commit(canon, d, {{"a.txt", "100644", "A\n"}}, "root", {});
+    const std::string base = mk_commit(canon, d, {{"a.txt", "100644", "A\n"}, {"x.txt", "100644", "X\n"}},
+                                       "base on a side line", {rootc});
+    const std::string published =
+        mk_commit(canon, d, {{"a.txt", "100644", "A\n"}, {"p.txt", "100644", "P\n"}}, "published", {rootc});
+    git_id(canon, {"update-ref", "refs/heads/published", published});
+    const std::string repo = d + "/p/folders/f.git";
+    std::filesystem::create_directories(repo);
+    git_id(repo, {"init", "-q", "--bare"});
+    std::filesystem::create_directories(repo + "/objects/info");
+    write_file(repo + "/objects/info/alternates", canon + "/objects\n", 0600);
+    git_id(repo, {"update-ref", "HEAD", base});
+    git_id(repo, {"read-tree", base});
+    const std::string lower = d + "/lower";
+    std::filesystem::create_directories(lower);
+    {
+        int pipefd[2];
+        ASSERT_EQ(::pipe(pipefd), 0);
+        const pid_t arch = ::fork();
+        ASSERT_GE(arch, 0);
+        if (arch == 0) {
+            ::dup2(pipefd[1], 1);
+            ::close(pipefd[0]);
+            ::setenv("GIT_DIR", canon.c_str(), 1);
+            ::execlp("git", "git", "archive", base.c_str(), nullptr);
+            _exit(127);
+        }
+        ::close(pipefd[1]);
+        const pid_t untar = ::fork();
+        ASSERT_GE(untar, 0);
+        if (untar == 0) {
+            ::dup2(pipefd[0], 0);
+            ::execlp("tar", "tar", "-x", "-C", lower.c_str(), nullptr);
+            _exit(127);
+        }
+        ::close(pipefd[0]);
+        int st = 0;
+        ::waitpid(arch, &st, 0);
+        ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        ::waitpid(untar, &st, 0);
+        ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    const std::string hooks = d + "/hooks";
+    std::filesystem::create_directories(hooks);
+    std::filesystem::create_directories(d + "/store/upper");
+    const std::string blob = git_id(canon, {"rev-parse", published + ":p.txt"});
+    std::filesystem::remove(canon + "/objects/" + blob.substr(0, 2) + "/" + blob.substr(2));
+    std::filesystem::create_directories(repo + "/refs/heads");
+    write_file(repo + "/refs/heads/at-tip", published + "\n", 0600);
+    ws::ShadowRun run;
+    run.folder.id = "f";
+    run.folder.project = "p";
+    run.folder.store = d + "/store";
+    run.folder.lowers = {lower};
+    run.folder.max_upper_bytes = 64 << 20;
+    ws::FolderGit git;
+    git.repo = repo;
+    git.empty_hooks = hooks;
+    git.canonical = canon;
+    git.base = base;
+    run.folder.git = git;
+    run.fuse_bin = kFuse;
+    run.store = canon + "/objects";
+    run.base = base;
+    run.published = published;
+    auto rep = ws::run_shadow(run);
+    ASSERT_TRUE(rep) << rep.error().to_string();
+    EXPECT_TRUE(rep->waiting.empty()) << rep->waiting;
+}
+
+TEST(FolderShadow, BoundaryIsThePublishedTip) {
+    require_fuse();
+    ws::test::TempDir dir;
+    const std::string d = dir.path();
+    const std::string canon = d + "/canon.git";
+    std::filesystem::create_directories(std::filesystem::path(canon).parent_path());
+    git_id(d, {"init", "-q", "--bare", canon});
+    const std::string published = mk_commit(canon, d, {{"a.txt", "100644", "A\n"}}, "published", {});
+    git_id(canon, {"update-ref", "refs/heads/published", published});
+    std::filesystem::create_directories(d + "/store");
+    const std::string sent = d + "/store/sent.git";
+    std::filesystem::create_directories(sent);
+    git_id(sent, {"init", "-q", "--bare"});
+    std::filesystem::create_directories(sent + "/objects/info");
+    write_file(sent + "/objects/info/alternates", canon + "/objects\n", 0600);
+    const std::string offline =
+        mk_commit(sent, d, {{"a.txt", "100644", "A\n"}, {"b.txt", "100644", "B\n"}}, "offline base", {published});
+    const std::string repo = d + "/p/folders/f.git";
+    std::filesystem::create_directories(repo);
+    git_id(repo, {"init", "-q", "--bare"});
+    std::filesystem::create_directories(repo + "/objects/info");
+    write_file(repo + "/objects/info/alternates", sent + "/objects\n", 0600);
+    git_id(repo, {"update-ref", "HEAD", offline});
+    git_id(repo, {"read-tree", offline});
+    const std::string lower = d + "/lower";
+    std::filesystem::create_directories(lower);
+    {
+        int pipefd[2];
+        ASSERT_EQ(::pipe(pipefd), 0);
+        const pid_t arch = ::fork();
+        ASSERT_GE(arch, 0);
+        if (arch == 0) {
+            ::dup2(pipefd[1], 1);
+            ::close(pipefd[0]);
+            ::setenv("GIT_DIR", sent.c_str(), 1);
+            ::execlp("git", "git", "archive", offline.c_str(), nullptr);
+            _exit(127);
+        }
+        ::close(pipefd[1]);
+        const pid_t untar = ::fork();
+        ASSERT_GE(untar, 0);
+        if (untar == 0) {
+            ::dup2(pipefd[0], 0);
+            ::execlp("tar", "tar", "-x", "-C", lower.c_str(), nullptr);
+            _exit(127);
+        }
+        ::close(pipefd[0]);
+        int st = 0;
+        ::waitpid(arch, &st, 0);
+        ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        ::waitpid(untar, &st, 0);
+        ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    write_file(d + "/store/upper/c.txt", "C\n", 0600);
+    const std::string hooks = d + "/hooks";
+    std::filesystem::create_directories(hooks);
+    ws::ShadowRun run;
+    run.folder.id = "f";
+    run.folder.project = "p";
+    run.folder.store = d + "/store";
+    run.folder.lowers = {lower};
+    run.folder.max_upper_bytes = 64 << 20;
+    run.folder.pending = ws::FolderPending{};
+    run.folder.pending->op = "shadow";
+    run.folder.pending->base = published;
+    ws::FolderGit git;
+    git.repo = repo;
+    git.empty_hooks = hooks;
+    git.canonical = canon;
+    git.base = offline;
+    git.sent_objects = sent;
+    run.folder.git = git;
+    run.fuse_bin = kFuse;
+    run.base = offline;
+    run.published = published;
+    auto job = ws::folder_shadow_job(run, {});
+    ASSERT_TRUE(job) << job.error().to_string();
+    EXPECT_TRUE(job->waiting.empty()) << job->waiting;
+    EXPECT_FALSE(job->refused);
+    auto rec = ws::read_shadow_commit(run.folder);
+    ASSERT_TRUE(rec) << rec.error().to_string();
+    auto parsed = ws::json::parse(rec->record_json);
+    ASSERT_TRUE(parsed) << rec->record_json;
+    EXPECT_EQ(parsed->field("base")->str(), offline);
+    std::filesystem::remove_all(sent);
+    std::filesystem::remove(repo + "/objects/info/alternates");
+    auto after = ws::read_shadow_commit(run.folder);
+    EXPECT_TRUE(after) << (after ? std::string() : after.error().to_string());
+}
+
+} // namespace
