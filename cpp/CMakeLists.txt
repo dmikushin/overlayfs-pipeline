@@ -130,6 +130,7 @@ add_library(wscore STATIC
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${WS_HOOKS_SOURCE}"
@@ -232,4 +233,18 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
+# The release stamp tests assert against (identity_test.cpp): the commit of
+# this source tree, as a release build names it. -DWS_RELEASE_COMMIT overrides.
+# A tree with no commit is refused, not stamped "unknown": the test would then
+# pass on a value neither the build nor the goldens can vouch for.
+if(NOT WS_RELEASE_COMMIT)
+    execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." rev-parse --short=12 HEAD
+        OUTPUT_VARIABLE WS_RELEASE_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _ws_commit_rc
+        ERROR_QUIET)
+    if(NOT _ws_commit_rc EQUAL 0 OR WS_RELEASE_COMMIT STREQUAL "")
+        message(FATAL_ERROR "wscore: git rev-parse --short=12 HEAD of ${CMAKE_CURRENT_SOURCE_DIR}/.. "
+                "printed no commit; pass -DWS_RELEASE_COMMIT=<12 hex>")
+    endif()
+endif()
+target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
