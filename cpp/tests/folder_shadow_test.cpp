@@ -965,4 +965,40 @@ TEST(FolderShadow, RestoreRecordedKillConverges) {
     EXPECT_FALSE(std::filesystem::exists(ws::folder_restore_path(layout, "f")));
 }
 
+// R13: shadow_exec_capture is the exec the shadow job uses. ENV is the whole
+// environment and the child chdirs to / and leads its own session.
+TEST(FolderShadow, ExecChildLeadsItsOwnSession) {
+    ws::test::TempDir dir;
+    const std::string sid_path = dir("sid");
+    const std::string env_path = dir("env");
+    const std::string cwd_path = dir("cwd");
+    const std::string program = dir("program");
+    {
+        std::ofstream out(program);
+        out << "#!/usr/bin/python3\n"
+            << "import os\n"
+            << "open('" << sid_path << "', 'w').write(str(os.getsid(0)) + '\\n')\n"
+            << "open('" << cwd_path << "', 'w').write(os.getcwd() + '\\n')\n"
+            << "open('" << env_path << "', 'w').write(''.join(f'{k}={v}\\n' for k, v in os.environ.items()))\n";
+    }
+    ASSERT_EQ(::chmod(program.c_str(), 0755), 0);
+    ASSERT_EQ(::setenv("WS_R13_PARENT_ONLY", "secret", 1), 0);
+    const ws::ShadowCaptured ran =
+        ws::shadow_exec_capture({program}, {"PATH=/usr/bin", "WS_R13_MARKER=present"}, {});
+    ::unsetenv("WS_R13_PARENT_ONLY");
+    ASSERT_EQ(ran.code, 0) << ran.err;
+    std::ifstream sid_in(sid_path);
+    long sid = -1;
+    sid_in >> sid;
+    const long self = ws::test::proc_sid(::getpid());
+    ASSERT_GT(self, 0);
+    EXPECT_GT(sid, 0);
+    EXPECT_NE(sid, self);
+    const std::string cwd = ws::test::read_file(cwd_path);
+    EXPECT_EQ(cwd, "/\n") << cwd;
+    const std::string seen = ws::test::read_file(env_path);
+    EXPECT_NE(seen.find("WS_R13_MARKER=present"), std::string::npos) << seen;
+    EXPECT_EQ(seen.find("WS_R13_PARENT_ONLY"), std::string::npos) << seen;
+}
+
 } // namespace

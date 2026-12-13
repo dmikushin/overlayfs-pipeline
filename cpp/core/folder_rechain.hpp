@@ -37,6 +37,20 @@ RechainReport rechain_report(std::vector<std::string> written, std::vector<std::
                              std::vector<std::string> dropped_same, std::vector<std::string> touched,
                              uint64_t bytes);
 
+/// The rechain's git run (git_capture): PROGRAM (git, or unshare wrapping
+/// git) with ARGS, ENV added on top of the inherited environment (the same
+/// additions ovl::sys::spawn_piped applied), INPUT on stdin and CWD. The
+/// child is in a session of its own (R13). Tests pass a program of their
+/// choosing to drive this call.
+struct RechainGitOut {
+    int code = 0;
+    std::string out;
+    std::string err;
+};
+std::expected<RechainGitOut, IoError> rechain_git_capture(const std::string &program, const std::vector<std::string> &args,
+                                                   const std::vector<std::pair<std::string, std::string>> &env,
+                                                   std::string_view input, std::string_view cwd);
+
 /// fnmatchcase: '*' crosses '/'. Not filepath.Match.
 bool glob_case(std::string_view pattern, std::string_view name);
 

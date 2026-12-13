@@ -190,4 +190,12 @@ inline std::vector<std::string> list_dir(const std::string &dir) {
 /// variable name would be if it were compiled in.
 std::vector<std::string> strings_of(const std::string &path);
 
+/// Field NUMBER of /proc/<pid>/stat, by the kernel's 1-based numbering (the
+/// field after ")" is 3); 0 when the file cannot be read or holds no such
+/// field.
+long proc_stat_field(pid_t pid, int number);
+
+/// The session id of PID: /proc/<pid>/stat field 6, or -1 when unreadable.
+long proc_sid(pid_t pid);
+
 } // namespace ws::test

@@ -26,8 +26,9 @@ inline constexpr double kDefaultIdleReapHours = 24.0;
 double idle_reap_hours(std::optional<double> configured);
 
 /// Newest mtime or ctime, nanoseconds since the epoch, of the upper and, when
-/// the folder has a repository, of HEAD, index, packed-refs and refs/.
-/// Overlay: the upper only (folderStamp's nil-git guard).
+/// the folder has a repository, of HEAD, index, packed-refs, refs/ and the
+/// delivered-pack marker overlayfs-pipeline-delivered in the shadow repository
+/// (folderStamp, folder_shadow.go). Overlay: the upper only (the nil-git guard).
 std::int64_t folder_stamp(const FolderRecord &record);
 
 /// time.Since(time.Unix(0, stamp)).Hours().
@@ -50,9 +51,9 @@ struct ReapResult {
 
 /// folderReap. Stops the mount, asks take_shadow when the folder has a
 /// repository, then removes only a clean git folder. Anything else is
-/// remounted and kept. Whether idle has reached the project's threshold is
-/// not decided here: the caller compares idle with hours and calls this only
-/// after that choice (folderTickAfter). hours is for the caller's audit line.
+/// remounted and kept. folder_tick (folderTickAfter) is what compares idle with
+/// the project's hours and calls this only after that choice. hours is for the
+/// caller's audit line.
 std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle,
                                                double hours);
 

@@ -23,6 +23,8 @@ bool claim_once(std::string_view) { return false; }
 
 void die(std::string_view) noexcept {}
 
+void publish_delay() {}
+
 void die_store(std::string_view) noexcept {}
 
 } // namespace ws::testhook
