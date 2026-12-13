@@ -2,9 +2,10 @@
 //
 // The control-socket server against tests/protocol/*.golden. Refusal cases are
 // compared after the same normalization as protocol_corpus_test.go. status, ps,
-// list and head are compared byte-for-byte after that normalization, against the
-// fixture protocol_corpus_test.go's startCorpusDaemon builds. The other nine
-// domain cases stay framing-only and are named in framing_only_domain_cases.
+// list, head, config and logs are compared byte-for-byte after that
+// normalization, against the fixture protocol_corpus_test.go's
+// startCorpusDaemon builds. The other seven domain cases stay framing-only and
+// are named in framing_only_domain_cases.
 
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
@@ -802,15 +803,16 @@ TEST(ControlProtocol, RefusesLiveSocketWithoutBinding) {
     EXPECT_EQ(WEXITSTATUS(status), 2);
 }
 
-// The nine domain cases whose stdout is not claimed against a golden. quiet is
+// The seven domain cases whose stdout is not claimed against a golden. quiet is
 // status -json with the quiet flag, so the real status handler runs it; the
-// other eight still reach the stub child.
+// other six still reach the stub child.
 std::vector<std::string> framing_only_domain_cases() {
-    return {"project", "config", "logs", "explain", "sweep", "up", "down", "folder", "quiet"};
+    return {"project", "explain", "sweep", "up", "down", "folder", "quiet"};
 }
 
 bool golden_domain(const std::string &name) {
-    return name == "status" || name == "ps" || name == "list" || name == "head";
+    return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
+           name == "logs";
 }
 
 // startCorpusDaemon's directories and the flags it passes to initPipeline.
@@ -859,7 +861,7 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
         EXPECT_NE(golden, listed) << c.name << " must be exactly one of golden or framing-only";
     }
     EXPECT_EQ(domain_total, 13);
-    EXPECT_EQ(framing_only.size(), 9u);
+    EXPECT_EQ(framing_only.size(), 7u);
 
     int passed_refusals = 0;
     int framed = 0;
@@ -911,8 +913,8 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
         ++framed;
     }
     EXPECT_EQ(passed_refusals, 17);
-    EXPECT_EQ(domain_golden, 4);
-    EXPECT_EQ(framed, 9);
+    EXPECT_EQ(domain_golden, 6);
+    EXPECT_EQ(framed, 7);
 
     Case missing = {"missing-fds", {"status"}, {}, false, "", false};
     const Wire missing_wire = round_trip(server, missing);

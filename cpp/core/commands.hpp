@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Read-only domain commands the request child runs (one child per request,
-// ruling R8): status, ps, list, head. The Go sources are status.go,
-// git_source.go ps, gc.go list, publication.go readHead, and the request
-// banner in ops.go setupLogging. Other commands stay the stub child.
+// ruling R8): status, ps, list, head, config, logs. The Go sources are
+// status.go, git_source.go ps, gc.go list, publication.go readHead,
+// daemon.go's dispatch of config and logs (main.go:475-484), explain.go
+// logsOfRequest, and the request banner plus the final audit record in
+// ops.go setupLogging / main.go's deferred logger.Error. Other commands stay
+// the stub child.
 
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -28,10 +32,12 @@ struct EngineConfig {
     std::string user_quota;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
+    int log_keep = 0;
+    int64_t log_max_bytes = 0;
 };
 
-/// status, ps, list, head. The request child runs these; every other command
-/// stays the stub.
+/// status, ps, list, head, config, logs. The request child runs these; every
+/// other command stays the stub.
 bool domain_command(std::string_view name);
 
 /// Parse a config file. PATH is recorded so status can print it.
