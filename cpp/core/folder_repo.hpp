@@ -129,6 +129,16 @@ std::expected<void, IoError> copy_objects_to(std::string_view src, std::string_v
 /// keepPlanObjects: the plan's objects into the folder's shadow repository,
 /// under its objects lock. Nothing when the plan has no objects.
 std::expected<void, IoError> keep_plan_objects(const FolderRecord &folder);
+/// run_git: git ARGV_AFTER with ENV as the whole environment and STDIN_BYTES
+/// on stdin, in a session of its own (R13), from /. What the tests call to
+/// observe the process the service starts.
+struct GitRan {
+    int code = -1;
+    std::string out;
+    std::string err;
+};
+GitRan service_git_run(const std::vector<std::string> &argv_after, const std::vector<std::string> &env,
+                       std::string_view stdin_bytes);
 
 /// The argv of the last git this process exec'd (program name first). Tests
 /// compare it to the builder. Empty before any run.

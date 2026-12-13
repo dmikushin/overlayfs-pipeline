@@ -56,9 +56,69 @@ std::string json_kind_name(const json::Value &v) {
     return "value";
 }
 
-// A Go string field of an unmarshaled record: a JSON string is its value; any
-// other type is left at the field's zero value (encoding/json's Unmarshal
-// skips a mismatched type). Go's missing field is the zero value too.
+// A Go string field of a struct json.Unmarshal would refuse: absent and null
+// are the zero value, a string is its value, and any other type fails the
+// whole Unmarshal with Go's UnmarshalTypeError text (measured: string_field
+// used to keep the zero value there, which Go never does).
+std::expected<std::string, std::string> strict_string_field(const json::Value &obj, std::string_view key,
+                                                            std::string_view go_type) {
+    const json::Value *v = obj.field(key);
+    if (v == nullptr || v->is_null()) {
+        return std::string();
+    }
+    if (v->kind() != json::Value::Kind::String) {
+        return std::unexpected("json: cannot unmarshal " + json_kind_name(*v) + " into Go struct field " +
+                               std::string(key) + " of type " + std::string(go_type));
+    }
+    return v->str();
+}
+
+// A Go int field of a struct json.Unmarshal would refuse: absent and null are
+// zero, an integer is its value, a fraction, a magnitude past int64 or any
+// other type fails the Unmarshal with Go's text (measured: Go's core
+// UnmarshalTypeError reads "json: cannot unmarshal number 2.5 into Go struct
+// field restoreRecord.attempts of type int").
+std::expected<int64_t, std::string> strict_int_field(const json::Value &obj, std::string_view key,
+                                                     std::string_view go_type) {
+    const json::Value *v = obj.field(key);
+    if (v == nullptr || v->is_null()) {
+        return int64_t{0};
+    }
+    if (v->kind() != json::Value::Kind::Int) {
+        return std::unexpected("json: cannot unmarshal " + json_kind_name(*v) + " into Go struct field " +
+                               std::string(key) + " of type " + std::string(go_type));
+    }
+    const std::string &digits = v->number_text();
+    const std::size_t begin = (digits.starts_with('-') ? 1 : 0);
+    if (digits.find('.') != std::string::npos || digits.find('e') != std::string::npos ||
+        digits.find('E') != std::string::npos) {
+        return std::unexpected("json: cannot unmarshal number " + digits + " into Go struct field " +
+                               std::string(key) + " of type " + std::string(go_type));
+    }
+    std::size_t i = begin;
+    int64_t magnitude = 0;
+    bool overflow = false;
+    for (; i < digits.size(); ++i) {
+        if (overflow) {
+            continue;
+        }
+        const int d = digits[i] - '0';
+        if (magnitude > (INT64_MAX - d) / 10) {
+            overflow = true;
+            continue;
+        }
+        magnitude = magnitude * 10 + d;
+    }
+    if (overflow || (begin == 1 && magnitude > INT64_MAX)) {
+        return std::unexpected("json: cannot unmarshal number " + digits + " into Go struct field " +
+                               std::string(key) + " of type " + std::string(go_type));
+    }
+    return begin == 1 ? -magnitude : magnitude;
+}
+
+// A Go string field read without Go's type check. Only for the shadow
+// record's plan fields, whose wrong type Go's Unmarshal would also refuse;
+// reading them leniently differs from Go and is stated in the header.
 std::string string_field(const json::Value &obj, std::string_view key) {
     if (const json::Value *v = obj.field(key); v != nullptr && v->kind() == json::Value::Kind::String) {
         return v->str();
@@ -91,6 +151,14 @@ std::string second_word(const std::string &line) {
         }
     }
     return {};
+}
+
+// Go's time.Date day check for MONTH of YEAR: a day the month does not have is
+// refused ("day out of range", measured with 2026-02-30).
+long long days_in_month(long long year, long long month) {
+    static constexpr int kDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return (month == 2 && leap) ? 29 : kDays[month - 1];
 }
 
 std::string directory_of(std::string_view path) {
@@ -130,7 +198,9 @@ std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::
         return v;
     };
     const std::string quoted = R"(time ")" + std::string(text) + R"(": cannot parse it)";
-    if (text.size() < 20 || text[4] != '-' || text[7] != '-' || (text[10] != 'T' && text[10] != 't') ||
+    // The layout is letter-exact: a lowercase t or z is refused (Go:
+    // `cannot parse "t10:00:00Z" as "T"`, measured 2026-12-13).
+    if (text.size() < 20 || text[4] != '-' || text[7] != '-' || text[10] != 'T' ||
         text[13] != ':' || text[16] != ':') {
         return std::unexpected(quoted);
     }
@@ -139,8 +209,15 @@ std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::
     if (y < 0 || mo < 0 || d < 0 || h < 0 || mi < 0 || se < 0) {
         return std::unexpected(quoted);
     }
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) {
+    // time.Date's own range checks, which time.Parse reports as
+    // `time "<text>": <what> out of range` (measured: "day out of range",
+    // "second out of range"). A leap second is not accepted: Go has no
+    // leap-second clamp in time.Parse (the clamp is the old time2.Parse path).
+    if (mo < 1 || mo > 12 || h > 23 || mi > 59 || se > 59) {
         return std::unexpected(R"(time ")" + std::string(text) + R"(": out of range)");
+    }
+    if (d < 1 || d > days_in_month(y, mo)) {
+        return std::unexpected(R"(time ")" + std::string(text) + R"(": day out of range)");
     }
     std::size_t at = 19;
     long long nanos = 0;
@@ -163,12 +240,20 @@ std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::
         }
     }
     long long offset = 0;
-    if (at < text.size() && (text[at] == 'Z' || text[at] == 'z')) {
+    if (at < text.size() && text[at] == 'Z') {
         ++at;
     } else if (at + 6 == text.size() && (text[at] == '+' || text[at] == '-') && text[at + 3] == ':') {
         const long long oh = num(at + 1, 2), om = num(at + 4, 2);
         if (oh < 0 || om < 0) {
             return std::unexpected(quoted);
+        }
+        // Measured on go1.27.1 time.Parse(RFC3339): minute checked first and
+        // refused over 60, then hour refused over 24; +24:60 and +02:60 parse.
+        if (om > 60) {
+            return std::unexpected(R"(time ")" + std::string(text) + R"(": time zone offset minute out of range)");
+        }
+        if (oh > 24) {
+            return std::unexpected(R"(time ")" + std::string(text) + R"(": time zone offset hour out of range)");
         }
         offset = (oh * 3600 + om * 60) * (text[at] == '-' ? -1 : 1);
         at += 6;
@@ -179,8 +264,7 @@ std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::
         return std::unexpected(quoted);
     }
     // Days from the civil date (Howard Hinnant's algorithm), as
-    // utc_rfc3339_seconds inverts. Go reads second 60 as 59 (time.Parse's
-    // leap-second clamp).
+    // utc_rfc3339_seconds inverts.
     long long yy = y;
     yy -= mo <= 2;
     const long long era = (yy >= 0 ? yy : yy - 399) / 400;
@@ -188,7 +272,7 @@ std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::
     const long long doy = (153 * (mo > 2 ? mo - 3 : mo + 9) + 2) / 5 + d - 1;
     const long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     const long long days = era * 146097 + doe - 719468;
-    const long long utc = days * 86400 + h * 3600 + mi * 60 + (se == 60 ? 59 : se) - offset;
+    const long long utc = days * 86400 + h * 3600 + mi * 60 + se - offset;
     return std::pair<int64_t, int32_t>{utc, static_cast<int32_t>(nanos)};
 }
 
@@ -257,59 +341,57 @@ LoadedRestores load_restores(const Layout &layout) {
         if (data) {
             auto value = json::parse(*data);
             if (value && value->is_object()) {
-                // restoreRecord's fields. failed is Go's string: absent or a
-                // wrong type is "". attempts and next are the file's values;
-                // a wrong type keeps the zero value and the series still
-                // resumes (Go's Unmarshal does not fail a struct on a type
-                // mismatch it can skip).
+                // restoreRecord's fields, each read as Go's Unmarshal reads
+                // it: a field of the wrong type (failed not a string, attempts
+                // not an int, since/next not an RFC3339 string) fails the
+                // WHOLE record, and loadRestores logs it and skips the entry
+                // (measured 2026-12-13: "json: cannot unmarshal string into Go
+                // struct field restoreRecord.attempts of type int"). null is
+                // the zero value for every one of them. A JSON null time is
+                // time.Time's MarshalJSON zero, 0001-01-01T00:00:00Z, which Go
+                // writes for a zero time, so it is read as zero.
                 RestoreState rec;
-                std::string time_error;
+                std::string field_error;
                 const json::Value &obj = *value;
-                rec.failed = string_field(obj, "failed");
-                if (const json::Value *v = obj.field("attempts");
-                    v != nullptr && v->kind() == json::Value::Kind::Int) {
-                    rec.attempts = static_cast<int>(v->integer());
-                }
-                // since and next are Go's time.Time: Go's Unmarshal fails the
-                // whole record on one it cannot parse, and loadRestores then
-                // logs "restore state unreadable; the series starts again" and
-                // skips the entry (measured: z_probe_restore_test.go). A JSON
-                // null is time.Time's MarshalJSON zero, 0001-01-01T00:00:00Z,
-                // which Go writes for a zero time, so it is accepted as zero.
+                auto failed = strict_string_field(obj, "failed", "string");
+                auto attempts = strict_int_field(obj, "attempts", "int");
                 auto read_time = [&](const char *key, int64_t &into, int32_t &into_nanos) -> bool {
                     const json::Value *v = obj.field(key);
-                    if (v == nullptr || v->kind() == json::Value::Kind::Null) {
+                    if (v == nullptr || v->is_null()) {
                         return true;
                     }
                     if (v->kind() != json::Value::Kind::String) {
-                        time_error = "json: cannot unmarshal " + json_kind_name(*v) +
-                                     " into Go struct field restoreRecord." + key + " of type time.Time";
+                        field_error = "json: cannot unmarshal " + json_kind_name(*v) +
+                                      " into Go struct field " + key + " of type time.Time";
                         return false;
                     }
                     auto parsed = parse_restore_time(v->str());
                     if (!parsed) {
-                        std::string key_title = key;
-                        key_title[0] = static_cast<char>(std::toupper(key_title[0]));
-                        time_error = "parsing time " + json::Value::string(v->str()).dump() +
-                                     " as \"2006-01-02T15:04:05Z07:00\": cannot parse " +
-                                     json::Value::string(v->str()).dump() + " as \"2006\"";
+                        field_error = parsed.error();
                         return false;
                     }
                     into = parsed->first;
                     into_nanos = parsed->second;
                     return true;
                 };
-                if (!read_time("since", rec.since, rec.since_nanos) ||
-                    !read_time("next", rec.next, rec.next_nanos)) {
-                    parse_error = time_error;
+                if (!failed) {
+                    field_error = failed.error();
+                } else if (!attempts) {
+                    field_error = attempts.error();
+                } else if (!read_time("since", rec.since, rec.since_nanos) ||
+                           !read_time("next", rec.next, rec.next_nanos)) {
                 } else {
+                    rec.failed = *failed;
+                    rec.attempts = static_cast<int>(*attempts);
                     out.series.emplace_back(name, rec);
                     continue;
                 }
+                parse_error = field_error;
+            } else {
+                parse_error = value ? "json: not a JSON object" : "json: " + value.error();
             }
-            parse_error = value ? "restore record is not a JSON object" : value.error();
         } else {
-            parse_error = ovl::sys::stdfs::io_error_text(data.error());
+            parse_error = "json: " + ovl::sys::stdfs::io_error_text(data.error());
         }
         note("ERROR", "restore state unreadable; the series starts again project=" + name + " error=" + parse_error);
         out.unreadable.push_back(name);

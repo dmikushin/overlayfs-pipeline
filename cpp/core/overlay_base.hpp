@@ -87,6 +87,9 @@ public:
 
 struct OverlayConfig {
     Layout layout;
+    /// config project_paths: where a project file's path may be
+    /// (project.go pathProblems). A file's path outside them does not load.
+    std::vector<std::string> project_paths;
     std::chrono::seconds lock_timeout{0};
     std::chrono::seconds request_timeout{5};
     /// Empty shadow_root uses Go's default: projects, or <dir(root)>/shadow

@@ -977,11 +977,14 @@ std::expected<void, IoError> reap_overlay_stages(const std::string &dir) {
     return {};
 }
 
+
+
+
 std::string record_path(const OverlayConfig &cfg, std::string_view name) {
     return join_path(cfg.layout.projects, std::string(name) + ".json");
 }
 
-std::expected<OverlayProject, IoError> load_project(const OverlayConfig &cfg, std::string_view name) {
+std::expected<OverlayProject, IoError> load_overlay_project(const OverlayConfig &cfg, std::string_view name) {
     const std::string path = record_path(cfg, name);
     auto bytes = ovl::sys::stdfs::read_to_string(path);
     if (!bytes) {
@@ -1057,6 +1060,9 @@ struct ParsedFile {
     std::string restart;
     int64_t version = 0;
 };
+
+std::expected<ParsedFile, IoError> parse_project_file(std::string_view text);
+
 
 std::expected<ParsedFile, IoError> parse_project_file(std::string_view text) {
     ParsedFile out;
@@ -1259,6 +1265,7 @@ std::expected<std::string, IoError> read_all_fd(int fd, int64_t limit) {
 }
 
 bool snapshot_missing(const IoError &error) { return error.errno_value == ENOENT; }
+
 
 } // namespace
 
@@ -1621,7 +1628,7 @@ std::expected<std::vector<std::string>, IoError> overlay_roots(const OverlayConf
 
 std::expected<void, IoError> reclaim_overlay_base(const OverlayConfig &cfg, Snapshotter &store,
                                                   std::string_view name) {
-    auto project = load_project(cfg, name);
+    auto project = load_overlay_project(cfg, name);
     if (!project) {
         if (project.error().errno_value == ENOENT) {
             return {};
@@ -1749,7 +1756,7 @@ std::expected<void, IoError> reclaim_overlay_archives(const OverlayConfig &cfg, 
     std::sort(names.begin(), names.end());
     std::string failures;
     for (const std::string &name : names) {
-        auto project = load_project(cfg, name);
+        auto project = load_overlay_project(cfg, name);
         if (!project) {
             continue;
         }
@@ -2016,7 +2023,7 @@ std::expected<OverlayUpResult, IoError> overlay_up(const OverlayConfig &cfg, int
     if (!state) {
         return std::unexpected(state.error());
     }
-    auto old = load_project(cfg, spec->project);
+    auto old = load_overlay_project(cfg, spec->project);
     const bool absent = !old && old.error().errno_value == ENOENT;
     if (!old && !absent) {
         return std::unexpected(err_text(old.error().errno_value, "project " + spec->project + ": read its record: " +
@@ -2114,3 +2121,4 @@ std::expected<OverlayUpResult, IoError> overlay_up(const OverlayConfig &cfg, int
 }
 
 } // namespace ws
+

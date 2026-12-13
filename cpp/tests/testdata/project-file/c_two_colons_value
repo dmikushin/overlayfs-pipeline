@@ -1,0 +1,4 @@
+version: 1
+project: demo
+path: /srv/x
+extra: a: b

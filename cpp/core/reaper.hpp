@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 
+#include "core/audit.hpp"
 #include "core/folder_lifecycle.hpp"
 #include "core/snapstore.hpp"
 
@@ -26,8 +27,9 @@ inline constexpr double kDefaultIdleReapHours = 24.0;
 double idle_reap_hours(std::optional<double> configured);
 
 /// Newest mtime or ctime, nanoseconds since the epoch, of the upper and, when
-/// the folder has a repository, of HEAD, index, packed-refs and refs/.
-/// Overlay: the upper only (folderStamp's nil-git guard).
+/// the folder has a repository, of HEAD, index, packed-refs, refs/ and the
+/// delivered-pack marker overlayfs-pipeline-delivered in the shadow repository
+/// (folderStamp, folder_shadow.go). Overlay: the upper only (the nil-git guard).
 std::int64_t folder_stamp(const FolderRecord &record);
 
 /// time.Since(time.Unix(0, stamp)).Hours().
@@ -48,13 +50,30 @@ struct ReapResult {
     std::string text; ///< "removed" or "kept: ..."
 };
 
+/// The lines folderReap and folderTickAfter write (folder_shadow.go). A null
+/// sink writes nothing, as a test's logger is absent.
+///
+/// kept_line: "folder reaper: idle folder kept" with folder, then project and
+/// owner_uid when with_project (folderReap's lines; folderTickAfter's lease
+/// line has neither), then idle_hours, idle_reap_hours, reason, and shadow,
+/// the tip Git recorded when the folder has a shadow.
+void audit_reap_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours,
+                     const std::string &reason, bool with_project);
+
+/// reaped_line: "folder reaped" with folder, project, owner_uid, idle_hours,
+/// idle_reap_hours, shadow (the tip the clean proof read) and shadow_repo, then
+/// proof "clean; no ignored work outside " + the build directories joined by
+/// ':'. Go has no line and panics on a nil shadow here, because the clean proof
+/// that reaches it read one.
+void audit_reaped(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours);
+
 /// folderReap. Stops the mount, asks take_shadow when the folder has a
 /// repository, then removes only a clean git folder. Anything else is
-/// remounted and kept. Whether idle has reached the project's threshold is
-/// not decided here: the caller compares idle with hours and calls this only
-/// after that choice (folderTickAfter). hours is for the caller's audit line.
+/// remounted and kept. folder_tick (folderTickAfter) is what compares idle with
+/// the project's hours and calls this only after that choice. idle and hours
+/// are the two audit attributes; neither decides anything.
 std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle,
-                                               double hours);
+                                               double hours, AuditRecordSink *sink = nullptr);
 
 struct SnapReapResult {
     int walked = 0;

@@ -59,6 +59,14 @@ struct FolderMountRequest {
     std::string git_repo;
 };
 
+/// folderClassifierOptions (folder.go). A leading comma, then git_dir and
+/// git_refs. An empty git_repo is a folder without a repository: the classifier
+/// gets store/no-git, which does not exist, and git_refs=HEAD. Ruling R4: without
+/// a git_dir the fork reads the client's upper as git's, and a `.git` planted
+/// there makes entries evictable. A repository path uses the shadow repository
+/// and refs/overlayfs-pipeline/head/<id>.
+std::string folder_classifier_options(std::string_view store, std::string_view git_repo, std::string_view id);
+
 /// The -o string. Same bytes as Go's folderMountOptionsWith on the same inputs.
 std::string folder_mount_options(const FolderMountRequest &request);
 

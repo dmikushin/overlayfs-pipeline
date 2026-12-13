@@ -130,6 +130,71 @@ TEST(FolderRestoreState, TimeIsGoRfc3339) {
     EXPECT_EQ(zero->first, -62135596800);
 }
 
+// What Go's time.Parse(time.RFC3339) refuses, measured on this host
+// 2026-12-13 (go-probe-parse.log): a lowercase t or z ("cannot parse \"t10...
+// as \"T\""), a day the month does not have ("day out of range"), a second
+// 60 ("second out of range", no leap-second clamp), an offset minute over 60
+// (checked first) and an offset hour over 24. Measured on go1.27.1: +02:60 and
+// +24:60 parse; +24:61 and +99:99 refuse the minute; +25:00 and +99:00 the hour.
+TEST(FolderRestoreState, ParseRefusesWhatGoRefuses) {
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08t10:00:00Z")) << "lowercase t";
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00z")) << "lowercase z";
+    auto feb29 = ws::parse_restore_time("2026-02-29T00:00:00Z");
+    ASSERT_FALSE(feb29) << "2026 is not a leap year: 29 February is a day out of range";
+    EXPECT_EQ(feb29.error(), R"(time "2026-02-29T00:00:00Z": day out of range)");
+    EXPECT_FALSE(ws::parse_restore_time("2026-02-30T00:00:00Z")) << "day out of range";
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:60Z")) << "second out of range, not clamped to 59";
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00+99:99")) << "offset minute out of range";
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00+24:61")) << "offset minute out of range";
+    auto big_hour = ws::parse_restore_time("2026-12-08T10:00:00+99:00");
+    ASSERT_FALSE(big_hour);
+    EXPECT_EQ(big_hour.error(), R"(time "2026-12-08T10:00:00+99:00": time zone offset hour out of range)");
+    EXPECT_FALSE(ws::parse_restore_time("2026-12-08T10:00:00+25:00")) << "offset hour out of range";
+    auto edge = ws::parse_restore_time("2026-12-08T10:00:00+24:60");
+    ASSERT_TRUE(edge) << "Go accepts hour 24 and minute 60";
+    EXPECT_EQ(edge->first, 1796724000 - (24 * 3600 + 60 * 60));
+    EXPECT_TRUE(ws::parse_restore_time("2026-12-08T10:00:00+02:60")) << "Go accepts minute 60";
+    // A leap year's 29 February is a real day.
+    auto leap_2028 = ws::parse_restore_time("2028-02-29T00:00:00Z");
+    ASSERT_TRUE(leap_2028);
+    // The out-of-range wording is Go's exactly (probe: "2026-02-30T00:00:00Z": day out of range).
+    auto feb30 = ws::parse_restore_time("2026-02-30T00:00:00Z");
+    ASSERT_FALSE(feb30);
+    EXPECT_EQ(feb30.error(), R"(time "2026-02-30T00:00:00Z": day out of range)");
+}
+
+// A restore record with a field of the wrong type is skipped whole, as Go's
+// Unmarshal fails it (measured 2026-12-13: "json: cannot unmarshal string into
+// Go struct field restoreRecord.attempts of type int"; a null field is its
+// zero value and loads). Before this the record loaded with zero values.
+TEST(FolderRestoreState, LoadSkipsRecordsGoRefuses) {
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    make_layout(layout);
+    const std::string good =
+        "{\"since\":\"2026-12-08T10:00:00Z\",\"failed\":\"x\",\"attempts\":3,\"next\":\"2026-12-08T11:00:00Z\"}\n";
+    ASSERT_EQ(::mkdir((layout.state + "/restore").c_str(), 0700), 0);
+    write_text(ws::restore_state_path(layout, "good"), good);
+    write_text(ws::restore_state_path(layout, "attempts-string"),
+               "{\"since\":\"2026-12-08T10:00:00Z\",\"attempts\":\"x\",\"next\":\"2026-12-08T11:00:00Z\"}\n");
+    write_text(ws::restore_state_path(layout, "failed-number"),
+               "{\"since\":\"2026-12-08T10:00:00Z\",\"failed\":3,\"attempts\":2,\"next\":\"2026-12-08T11:00:00Z\"}\n");
+    write_text(ws::restore_state_path(layout, "since-number"),
+               "{\"since\":3,\"attempts\":1,\"next\":\"2026-12-08T11:00:00Z\"}\n");
+    write_text(ws::restore_state_path(layout, "nullls"),
+               "{\"since\":null,\"failed\":null,\"attempts\":null,\"next\":null}\n");
+    const ws::LoadedRestores loaded = ws::load_restores(layout);
+    ASSERT_EQ(loaded.series.size(), 2u);
+    EXPECT_EQ(loaded.series[0].first, "good");
+    EXPECT_EQ(loaded.series[0].second.attempts, 3);
+    EXPECT_EQ(loaded.series[1].first, "nullls") << "null is each field's zero value in Go";
+    EXPECT_EQ(loaded.series[1].second.attempts, 0);
+    ASSERT_EQ(loaded.unreadable.size(), 3u);
+    EXPECT_EQ(loaded.unreadable[0], "attempts-string");
+    EXPECT_EQ(loaded.unreadable[1], "failed-number");
+    EXPECT_EQ(loaded.unreadable[2], "since-number");
+}
+
 TEST(FolderRestoreState, SavedFileEqualsGolden) {
     ws::test::TempDir dir;
     const ws::Layout layout = layout_of(dir.path());

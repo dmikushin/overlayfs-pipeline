@@ -8,6 +8,7 @@
 #include "core/folder_shadow.hpp"
 
 #include "core/child_env.hpp"
+#include "core/sysx.hpp"
 #include "core/folder_overlay.hpp"
 #include "core/folder_rechain.hpp"
 #include "core/folder_repo.hpp"
@@ -38,6 +39,67 @@
 extern char **environ;
 
 namespace ws {
+
+ShadowCaptured shadow_exec_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env,
+                                   std::string_view in) {
+    ShadowCaptured got;
+    if (argv.empty()) {
+        got.err = "folder shadow: empty argv";
+        return got;
+    }
+    // perror("exec") on a failed exec, and a failed chdir does not stop the
+    // exec: that is what this function did before the spawn moved into sysx.
+    auto spawned = sysx::spawn_replaced_env_session(argv[0], std::vector<std::string>(argv.begin() + 1, argv.end()),
+                                                    env, "/", true, false);
+    if (!spawned) {
+        got.err = std::strerror(spawned.error());
+        return got;
+    }
+    std::size_t off = 0;
+    while (off < in.size()) {
+        const ssize_t n = ::write(spawned->stdin_write.as_raw_fd(), in.data() + off, in.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    spawned->stdin_write.reset();
+    const auto read_fd = [](int fd) {
+        std::string s;
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = ::read(fd, buf, sizeof buf);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            s.append(buf, static_cast<std::size_t>(n));
+        }
+        return s;
+    };
+    got.out = read_fd(spawned->stdout_read.as_raw_fd());
+    got.err = read_fd(spawned->stderr_read.as_raw_fd());
+    spawned->stdout_read.reset();
+    spawned->stderr_read.reset();
+    int status = 0;
+    while (::waitpid(static_cast<pid_t>(spawned->pid), &status, 0) < 0 && errno == EINTR) {
+    }
+    if (WIFEXITED(status)) {
+        got.code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        got.code = -WTERMSIG(status);
+    }
+    return got;
+}
+
 namespace {
 
 std::mutex g_trace_mu;
@@ -118,92 +180,13 @@ Captured exec_capture(const std::vector<std::string> &argv, const std::vector<st
         std::lock_guard<std::mutex> lock(g_trace_mu);
         g_trace.push_back(ShadowGitCall{argv, std::string(in)});
     }
+    // The spawn, the pipes and the wait live in shadow_exec_capture so a test
+    // of the session looks at the same child the job starts (R13).
+    const ShadowCaptured ran = shadow_exec_capture(argv, env, in);
     Captured got;
-    if (argv.empty()) {
-        got.err = "folder shadow: empty argv";
-        return got;
-    }
-    int in_pipe[2] = {-1, -1};
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (::pipe2(in_pipe, O_CLOEXEC) != 0 || ::pipe2(out_pipe, O_CLOEXEC) != 0 ||
-        ::pipe2(err_pipe, O_CLOEXEC) != 0) {
-        got.err = std::strerror(errno);
-        return got;
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        got.err = std::strerror(errno);
-        return got;
-    }
-    if (pid == 0) {
-        ::setsid();
-        ::dup2(in_pipe[0], STDIN_FILENO);
-        ::dup2(out_pipe[1], STDOUT_FILENO);
-        ::dup2(err_pipe[1], STDERR_FILENO);
-        ::chdir("/");
-        std::vector<char *> av;
-        av.reserve(argv.size() + 1);
-        for (const std::string &a : argv) {
-            av.push_back(const_cast<char *>(a.c_str()));
-        }
-        av.push_back(nullptr);
-        std::vector<std::string> env_store = env;
-        std::vector<char *> ev;
-        ev.reserve(env_store.size() + 1);
-        for (std::string &e : env_store) {
-            ev.push_back(e.data());
-        }
-        ev.push_back(nullptr);
-        ::execvpe(av[0], av.data(), ev.data());
-        std::perror("exec");
-        _exit(127);
-    }
-    ::close(in_pipe[0]);
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
-    std::size_t off = 0;
-    while (off < in.size()) {
-        const ssize_t n = ::write(in_pipe[1], in.data() + off, in.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        off += static_cast<std::size_t>(n);
-    }
-    ::close(in_pipe[1]);
-    const auto read_fd = [](int fd) {
-        std::string s;
-        char buf[4096];
-        for (;;) {
-            const ssize_t n = ::read(fd, buf, sizeof buf);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                break;
-            }
-            if (n == 0) {
-                break;
-            }
-            s.append(buf, static_cast<std::size_t>(n));
-        }
-        return s;
-    };
-    got.out = read_fd(out_pipe[0]);
-    got.err = read_fd(err_pipe[0]);
-    ::close(out_pipe[0]);
-    ::close(err_pipe[0]);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (WIFEXITED(status)) {
-        got.code = WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-        got.code = -WTERMSIG(status);
-    }
+    got.code = ran.code;
+    got.out = ran.out;
+    got.err = ran.err;
     return got;
 }
 

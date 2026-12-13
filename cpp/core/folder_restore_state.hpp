@@ -78,8 +78,11 @@ std::string marshal_restore_record(const RestoreState &state);
 
 /// loadRestores: every *.json under state/restore, read back into a series.
 /// Names are in ascending byte order (Go's os.ReadDir). A missing directory
-/// is no series; an entry that does not parse is logged and left out; a
-/// missing directorie's listing error is logged and yields no series.
+/// is no series; a listing error is logged and yields no series. An entry is
+/// left out, logged, and named in unreadable when Go's json.Unmarshal of
+/// restoreRecord would fail it: bad JSON, not an object, or a field of the
+/// wrong type (failed not a string, attempts not an int, since/next not an
+/// RFC3339 string; measured 2026-12-13). null is each field's zero value.
 struct LoadedRestores {
     std::vector<std::pair<std::string, RestoreState>> series;
     /// the entries this call left out because they did not parse
@@ -128,19 +131,18 @@ std::string restore_no_modes_reason(std::string_view commit);
 /// ("overlayfs-pipeline folder shadow <id>", folder_rechain_go.go:1257), a
 /// blank line, then the record. Strings.SplitN(body, "\n\n", 3) puts the
 /// header in part 0, the subject in part 1 and the record in part 2.
-/// The body must split into three parts; the record must be a JSON object
-/// and carry a non-null "modes". A body or record that does not parse is
-/// refused with Go's wording: a body with fewer parts is "its record does
-/// not parse" (the reader's own sentence; Go's Unmarshal of the truncated
-/// record carries its own text there), a record that is not JSON is that
-/// sentence with the parser's text, and a "modes" that is not a map of strings
-/// is that sentence with Go's UnmarshalTypeError text. The record's other
-/// fields are read for the plan (string_view: Go's json.Unmarshal of a wrong
-/// type keeps the zero value).
-/// BODY is std::string, not a view: std::string_view body.substr(0, npos) is the
-/// whole view, so a "'\n\n" find that fails inside a pointer-range loop yields
-/// the rest of the buffer instead of npos (measured: the split kept two parts
-/// and every record was refused as unparseable).
+/// The body must split into three parts and the record must be a JSON object
+/// carrying a non-null "modes", else the refusal "shadow <c>: its record does
+/// not parse" or "shadow <c>: its record names no modes". The two extra
+/// refusals read "shadow <c>: its record does not parse (<detail>)" where
+/// DETAIL is this port's own text, NOT Go's: "json: not a JSON object" (Go
+/// fails Unmarshal of a non-object with no such sentence) and the types
+/// json_go cannot parse (Go's json text for a JSON syntax error, or its
+/// number type errors for a fractional or out-of-range number). The modes
+/// type error DOES carry Go's text. The record's other fields are read
+/// leniently (a wrong type is the zero value); Go's Unmarshal would refuse
+/// such a record. BODY is std::string, not a view (a view's substr(0, npos)
+/// covers the whole text).
 std::expected<ShadowSnapshot, RestoreRefusal> read_shadow_snapshot(std::string_view commit, const std::string &body);
 
 /// The exit status of a restore job that refused (folder_restore_go.go:412):
@@ -156,9 +158,15 @@ inline constexpr int kRestoreRefusalExit = 3;
 std::string restore_time_rfc3339(int64_t unix_sec, int32_t nanos);
 
 /// Go's time.Time reading of TEXT, time.Parse(time.RFC3339, TEXT) and then
-/// .Unix()/.Nanosecond(): the layout accepts a fraction after the seconds and
-/// a "+hh:mm" offset, which is converted to UTC. Go's own parse error text is
-/// not reproduced; a malformed text is the bool false.
+/// .Unix()/.Nanosecond(). The layout is letter-exact (lowercase t or z is
+/// refused), accepts a fraction after the seconds and a "+hh:mm" offset
+/// converted to UTC, and refuses what time.Date refuses: a day the month does
+/// not have ("day out of range"), a second 60 ("second out of range", no
+/// leap-second clamp) and an offset minute over 59. The error is one of
+/// two shapes: "time \"<t>\": cannot parse it" where Go names the offending
+/// element (the element is not reproduced), or exactly Go's
+/// "time \"<t>\": <what> out of range". The name is Go's; the wording of the
+/// first shape is not.
 std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::string_view text);
 
 } // namespace ws

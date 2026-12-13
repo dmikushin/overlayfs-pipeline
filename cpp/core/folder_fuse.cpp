@@ -3,6 +3,7 @@
 #include "core/folder_fuse.hpp"
 
 #include "core/child_env.hpp"
+#include "core/sysx.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -266,6 +267,14 @@ std::expected<void, IoError> empty_dir(const std::string &dir) {
 
 } // namespace
 
+std::string folder_classifier_options(std::string_view store, std::string_view git_repo, std::string_view id) {
+    if (git_repo.empty()) {
+        return ",git_dir=" + go_join(std::string(store), "no-git") + ",git_refs=HEAD";
+    }
+    return ",git_dir=" + shadow_repo(std::string(git_repo), std::string(id)) + ",git_refs=refs/overlayfs-pipeline/head/" +
+           std::string(id);
+}
+
 std::string folder_mount_options(const FolderMountRequest &request) {
     std::string opts = "lowerdir=" + join_colon(request.lowers);
     opts += ",upperdir=" + go_join(request.store, "upper");
@@ -277,13 +286,7 @@ std::string folder_mount_options(const FolderMountRequest &request) {
     opts += ",trash=" + go_join(request.store, "trash");
     opts += ",trash_max=" + std::to_string(request.trash_max_bytes);
     opts += ",max_upper_bytes=" + std::to_string(request.max_upper_bytes);
-    if (request.git_repo.empty()) {
-        opts += ",git_dir=" + go_join(request.store, "no-git");
-        opts += ",git_refs=HEAD";
-    } else {
-        opts += ",git_dir=" + shadow_repo(request.git_repo, request.id);
-        opts += ",git_refs=refs/overlayfs-pipeline/head/" + request.id;
-    }
+    opts += folder_classifier_options(request.store, request.git_repo, request.id);
     if (!request.build_dirs.empty()) {
         opts += ",trash_exclude=" + join_colon(request.build_dirs);
     }
@@ -411,79 +414,46 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
     if (argv.empty() || argv[0].empty()) {
         return std::unexpected(fail(EINVAL, "folder_fuse: spawn_scrubbed called with an empty argv"));
     }
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (::pipe2(out_pipe, O_CLOEXEC) != 0 || ::pipe2(err_pipe, O_CLOEXEC) != 0) {
-        return std::unexpected(fail(errno, "folder_fuse: pipe2 failed (" + errno_text(errno) + ")"));
+    // The child sets its stdout and stderr up, chdirs to /, gets the scrubbed
+    // environment and closes every descriptor above 2 before the exec (R13:
+    // in its own session, as Go's sessionCommand's Setsid, via sysx). Stdin
+    // stays the inherited one: the daemon mounts before it daemonizes.
+    // This process's environment, scrubbed as folderMount's unix.Exec third
+    // argument: it lacks the test variables a release daemon must not see.
+    std::vector<std::string> environment;
+    if (environ != nullptr) {
+        for (char **p = environ; *p != nullptr; ++p) {
+            environment.emplace_back(*p);
+        }
     }
-    const pid_t child = ::fork();
-    if (child < 0) {
-        const int err = errno;
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        return std::unexpected(fail(err, "folder_fuse: fork failed (" + errno_text(err) + ")"));
+    const std::vector<std::string> scrubbed = scrub_env(environment);
+    auto spawned = sysx::spawn_scrubbed_session(argv, scrubbed);
+    if (!spawned) {
+        const int err = spawned.error();
+        const char *what = (err == ENOMEM || err == EAGAIN) ? "fork" : "pipe2";
+        return std::unexpected(fail(err, std::string("folder_fuse: ") + what + " failed (" + errno_text(err) + ")"));
     }
-    if (child == 0) {
-        if (::dup2(out_pipe[1], STDOUT_FILENO) < 0 || ::dup2(err_pipe[1], STDERR_FILENO) < 0) {
-            ::_exit(127);
-        }
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        // Nothing of the caller's descriptors reaches the daemon. close_range
-        // is the Linux call; a failure still execs, and the daemonize path
-        // redirects 0, 1 and 2 itself.
-        ::syscall(SYS_close_range, 3, ~0U, 0);
-        if (::chdir("/") != 0) {
-            std::fprintf(stderr, "folder_fuse: chdir / failed (%s)\n", std::strerror(errno));
-            ::_exit(127);
-        }
-        std::vector<std::string> env;
-        if (environ != nullptr) {
-            for (char **p = environ; *p != nullptr; ++p) {
-                env.emplace_back(*p);
-            }
-        }
-        const std::vector<std::string> scrubbed = scrub_env(env);
-        std::vector<char *> envp;
-        envp.reserve(scrubbed.size() + 1);
-        for (const std::string &entry : scrubbed) {
-            envp.push_back(const_cast<char *>(entry.c_str()));
-        }
-        envp.push_back(nullptr);
-        std::vector<char *> args;
-        args.reserve(argv.size() + 1);
-        for (const std::string &arg : argv) {
-            args.push_back(const_cast<char *>(arg.c_str()));
-        }
-        args.push_back(nullptr);
-        ::execve(argv[0].c_str(), args.data(), envp.data());
-        std::fprintf(stderr, "folder_fuse: execve %s failed (%s)\n", argv[0].c_str(), std::strerror(errno));
-        ::_exit(127);
-    }
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
+    const pid_t child = static_cast<pid_t>(spawned->pid);
     SpawnResult result;
     int status = 0;
     // Read both pipes. A single-pipe read deadlocks if the other fills.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    bool out_eof = false;
-    bool err_eof = false;
-    while (!out_eof || !err_eof) {
+    for (;;) {
+        // spawned's descriptors are released here: the child's end of each only
+        // closes if this process drops it, and both EOFs mark the child's exit.
+        ovl::sys::UniqueFd *fds[2] = {&spawned->stdout_read, &spawned->stderr_read};
+        std::string *into[2] = {&result.out, &result.err};
         pollfd pfds[2] = {};
         nfds_t n = 0;
-        int out_i = -1;
-        int err_i = -1;
-        if (!out_eof) {
-            out_i = static_cast<int>(n);
-            pfds[n++] = pollfd {.fd = out_pipe[0], .events = POLLIN, .revents = 0};
+        int which[2] = {-1, -1};
+        for (int i = 0; i < 2; ++i) {
+            if (*fds[i]) {
+                which[n] = i;
+                pfds[n++] = pollfd {.fd = fds[i]->as_raw_fd(), .events = POLLIN, .revents = 0};
+            }
         }
-        if (!err_eof) {
-            err_i = static_cast<int>(n);
-            pfds[n++] = pollfd {.fd = err_pipe[0], .events = POLLIN, .revents = 0};
+        if (n == 0) {
+            break;
         }
         const int left = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
@@ -492,8 +462,8 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
             const std::string stack = proc_stack(child);
             ::kill(child, SIGKILL);
             ::waitpid(child, &status, 0);
-            ::close(out_pipe[0]);
-            ::close(err_pipe[0]);
+            spawned->stdout_read.reset();
+            spawned->stderr_read.reset();
             return std::unexpected(fail(
                 ETIMEDOUT, "folder_fuse: pid " + std::to_string(child) +
                                " did not exit within 3s. The fork's daemonize parent exits once the mount "
@@ -505,29 +475,29 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
             if (errno == EINTR) {
                 continue;
             }
+            const int err = errno;
             ::kill(child, SIGKILL);
             ::waitpid(child, &status, 0);
-            ::close(out_pipe[0]);
-            ::close(err_pipe[0]);
-            return std::unexpected(fail(errno, "folder_fuse: poll of pid " + std::to_string(child) + " failed"));
+            spawned->stdout_read.reset();
+            spawned->stderr_read.reset();
+            return std::unexpected(fail(err, "folder_fuse: poll of pid " + std::to_string(child) + " failed"));
         }
-        auto take = [&](int index, int fd, std::string &into, bool &eof) {
-            if (index < 0 || (pfds[index].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
-                return;
+        for (nfds_t i = 0; i < n; ++i) {
+            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
             }
+            const int slot = which[i];
             char buf[4096];
-            const ssize_t got = ::read(fd, buf, sizeof buf);
+            const ssize_t got = ::read(fds[slot]->as_raw_fd(), buf, sizeof buf);
             if (got > 0) {
-                into.append(buf, static_cast<std::size_t>(got));
+                into[slot]->append(buf, static_cast<std::size_t>(got));
             } else if (got == 0 || (got < 0 && errno != EINTR)) {
-                eof = true;
+                // Both ends of the pipe are closed once the child has exec'd
+                // and this process has dropped its own copy.
+                fds[slot]->reset();
             }
-        };
-        take(out_i, out_pipe[0], result.out, out_eof);
-        take(err_i, err_pipe[0], result.err, err_eof);
+        }
     }
-    ::close(out_pipe[0]);
-    ::close(err_pipe[0]);
     while (::waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) {
             return std::unexpected(fail(errno, "folder_fuse: waitpid " + std::to_string(child) + " failed"));

@@ -148,18 +148,16 @@ std::expected<void, IoError> remove_up_journal(const Layout &layout, std::string
 /// finishUps (journal.go:195-236). A journal whose flock is held is left.
 /// A free flock with no project record is rolled back (the five paths
 /// up_rollback_paths names, then the journal). A free flock with a project
-/// record is handed to finishExistingUp; that function's project load and
-/// restore are not in this slice, so the journal is left for the next round
-/// (Go's path when finishExistingUp returns an error, journal.go:208-211).
+/// record is handed to finish_existing_up (project.cpp). A load or restore
+/// error leaves the journal for the next round (journal.go:208-211).
 ///
 /// AUDIT receives Go's auditLogger line "killed up of a new project rolled
 /// back" with its one attribute, project (journal.go:230). Null is allowed
 /// and then only the stderr warning is written; the daemon passes its
 /// AuditSession, a test that does not check the audit passes null.
 ///
-/// The roll-forward record (journal.go:266) has no writer yet: roll-forward
-/// is finish_existing_up, which this slice leaves at the ENOSYS stub, so no
-/// call reaches an audit line for it.
+/// A successful roll-forward writes the audit line "killed up rolled forward:
+/// project up" with project and epoch (journal.go:266), from finish_existing_up.
 void finish_ups(const Layout &layout, AuditRecordSink *audit);
 
 // --- up lock and up marker: state/runtime/<name>.up.json -------------------
