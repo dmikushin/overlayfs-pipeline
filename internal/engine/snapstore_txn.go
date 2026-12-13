@@ -115,6 +115,22 @@ func (s *store) recoverTxnLocked() error {
 		return nil
 	}
 	id := doc.Txn.ID
+	// Defensive: a writer may have stored txn.id without raising next.
+	// Persist the raised next before clearing txn, so a kill in between
+	// cannot lose the id.
+	if n, nerr := strconv.Atoi(id); nerr == nil && n > doc.Next {
+		doc.Next = n
+		if err := s.saveMeta(doc); err != nil {
+			return err
+		}
+		doc, err = s.readDocLocked()
+		if err != nil {
+			return err
+		}
+		if doc.Txn == nil || doc.Txn.ID != id {
+			return nil
+		}
+	}
 	dir := filepath.Join(s.root, "snapshots", id)
 	if _, err := os.Stat(dir); err == nil {
 		if err := s.discardSnapshotDir(id); err != nil {
@@ -124,6 +140,9 @@ func (s *store) recoverTxnLocked() error {
 		return err
 	}
 	doc.Txn = nil
+	if n, nerr := strconv.Atoi(id); nerr == nil && n > doc.Next {
+		doc.Next = n
+	}
 	return s.saveMeta(doc)
 }
 

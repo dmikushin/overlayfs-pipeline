@@ -521,3 +521,38 @@ func TestPrepareHoldsMetadataLockWhileUnpublished(t *testing.T) {
 		t.Fatalf("published directory touched: %v", err)
 	}
 }
+
+func TestRecoverTxnBumpsNextToTxnID(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "snapshots", "5", "fs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// A writer that stored txn.id without raising next. Recovery must not
+	// trust that the two were stored together.
+	doc := "{\"version\":1,\"next\":1,\"txn\":{\"op\":\"create\",\"id\":\"5\",\"name\":\"late\",\"kind\":\"active\"}}\n"
+	if err := os.WriteFile(filepath.Join(root, metaName), []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := openMeta(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	raw, err := os.ReadFile(filepath.Join(root, metaName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"txn"`) {
+		t.Fatalf("txn left after recovery: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"next":5`) {
+		t.Fatalf("next was not raised to txn.id: %s", raw)
+	}
+	mounts, err := s.Prepare(context.Background(), "again", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mounts[0].Source, "/snapshots/5/") {
+		t.Fatalf("id 5 was reused: %s", mounts[0].Source)
+	}
+}

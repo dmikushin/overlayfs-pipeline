@@ -11,16 +11,18 @@ package engine
 //	metadata.db     one JSON document, replaced by writeAtomic (file fsync,
 //	                rename, directory fsync): a kill leaves the previous
 //	                document or the new one
-//	metadata.lock   flock taken for one operation
+//	metadata.lock   flock taken by withLock for every inspect and reclaim
 //	boot.lock       exclusive while this process opens the store, then shared
 //	                until Close; a successor's exclusive open waits here
 //	snapshots/<id>/fs
 //	snapshots/<id>/work   active snapshots only
 //
-// A kill after the directory is renamed into place and before the document
-// names it leaves an orphan directory. Cleanup removes directories the
-// document does not name, and the next id is one past every directory and
-// every recorded id, so an orphan is never reused as a live id.
+// The document is the transaction. txn is written before the directory
+// exists or the name is dropped. recoverTxnLocked, under metadata.lock,
+// deletes a directory only when txn names that id, and clears txn only
+// after that delete succeeds. It sets next to at least txn.id before
+// clearing txn. A directory the document does not account for is refused:
+// nothing is rewritten and nothing is deleted.
 
 import (
 	"bufio"
