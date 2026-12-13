@@ -71,7 +71,7 @@ std::string gc_lease_key(std::string_view name) {
                 all_hex = is_lower_hex(name[i]);
             }
             if (all_hex) {
-                return std::string(name.substr(at, prefix.size() + 32));
+                return std::string(name.substr(at)); // Go's FindString: to the end
             }
         }
     }
