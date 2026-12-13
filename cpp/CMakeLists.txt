@@ -119,6 +119,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/audit.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/sysx.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/path_util.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/publication.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env.cpp"
     "${WS_CHILD_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
