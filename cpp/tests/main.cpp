@@ -11,6 +11,7 @@
 //                                        set in this process; exit 0 or 1
 //   <binary> --gtest_filter=...          gtest
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,7 +20,9 @@
 #include <gtest/gtest.h>
 
 #include "core/atomic_write.hpp"
+#include "core/audit.hpp"
 #include "core/killpoint.hpp"
+#include "sys/stdfs.hpp"
 
 namespace {
 
@@ -36,6 +39,20 @@ int helper_main(int argc, char **argv) {
         setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", argv[4], 1);
         const auto r = ws::atomic_write(argv[2], argv[3]);
         return r ? 0 : 1;
+    }
+    // --rotate PATH MAX KEEP MODE RECORD: open_rotating_path then append RECORD.
+    // A process whose BUILD_SNAPSHOTTER_TEST_KILL_AT is log-rotating dies inside
+    // the rotation, after the gap shift and before the live file is renamed.
+    if (mode == "--rotate" && argc == 7) {
+        const int64_t max_bytes = std::stoll(argv[3]);
+        const int keep = std::stoi(argv[4]);
+        const auto file_mode = static_cast<uint32_t>(std::stoul(argv[5], nullptr, 8));
+        auto fd = ws::open_rotating_path(argv[2], max_bytes, keep, file_mode, std::chrono::seconds(5));
+        if (!fd) {
+            return 1;
+        }
+        auto wrote = ovl::sys::stdfs::write_all(fd->as_raw_fd(), argv[6]);
+        return wrote ? 0 : 1;
     }
     if (mode.rfind("--gtest", 0) == 0 || mode.rfind("-", 0) != 0) {
         return -1; // not a helper mode: gtest's own arguments

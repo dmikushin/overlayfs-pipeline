@@ -113,6 +113,7 @@ endif()
 
 add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/atomic_write.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/audit.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env.cpp"
     "${WS_CHILD_ENV_SOURCE}"
@@ -180,5 +181,6 @@ target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::
 # the binary the release configuration (or the testhooks one) produces.
 target_compile_definitions(wscore_tests PRIVATE
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
-    "WS_SELF=\"$<TARGET_FILE:wscore_tests>\"")
+    "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
+    "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)

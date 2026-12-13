@@ -1,0 +1,1070 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// See audit.hpp. The byte shapes this file is responsible for are the ones
+// tests/formats/{audit-log,argv-log,audit-dropped}.golden record.
+
+#include "core/audit.hpp"
+
+#include <fcntl.h>
+#include <time.h>
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "core/killpoint.hpp"
+#include "core/lock.hpp"
+#include "sys/fs.hpp"
+#include "sys/io.hpp"
+#include "sys/stdfs.hpp"
+
+namespace ws {
+
+namespace {
+
+// Converts to whichever std::expected<T, IoError> the return (or assignment)
+// needs, so a syscall failure is one expression in every function here.
+struct Fail {
+    int errno_value;
+    template <class T>
+    operator std::expected<T, IoError>() const {
+        return std::unexpected(IoError{errno_value});
+    }
+};
+Fail fail(int errno_value) { return Fail{errno_value}; }
+
+std::string directory_of(std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string_view::npos) {
+        return ".";
+    }
+    if (slash == 0) {
+        return "/";
+    }
+    return std::string(path.substr(0, slash));
+}
+
+// MkdirAll at MODE, not create_dir_all's 0777: openRotatingPath uses 0750 and
+// fillReserve uses 0700, and a later chmod is not what Go does for the directory.
+std::expected<void, IoError> mkdir_all(std::string_view path, uint32_t mode) {
+    if (path.empty() || path == "." || path == "/") {
+        return {};
+    }
+    std::string cur;
+    if (path.front() == '/') {
+        cur = "/";
+    }
+    std::size_t i = 0;
+    while (i < path.size()) {
+        while (i < path.size() && path[i] == '/') {
+            ++i;
+        }
+        if (i >= path.size()) {
+            break;
+        }
+        const std::size_t j = path.find('/', i);
+        const std::size_t end = j == std::string_view::npos ? path.size() : j;
+        if (!cur.empty() && cur.back() != '/') {
+            cur.push_back('/');
+        }
+        cur.append(path.substr(i, end - i));
+        i = end;
+        if (cur == "/") {
+            continue;
+        }
+        auto made = ovl::sys::mkdirat(AT_FDCWD, cur, mode);
+        if (!made && made.error().err != EEXIST) {
+            return fail(made.error().err);
+        }
+    }
+    return {};
+}
+
+std::expected<void, IoError> pwrite_all(int fd, std::string_view bytes, int64_t offset) {
+    while (!bytes.empty()) {
+        auto n = ovl::sys::pwrite(fd, bytes, offset);
+        if (!n) {
+            return fail(n.error().err);
+        }
+        if (*n == 0) {
+            return fail(EIO);
+        }
+        bytes.remove_prefix(*n);
+        offset += static_cast<int64_t>(*n);
+    }
+    return {};
+}
+
+std::string pread_some(int fd, std::size_t n, int64_t offset) {
+    std::string buf(n, '\0');
+    std::size_t got = 0;
+    while (got < n) {
+        auto r = ovl::sys::pread(fd, reinterpret_cast<uint8_t *>(buf.data() + got), n - got,
+                                 offset + static_cast<int64_t>(got));
+        if (!r || *r == 0) {
+            break;
+        }
+        got += *r;
+    }
+    buf.resize(got);
+    return buf;
+}
+
+bool is_ascii_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+// The counter field: NUL-trimmed, space-trimmed, cut at the first newline, then
+// Atoi. A missing or non-numeric field is 0 (reserve.go update/count).
+int parse_counter(std::string_view raw) {
+    while (!raw.empty() && raw.front() == '\0') {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && raw.back() == '\0') {
+        raw.remove_suffix(1);
+    }
+    while (!raw.empty() && is_ascii_space(raw.front())) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && is_ascii_space(raw.back())) {
+        raw.remove_suffix(1);
+    }
+    const std::size_t nl = raw.find('\n');
+    if (nl != std::string_view::npos) {
+        raw = raw.substr(0, nl);
+    }
+    while (!raw.empty() && is_ascii_space(raw.front())) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && is_ascii_space(raw.back())) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty()) {
+        return 0;
+    }
+    int value = 0;
+    const auto *begin = raw.data();
+    const auto *end = raw.data() + raw.size();
+    const auto parsed = std::from_chars(begin, end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        return 0;
+    }
+    return value;
+}
+
+// slog appendEscapedJSONString (json_handler.go), HTML escaping off. HTML
+// escaping on is encoding/json.Marshal, which argvSink.write uses.
+void append_escaped(std::string &out, std::string_view s, bool html) {
+    auto hex = [](unsigned v) { return "0123456789abcdef"[v & 0xf]; };
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char b = static_cast<unsigned char>(s[i]);
+        if (b < 0x80) {
+            if (b >= 0x20 && b != '"' && b != '\\' && !(html && (b == '&' || b == '<' || b == '>'))) {
+                out.push_back(static_cast<char>(b));
+                ++i;
+                continue;
+            }
+            out.push_back('\\');
+            switch (b) {
+            case '\\':
+            case '"':
+                out.push_back(static_cast<char>(b));
+                break;
+            case '\n':
+                out.push_back('n');
+                break;
+            case '\r':
+                out.push_back('r');
+                break;
+            case '\t':
+                out.push_back('t');
+                break;
+            default:
+                out += "u00";
+                out.push_back(hex(b >> 4));
+                out.push_back(hex(b));
+                break;
+            }
+            ++i;
+            continue;
+        }
+        // Invalid UTF-8 is \ufffd (Go 1.27 without the jsonv2 experiment, which
+        // is how this machine's toolchain is built: GOEXPERIMENT=nodwarf5).
+        int need = 0;
+        if ((b & 0xe0) == 0xc0) {
+            need = 2;
+        } else if ((b & 0xf0) == 0xe0) {
+            need = 3;
+        } else if ((b & 0xf8) == 0xf0) {
+            need = 4;
+        }
+        bool ok = need >= 2 && i + static_cast<std::size_t>(need) <= s.size();
+        for (int k = 1; ok && k < need; ++k) {
+            if ((static_cast<unsigned char>(s[i + static_cast<std::size_t>(k)]) & 0xc0) != 0x80) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            out += "\\ufffd";
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        if (need == 2) {
+            cp = (b & 0x1fU) << 6 | (static_cast<unsigned char>(s[i + 1]) & 0x3fU);
+            ok = cp >= 0x80;
+        } else if (need == 3) {
+            cp = (b & 0x0fU) << 12 | (static_cast<unsigned char>(s[i + 1]) & 0x3fU) << 6 |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3fU);
+            ok = cp >= 0x800;
+        } else {
+            cp = (b & 0x07U) << 18 | (static_cast<unsigned char>(s[i + 1]) & 0x3fU) << 12 |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3fU) << 6 |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3fU);
+            ok = cp >= 0x10000 && cp <= 0x10ffff;
+        }
+        if (!ok) {
+            out += "\\ufffd";
+            ++i;
+            continue;
+        }
+        // U+2028 and U+2029 are escaped even though they are valid JSON.
+        if (cp == 0x2028 || cp == 0x2029) {
+            out += "\\u202";
+            out.push_back(hex(cp));
+            i += static_cast<std::size_t>(need);
+            continue;
+        }
+        out.append(s.substr(i, static_cast<std::size_t>(need)));
+        i += static_cast<std::size_t>(need);
+    }
+}
+
+std::string json_string(std::string_view s, bool html) {
+    std::string out;
+    out.push_back('"');
+    append_escaped(out, s, html);
+    out.push_back('"');
+    return out;
+}
+
+std::string json_array(const std::vector<std::string> &values, bool html) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) {
+            out.push_back(',');
+        }
+        out += json_string(values[i], html);
+    }
+    out.push_back(']');
+    return out;
+}
+
+// encoding/json of a float64: 'f' unless the magnitude is outside [1e-6, 1e21),
+// then 'e' with the exponent's leading zeros removed. Inf and NaN are not
+// values the engine writes; they become the slog error token.
+std::string json_float(double value) {
+    if (!std::isfinite(value)) {
+        return "\"!ERROR:json: unsupported value\"";
+    }
+    const double abs = std::fabs(value);
+    const bool scientific = abs != 0 && (abs < 1e-6 || abs >= 1e21);
+    char buf[128];
+    std::snprintf(buf, sizeof buf, scientific ? "%.16e" : "%.16g", value);
+    std::string text = buf;
+    if (scientific) {
+        const std::size_t e = text.find('e');
+        if (e != std::string::npos && e + 2 < text.size() && text[e + 2] == '0') {
+            // Go's cleanup of e-09 -> e-9, one leading zero only in practice for
+            // the two-digit exponent strconv emits. A third digit is left.
+            text.erase(e + 2, 1);
+        }
+    }
+    return text;
+}
+
+std::string now_rfc3339() {
+    struct timespec ts {};
+    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = 0;
+    }
+    struct tm local {};
+    if (::localtime_r(&ts.tv_sec, &local) == nullptr) {
+        return format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
+    }
+    return format_rfc3339_nano(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour,
+                               local.tm_min, local.tm_sec, static_cast<int>(ts.tv_nsec),
+                               static_cast<int>(local.tm_gmtoff));
+}
+
+std::string level_string(Level level) {
+    switch (level) {
+    case Level::Debug:
+        return "DEBUG";
+    case Level::Info:
+        return "INFO";
+    case Level::Warn:
+        return "WARN";
+    case Level::Error:
+        return "ERROR";
+    }
+    return "INFO";
+}
+
+std::string new_id12() {
+    unsigned char bytes[6] = {};
+    auto fd = ovl::sys::stdfs::open("/dev/urandom", O_RDONLY, 0);
+    if (fd) {
+        auto n = ovl::sys::pread(fd->as_raw_fd(), bytes, sizeof bytes, 0);
+        if (!n || *n != sizeof bytes) {
+            std::memset(bytes, 0, sizeof bytes);
+        }
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(12, '0');
+    for (int i = 0; i < 6; ++i) {
+        out[static_cast<std::size_t>(i * 2)] = kHex[bytes[i] >> 4];
+        out[static_cast<std::size_t>(i * 2 + 1)] = kHex[bytes[i] & 0xf];
+    }
+    return out;
+}
+
+bool is_oid(std::string_view s) {
+    if (s.size() != 40 && s.size() != 64) {
+        return false;
+    }
+    return std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+// flagValue(args, "project"): -project VALUE, --project VALUE, --project=VALUE.
+// The scan stops at "--" or the first non-flag, and a flag's value is not
+// itself read as a flag name (argv.go parseFlags, project being a value flag).
+std::string project_flag(const std::vector<std::string> &args) {
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--" || arg == "-" || arg.empty() || arg[0] != '-') {
+            break;
+        }
+        std::string name = arg;
+        while (!name.empty() && name[0] == '-') {
+            name.erase(name.begin());
+        }
+        const std::size_t eq = name.find('=');
+        if (eq != std::string::npos) {
+            if (name.substr(0, eq) == "project") {
+                return name.substr(eq + 1);
+            }
+            continue;
+        }
+        const bool takes_value =
+            i + 1 < args.size() && (name == "project" || args[i + 1].empty() || args[i + 1][0] != '-');
+        if (name == "project" && takes_value) {
+            return args[i + 1];
+        }
+        if (takes_value) {
+            ++i;
+        }
+    }
+    return {};
+}
+
+// redactedArgv: the group the audit log holds. with_command is true for argv,
+// peer_cmdline and caller_cmdline, false for args.
+std::string redacted_group(const std::vector<std::string> &argv, std::string_view ref, bool with_command) {
+    std::string out = "{";
+    bool first = true;
+    auto field = [&](std::string_view key, std::string_view encoded) {
+        if (!first) {
+            out.push_back(',');
+        }
+        first = false;
+        out.push_back('"');
+        out.append(key);
+        out += "\":";
+        out.append(encoded);
+    };
+    std::vector<std::string> rest = argv;
+    if (with_command && !argv.empty()) {
+        field("command", json_string(argv[0], false));
+        rest.assign(argv.begin() + 1, argv.end());
+        const std::string project = project_flag(rest);
+        if (!project.empty()) {
+            field("project", json_string(project, false));
+        }
+    }
+    field("args", std::to_string(rest.size()));
+    std::vector<std::string> commits;
+    for (const std::string &arg : rest) {
+        if (is_oid(arg)) {
+            commits.push_back(arg);
+        }
+    }
+    if (!commits.empty()) {
+        field("commits", json_array(commits, false));
+    }
+    field("ref", json_string(ref, false));
+    out.push_back('}');
+    return out;
+}
+
+std::vector<std::string> fields_of(std::string_view text) {
+    std::vector<std::string> words;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && is_ascii_space(text[i])) {
+            ++i;
+        }
+        if (i >= text.size()) {
+            break;
+        }
+        const std::size_t start = i;
+        while (i < text.size() && !is_ascii_space(text[i])) {
+            ++i;
+        }
+        words.emplace_back(text.substr(start, i - start));
+    }
+    return words;
+}
+
+std::string encode_attr(const Attr &attr) {
+    switch (attr.kind) {
+    case Attr::Kind::String:
+        return json_string(attr.text, false);
+    case Attr::Kind::Int:
+    case Attr::Kind::Duration:
+        // KindDuration is int64(nanoseconds), the same digits as KindInt64.
+        return std::to_string(attr.i);
+    case Attr::Kind::Uint:
+        return std::to_string(attr.u);
+    case Attr::Kind::Float:
+        return json_float(attr.f);
+    case Attr::Kind::Bool:
+        return attr.b ? "true" : "false";
+    case Attr::Kind::List:
+        return json_array(attr.list, false);
+    }
+    return "null";
+}
+
+std::string drop_note(int lost, std::string_view component, int pid) {
+    // dropNote's %q of an RFC3339Nano stamp is the same bytes as a JSON string:
+    // the stamp has no quote, backslash or control character.
+    std::string out = "{\"time\":";
+    out += json_string(now_rfc3339(), false);
+    out += ",\"level\":\"WARN\",\"msg\":\"audit records dropped\",\"component\":";
+    out += json_string(component, false);
+    out += ",\"audit_dropped_before\":";
+    out += std::to_string(lost);
+    out += ",\"pid\":";
+    out += std::to_string(pid);
+    out += "}\n";
+    return out;
+}
+
+bool slot_missing(const std::string &path) {
+    auto st = ovl::sys::stdfs::metadata(path);
+    return !st && st.error() == ENOENT;
+}
+
+std::string numbered(std::string_view path, int n) {
+    std::string out(path);
+    out.push_back('.');
+    out += std::to_string(n);
+    return out;
+}
+
+std::string line_truncation_marker(std::size_t n) {
+    return "[line truncated after " + std::to_string(n) + " bytes]\n";
+}
+
+bool is_decisive(std::string_view line) {
+    return line.find("level=ERROR") != std::string_view::npos ||
+           line.find("[line truncated after") != std::string_view::npos;
+}
+
+constexpr int kKeptLines = 64;
+
+} // namespace
+
+std::string format_rfc3339_nano(int year, int month, int day, int hour, int minute, int second,
+                                int nsec, int offset_seconds) {
+    char head[32];
+    std::snprintf(head, sizeof head, "%04d-%02d-%02dT%02d:%02d:%02d", year, month, day, hour, minute,
+                  second);
+    std::string out = head;
+    if (nsec > 0) {
+        int frac = nsec;
+        char digits[9];
+        for (int i = 8; i >= 0; --i) {
+            digits[i] = static_cast<char>('0' + (frac % 10));
+            frac /= 10;
+        }
+        int end = 9;
+        while (end > 0 && digits[end - 1] == '0') {
+            --end;
+        }
+        out.push_back('.');
+        out.append(digits, digits + end);
+    }
+    if (offset_seconds == 0) {
+        out.push_back('Z');
+        return out;
+    }
+    int off = offset_seconds;
+    const char sign = off < 0 ? '-' : '+';
+    if (off < 0) {
+        off = -off;
+    }
+    char zone[16];
+    std::snprintf(zone, sizeof zone, "%c%02d:%02d", sign, off / 3600, (off % 3600) / 60);
+    out += zone;
+    return out;
+}
+
+std::string argv_file_path(std::string_view log_file) {
+    constexpr std::string_view kSuffix = ".jsonl";
+    std::string base(log_file);
+    if (base.size() >= kSuffix.size() &&
+        base.compare(base.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
+        base.resize(base.size() - kSuffix.size());
+    }
+    base += "-argv.jsonl";
+    return base;
+}
+
+std::string reserve_counter_path(std::string_view state_dir) {
+    std::string path(state_dir);
+    if (path.empty() || path.back() != '/') {
+        path.push_back('/');
+    }
+    path.append(kReserveDirName);
+    path.push_back('/');
+    path.append(kReserveCounter);
+    return path;
+}
+
+std::expected<ovl::sys::UniqueFd, IoError>
+open_rotating_path(std::string_view path, int64_t max_bytes, int keep, uint32_t mode,
+                   std::chrono::milliseconds lock_timeout) {
+    if (path.empty()) {
+        return fail(ENOENT);
+    }
+    const std::string dir = directory_of(path);
+    if (auto made = mkdir_all(dir, 0750); !made) {
+        return std::unexpected(made.error());
+    }
+    const std::string lock_path = std::string(path) + ".lock";
+    auto lock = ovl::sys::stdfs::open(lock_path, O_CREAT | O_RDWR, 0640);
+    if (!lock) {
+        return fail(lock.error());
+    }
+    if (auto held = lock_within(lock->as_raw_fd(), LockMode::Exclusive, lock_timeout, "audit log",
+                                lock_path);
+        !held) {
+        return std::unexpected(held.error());
+    }
+    // Held until this function returns: the lock fd's destructor releases it,
+    // which is Go's defer lock.Close() after the log file is opened.
+    auto info = ovl::sys::stdfs::metadata(path);
+    if (info && info->st_size >= max_bytes) {
+        // Lowest missing slot in 1..keep-1. None missing: gap stays at keep,
+        // and the oldest kept file is overwritten, as intended.
+        int gap = keep;
+        for (int i = 1; i < keep; ++i) {
+            if (slot_missing(numbered(path, i))) {
+                gap = i;
+                break;
+            }
+        }
+        for (int i = gap - 1; i >= 1; --i) {
+            (void)ovl::sys::stdfs::rename(numbered(path, i), numbered(path, i + 1));
+        }
+        // A rerun that shifted from keep again would lose the file this shift
+        // just parked in the free slot.
+        WS_KILL_POINT("log-rotating");
+        if (auto renamed = ovl::sys::stdfs::rename(path, numbered(path, 1)); !renamed) {
+            return fail(renamed.error());
+        }
+        (void)ovl::sys::stdfs::remove_file(numbered(path, keep + 1));
+    }
+    auto file = ovl::sys::stdfs::open(path, O_CREAT | O_APPEND | O_WRONLY, mode);
+    if (!file) {
+        return fail(file.error());
+    }
+    if (auto st = ovl::sys::fstat(file->as_raw_fd()); st && (st->st_mode & 0777) != mode) {
+        (void)ovl::sys::fchmod(file->as_raw_fd(), mode);
+    }
+    return std::move(*file);
+}
+
+std::expected<AuditDrops, IoError> AuditDrops::fill(std::string_view state_dir,
+                                                   std::chrono::milliseconds lock_timeout) {
+    const std::string dir = std::string(state_dir) + "/" + std::string(kReserveDirName);
+    if (auto made = mkdir_all(dir, 0700); !made) {
+        return std::unexpected(made.error());
+    }
+    const std::string path = reserve_counter_path(state_dir);
+    auto existing = ovl::sys::stdfs::symlink_metadata(path);
+    if (existing && existing->st_blocks * 512 >= kReserveCounterBytes) {
+        return AuditDrops{path, lock_timeout};
+    }
+    auto fd = ovl::sys::stdfs::open(path, O_WRONLY | O_CREAT, 0600);
+    if (!fd) {
+        return fail(fd.error());
+    }
+    if (auto allocated = ovl::sys::fallocate(fd->as_raw_fd(), 0, 0, kReserveCounterBytes);
+        !allocated) {
+        return fail(allocated.error().err);
+    }
+    return AuditDrops{path, lock_timeout};
+}
+
+std::expected<int, IoError> AuditDrops::update(const std::function<int(int)> &change) {
+    auto fd = ovl::sys::stdfs::open(path_, O_RDWR, 0);
+    if (!fd) {
+        return fail(fd.error());
+    }
+    auto st = ovl::sys::fstat(fd->as_raw_fd());
+    if (!st) {
+        return fail(st.error().err);
+    }
+    if (st->st_blocks * 512 < kReserveCounterBytes) {
+        return std::unexpected(IoError{
+            ENOSPC, "audit drop counter " + path_ +
+                        " has no allocated block (recreated on a full filesystem)"});
+    }
+    if (auto held = lock_within(fd->as_raw_fd(), LockMode::Exclusive, lock_timeout_, "audit-dropped",
+                                path_);
+        !held) {
+        return std::unexpected(held.error());
+    }
+    const std::string raw = pread_some(fd->as_raw_fd(), 32, 0);
+    const int old = parse_counter(raw);
+    const int now = change(old);
+    if (now != old) {
+        char field[64];
+        const int n = std::snprintf(field, sizeof field, "%-31d\n", now);
+        if (n < 0 || static_cast<std::size_t>(n) >= sizeof field) {
+            return fail(EINVAL);
+        }
+        if (auto w = pwrite_all(fd->as_raw_fd(), std::string_view(field, static_cast<std::size_t>(n)), 0);
+            !w) {
+            return std::unexpected(w.error());
+        }
+    }
+    return now;
+}
+
+std::pair<int, bool> AuditDrops::count() const {
+    auto fd = ovl::sys::stdfs::open(path_, O_RDONLY, 0);
+    if (!fd) {
+        return {0, false};
+    }
+    auto st = ovl::sys::fstat(fd->as_raw_fd());
+    if (!st || st->st_blocks * 512 < kReserveCounterBytes) {
+        return {0, false};
+    }
+    if (auto held = lock_within(fd->as_raw_fd(), LockMode::Shared, lock_timeout_, "audit-dropped", path_);
+        !held) {
+        return {0, false};
+    }
+    const std::string raw = pread_some(fd->as_raw_fd(), 32, 0);
+    return {parse_counter(raw), true};
+}
+
+Attr Attr::str(std::string key, std::string value) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::String;
+    a.text = std::move(value);
+    return a;
+}
+
+Attr Attr::integer(std::string key, int64_t value) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::Int;
+    a.i = value;
+    return a;
+}
+
+Attr Attr::uinteger(std::string key, uint64_t value) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::Uint;
+    a.u = value;
+    return a;
+}
+
+Attr Attr::floating(std::string key, double value) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::Float;
+    a.f = value;
+    return a;
+}
+
+Attr Attr::boolean(std::string key, bool value) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::Bool;
+    a.b = value;
+    return a;
+}
+
+Attr Attr::duration(std::string key, std::chrono::nanoseconds value) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::Duration;
+    a.i = value.count();
+    return a;
+}
+
+Attr Attr::argv(std::string key, std::vector<std::string> words) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::List;
+    a.list = std::move(words);
+    return a;
+}
+
+AuditSession::AuditSession(LogConfig config, LogIdentity identity, AuditDrops drops)
+    : config_(std::move(config)), identity_(std::move(identity)), drops_(std::move(drops)),
+      thread_([this] { run(); }) {}
+
+AuditSession::~AuditSession() {
+    {
+        std::lock_guard lock(mu_);
+        closed_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(LogConfig config,
+                                                                        std::string_view op) {
+    auto drops = AuditDrops::fill(config.state_dir, config.lock_timeout);
+    if (!drops) {
+        return std::unexpected(drops.error());
+    }
+    LogIdentity identity;
+    identity.component = std::string(kProgramName);
+    identity.op = std::string(op);
+    identity.invocation = new_id12();
+    identity.pid = ::getpid();
+    const char *request = std::getenv(std::string(kRequestEnv).c_str());
+    if (op == "daemon") {
+        identity.has_request = false;
+    } else if (request != nullptr && request[0] != '\0') {
+        identity.request = request;
+    } else {
+        identity.request = identity.invocation;
+    }
+    return std::unique_ptr<AuditSession>(
+        new AuditSession(std::move(config), std::move(identity), std::move(*drops)));
+}
+
+void AuditSession::enqueue(Item item) {
+    std::lock_guard lock(mu_);
+    if (closed_) {
+        return;
+    }
+    queue_.push_back(std::move(item));
+    ++generation_;
+    cv_.notify_one();
+}
+
+void AuditSession::record(Level level, std::string_view message, std::vector<Attr> attrs) {
+    std::vector<Attr> rendered;
+    rendered.reserve(attrs.size());
+    for (Attr &attr : attrs) {
+        const bool list_key = attr.kind == Attr::Kind::List && (attr.key == "argv" || attr.key == "args");
+        const bool cmdline_key = attr.kind == Attr::Kind::String &&
+                                 (attr.key == "peer_cmdline" || attr.key == "caller_cmdline");
+        if (list_key || cmdline_key) {
+            const std::vector<std::string> words =
+                list_key ? attr.list : fields_of(attr.text);
+            const std::string ref = new_id12();
+            const bool with_command = attr.key != "args";
+            Item argv_item;
+            argv_item.argv = true;
+            argv_item.line = "{\"argv\":";
+            argv_item.line += json_array(words, true);
+            argv_item.line += ",\"key\":";
+            argv_item.line += json_string(attr.key, true);
+            argv_item.line += ",\"ref\":";
+            argv_item.line += json_string(ref, true);
+            argv_item.line += ",\"request\":";
+            argv_item.line += json_string(identity_.request, true);
+            argv_item.line += ",\"time\":";
+            argv_item.line += json_string(now_rfc3339(), true);
+            argv_item.line += "}\n";
+            enqueue(std::move(argv_item));
+            // '\x01' marks text as an already-encoded JSON value (the redacted
+            // group). A string attribute is quoted; this one must be inlined.
+            Attr group = Attr::str(attr.key, std::string(1, '\x01') + redacted_group(words, ref, with_command));
+            rendered.push_back(std::move(group));
+            continue;
+        }
+        rendered.push_back(std::move(attr));
+    }
+    std::string line = "{\"time\":";
+    line += json_string(now_rfc3339(), false);
+    line += ",\"level\":";
+    line += json_string(level_string(level), false);
+    line += ",\"msg\":";
+    line += json_string(message, false);
+    line += ",\"component\":";
+    line += json_string(identity_.component, false);
+    line += ",\"op\":";
+    line += json_string(identity_.op, false);
+    if (identity_.has_request) {
+        line += ",\"request\":";
+        line += json_string(identity_.request, false);
+    }
+    line += ",\"invocation\":";
+    line += json_string(identity_.invocation, false);
+    line += ",\"pid\":";
+    line += std::to_string(identity_.pid);
+    for (const Attr &attr : rendered) {
+        if (attr.key.empty()) {
+            continue;
+        }
+        line.push_back(',');
+        line += json_string(attr.key, false);
+        line.push_back(':');
+        if (!attr.text.empty() && attr.text[0] == '\x01') {
+            line.append(attr.text, 1);
+        } else {
+            line += encode_attr(attr);
+        }
+    }
+    line += "}\n";
+    Item item;
+    item.line = std::move(line);
+    enqueue(std::move(item));
+}
+
+void AuditSession::flush() {
+    std::unique_lock lock(mu_);
+    const int gen = generation_;
+    drained_cv_.wait(lock, [&] { return drained_ >= gen; });
+}
+
+void AuditSession::run() {
+    for (;;) {
+        std::vector<Item> batch;
+        int gen = 0;
+        {
+            std::unique_lock lock(mu_);
+            cv_.wait(lock, [&] { return closed_ || !queue_.empty(); });
+            if (queue_.empty()) {
+                return;
+            }
+            batch.swap(queue_);
+            gen = generation_;
+        }
+        std::vector<std::string> records;
+        std::vector<std::string> argvs;
+        for (Item &item : batch) {
+            if (item.argv) {
+                argvs.push_back(std::move(item.line));
+            } else {
+                records.push_back(std::move(item.line));
+            }
+        }
+        append_once(std::move(records), std::move(argvs));
+        {
+            std::lock_guard lock(mu_);
+            if (gen > drained_) {
+                drained_ = gen;
+            }
+        }
+        drained_cv_.notify_all();
+    }
+}
+
+void AuditSession::append_once(std::vector<std::string> records, std::vector<std::string> argvs) {
+    const auto counted = drops_.count();
+    const int lost = counted.second ? counted.first : 0;
+    std::vector<std::string> lines;
+    if (lost > 0) {
+        lines.push_back(drop_note(lost, identity_.component, identity_.pid));
+    }
+    for (std::string &line : records) {
+        lines.push_back(std::move(line));
+    }
+    std::expected<void, IoError> err;
+    if (!lines.empty()) {
+        auto file = open_rotating_path(config_.log_file, config_.log_max_bytes, config_.log_keep,
+                                       kAuditLogMode, config_.lock_timeout);
+        if (!file) {
+            err = std::unexpected(file.error());
+        } else if (auto held = lock_within(file->as_raw_fd(), LockMode::Exclusive, config_.lock_timeout,
+                                           "audit log", config_.log_file);
+                   !held) {
+            err = std::unexpected(held.error());
+        } else {
+            for (const std::string &line : lines) {
+                // err is engaged until the first failure; operator bool is that.
+                if (auto w = ovl::sys::stdfs::write_all(file->as_raw_fd(), line); !w && err) {
+                    err = fail(w.error());
+                }
+            }
+        }
+    }
+    // err is engaged on success. operator bool is that, so a failed open above
+    // (err disengaged) must not be followed by an argv write that hides it.
+    if (err && !argvs.empty()) {
+        auto file = open_rotating_path(argv_file_path(config_.log_file), config_.log_max_bytes,
+                                       config_.log_keep, kArgvFileMode, config_.lock_timeout);
+        if (!file) {
+            err = std::unexpected(file.error());
+        } else {
+            for (const std::string &line : argvs) {
+                if (auto w = ovl::sys::stdfs::write_all(file->as_raw_fd(), line); !w && err) {
+                    err = fail(w.error());
+                }
+            }
+        }
+    }
+    if (err) {
+        if (lost > 0) {
+            (void)drops_.update([lost](int n) { return n - lost; });
+        }
+        return;
+    }
+    const int n = static_cast<int>(records.size() + argvs.size());
+    if (n > 0) {
+        (void)drops_.update([n](int v) { return v + n; });
+    }
+}
+
+ClientWriter::ClientWriter(std::string name, std::function<void(std::string_view)> out, int depth)
+    : name_(std::move(name)), out_(std::move(out)), depth_(depth), thread_([this] { run(); }) {}
+
+ClientWriter::~ClientWriter() { flush(); }
+
+void ClientWriter::set_line_max(int n) {
+    std::lock_guard lock(mu_);
+    line_max_ = n > 0 ? n : kDefaultLineMaxBytes;
+}
+
+void ClientWriter::queue_or_drop(std::string segment) {
+    if (closed_) {
+        return;
+    }
+    if (static_cast<int>(queue_.size()) >= depth_) {
+        ++dropped_;
+        return;
+    }
+    queue_.push_back(std::move(segment));
+    cv_.notify_one();
+}
+
+void ClientWriter::emit_line(const std::string &line) {
+    if (!is_decisive(line)) {
+        return;
+    }
+    decisive_.push_back(line);
+    if (static_cast<int>(decisive_.size()) > kKeptLines) {
+        decisive_.erase(decisive_.begin(), decisive_.end() - kKeptLines);
+    }
+}
+
+void ClientWriter::write(std::string_view bytes) {
+    std::lock_guard lock(mu_);
+    std::string_view rest = bytes;
+    while (!rest.empty()) {
+        if (partial_.size() >= static_cast<std::size_t>(line_max_) && rest.front() != '\n') {
+            const std::string marker = line_truncation_marker(partial_.size());
+            const std::string line = partial_ + marker;
+            partial_.clear();
+            emit_line(line);
+            queue_or_drop(marker);
+            continue;
+        }
+        int room = line_max_ - static_cast<int>(partial_.size());
+        if (room <= 0) {
+            room = static_cast<int>(rest.size());
+        }
+        std::size_t take = std::min(rest.size(), static_cast<std::size_t>(room));
+        const std::size_t nl = rest.find('\n');
+        if (nl != std::string_view::npos && nl < take) {
+            take = nl + 1;
+        }
+        const std::string segment(rest.substr(0, take));
+        rest.remove_prefix(take);
+        partial_ += segment;
+        if (!segment.empty() && segment.back() == '\n') {
+            emit_line(partial_);
+            partial_.clear();
+        }
+        queue_or_drop(segment);
+    }
+}
+
+void ClientWriter::flush() {
+    std::vector<std::string> replay;
+    int64_t dropped = 0;
+    {
+        std::lock_guard lock(mu_);
+        if (flushed_) {
+            return;
+        }
+        flushed_ = true;
+        closed_ = true;
+        dropped = dropped_;
+        replay = decisive_;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+    if (dropped > 0 && out_) {
+        const std::string note =
+            std::string(kProgramName) + ": " + std::to_string(dropped) +
+            " output segments of " + name_ +
+            " were not written to stderr because it was not read in time; the lines that explain "
+            "the outcome follow again\n";
+        out_(note);
+        for (const std::string &line : replay) {
+            out_(line);
+        }
+    }
+}
+
+void ClientWriter::run() {
+    for (;;) {
+        std::string segment;
+        {
+            std::unique_lock lock(mu_);
+            cv_.wait(lock, [&] { return closed_ || !queue_.empty(); });
+            if (queue_.empty()) {
+                return;
+            }
+            segment = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        if (out_) {
+            out_(segment);
+        }
+    }
+}
+
+int64_t ClientWriter::dropped() const {
+    std::lock_guard lock(mu_);
+    return dropped_;
+}
+
+} // namespace ws
