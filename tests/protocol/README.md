@@ -114,8 +114,23 @@ past that.
 A socket-layer refusal puts the text in `error`. It does not write that text
 to the stderr descriptor (`daemon.go:1115-1117`). The client library, after it
 parses the reply, prints it on its own stderr (`daemon.go:1574-1575`). The
-recordings are the wire reply plus the bytes that arrived on the descriptors,
-which is what a new service has to reproduce. They are not the library's print.
+recordings are the reply and the bytes that arrived on the descriptors, which
+is what a new service has to reproduce. They are not the library's print.
+
+The reply fields are recorded as parsed from that line (`reply.request`,
+`reply.exit`, `reply.error`). The descriptor bytes are recorded after
+normalization, so for JSON they are not byte-for-byte. On each line of stdout
+or stderr that starts with `{` or `[`, `normalizeJSONValues`
+(`protocol_corpus_test.go:472-491`) parses it and re-marshals it
+(`marshalCorpus`, `protocol_corpus_test.go:462-470`): object keys in sorted
+order as Go maps sort them, and no HTML escaping, so `<`, `>` and `&` stay
+literal instead of becoming `\u003c`, `\u003e` and `\u0026`. It then replaces
+the value of every volatile key with `<key>` (`blankVolatile`,
+`protocol_corpus_test.go:493-508`, over `corpusVolatileKeys`,
+`protocol_corpus_test.go:408-416`). A line that does not parse as JSON is left
+alone. Output that is not JSON, such as the log line of a refusal on stderr,
+is therefore recorded literally, apart from the `<tmpdir>`, `<request-id>`
+and `key=<key>` placeholders (`corpusNormalize`, `protocol_corpus_test.go:421-432`).
 
 A command that runs reports its own errors on the stderr descriptor. The reply
 then has `exit` equal to that process's status and an empty `error`
@@ -208,9 +223,15 @@ build's git id or the host at that moment, not the socket: `release`,
   the admission cap (`refuse-busy`), which the test forces with
   `max_clients_per_uid`.
 - `up` that publishes a base, and `down` of a base that exists. A publishing
-  `up` needs a real source repository and mutates the store. The recording is
-  the socket path plus the command's own refusal of a new project with no
-  source (`git_source.go:128-130`).
+  `up` needs a real source repository and mutates the store. The recording
+  (`up`) is the socket path plus the command's own refusal: its project file
+  names a path inside the pipeline's own directory, so the file is rejected
+  before any source is read, exit 2, with `project file: path
+  "<path>" overlaps the pipeline's directory <dir>` (`project.go:219`,
+  raised as a usage error at `project.go:314` and `project.go:318`). The test
+  sets `path` to `<tmpdir>/src/alpha` while `-project-path` is `<tmpdir>/src`
+  (`protocol_corpus_test.go:127`, `protocol_corpus_test.go:354`). The
+  no-source refusal (`git_source.go:128-130`) is not in the corpus.
 - `sweep -apply` as an operator (with `-config`, not through the socket). The
   socket refusal is recorded; the operator command is not a socket request.
 - In-process `daemon()` inside `go test` is not a usable harness. `engineBin`

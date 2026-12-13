@@ -164,8 +164,9 @@ func startCorpusDaemon(t *testing.T, dir string) *corpusDaemon {
 }
 
 // stop signals the daemon pid this test started, then any child of that pid
-// that is still alive, then any process whose command line contains this
-// test's directory. Each kill is one pid.
+// that is still alive. Each kill is one pid, tracked by this test. A process
+// is never chosen by matching its command line: that pattern also matches
+// other runs on this host.
 func (d *corpusDaemon) stop(t *testing.T) {
 	t.Helper()
 	kids := descendantPIDs(d.pid)
@@ -182,12 +183,6 @@ func (d *corpusDaemon) stop(t *testing.T) {
 		if processAlive(pid) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
-	}
-	for _, pid := range processesContaining(d.dir) {
-		if pid == os.Getpid() {
-			continue
-		}
-		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -582,11 +577,6 @@ func corpusText(c corpusCase, r corpusResult, dir string) string {
 	names := append([]string{"stdin", "stdout", "stderr"}, c.extra...)
 	if c.framing == "truncated" {
 		names = append(names, "extra", "extra", "extra", "extra")
-	}
-	if c.framing == "busy" || c.framing == "closed" || c.framing == "malformed" {
-		if c.framing != "malformed" && c.framing != "closed" {
-			names = nil
-		}
 	}
 	if c.framing == "busy" {
 		field("fds", "")
