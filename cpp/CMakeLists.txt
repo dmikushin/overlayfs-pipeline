@@ -189,7 +189,31 @@ add_executable(wscore_tests ${WS_TEST_SOURCES})
 target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::gtest GTest::gtest_main)
 # The samples program built FROM THIS LIBRARY: the strings test reads exactly
 # the binary the release configuration (or the testhooks one) produces.
+# The fork binary the folder FUSE tests mount with: the pinned build, named as
+# tests/scratch_paths.py fork_binary names it (scratch root
+# $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch; fuse-build/fuse-overlayfs-
+# <12 hex of the submodule commit>). -DWS_FUSE_BIN overrides; no other fallback.
+if(NOT WS_FUSE_BIN)
+    if(DEFINED ENV{OVERLAYFS_PIPELINE_SCRATCH} AND NOT "$ENV{OVERLAYFS_PIPELINE_SCRATCH}" STREQUAL "")
+        set(_ws_scratch "$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+    else()
+        set(_ws_scratch "${CMAKE_CURRENT_SOURCE_DIR}/../.scratch")
+    endif()
+    execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." ls-tree HEAD third_party/fuse-overlayfs
+        OUTPUT_VARIABLE _ws_pin_line OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _ws_pin_rc)
+    # CMake regex has no {n} quantifier: match the commit field, then check its length.
+    string(REGEX MATCH "commit [0-9a-f]+" _ws_pin "${_ws_pin_line}")
+    string(REPLACE "commit " "" _ws_pin "${_ws_pin}")
+    string(LENGTH "${_ws_pin}" _ws_pin_len)
+    if(NOT _ws_pin_rc EQUAL 0 OR _ws_pin_len LESS 12)
+        message(FATAL_ERROR "wscore: git ls-tree HEAD third_party/fuse-overlayfs printed no commit; pass -DWS_FUSE_BIN")
+    endif()
+    string(SUBSTRING "${_ws_pin}" 0 12 _ws_pin12)
+    set(WS_FUSE_BIN "${_ws_scratch}/fuse-build/fuse-overlayfs-${_ws_pin12}")
+endif()
 target_compile_definitions(wscore_tests PRIVATE
+    "WS_FUSE_BIN=\"${WS_FUSE_BIN}\""
+    "WS_FOLDER_FUSE_WORK=\"${CMAKE_BINARY_DIR}/folder-fuse-work\""
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""

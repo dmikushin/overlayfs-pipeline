@@ -26,9 +26,10 @@
 
 namespace {
 
-const char *kFuseBin = "/home/marcusmae/scratch/overlayfs-pipeline/cppb/build/fuse-overlayfs";
-const char *kScratch = "/home/marcusmae/scratch/overlayfs-pipeline/swarm/w2c";
-const char *kLifeLog = "/home/marcusmae/scratch/overlayfs-pipeline/swarm/w2c/lifecycle.log";
+// Both come from CMake: the pinned fork build and this build tree's work dir.
+const char *kFuseBin = WS_FUSE_BIN;
+const char *kScratch = WS_FOLDER_FUSE_WORK;
+const char *kLifeLog = WS_FOLDER_FUSE_WORK "/lifecycle.log";
 
 std::string slurp(const std::string &path) {
     std::ifstream in(path);
@@ -258,7 +259,8 @@ TEST(FolderFuse, SpawnDropsTestVariablesInRelease) {
 
 TEST(FolderFuse, UnknownOptionIsTheForksRefusal) {
     if (!std::filesystem::exists(kFuseBin)) {
-        GTEST_SKIP() << "fork binary missing at " << kFuseBin;
+        FAIL() << "pinned fork binary missing at " << kFuseBin
+               << " (build it with deploy/build-fuse-overlayfs.sh, or pass -DWS_FUSE_BIN)";
     }
     auto ran = ws::spawn_scrubbed({kFuseBin, "-o", "not_an_option=1", "/no/such/mount"});
     ASSERT_TRUE(ran) << ran.error().to_string();
@@ -284,7 +286,8 @@ struct MountGuard {
 TEST(FolderFuse, LifecycleMount) {
     std::filesystem::create_directories(kScratch);
     if (!std::filesystem::is_regular_file(kFuseBin)) {
-        GTEST_SKIP() << "fork binary missing at " << kFuseBin;
+        FAIL() << "pinned fork binary missing at " << kFuseBin
+               << " (build it with deploy/build-fuse-overlayfs.sh, or pass -DWS_FUSE_BIN)";
     }
     MountGuard guard;
     guard.root = std::string(kScratch) + "/mnt-" + std::to_string(::getpid());
@@ -453,7 +456,8 @@ TEST(FolderFuse, StartEmptiesTheWorkdirBeforeTheSpawn) {
     // daemon accepted (the fork builds its own work/N below it).
     std::filesystem::create_directories(kScratch);
     if (!std::filesystem::is_regular_file(kFuseBin)) {
-        GTEST_SKIP() << "fork binary missing at " << kFuseBin;
+        FAIL() << "pinned fork binary missing at " << kFuseBin
+               << " (build it with deploy/build-fuse-overlayfs.sh, or pass -DWS_FUSE_BIN)";
     }
     MountGuard guard;
     guard.root = std::string(kScratch) + "/empty-mnt-" + std::to_string(::getpid());
