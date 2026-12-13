@@ -384,14 +384,17 @@ UpLockHold &UpLockHold::operator=(UpLockHold &&other) noexcept {
     return *this;
 }
 
+// Go's Close order (project.go:989-992): remove the marker while still holding
+// the lock, then close. Closing first lets a new holder write its marker and
+// this release unlink it.
 void UpLockHold::release() {
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
     if (!marker_.empty()) {
         (void)ovl::sys::stdfs::remove_file(marker_);
         marker_.clear();
+    }
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
     }
 }
 
