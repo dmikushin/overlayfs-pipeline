@@ -27,13 +27,19 @@ def scratch_root(checkout=CHECKOUT):
 
 def fork_binary(checkout=CHECKOUT):
     """The fuse-overlayfs of the commit this tree records for its submodule
-    (built by deploy/build-fuse-overlayfs.sh), never an older build."""
+    (built by deploy/build-fuse-overlayfs.sh). The unversioned
+    fuse-build/fuse-overlayfs link is not a substitute: it follows whichever
+    build last ran on the host."""
     recorded = subprocess.run(['git', '-C', str(checkout), 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'],
-                              capture_output=True, text=True).stdout.split()
-    build = scratch_root(checkout) / 'fuse-build'
-    if len(recorded) < 3:
-        return str(build / 'fuse-overlayfs')
-    return str(build / f'fuse-overlayfs-{recorded[2][:12]}')
+                              capture_output=True, text=True)
+    fields = recorded.stdout.split()
+    if recorded.returncode != 0 or len(fields) < 3 or len(fields[2]) < 12:
+        raise RuntimeError(
+            f'scratch_paths: git ls-tree HEAD third_party/fuse-overlayfs in {checkout} '
+            f'exited {recorded.returncode} with {fields!r} ({recorded.stderr.strip()}); '
+            f'it does not name a commit, so fuse-overlayfs-<12hex> cannot be named. '
+            f'The unversioned fuse-overlayfs link is not accepted')
+    return str(scratch_root(checkout) / 'fuse-build' / f'fuse-overlayfs-{fields[2][:12]}')
 
 
 def upstream_fuse(checkout=CHECKOUT):
