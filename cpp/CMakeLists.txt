@@ -106,9 +106,11 @@ set(WS_FORK_SOURCES
 if(WS_TESTHOOKS)
     set(WS_HOOKS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/hooks_testhooks.cpp")
     set(WS_CHILD_ENV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env_testhooks.cpp")
+    set(WS_JOURNAL_ENV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points_env_testhooks.cpp")
 else()
     set(WS_HOOKS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/hooks_release.cpp")
     set(WS_CHILD_ENV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env_release.cpp")
+    set(WS_JOURNAL_ENV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points_env_release.cpp")
 endif()
 
 add_library(wscore STATIC
@@ -117,6 +119,11 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env.cpp"
     "${WS_CHILD_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/json_go.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
+    "${WS_JOURNAL_ENV_SOURCE}"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
 target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
@@ -180,5 +187,7 @@ target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::
 # the binary the release configuration (or the testhooks one) produces.
 target_compile_definitions(wscore_tests PRIVATE
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
-    "WS_SELF=\"$<TARGET_FILE:wscore_tests>\"")
+    "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
+    "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
+    "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
