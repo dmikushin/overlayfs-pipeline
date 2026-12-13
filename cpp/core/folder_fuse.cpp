@@ -36,16 +36,19 @@ IoError fail(int err, std::string text) { return IoError(err, std::move(text)); 
 
 std::string errno_text(int err) { return std::strerror(err); }
 
-// filepath.Join for two absolute components with no "." or "..". Go's Join
-// drops a trailing slash on the first component; the option strings in the
-// golden were produced by Join on paths without one.
+std::string go_clean(const std::string &path);
+
+// filepath.Join of two elements: the non-empty ones joined by "/" and then
+// Cleaned; both empty gives "". Join("/", "b") is "/b", Join("a", ".") is "a".
 std::string go_join(std::string left, std::string_view right) {
-    while (left.size() > 1 && left.back() == '/') {
-        left.pop_back();
+    if (left.empty() && right.empty()) {
+        return {};
     }
-    left.push_back('/');
+    if (!left.empty() && !right.empty()) {
+        left.push_back('/');
+    }
     left.append(right);
-    return left;
+    return go_clean(left);
 }
 
 // filepath.Clean (path/path.go): no trailing slash (except "/"), no repeated
@@ -98,19 +101,11 @@ std::string go_clean(const std::string &path) {
 // separator before the element and removed two components in one call.
 // Clean of the prefix (which also collapses "//" and "/./") is the second
 // part of Go's Dir: the slice before the scan is cleaned.
+// Go cleans path[:i+1], the slice INCLUDING the last separator, so a last
+// separator at index 0 yields "/" and no separator yields Clean("") == ".".
 std::string go_dir(std::string path) {
-    if (path.empty()) {
-        return ".";
-    }
-    std::size_t cut = path.size() - 1;
-    while (cut > 0 && path[cut] != '/') {
-        --cut;
-    }
-    const std::string dir = path.substr(0, cut);
-    if (dir.empty()) {
-        return ".";
-    }
-    return go_clean(dir);
+    const std::size_t sep = path.rfind('/');
+    return go_clean(sep == std::string::npos ? std::string() : path.substr(0, sep + 1));
 }
 
 std::string join_colon(const std::vector<std::string> &parts) {

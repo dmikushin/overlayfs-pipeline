@@ -520,6 +520,12 @@ TEST(FolderFuse, TrailingSlashRepoDerivesGoShadowPath) {
     request.git_repo = "/private/proj/folders/x.git";
     EXPECT_NE(ws::folder_mount_options(request).find(",git_dir=/private/proj/shadows/x.git,"), std::string::npos)
         << ws::folder_mount_options(request);
+
+    // Last separator at index 0: Go's Dir("/x.git") is "/", so the shadow is
+    // "/shadows/x.git", absolute (measured against go1.27 filepath.Dir).
+    request.git_repo = "/x.git";
+    EXPECT_NE(ws::folder_mount_options(request).find(",git_dir=/shadows/x.git,"), std::string::npos)
+        << ws::folder_mount_options(request);
 }
 
 } // namespace
