@@ -205,7 +205,6 @@ private:
                                                                     std::string_view parent) const;
     std::string upper(std::string_view id) const;
     std::string work(std::string_view id) const;
-    std::expected<bool, SnapError> id_named(std::string_view id) const;
 
     friend std::expected<void, SnapError> check_metadata(std::string_view root);
 };

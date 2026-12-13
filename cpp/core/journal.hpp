@@ -162,6 +162,48 @@ std::expected<void, IoError> remove_up_journal(const Layout &layout, std::string
 /// call reaches an audit line for it.
 void finish_ups(const Layout &layout, AuditRecordSink *audit);
 
+// --- up lock and up marker: state/runtime/<name>.up.json -------------------
+//
+// Go's upLock / upLockWithin (project.go:1024-1049): the exclusive
+// state/locks/project-<name>.up.lock, then one atomic_write of the marker.
+// The marker is encoding/json of map[string]any, so the keys sort: pid, since,
+// what. The bytes are tests/formats/up-marker.golden; "what" is the caller's
+// (up passes "bringing up"), pid and since are the writer's. wait is the
+// lock wait; zero is upLock.
+//
+// The hold owns the lock fd and remembers the marker path; release() closes
+// the fd and unlinks the marker, so a decided up leaves neither. A process
+// that dies first leaves the marker, which upActivity reports as stale only
+// once the lock is free.
+
+/// The up lock and its marker, held for the life of the up (Go's heldUpLock).
+class UpLockHold {
+public:
+    UpLockHold() noexcept = default;
+    ~UpLockHold();
+    UpLockHold(UpLockHold &&other) noexcept;
+    UpLockHold &operator=(UpLockHold &&other) noexcept;
+    UpLockHold(const UpLockHold &) = delete;
+    UpLockHold &operator=(const UpLockHold &) = delete;
+
+    /// Close the lock, then unlink the marker. A second call does nothing.
+    void release();
+
+    bool held() const noexcept { return fd_ >= 0; }
+    const std::string &marker_path() const noexcept { return marker_; }
+
+private:
+    friend std::expected<UpLockHold, IoError> write_up_marker(const Layout &layout, std::string_view name,
+                                                              std::string_view what,
+                                                              std::chrono::milliseconds wait);
+    int fd_ = -1;
+    std::string marker_;
+};
+
+std::expected<UpLockHold, IoError> write_up_marker(const Layout &layout, std::string_view name,
+                                                   std::string_view what,
+                                                   std::chrono::milliseconds wait = std::chrono::milliseconds{0});
+
 // --- release: state/releases/<name> ---------------------------------------
 //
 // Not JSON. beginRelease writes the text "down\n" (journal.go:355).

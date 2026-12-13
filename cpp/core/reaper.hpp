@@ -50,7 +50,9 @@ struct ReapResult {
 
 /// folderReap. Stops the mount, asks take_shadow when the folder has a
 /// repository, then removes only a clean git folder. Anything else is
-/// remounted and kept. hours <= 0 is the caller's decision not to call this.
+/// remounted and kept. Whether idle has reached the project's threshold is
+/// not decided here: the caller compares idle with hours and calls this only
+/// after that choice (folderTickAfter). hours is for the caller's audit line.
 std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle,
                                                double hours);
 

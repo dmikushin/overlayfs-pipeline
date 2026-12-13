@@ -3,6 +3,7 @@
 #include "core/reaper.hpp"
 
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -17,19 +18,6 @@ namespace ws {
 namespace {
 
 IoError fail(int err, std::string text) { return IoError(err, std::move(text)); }
-
-std::string join_path(std::string_view left, std::string_view right) {
-    if (left.empty()) {
-        return std::string(right);
-    }
-    if (right.empty()) {
-        return std::string(left);
-    }
-    if (left.back() == '/') {
-        return std::string(left) + "/" + std::string(right);
-    }
-    return std::string(left) + "/" + std::string(right);
-}
 
 void note_stamp(const std::string &path, std::int64_t &newest) {
     struct stat st {};
@@ -243,7 +231,7 @@ std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderReco
         }
         return kept(proof.reason);
     }
-    if (auto removed = remove_folder(world, record); !removed) {
+    if (auto removed = finish_remove(world, record); !removed) {
         return std::unexpected(removed.error());
     }
     (void)idle;

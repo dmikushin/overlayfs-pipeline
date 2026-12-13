@@ -5,6 +5,7 @@
 #include "core/atomic_write.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_rechain.hpp"
+#include "core/folder_shadow.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
@@ -96,10 +97,16 @@ std::string utc_now() {
     return buf;
 }
 
-std::string hex_token(std::size_t bytes) {
-    std::ifstream in("/dev/urandom", std::ios::binary);
+std::expected<std::string, IoError> read_random_hex(std::size_t bytes, std::string_view source) {
+    std::ifstream in{std::string(source), std::ios::binary};
+    if (!in) {
+        return std::unexpected(fail(errno == 0 ? EIO : errno, "crypto/rand failed: cannot read " + std::string(source)));
+    }
     std::string raw(bytes, '\0');
     in.read(raw.data(), static_cast<std::streamsize>(bytes));
+    if (in.gcount() != static_cast<std::streamsize>(bytes)) {
+        return std::unexpected(fail(EIO, "crypto/rand failed: short read from " + std::string(source)));
+    }
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.resize(bytes * 2);
@@ -350,27 +357,6 @@ std::expected<void, IoError> sweep_request_views(const FolderRecord &record) {
     return {};
 }
 
-std::expected<void, IoError> remove_shadow_repo(const std::string &repo) {
-    if (repo.empty()) {
-        return {};
-    }
-    const std::string parent = std::filesystem::path(repo).parent_path().string();
-    if (!exists_stat(parent)) {
-        return {};
-    }
-    const std::string lock_path = repo + ".objects-lock";
-    auto locked = lock_verified(lock_path, LockMode::Exclusive, std::chrono::milliseconds{0}, "shadow objects");
-    if (!locked) {
-        return std::unexpected(fail(locked.error().errno_value, "folder_lifecycle: lock " + lock_path + ": " +
-                                                                   locked.error().to_string()));
-    }
-    if (auto removed = remove_tree(repo); !removed) {
-        return std::unexpected(fail(removed.error().errno_value, "folder_lifecycle: remove " + repo + ": " +
-                                                                   removed.error().to_string()));
-    }
-    return remove_file(lock_path);
-}
-
 } // namespace
 
 bool folder_id_ok(std::string_view id) {
@@ -432,7 +418,16 @@ std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::stri
             EINVAL, "folder " + std::string(id) + ": its record " + path +
                         " predates this release's format (no \"git\" object) and is not migrated; release the folder and create it again"));
     }
+    if (record->kind != "" && record->kind != "git" && record->kind != "overlay") {
+        return std::unexpected(fail(
+            EINVAL, "folder " + std::string(id) + ": its record names kind \"" + record->kind +
+                        "\", and this release knows only \"git\" and \"overlay\""));
+    }
     return record;
+}
+
+std::expected<std::string, IoError> random_hex(std::size_t bytes, std::string_view source) {
+    return read_random_hex(bytes, source);
 }
 
 std::expected<FolderLock, IoError> lock_folder(const Layout &layout, std::string_view id,
@@ -497,7 +492,7 @@ std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record) {
 
 namespace {
 
-std::expected<void, IoError> folder_remove_job(const FolderRecord &record) {
+std::expected<void, IoError> detach_and_remove_store(const FolderRecord &record) {
     const std::string scratch = join_path(record.store, "scratch");
     (void)unmount_quiet(record.mount);
     (void)unmount_quiet(join_path(scratch, "view"));
@@ -513,7 +508,10 @@ std::expected<void, IoError> folder_remove_job(const FolderRecord &record) {
                                                                        removed.error().to_string()));
         }
     }
-    WS_KILL_POINT("folder-remove-job-store");
+    return {};
+}
+
+std::expected<void, IoError> remove_repo_and_mountpoints(const FolderRecord &record) {
     if (record.git && !record.git->repo.empty()) {
         for (const std::string &dir : {record.git->repo + ".tmp", record.git->repo, record.git->repo + "-work"}) {
             if (auto removed = remove_tree(dir); !removed) {
@@ -570,46 +568,35 @@ std::expected<void, IoError> forget_folder(const Layout &layout, std::string_vie
 
 } // namespace
 
-std::expected<void, IoError> remove_folder(LifecycleWorld &world, FolderRecord record) {
-    if (auto wrote = write_folder_remove_journal(world.layout, record); !wrote) {
-        return wrote;
+std::expected<void, IoError> folder_remove_job(const FolderRecord &record) {
+    if (auto detached = detach_and_remove_store(record); !detached) {
+        return detached;
     }
-    WS_KILL_POINT("folder-remove-journaled");
-    if (auto job = folder_remove_job(record); !job) {
-        return job;
-    }
-    WS_KILL_POINT("folder-remove-store-removed");
-    if (record.git && !record.git->repo.empty()) {
-        const std::string shadow = shadow_repo(record);
-        if (auto removed = remove_shadow_repo(shadow); !removed) {
-            return std::unexpected(fail(removed.error().errno_value, "folder " + record.id + ": " + removed.error().to_string()));
-        }
-        const std::string view = git_view_path(record);
-        if (!view.empty()) {
-            if (auto removed = remove_tree(view); !removed) {
-                return std::unexpected(fail(removed.error().errno_value, "folder " + record.id + ": remove " + view + ": " +
-                                                                           removed.error().to_string()));
+    // folder.go folderRemove, after the store is gone and before the repository.
+    WS_KILL_POINT("folder-remove-job-store");
+    return remove_repo_and_mountpoints(record);
+}
+
+std::expected<void, IoError> finish_remove(LifecycleWorld &world, const FolderRecord &record) {
+    // Go's removeFolder lives in folder_shadow.go. This is the host it calls:
+    // the job (folder.go folderRemove) and the snapshot view. One function.
+    RemoveHost host;
+    host.folder_job = folder_remove_job;
+    host.remove_view = [&](const FolderRecord &folder) -> std::expected<void, IoError> {
+        if (folder.git && !folder.git->repo.empty()) {
+            if (auto swept = sweep_request_views(folder); !swept) {
+                return swept;
             }
         }
-        if (auto swept = sweep_request_views(record); !swept) {
-            return swept;
-        }
-    }
-    if (auto dropped = drop_view(world, record.view); !dropped) {
-        return dropped;
-    }
-    if (auto removed = remove_file(folder_record_file(world.layout, record.id)); !removed) {
+        return drop_view(world, folder.view);
+    };
+    if (auto removed = remove_folder(world.layout, record, host); !removed) {
         return removed;
     }
-    WS_KILL_POINT("folder-remove-record-removed");
-    if (auto forgot = forget_folder(world.layout, record.id); !forgot) {
-        return forgot;
-    }
-    auto cleared = remove_folder_remove_journal(world.layout, record.id);
-    if (!cleared && cleared.error().errno_value == ENOENT) {
-        return {};
-    }
-    return cleared;
+    // forgetFolder is folder.go, after the record-removed kill and before the
+    // journal goes. remove_folder already removed the journal; the locks are
+    // dropped here so a finished remove does not leave them.
+    return forget_folder(world.layout, record.id);
 }
 
 std::expected<void, IoError> undo_create(LifecycleWorld &world, const FolderRecord &record) {
@@ -654,7 +641,7 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
     if (auto stopped = stop_folder_daemon(*record); !stopped) {
         return stopped;
     }
-    return remove_folder(world, *record);
+    return finish_remove(world, *record);
 }
 
 std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view only) {
@@ -732,6 +719,10 @@ std::expected<std::string, IoError> published_commit(const std::string &canonica
 } // namespace
 
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec) {
+    if (spec.path_in_container.empty()) {
+        return std::unexpected(fail(EINVAL, "project " + spec.project +
+                                               " declares no path: a folder stands on its source snapshots"));
+    }
     if (world.check_linger) {
         if (auto lingered = check_linger(); !lingered) {
             return std::unexpected(lingered.error());
@@ -739,7 +730,11 @@ std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, 
     }
     std::string id = spec.id;
     if (id.empty()) {
-        id = spec.project + "-" + hex_token(4);
+        auto token = random_hex(4);
+        if (!token) {
+            return std::unexpected(token.error());
+        }
+        id = spec.project + "-" + *token;
     }
     if (!folder_id_ok(id)) {
         return std::unexpected(fail(EINVAL, "folder id \"" + id + "\" must match " + std::string(kFolderIdPattern)));
@@ -969,7 +964,7 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
             return std::unexpected(fail(took.error().errno_value, text));
         }
     }
-    if (auto removed = remove_folder(world, *record); !removed) {
+    if (auto removed = finish_remove(world, *record); !removed) {
         return std::unexpected(removed.error());
     }
     return "released " + std::string(id) + "\n";

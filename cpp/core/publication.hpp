@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The two publication records of internal/engine/publication.go: countAdmission
+// (127-153), the admission counter, and publishHead (502-523), the
+// compare-and-swap of the generation head. The bytes are the Go writer's
+// (tests/formats/admission-counter-after-1..10.golden, publication-head.golden).
+//
+// Not this slice: admit (the pause flag, measure, the background maintenance
+// request), runBuild, checkpoint and checkName. read_head is here because
+// publishHead calls it; the rest belongs to the build slice.
+
+#pragma once
+
+#include <chrono>
+#include <expected>
+#include <string>
+#include <string_view>
+
+#include "core/atomic_write.hpp"
+
+namespace ws {
+
+std::string locks_dir(std::string_view state);
+std::string admissions_path(std::string_view state);
+std::string head_path(std::string_view state);
+std::string publish_lock_path(std::string_view state);
+
+/// errStaleHead (publication.go:17). publishHead's stale refusal states it as
+/// the first word, so a caller matching on it (Go's errors.Is) can.
+inline constexpr std::string_view kStaleHead = "stale generation";
+
+/// readHead: the head file's content trimmed, "" when the file is missing. An
+/// existing head that is empty or blank is an error, not "". Its IoError::text
+/// is Go's sentence.
+std::expected<std::string, IoError> read_head(std::string_view state);
+
+/// countAdmission: under <state>/locks/admission.lock (created with its
+/// directory, both 0700), read <state>/admissions (a missing file is 0) and
+/// write (count+1) mod EVERY back. The result says whether this admission is a
+/// maintenance one (count mod EVERY == 0), so with EVERY = 10 the first
+/// admission is due and the tenth writes 0 and is due again.
+///
+/// A counter that does not parse as a non-negative decimal is taken as 0 with
+/// a warning (Go atoiFile's valid=false); a missing file is 0 without one.
+/// LOCK_TIMEOUT bounds the wait for the lock, Go's "admission counter" timeout
+/// sentence. EVERY below 1 would divide by zero: the config validation refuses
+/// it and so does this one (the rule's sentence as the text).
+///
+/// The flock is what keeps forked children on one state from losing a count:
+/// every read-modify-write is serialized.
+std::expected<bool, IoError> count_admission(std::string_view state, int maintenance_every,
+                                             std::chrono::milliseconds lock_timeout);
+
+/// publishHead is a compare-and-swap of <state>/head under <state>/publish.lock:
+/// the head must be EXPECTED, then it becomes NEXT and a newline. A different
+/// head is the stale refusal, Go's sentence on IoError::text:
+///   stale generation: built on "<expected>", head is "<current>"; "<next>" was not published
+/// The values are quoted the way Go's %q quotes them, JSON-quoted when the value
+/// is printable ASCII and Go's %#U form ("U+XXXX 'c'") otherwise. Go has no
+/// errno for this refusal and a nonzero number would claim a syscall failure
+/// that did not happen, so errno_value is 0 and the sentence is the contract.
+///
+/// The flock has no timeout, as in Go: the call waits as long as a holder of
+/// <state>/publish.lock holds it.
+std::expected<void, IoError> publish_head(std::string_view state, std::string_view expected,
+                                          std::string_view next);
+
+} // namespace ws

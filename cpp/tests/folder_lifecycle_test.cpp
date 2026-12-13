@@ -310,6 +310,35 @@ TEST(FolderLifecycle, RecordWithoutGitIsRefusedForAGitKind) {
     auto overlay = ws::load_folder(layout, "f1");
     ASSERT_TRUE(overlay) << overlay.error().to_string();
     EXPECT_FALSE(overlay->git);
+    record.kind = "nope";
+    record.git = ws::FolderGit{};
+    ASSERT_TRUE(ws::save_folder(layout, record));
+    auto unknown = ws::load_folder(layout, "f1");
+    ASSERT_FALSE(unknown);
+    EXPECT_EQ(unknown.error().to_string(),
+              "folder f1: its record names kind \"nope\", and this release knows only \"git\" and \"overlay\"");
+}
+
+TEST(FolderLifecycle, RandomHexFailsLoudlyOnAShortRead) {
+    auto failed = ws::random_hex(4, "/dev/null");
+    ASSERT_FALSE(failed);
+    EXPECT_NE(failed.error().to_string().find("crypto/rand failed"), std::string::npos);
+    EXPECT_EQ(failed.error().to_string().find("00000000"), std::string::npos);
+    auto ok = ws::random_hex(4);
+    ASSERT_TRUE(ok) << ok.error().to_string();
+    EXPECT_EQ(ok->size(), 8u);
+    EXPECT_NE(*ok, "00000000");
+}
+
+TEST(FolderLifecycle, CreateRefusesAnEmptyPath) {
+    ws::FolderCreateSpec spec = overlay_spec();
+    spec.path_in_container.clear();
+    ws::LifecycleWorld world;
+    world.check_linger = false;
+    auto ran = ws::folder_create(world, spec);
+    ASSERT_FALSE(ran);
+    EXPECT_EQ(ran.error().to_string(),
+              "project ov declares no path: a folder stands on its source snapshots");
 }
 
 TEST(FolderLifecycle, OverlayCreateRefusesABaseCommit) {

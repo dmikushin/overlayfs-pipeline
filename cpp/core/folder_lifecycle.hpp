@@ -54,6 +54,10 @@ std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecor
 /// file (ruling R6, 93f37aa). An overlay record with git null is accepted.
 std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::string_view id);
 
+/// newID's read (ops.go). A short or failed read is an error naming
+/// crypto/rand, never a token of zero bytes.
+std::expected<std::string, IoError> random_hex(std::size_t bytes, std::string_view source = "/dev/urandom");
+
 struct FolderLock {
     ovl::sys::UniqueFd fd;
 };
@@ -130,9 +134,14 @@ std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_v
 /// shadow (7ea5363).
 std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int uid, std::string_view id);
 
-/// removeFolder. Journal before the first destructive step. Every step is
-/// idempotent, so recover_remove calls it again.
-std::expected<void, IoError> remove_folder(LifecycleWorld &world, FolderRecord record);
+/// folder.go folderRemove. The kill point folder-remove-job-store fires after
+/// the store is gone. folder_shadow's remove_folder calls this as its job host.
+std::expected<void, IoError> folder_remove_job(const FolderRecord &record);
+
+/// removeFolder: folder_shadow.cpp's remove_folder, with this slice's job host
+/// and snapshot view. There is no second remove_folder. forgetFolder's locks
+/// are dropped after that call returns.
+std::expected<void, IoError> finish_remove(LifecycleWorld &world, const FolderRecord &record);
 
 /// recoverRemove. A missing journal is an error (Go reads the file and returns
 /// the read error). The caller lists journals and skips a missing one.
@@ -140,7 +149,8 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
 
 /// folderRecover's create and remove loops. id empty: every journal. A busy
 /// lock defers that id (returns success for it). Rechain journals are not
-/// this function.
+/// this function. *.restore is not either: restore recovery belongs to
+/// folder_shadow, and this pass must not finish or delete that journal.
 std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view id);
 
 /// folderLostReason. Empty when the upper and every lower exist.

@@ -118,7 +118,9 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-purge\tstoreid-pending\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-project\tcanonical-staged\t" + env + "\tgit_source.cpp:ws::create_git_source_repository\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-pins\tmodules-ref-created\t" + env + "\tmodules.cpp:ws::receive_modules\n"
         "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"
         "folder-rechain\tfolder-journaled\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
         "folder-rechain\tfolder-view\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
@@ -134,10 +136,17 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "folder-create\tfolder-create-repo\t" + env + "\tfolder_repo.cpp:ws::build_folder_repo\n"
         "folder-create\tfolder-create-prepared\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
         "folder-create\tfolder-create-mounted\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
-        "folder-remove\tfolder-remove-journaled\t" + env + "\tfolder_lifecycle.cpp:ws::remove_folder\n"
-        "folder-remove\tfolder-remove-store-removed\t" + env + "\tfolder_lifecycle.cpp:ws::remove_folder\n"
-        "folder-remove\tfolder-remove-job-store\t" + env + "\tfolder_lifecycle.cpp:folder_remove_job\n"
-        "folder-remove\tfolder-remove-record-removed\t" + env + "\tfolder_lifecycle.cpp:ws::remove_folder\n";
+        "folder-remove\tfolder-remove-journaled\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-store-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-job-store\t" + env + "\tfolder_lifecycle.cpp:ws::folder_remove_job\n"
+        "folder-remove\tfolder-remove-record-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-restore\tfolder-restore-journaled\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "folder-restore\tfolder-restore-view\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "folder-restore\tfolder-restore-recorded\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "overlay-up\toverlay-record\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-tar\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-seeded\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-version\t" + env + "\toverlay_base.cpp:ws::overlay_up\n";
     EXPECT_EQ(tsv, want);
 
     struct Exported {

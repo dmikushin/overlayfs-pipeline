@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
             snaps->close();
             return 1;
         }
-        auto ran = ws::remove_folder(world, *record);
+        auto ran = ws::finish_remove(world, *record);
         if (!ran) {
             std::cerr << "remove: " << ran.error().to_string() << "\n";
             snaps->close();
