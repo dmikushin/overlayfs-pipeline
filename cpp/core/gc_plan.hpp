@@ -28,6 +28,9 @@
 //   7. A missing parent refuses the plan; the removal order is leaves first,
 //      ties in name order, an unresolved cycle refuses it (gc.go:176-205).
 //
+//   8. Before every decision above, projectGenerations (gc.go:73) names the
+//      roots of the projects: project_root_generations below.
+
 // The lease facts are given per lease key (leaseKey: the managed prefix when
 // the name has one, else the name), as Go's plan.leases map holds them.
 
@@ -40,6 +43,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/overlay_base.hpp"
 #include "core/snapstore.hpp"
 
 namespace ws {
@@ -65,22 +69,39 @@ struct GcLeaseFact {
 /// resolveRoot (gc.go:19): a committed flat-<name> with no parent supersedes
 /// the layered chain under NAME for every root that asks for NAME.
 ///
-/// Go-faithful for the roots it is given. When a root resolves, planSweep
-/// (gc.go:19-24, 96-104) protects the resolved checkpoint, not the root's
-/// original chain, and stops there because a resolvable checkpoint has no
-/// parent; gc_plan_sweep does exactly that. The roots list itself is the
-/// caller's: Go's is assembled by rootNames plus projectGenerations, which
-/// can add a generation (and so a chain) as its own root. projectGenerations
-/// is not ported in this slice; GcWorld::generations is where a caller puts
-/// what it computed, and the RootChain fixtures show what planSweep does with
-/// roots that hold only the generation.
+/// When a root resolves, planSweep (gc.go:19-24, 96-104) protects the resolved
+/// checkpoint, not the root's original chain, and stops there because a
+/// resolvable checkpoint has no parent; gc_plan_sweep does exactly that. The
+/// roots list is rootNames' (the caller's), extended by
+/// project_root_generations or by GcWorld::generations.
 std::string gc_resolve_root(const std::map<std::string, SnapInfo> &records, std::string_view name);
+
+/// projectGenerations (project.go:906): the roots a sweep takes from the
+/// projects, appended to the caller's roots by planSweep (gc.go:77).
+///
+///  - A stored project whose RECORD, or the file that record stores, does not
+///    load cannot name its generation and its up state is unknown: every
+///    committed snapshot whose name without a leading "flat-" starts with
+///    "<name>." is a root. Those come first, sorted (a map walk in Go).
+///  - A project that loads and is not down adds what its base kind names
+///    (base_kind.go Roots): a git base its generation (the nearest committed
+///    snapshot of the published line's first-parent history in its epoch),
+///    which is none without a canonical repository or a published line; an
+///    overlay base overlay_roots. A record whose kind this build does not
+///    know, or whose overlay versions/pins fail to read, is a refusal, as in
+///    Go.
+///
+/// A record that cannot be listed as a project name (a file named outside
+/// projectName's pattern) is not a project, as in Go.
+std::expected<std::vector<std::string>, std::string>
+project_root_generations(const OverlayConfig &cfg, const std::map<std::string, SnapInfo> &records);
 
 struct GcWorld {
     /// plan.records: every record the store holds, by name.
     std::map<std::string, SnapInfo> records;
     /// projectGenerations' answer (gc.go:73), appended to the roots before the
-    /// no-root check.
+    /// no-root check; project_root_generations computes it from the projects
+    /// directory.
     std::vector<std::string> generations;
     /// folderViews (gc.go:113): view name -> folder id.
     std::map<std::string, std::string> views;

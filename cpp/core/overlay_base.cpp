@@ -981,7 +981,7 @@ std::string record_path(const OverlayConfig &cfg, std::string_view name) {
     return join_path(cfg.layout.projects, std::string(name) + ".json");
 }
 
-std::expected<OverlayProject, IoError> load_project(const OverlayConfig &cfg, std::string_view name) {
+std::expected<OverlayProject, IoError> load_overlay_project(const OverlayConfig &cfg, std::string_view name) {
     const std::string path = record_path(cfg, name);
     auto bytes = ovl::sys::stdfs::read_to_string(path);
     if (!bytes) {
@@ -1057,6 +1057,57 @@ struct ParsedFile {
     std::string restart;
     int64_t version = 0;
 };
+
+std::expected<ParsedFile, IoError> parse_project_file(std::string_view text);
+
+std::expected<ProjectRecord, IoError> load_project(const OverlayConfig &cfg, std::string_view name) {
+    const std::string path = record_path(cfg, name);
+    auto bytes = ovl::sys::stdfs::read_to_string(path);
+    if (!bytes) {
+        return std::unexpected(err_errno(bytes.error()));
+    }
+    auto parsed = ws::json::parse(*bytes);
+    if (!parsed || !parsed->is_object()) {
+        return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: " +
+                                                    (parsed ? "not an object" : parsed.error())));
+    }
+    ProjectRecord record;
+    if (const ws::json::Value *file = parsed->field("file")) {
+        if (file->kind() != ws::json::Value::Kind::String) {
+            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
+                                                    "file is not a string"));
+        }
+        record.file = file->str();
+    }
+    if (const ws::json::Value *epoch = parsed->field("epoch")) {
+        if (epoch->kind() != ws::json::Value::Kind::Int) {
+            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
+                                                    "epoch is not an integer"));
+        }
+        record.epoch = epoch->integer();
+    }
+    if (const ws::json::Value *down = parsed->field("down")) {
+        if (down->kind() != ws::json::Value::Kind::Bool) {
+            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
+                                                    "down is not a bool"));
+        }
+        record.down = down->boolean();
+    }
+    if (const ws::json::Value *kind = parsed->field("kind")) {
+        if (kind->kind() != ws::json::Value::Kind::String) {
+            return std::unexpected(err_text(EINVAL, "project " + std::string(name) + ": parse its record: "
+                                                    "kind is not a string"));
+        }
+        record.kind = kind->str();
+    }
+    // parseProjectFile: the stored file is what declares the base's kind, and
+    // a file this slice cannot read is a project that does not load.
+    if (auto file = parse_project_file(record.file); !file) {
+        return std::unexpected(err_text(EINVAL, "stored file of project " + std::string(name) + ": " +
+                                                    file.error().to_string()));
+    }
+    return record;
+}
 
 std::expected<ParsedFile, IoError> parse_project_file(std::string_view text) {
     ParsedFile out;
@@ -1621,7 +1672,7 @@ std::expected<std::vector<std::string>, IoError> overlay_roots(const OverlayConf
 
 std::expected<void, IoError> reclaim_overlay_base(const OverlayConfig &cfg, Snapshotter &store,
                                                   std::string_view name) {
-    auto project = load_project(cfg, name);
+    auto project = load_overlay_project(cfg, name);
     if (!project) {
         if (project.error().errno_value == ENOENT) {
             return {};
@@ -1749,7 +1800,7 @@ std::expected<void, IoError> reclaim_overlay_archives(const OverlayConfig &cfg, 
     std::sort(names.begin(), names.end());
     std::string failures;
     for (const std::string &name : names) {
-        auto project = load_project(cfg, name);
+        auto project = load_overlay_project(cfg, name);
         if (!project) {
             continue;
         }
@@ -2016,7 +2067,7 @@ std::expected<OverlayUpResult, IoError> overlay_up(const OverlayConfig &cfg, int
     if (!state) {
         return std::unexpected(state.error());
     }
-    auto old = load_project(cfg, spec->project);
+    auto old = load_overlay_project(cfg, spec->project);
     const bool absent = !old && old.error().errno_value == ENOENT;
     if (!old && !absent) {
         return std::unexpected(err_text(old.error().errno_value, "project " + spec->project + ": read its record: " +

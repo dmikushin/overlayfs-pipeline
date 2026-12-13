@@ -166,6 +166,25 @@ std::expected<void, IoError> publish_overlay_archive(const OverlayConfig &cfg, s
 std::expected<std::map<std::string, bool>, IoError> overlay_pinned(const OverlayConfig &cfg,
                                                                    std::string_view name);
 
+/// projectState.File and the rest of <projects>/<name>.json (Go's projectState,
+/// project.go:225-239). A record names its file but not where kindOf says what
+/// kind that file declares: the kind is read from FILE.
+struct ProjectRecord {
+    int64_t epoch = 0;
+    bool down = false;
+    std::string kind;
+    std::string file;
+};
+
+/// loadProject (project.go:357): the record and the project file it stores,
+/// both parsed. Missing ENOENT (Go's noProjectError), a record or a stored
+/// file that will not parse an EINVAL naming it (the text Go's error carries);
+/// the loadProject text both failures stand behind (a pass over every project
+/// skips such a project: projectGenerations' broken-list rule). A file the
+/// parser here does not know (a missing key, nested YAML, an unknown field) is
+/// also a parse failure: the project does not load.
+std::expected<ProjectRecord, IoError> load_project(const OverlayConfig &cfg, std::string_view name);
+
 /// Store listing the caller already has. kind is Go's Kind.String.
 using SnapshotRecords = std::map<std::string, std::string>;
 
