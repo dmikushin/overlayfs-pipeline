@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The control-socket server against tests/protocol/*.golden. Refusal cases are
+// compared after the same normalization as protocol_corpus_test.go. Allowed
+// commands are framed and handed to one stub child; their domain stdout is a
+// later slice, so those goldens are not claimed.
+
+#include "core/control_protocol.hpp"
+#include "core/json_go.hpp"
+#include "support.hpp"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+namespace {
+
+using ws::control::Reply;
+using ws::control::Request;
+
+std::string read_file(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+std::string request_line(const std::vector<std::string> &argv, bool quiet, bool newline) {
+    std::vector<std::pair<std::string, ws::json::Value>> fields;
+    fields.emplace_back("argv", ws::json::Value::strings(argv));
+    if (quiet) {
+        fields.emplace_back("quiet", ws::json::Value::boolean(true));
+    }
+    std::string line = ws::json::Value::object(std::move(fields)).dump();
+    if (newline) {
+        line.push_back('\n');
+    }
+    return line;
+}
+
+struct Case {
+    std::string name;
+    std::vector<std::string> argv;
+    std::vector<std::string> extra;
+    bool quiet = false;
+    std::string framing;
+    bool domain = false;
+};
+
+std::vector<Case> corpus_cases() {
+    const std::string id = "000000000000";
+    return {
+        {"status", {"status", "-json"}, {}, false, "", true},
+        {"ps", {"ps"}, {}, false, "", true},
+        {"list", {"list"}, {}, false, "", true},
+        {"head", {"head"}, {}, false, "", true},
+        {"project", {"project"}, {}, false, "", true},
+        {"config", {"config"}, {}, false, "", true},
+        {"logs", {"logs", id}, {}, false, "", true},
+        {"explain", {"explain", id}, {}, false, "", true},
+        {"sweep", {"sweep"}, {}, false, "", true},
+        {"up", {"up", "-file-fd", "3"}, {"project-file"}, false, "", true},
+        {"down", {"down", "-project", "alpha"}, {}, false, "", true},
+        {"folder", {"folder", "-op", "ls"}, {}, false, "", true},
+        {"quiet", {"status", "-json"}, {}, true, "", true},
+        {"refuse-empty", {}, {}, false, "", false},
+        {"refuse-unknown", {"frobnicate"}, {}, false, "", false},
+        {"refuse-operator-run", {"run"}, {}, false, "", false},
+        {"refuse-operator-sweep-apply", {"sweep", "-apply"}, {}, false, "", false},
+        {"refuse-fd-count", {"status"}, {"extra"}, false, "", false},
+        {"refuse-double-dash", {"down", "--", "-project"}, {}, false, "", false},
+        {"refuse-flag", {"ps", "-verbose"}, {}, false, "", false},
+        {"refuse-value", {"down", "-project", "Bad_Name"}, {}, false, "", false},
+        {"refuse-twice", {"down", "-project", "a", "-project", "b"}, {}, false, "", false},
+        {"refuse-requires", {"down"}, {}, false, "", false},
+        {"refuse-fd-flags", {"folder", "-op", "create", "-project", "alpha", "-objects-fd", "3"}, {}, false, "", false},
+        {"refuse-positional", {"ps", "extra"}, {}, false, "", false},
+        {"refuse-closed", {}, {}, false, "closed", false},
+        {"refuse-malformed", {}, {}, false, "malformed", false},
+        {"refuse-truncated", {}, {}, false, "truncated", false},
+        {"refuse-busy", {}, {}, false, "busy", false},
+    };
+}
+
+std::vector<std::string> go_case_names() {
+    const std::string text = read_file(WS_CORPUS_GO);
+    const std::string start_key = "func corpusCases";
+    const auto start = text.find(start_key);
+    const auto end = text.find("\nfunc ", start == std::string::npos ? 0 : start + start_key.size());
+    std::string body = start == std::string::npos ? std::string() : text.substr(start, end - start);
+    std::vector<std::string> names;
+    const std::string key = "name: \"";
+    for (std::size_t i = 0; (i = body.find(key, i)) != std::string::npos;) {
+        i += key.size();
+        const auto stop = body.find('"', i);
+        names.push_back(body.substr(i, stop - i));
+        i = stop;
+    }
+    return names;
+}
+
+bool is_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+std::string replace_bounded(std::string s, const std::string &token, const std::string &with) {
+    if (token.empty()) {
+        return s;
+    }
+    std::string out;
+    while (true) {
+        const auto i = s.find(token);
+        if (i == std::string::npos) {
+            out += s;
+            return out;
+        }
+        const bool left = i == 0 || !is_hex(s[i - 1]);
+        const bool right = i + token.size() == s.size() || !is_hex(s[i + token.size()]);
+        if (left && right) {
+            out.append(s, 0, i);
+            out += with;
+        } else {
+            out.append(s, 0, i + token.size());
+        }
+        s.erase(0, i + token.size());
+    }
+}
+
+std::string corpus_text(const Case &c, int exit_code, const std::string &error, const std::string &request,
+                        const std::string &stdout_text, const std::string &stderr_text, const std::string &dir) {
+    auto norm = [&](std::string s) {
+        if (!dir.empty()) {
+            for (std::size_t at = 0; (at = s.find(dir, at)) != std::string::npos;) {
+                s.replace(at, dir.size(), "<tmpdir>");
+                at += std::string("<tmpdir>").size();
+            }
+        }
+        s = replace_bounded(s, request, "<request-id>");
+        if (s.find("max_clients_per_uid") != std::string::npos) {
+            const std::string uid = "uid " + std::to_string(::getuid());
+            for (std::size_t at = 0; (at = s.find(uid, at)) != std::string::npos;) {
+                s.replace(at, uid.size(), "uid <uid>");
+            }
+        }
+        return s;
+    };
+    auto field = [&](std::string &b, const std::string &key, std::string value) {
+        value = norm(value);
+        if (!value.empty() && value.back() == '\n') {
+            value.pop_back();
+        }
+        if (value.find('\n') == std::string::npos) {
+            b += key + ": " + value + "\n";
+            return;
+        }
+        b += key + ": |\n";
+        std::size_t begin = 0;
+        while (begin <= value.size()) {
+            const auto nl = value.find('\n', begin);
+            b += "  " + value.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin) + "\n";
+            if (nl == std::string::npos) {
+                break;
+            }
+            begin = nl + 1;
+        }
+    };
+    std::string b;
+    std::string argv;
+    for (std::size_t i = 0; i < c.argv.size(); ++i) {
+        if (i != 0) {
+            argv.push_back(' ');
+        }
+        argv += c.argv[i];
+    }
+    field(b, "argv", argv);
+    std::string fds;
+    if (c.framing != "busy") {
+        fds = "stdin stdout stderr";
+        for (const std::string &name : c.extra) {
+            fds += " " + name;
+        }
+        if (c.framing == "truncated") {
+            fds += " extra extra extra extra";
+        }
+    }
+    field(b, "fds", fds);
+    field(b, "quiet", c.quiet ? "true" : "false");
+    field(b, "framing", c.framing);
+    field(b, "reply.request", request.empty() ? "" : "<request-id>");
+    field(b, "reply.exit", std::to_string(exit_code));
+    field(b, "reply.error", error);
+    field(b, "stdout", stdout_text);
+    field(b, "stderr", stderr_text);
+    return b;
+}
+
+class Server {
+public:
+    explicit Server(std::string dir, bool hold = false, int cleanup = 1)
+        : dir_(std::move(dir)), sock_(dir_ + "/s/control.sock"), ready_(dir_ + "/ready"), log_(dir_ + "/server.log"),
+          hold_(hold), cleanup_(cleanup) {}
+    ~Server() { stop(); }
+    Server(const Server &) = delete;
+    Server &operator=(const Server &) = delete;
+
+    bool start() {
+        if (::mkdir((dir_ + "/s").c_str(), 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+        pid_ = ::fork();
+        if (pid_ < 0) {
+            return false;
+        }
+        if (pid_ == 0) {
+            const int logfd = ::open(log_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+            if (logfd >= 0) {
+                ::dup2(logfd, STDOUT_FILENO);
+                ::dup2(logfd, STDERR_FILENO);
+            }
+            std::string timeout = "5";
+            std::string cleanup = std::to_string(cleanup_);
+            const char *argv[] = {WS_CONTROL,
+                                  "--control",
+                                  sock_.c_str(),
+                                  "--ready",
+                                  ready_.c_str(),
+                                  "--request-timeout-seconds",
+                                  timeout.c_str(),
+                                  "--max-clients",
+                                  "1",
+                                  "--max-clients-per-uid",
+                                  "1",
+                                  "--read-only-clients",
+                                  "1",
+                                  "--cleanup-timeout-seconds",
+                                  cleanup.c_str(),
+                                  hold_ ? "--stub-hold" : nullptr,
+                                  nullptr};
+            ::execv(WS_CONTROL, const_cast<char **>(argv));
+            ::_exit(127);
+        }
+        for (int i = 0; i < 100; ++i) {
+            if (access(ready_.c_str(), R_OK) == 0) {
+                return true;
+            }
+            if (waitpid(pid_, nullptr, WNOHANG) == pid_) {
+                pid_ = -1;
+                return false;
+            }
+            ::usleep(5000);
+        }
+        return false;
+    }
+
+    void stop() {
+        if (pid_ <= 0) {
+            return;
+        }
+        ::kill(pid_, SIGTERM);
+        for (int i = 0; i < 100; ++i) {
+            if (::waitpid(pid_, nullptr, WNOHANG) == pid_) {
+                pid_ = -1;
+                return;
+            }
+            ::usleep(5000);
+        }
+        ::kill(pid_, SIGKILL);
+        ::waitpid(pid_, nullptr, 0);
+        pid_ = -1;
+    }
+
+    const std::string &sock() const { return sock_; }
+    const std::string &dir() const { return dir_; }
+    pid_t pid() const { return pid_; }
+    std::string log() const { return read_file(log_); }
+
+private:
+    std::string dir_;
+    std::string sock_;
+    std::string ready_;
+    std::string log_;
+    bool hold_;
+    int cleanup_;
+    pid_t pid_ = -1;
+};
+
+struct Wire {
+    int exit_code = -1;
+    std::string error;
+    std::string request;
+    std::string stdout_text;
+    std::string stderr_text;
+    std::string raw;
+    std::string fail;
+};
+
+int connect_sock(const std::string &path) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof addr.sun_path) {
+        ::close(fd);
+        return -1;
+    }
+    std::memcpy(addr.sun_path, path.data(), path.size());
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool send_with_fds(int fd, const std::string &bytes, const std::vector<int> &rights) {
+    iovec iov {};
+    iov.iov_base = const_cast<char *>(bytes.data());
+    iov.iov_len = bytes.size();
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    std::vector<char> control(CMSG_SPACE(rights.size() * sizeof(int)));
+    if (!rights.empty()) {
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(rights.size() * sizeof(int));
+        std::memcpy(CMSG_DATA(cmsg), rights.data(), rights.size() * sizeof(int));
+    }
+    return ::sendmsg(fd, &msg, 0) == static_cast<ssize_t>(bytes.size());
+}
+
+std::string read_line(int fd) {
+    timeval tv {};
+    tv.tv_sec = 3;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    std::string out;
+    char buf[1024];
+    while (out.find('\n') == std::string::npos) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return {};
+        }
+        if (n == 0) {
+            return {};
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+        if (out.size() > 65536) {
+            return {};
+        }
+    }
+    return out.substr(0, out.find('\n'));
+}
+
+Wire round_trip(const Server &server, const Case &c) {
+    Wire wire;
+    if (c.framing == "busy") {
+        const int hold = connect_sock(server.sock());
+        if (hold < 0) {
+            wire.fail = "hold connect";
+            return wire;
+        }
+        const int fd = connect_sock(server.sock());
+        if (fd < 0) {
+            ::close(hold);
+            wire.fail = "busy connect";
+            return wire;
+        }
+        const std::string line = read_line(fd);
+        ::close(fd);
+        ::close(hold);
+        wire.raw = line;
+        if (line.empty()) {
+            wire.fail = "busy reply empty";
+            return wire;
+        }
+        auto parsed = ws::json::parse(line);
+        if (!parsed || !parsed->is_object()) {
+            wire.fail = "busy reply not json: " + line;
+            return wire;
+        }
+        if (const ws::json::Value *exit_code = parsed->field("exit")) {
+            wire.exit_code = static_cast<int>(exit_code->integer());
+        }
+        if (const ws::json::Value *error = parsed->field("error"); error != nullptr && !error->is_null()) {
+            wire.error = error->str();
+        }
+        if (const ws::json::Value *request = parsed->field("request"); request != nullptr && !request->is_null()) {
+            wire.request = request->str();
+        }
+        return wire;
+    }
+    const int fd = connect_sock(server.sock());
+    if (fd < 0) {
+        wire.fail = "connect";
+        return wire;
+    }
+    std::vector<std::string> paths;
+    std::vector<int> rights;
+    auto add = [&](const std::string &name) {
+        const std::string path = server.dir() + "/" + name + "-" + std::to_string(paths.size());
+        const int file = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+        if (name == "project-file") {
+            const std::string body = "version: 1\nproject: alpha\npath: " + server.dir() + "/src/alpha\n";
+            const ssize_t n = ::write(file, body.data(), body.size());
+            (void)n;
+            ::lseek(file, 0, SEEK_SET);
+        }
+        paths.push_back(path);
+        rights.push_back(file);
+    };
+    add("stdin");
+    add("stdout");
+    add("stderr");
+    int extras = static_cast<int>(c.extra.size());
+    if (c.framing == "truncated") {
+        extras = 4;
+    }
+    for (int i = 0; i < extras; ++i) {
+        add(i < static_cast<int>(c.extra.size()) ? c.extra[static_cast<std::size_t>(i)] : "extra");
+    }
+    std::string line;
+    if (c.framing == "malformed") {
+        line = "{not json}\n";
+    } else if (c.framing == "truncated") {
+        line = "{\"argv\":[\"status\"]}\n";
+    } else if (c.framing == "closed") {
+        line = "{\"argv\":[\"status\"]}";
+    } else {
+        line = request_line(c.argv, c.quiet, true);
+    }
+    std::vector<int> sent = rights;
+    if (c.name == "missing-fds") {
+        sent.resize(2);
+    }
+    if (!send_with_fds(fd, line, sent)) {
+        wire.fail = "sendmsg";
+    } else {
+        if (c.framing == "closed") {
+            ::shutdown(fd, SHUT_WR);
+        }
+        const std::string reply = read_line(fd);
+        wire.raw = reply;
+        if (reply.empty()) {
+            wire.fail = "empty reply";
+        } else {
+            auto parsed = ws::json::parse(reply);
+            if (!parsed || !parsed->is_object()) {
+                wire.fail = "reply not json: " + reply;
+            } else {
+                if (const ws::json::Value *exit_code = parsed->field("exit")) {
+                    wire.exit_code = static_cast<int>(exit_code->integer());
+                }
+                if (const ws::json::Value *error = parsed->field("error"); error != nullptr && error->kind() == ws::json::Value::Kind::String) {
+                    wire.error = error->str();
+                }
+                if (const ws::json::Value *request = parsed->field("request");
+                    request != nullptr && request->kind() == ws::json::Value::Kind::String) {
+                    wire.request = request->str();
+                }
+            }
+        }
+    }
+    ::close(fd);
+    for (int file : rights) {
+        ::close(file);
+    }
+    if (paths.size() >= 3) {
+        wire.stdout_text = read_file(paths[1]);
+        wire.stderr_text = read_file(paths[2]);
+    }
+    return wire;
+}
+
+} // namespace
+
+TEST(ControlProtocol, SyntaxErrorsMatchGoUnmarshal) {
+    const std::pair<const char *, const char *> rows[] = {
+        {"{not json}", "parse request: invalid character 'n' looking for beginning of object key string"},
+        {"", "parse request: unexpected end of JSON input"},
+        {"01", "parse request: invalid character '1' after top-level value"},
+        {"{\"a\" 1}", "parse request: invalid character '1' after object key"},
+        {"[1 2]", "parse request: invalid character '2' after array element"},
+        {"tru", "parse request: unexpected end of JSON input"},
+    };
+    for (const auto &row : rows) {
+        auto parsed = ws::control::parse_request(row.first);
+        ASSERT_FALSE(parsed.has_value()) << row.first;
+        EXPECT_EQ(parsed.error(), row.second) << row.first;
+    }
+    auto ok = ws::control::parse_request(R"({"argv":["status","-json"],"quiet":true})");
+    ASSERT_TRUE(ok.has_value());
+    EXPECT_EQ(ok->argv, (std::vector<std::string>{"status", "-json"}));
+    EXPECT_TRUE(ok->quiet);
+}
+
+TEST(ControlProtocol, CheckRequestMatchesRefusalGoldens) {
+    for (const Case &c : corpus_cases()) {
+        if (c.domain || !c.framing.empty()) {
+            continue;
+        }
+        const int extra = static_cast<int>(c.extra.size());
+        const std::string why = ws::control::check_request(c.argv, extra);
+        const std::string got = corpus_text(c, why.empty() ? 0 : 2, why, why.empty() ? "" : "0123456789ab", "", "", "");
+        const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
+        EXPECT_EQ(got, want) << c.name << " check=" << why;
+    }
+}
+
+TEST(ControlProtocol, CaseListMatchesGoCorpus) {
+    std::vector<std::string> ours;
+    for (const Case &c : corpus_cases()) {
+        ours.push_back(c.name);
+    }
+    EXPECT_EQ(ours, go_case_names());
+}
+
+TEST(ControlProtocol, RefusesLiveSocketWithoutBinding) {
+    EXPECT_TRUE(ws::control::is_live_socket("/run/overlayfs-pipeline/control.sock"));
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        const char *argv[] = {WS_CONTROL, "--control", "/run/overlayfs-pipeline/control.sock", nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 2);
+}
+
+TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    Server server(dir.path());
+    ASSERT_TRUE(server.start()) << server.log();
+    struct stat st {};
+    ASSERT_EQ(::stat(server.sock().c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0660u);
+
+    int passed_refusals = 0;
+    int framed = 0;
+    for (const Case &c : corpus_cases()) {
+        const Wire wire = round_trip(server, c);
+        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\n" << server.log();
+        if (!c.domain) {
+            const std::string got =
+                corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
+            const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
+            EXPECT_EQ(got, want) << c.name << "\nraw " << wire.raw;
+            if (got == want) {
+                ++passed_refusals;
+            }
+            continue;
+        }
+        EXPECT_EQ(wire.exit_code, 0) << c.name << " raw " << wire.raw;
+        EXPECT_TRUE(wire.error.empty()) << c.name;
+        EXPECT_EQ(wire.request.size(), 12u) << wire.request;
+        for (char ch : wire.request) {
+            EXPECT_TRUE(is_hex(ch));
+        }
+        auto report = ws::json::parse(wire.stdout_text);
+        ASSERT_TRUE(report.has_value()) << c.name << " stdout " << wire.stdout_text;
+        EXPECT_EQ(report->field("uid")->str(), std::to_string(::getuid()));
+        EXPECT_EQ(report->field("pid")->str(), std::to_string(::getpid()));
+        EXPECT_EQ(report->field("daemon")->str(), std::to_string(server.pid()));
+        EXPECT_EQ(report->field("request")->str(), wire.request);
+        EXPECT_EQ(report->field("quiet")->boolean(), c.quiet);
+        EXPECT_EQ(report->field("extras")->integer(), static_cast<int64_t>(c.extra.size()));
+        std::vector<std::string> argv;
+        for (const ws::json::Value &item : report->field("argv")->array()) {
+            argv.push_back(item.str());
+        }
+        EXPECT_EQ(argv, c.argv);
+        EXPECT_TRUE(wire.stderr_text.empty()) << c.name << " " << wire.stderr_text;
+        ++framed;
+    }
+    EXPECT_EQ(passed_refusals, 16);
+    EXPECT_EQ(framed, 13);
+
+    Case missing = {"missing-fds", {"status"}, {}, false, "", false};
+    const Wire missing_wire = round_trip(server, missing);
+    EXPECT_EQ(missing_wire.exit_code, 2);
+    EXPECT_EQ(missing_wire.error, "request carries 2 descriptors; stdin, stdout and stderr are required");
+
+    const int fd = connect_sock(server.sock());
+    ASSERT_GE(fd, 0);
+    std::string big(65537, 'x');
+    ASSERT_EQ(::write(fd, big.data(), big.size()), static_cast<ssize_t>(big.size()));
+    const std::string over = read_line(fd);
+    ::close(fd);
+    auto over_json = ws::json::parse(over);
+    ASSERT_TRUE(over_json.has_value()) << over;
+    EXPECT_EQ(over_json->field("exit")->integer(), 2);
+    EXPECT_EQ(over_json->field("error")->str(),
+              "request line too long: 65537 bytes without a newline (limit 65536)");
+}
+
+TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    Server server(dir.path(), true, 0);
+    ASSERT_TRUE(server.start()) << server.log();
+    const int fd = connect_sock(server.sock());
+    ASSERT_GE(fd, 0);
+    const std::string in_path = dir.path() + "/in";
+    const std::string out_path = dir.path() + "/out";
+    const std::string err_path = dir.path() + "/err";
+    const int in = ::open(in_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    const int out = ::open(out_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    const int err = ::open(err_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    const int rights[] = {in, out, err};
+    const std::string line = request_line({"status"}, false, true);
+    iovec iov {};
+    iov.iov_base = const_cast<char *>(line.data());
+    iov.iov_len = line.size();
+    char control[CMSG_SPACE(sizeof rights)];
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof rights);
+    std::memcpy(CMSG_DATA(cmsg), rights, sizeof rights);
+    ASSERT_EQ(::sendmsg(fd, &msg, 0), static_cast<ssize_t>(line.size()));
+    std::string err_text;
+    for (int i = 0; i < 100 && err_text.find("ready") == std::string::npos; ++i) {
+        err_text = read_file(err_path);
+        ::usleep(5000);
+    }
+    ASSERT_NE(err_text.find("ready"), std::string::npos) << server.log();
+    ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
+    const std::string reply = read_line(fd);
+    ::close(fd);
+    ::close(in);
+    ::close(out);
+    ::close(err);
+    auto parsed = ws::json::parse(reply);
+    ASSERT_TRUE(parsed.has_value()) << reply << "\n" << server.log();
+    EXPECT_EQ(parsed->field("exit")->integer(), 128 + SIGKILL);
+    EXPECT_EQ(parsed->field("request")->str().size(), 12u);
+    EXPECT_TRUE(parsed->field("error") == nullptr);
+}

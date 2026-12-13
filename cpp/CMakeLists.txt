@@ -129,6 +129,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
 target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
@@ -137,6 +139,9 @@ target_link_libraries(wscore PUBLIC Threads::Threads)
 if(WS_TESTHOOKS)
     target_compile_definitions(wscore PUBLIC WS_TESTHOOKS=1)
 endif()
+
+add_executable(wscore_control "${CMAKE_CURRENT_SOURCE_DIR}/control_main.cpp")
+target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
 # The same link group the fork's own daemon uses for its two static libraries
@@ -217,6 +222,9 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FOLDER_FUSE_WORK=\"${CMAKE_BINARY_DIR}/folder-fuse-work\""
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
+    "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
+    "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
+    "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
     "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
