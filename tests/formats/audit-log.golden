@@ -11,3 +11,6 @@
 # "pid":<volatile:pid> = the process id, a JSON number (the key is part of the placeholder)
 # the engine wrote no other byte than these lines' content below
 {"time":"<volatile:clock_offset>","level":"WARN","msg":"audit records dropped","component":"workspaced","audit_dropped_before":3,"pid":<volatile:pid>}
+{"time":"<volatile:clock_offset>","level":"INFO","msg":"folder created","component":"workspaced","op":"corpus","request":"<volatile:short_id>","invocation":"<volatile:short_id>","pid":<volatile:pid>,"folder":"fj","project":"demo","lowers":2,"bytes":4096,"clean":true}
+{"time":"<volatile:clock_offset>","level":"WARN","msg":"refused","component":"workspaced","op":"corpus","request":"<volatile:short_id>","invocation":"<volatile:short_id>","pid":<volatile:pid>,"error":"project demo: lock busy","waited":1500000000,"ratio":0.25}
+{"time":"<volatile:clock_offset>","level":"INFO","msg":"folder created (the audit only)","component":"workspaced","op":"corpus","request":"<volatile:short_id>","invocation":"<volatile:short_id>","pid":<volatile:pid>,"folder":"fj","argv":{"command":"workspace","args":2,"ref":"<volatile:short_id>"}}

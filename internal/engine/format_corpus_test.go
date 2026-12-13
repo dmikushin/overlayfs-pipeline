@@ -196,6 +196,14 @@ func corpusConfig(t *testing.T, base string) (*Config, string) {
 		LogFile:          filepath.Join(dir, "log", "audit.jsonl"),
 		Control:          filepath.Join(dir, "run", "corpus", "control.sock"),
 		MaintenanceEvery: 10,
+		// Production refuses LogMaxBytes < 4096 and LogKeep < 1
+		// (config.go). openRotatingPath rotates when the file is already
+		// >= LogMaxBytes, so 0 rotates on every append and then deletes
+		// path.1 (LogKeep+1), which is the record just written. These are
+		// the flag defaults (config.go: 16 MiB, 4).
+		LogMaxBytes:           16 << 20,
+		LogKeep:               4,
+		RequestTimeoutSeconds: 5,
 	}
 	for _, d := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, cfg.Folders} {
 		if err := os.MkdirAll(d, 0700); err != nil {
@@ -636,23 +644,9 @@ func corpusAuditLog(t *testing.T, cfg *Config) []formatRecord {
 	if _, err := drops.update(func(int) int { return 3 }); err != nil {
 		t.Fatalf("the drop counter: %v", err)
 	}
-	lost, ok := drops.count()
-	if !ok {
-		t.Fatal("the drop counter did not read back")
-	}
-	dropNoteLine := dropNote(lost)
-
 	logger.Info("folder created", "folder", "fj", "project", "demo", "lowers", 2, "bytes", int64(4096), "clean", true)
 	logger.Warn("refused", "error", fmt.Errorf("project demo: lock busy"), "waited", 1500*time.Millisecond, "ratio", 0.25)
 	auditLogger.Info("folder created (the audit only)", "folder", "fj", "argv", []string{"workspace", "--token", "s3cret"})
-	// The sink's own goroutine appends what is queued in batch order; wait for
-	// all of it before the note goes in directly, or the two race.
-	flushAudit()
-	// The drop note is written by the sink's next successful append; write it
-	// through the same helper the sink uses.
-	if err := auditAppendViaHelper(cfg, []string{dropNoteLine}, nil, cfg.fsTimeout()); err != nil {
-		t.Fatal(err)
-	}
 	// The close waits for the sink's last append. flushClient() is NOT called:
 	// it flushes clientStderr, whose flush may be called only once per process
 	// (asyncWriter.flush closes its queue), and this test shares the process
@@ -660,6 +654,25 @@ func corpusAuditLog(t *testing.T, cfg *Config) []formatRecord {
 	flushAudit()
 	if err := closer.Close(); err != nil {
 		t.Fatal(err)
+	}
+	logged := recData(t, cfg.LogFile)
+	for _, want := range []string{
+		`"msg":"folder created"`,
+		`"msg":"refused"`,
+		`"msg":"folder created (the audit only)"`,
+		`"msg":"audit records dropped"`,
+		`"level":"INFO"`,
+		`"level":"WARN"`,
+		`"invocation":`,
+		`"request":`,
+		`"argv":`,
+	} {
+		if !bytes.Contains(logged, []byte(want)) {
+			t.Fatalf("audit log missing %s; openRotatingPath dropped a record (LogMaxBytes=%d LogKeep=%d):\n%s", want, cfg.LogMaxBytes, cfg.LogKeep, logged)
+		}
+	}
+	if bytes.Contains(logged, []byte("s3cret")) {
+		t.Fatalf("audit log holds the argv secret; redactingHandler should have replaced it:\n%s", logged)
 	}
 	return []formatRecord{corpusRec(t, "audit-log", "<log_file> (config log_file, under <log_dir>)", cfg.LogFile)}
 }
