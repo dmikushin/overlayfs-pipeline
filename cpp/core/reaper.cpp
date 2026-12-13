@@ -160,8 +160,10 @@ std::string build_dirs_joined(const FolderRecord &record) {
     return out;
 }
 
+// Go writes shadow only on the not-clean line (folder_shadow.go:640); the lease
+// line (:563) and the waitKeep lines (:604) never carry it.
 void write_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours, const std::string &reason,
-                bool with_project) {
+                bool with_project, bool with_shadow = false) {
     if (sink == nullptr) {
         return;
     }
@@ -174,8 +176,10 @@ void write_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, 
     attrs.push_back(Attr::floating("idle_hours", idle));
     attrs.push_back(Attr::floating("idle_reap_hours", hours));
     attrs.push_back(Attr::str("reason", reason));
-    if (const std::optional<std::string> shadow = recorded_shadow(record)) {
-        attrs.push_back(Attr::str("shadow", *shadow));
+    if (with_shadow) {
+        if (const std::optional<std::string> shadow = recorded_shadow(record)) {
+            attrs.push_back(Attr::str("shadow", *shadow));
+        }
     }
     sink->record(Level::Info, "folder reaper: idle folder kept", std::move(attrs));
 }
@@ -262,8 +266,8 @@ namespace {
 
 std::expected<ReapResult, IoError> folder_reap_impl(LifecycleWorld &world, FolderRecord record, double idle,
                                                    double hours, AuditRecordSink *sink) {
-    auto kept = [&](std::string reason) -> ReapResult {
-        write_kept(sink, record, idle, hours, reason, true);
+    auto kept = [&](std::string reason, bool with_shadow = false) -> ReapResult {
+        write_kept(sink, record, idle, hours, reason, true, with_shadow);
         return ReapResult{"kept: " + reason};
     };
     if (record.git && record.git->waiting && folder_stamp(record) <= record.git->waiting->stamp) {
@@ -303,7 +307,7 @@ std::expected<ReapResult, IoError> folder_reap_impl(LifecycleWorld &world, Folde
         if (auto remounted = start_folder_mount(world.fuse_bin, mount_of(record)); !remounted) {
             return std::unexpected(remounted.error());
         }
-        return kept(proof.reason);
+        return kept(proof.reason, true);
     }
     if (auto removed = finish_remove(world, record); !removed) {
         return std::unexpected(removed.error());

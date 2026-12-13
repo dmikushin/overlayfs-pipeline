@@ -682,7 +682,8 @@ TEST(FolderTick, LeaseKeepIsAudited) {
     ASSERT_EQ(sink.calls.size(), 1u);
     EXPECT_EQ(sink.calls[0].first, "folder reaper: idle folder kept");
     const std::vector<ws::Attr> &attrs = sink.calls[0].second;
-    ASSERT_EQ(attrs.size(), 5u);
+    // Go's lease line (folder_shadow.go:563) carries no shadow, even with one recorded.
+    ASSERT_EQ(attrs.size(), 4u);
     EXPECT_EQ(attrs[0].key, "folder");
     EXPECT_EQ(attrs[0].text, "g");
     EXPECT_EQ(attrs[1].key, "idle_hours");
@@ -693,8 +694,6 @@ TEST(FolderTick, LeaseKeepIsAudited) {
     EXPECT_EQ(attrs[2].f, 24.0);
     EXPECT_EQ(attrs[3].key, "reason");
     EXPECT_EQ(attrs[3].text, "leased by " + leased->text["lease"]);
-    EXPECT_EQ(attrs[4].key, "shadow");
-    EXPECT_EQ(attrs[4].text, "");
     // A fresh folder is not kept and writes nothing.
     auto fresh = ws::folder_tick_one(world, "g", 24, ws::folder_stamp(git));
     ASSERT_TRUE(fresh) << fresh.error().to_string();
