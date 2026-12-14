@@ -8,6 +8,18 @@
 // the Go daemon on it (the probe is recorded in the branch's report); no value
 // here is this port's own output.
 //
+// The Go run recorded (wire1 report, go probe) leaves exactly:
+//   boot-id rewritten to this boot, the old lease and mnt/orphan still there
+//   (resetBoot runs per start ATTEMPT; recoverStore was run alone here), the
+//   store's .store-id and the state's store-id rewritten to one new id, the
+//   head gone, a store-losses.jsonl record, both up journals gone with their
+//   repositories and claim, the archive journal and partial gone, the
+//   release journal gone (its project has no record), the stale temp, spool
+//   file and quarantine gone, the
+//   fresh ones kept, HEAD.lock kept (sweepGitLocks is not registered), and
+//   state/locks/*.up.lock left by the up-lock probes of finishUps and
+//   finishReleases.
+//
 // The fixture, one leftover per wired step and for the start-time recovery:
 //   state/boot-id           another boot's id       -> resetBoot clears leases and mnt
 //   state/store-id, root/.store-id  different ids   -> a store-loss record, head gone
@@ -15,8 +27,13 @@
 //   state/ups/alpha.json    a killed up, no record  -> rolled back
 //   state/ups/beta.json     a killed up, no record  -> rolled back
 //   state/archives/a1.json  a killed archive        -> partial removed, journal gone
-//   state/releases/gone     a killed down           -> the down is rolled (its
-//                                                      project loads by its JSON), journal gone
+//   state/releases/gone     a killed down           -> kept: its project has
+//                                                      no record, and Go's
+//                                                      finishReleases removes
+//                                                      the journal only for a
+//                                                      record that loads (a
+//                                                      load error that is not
+//                                                      ENOENT means no record)
 //   state/.alpha.json-123   an atomic temp, 2 min   -> swept
 //   state/.beta.json-45     an atomic temp, now     -> kept (a live writer's)
 //   projects/.incoming/sp1  a spool file, 2 min     -> swept
@@ -29,9 +46,13 @@
 // below are journal.go's and storeloss.go's, quoted.
 
 #include "core/atomic_write.hpp"
+#include "core/commands.hpp"
 #include "core/journal.hpp"
+#include "core/path_util.hpp"
 #include "core/store_loss.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
+#include "sys/stdfs.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -40,6 +61,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -50,8 +72,6 @@
 namespace {
 
 constexpr time_t kPast = 120;
-
-std::string slurp(const std::string &path) { return ws::test::read_file(path); }
 
 bool exists(const std::string &path) {
     struct stat st {};
@@ -121,7 +141,8 @@ Fixture make_fixture(ws::test::TempDir &dir) {
     // A killed up of a project with no record: rolled back. Go's
     // beginUpJournal writes the map with its keys sorted (paths, pid,
     // project), which is the shape this file has.
-    const std::string claim = st + "/claims/alpha";
+    // Go's claimPath (git_source.go:776): projects/<name>.claim.
+    const std::string claim = pj + "/alpha.claim";
     const std::string alpha_paths =
         "{\"paths\":[\"" + pj + "/alpha.git\",\"" + pj + "/alpha.git.new\",\"" + pj + "/alpha.modules\",\"" +
         pj + "/alpha.modules-live\",\"" + claim + "\"],\"pid\":999999,\"project\":\"alpha\"}\n";
@@ -131,7 +152,7 @@ Fixture make_fixture(ws::test::TempDir &dir) {
     put(claim, "{\"project\":\"alpha\"}\n");
     put(st + "/ups/beta.json",
         "{\"paths\":[\"" + pj + "/beta.git\",\"" + pj + "/beta.git.new\",\"" + pj + "/beta.modules\",\"" + pj +
-            "/beta.modules-live\",\"" + st + "/claims/beta\"],\"pid\":999999,\"project\":\"beta\"}\n",
+            "/beta.modules-live\",\"" + pj + "/beta.claim\"],\"pid\":999999,\"project\":\"beta\"}\n",
         kPast);
     git_repo(pj + "/beta.git");
     // A killed archive: finishArchives removes the named partial, then the
@@ -164,8 +185,106 @@ Fixture make_fixture(ws::test::TempDir &dir) {
     // A restore series: loadRestores reads it (the series is resumed with its
     // attempt count), and the file stays.
     mkdirs(st + "/restore");
-    put(st + "/restore/gamma.json", "{\"since\":\"2026-01-01T00:00:00Z\",\"attempts\":3,\"next\":\"2026-01-01T00:10:00Z\"}\n");
+    put(st + "/restore/gamma.json",
+        "{\"since\":\"2026-01-01T00:00:00Z\",\"attempts\":3,\"next\":\"2026-01-01T00:10:00Z\"}\n");
     return f;
+}
+
+// The start's store recovery, as the Go probe ran it alone (recoverStore on
+// the fixture: the state after it is the report's before.txt/after.txt pair).
+TEST(DaemonRecovery, StoreRecoveryLeavesWhatGoLeaves) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir);
+    ws::Layout layout;
+    layout.root = f.s("root");
+    layout.state = f.state();
+    layout.projects = f.projects();
+    layout.control = f.s("s/control.sock");
+    const auto ran = ws::recover_store(layout);
+    ASSERT_TRUE(ran) << ran.error().to_string();
+
+    // The store's and the state's ids are one new id (writeStoreID), the old
+    // recorded one is replaced, and the head is gone.
+    const std::string store_id = ws::read_trim(ws::store_id_path(layout));
+    EXPECT_EQ(store_id.size(), 32u);
+    EXPECT_EQ(ws::read_trim(ws::recorded_id_path(layout)), store_id);
+    EXPECT_FALSE(exists(f.state() + "/head"));
+    EXPECT_FALSE(exists(ws::pending_id_path(layout)));
+    // One loss record, Go's cause and ids, no projects up.
+    const std::string losses = ws::test::read_file(ws::loss_journal_path(layout));
+    EXPECT_NE(losses.find("\"cause\":\"store id mismatch\""), std::string::npos) << losses;
+    EXPECT_NE(losses.find("\"recorded_id\":\"11111111111111111111111111111111\""), std::string::npos) << losses;
+    // The store id the recovery read, as Go's record carries it.
+    EXPECT_NE(losses.find("\"store_id\":\"22222222222222222222222222222222\""), std::string::npos) << losses;
+    EXPECT_NE(losses.find("\"projects\":[]"), std::string::npos) << losses;
+    EXPECT_EQ(static_cast<long>(std::count(losses.begin(), losses.end(), '\n')), 1) << losses;
+    // Everything the pass owns is untouched by the start recovery: this is
+    // the state the recovery pass test starts the daemon over.
+    EXPECT_TRUE(exists(f.state() + "/ups/alpha.json"));
+    EXPECT_TRUE(exists(f.state() + "/.alpha.json-123"));
+    EXPECT_TRUE(exists(f.projects() + "/.incoming/sp1"));
+    EXPECT_TRUE(exists(f.projects() + "/alpha.git/objects/incoming-q"));
+    EXPECT_TRUE(exists(f.state() + "/archives/a1.json"));
+}
+
+// startMaintenance's recovery pass over the same fixture (after the start
+// recovery, as the daemon runs it): Go's state after recoveryPass.
+TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir);
+    ws::Layout layout;
+    layout.root = f.s("root");
+    layout.state = f.state();
+    layout.projects = f.projects();
+    layout.control = f.s("s/control.sock");
+    ASSERT_TRUE(ws::recover_store(layout));
+
+    ws::commands::EngineConfig cfg;
+    cfg.path = f.config;
+    cfg.root = layout.root;
+    cfg.state = layout.state;
+    cfg.projects = layout.projects;
+    cfg.socket = layout.control;
+    cfg.view = f.s("view");
+    cfg.project_paths = {f.projects()};
+    cfg.reap_interval_seconds = 60;
+    cfg.lock_timeout_seconds = 600;
+    ws::commands::run_recovery_pass(cfg, nullptr, true);
+
+    // finishUps: both journals and the five paths each names are gone, the
+    // lock file the probe took is left (Go's upLock leaves its lock file).
+    for (const char *name : {"alpha", "beta"}) {
+        EXPECT_FALSE(exists(f.state() + "/ups/" + name + ".json")) << name;
+        EXPECT_FALSE(exists(f.projects() + "/" + name + ".git")) << name;
+        EXPECT_FALSE(exists(f.projects() + "/" + name + ".git.new")) << name;
+        EXPECT_FALSE(exists(f.projects() + "/" + name + ".modules")) << name;
+        EXPECT_FALSE(exists(f.projects() + "/" + name + ".modules-live")) << name;
+        EXPECT_TRUE(exists(f.state() + "/locks/project-" + name + ".up.lock")) << name;
+    }
+    EXPECT_FALSE(exists(f.projects() + "/alpha.claim"));
+    EXPECT_TRUE(exists(f.state() + "/locks/project-gone.up.lock"));
+    // finishArchives: the partial and its journal.
+    EXPECT_FALSE(exists(f.s("output.tar.partial-a1")));
+    EXPECT_FALSE(exists(f.state() + "/archives/a1.json"));
+    // finishReleases, Go's journal.go:361-392: the project has no record, and
+    // loadProject's noProjectError is ENOENT, so neither branch runs and the
+    // journal is removed. The port's finish_releases does the same when its
+    // recovery config is registered (required for the journal to be removed at
+    // all: with none, load_project fails for want of a projects directory).
+    EXPECT_FALSE(exists(f.state() + "/releases/gone"));
+    // sweepAtomicTemps and sweepIncoming: the stale one goes, the fresh one
+    // stays.
+    EXPECT_FALSE(exists(f.state() + "/.alpha.json-123"));
+    EXPECT_TRUE(exists(f.state() + "/.beta.json-45"));
+    EXPECT_FALSE(exists(f.projects() + "/.incoming/sp1"));
+    EXPECT_TRUE(exists(f.projects() + "/.incoming/sp2"));
+    // sweepQuarantines: alpha.git was rolled back, so its quarantines went
+    // with it (Go's run: projects/alpha.git absent after the pass).
+    EXPECT_FALSE(exists(f.projects() + "/alpha.git"));
+    // loadRestores leaves its series.
+    EXPECT_TRUE(exists(f.state() + "/restore/gamma.json"));
 }
 
 } // namespace
