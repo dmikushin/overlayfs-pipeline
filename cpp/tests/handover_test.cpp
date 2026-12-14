@@ -680,26 +680,50 @@ TEST(Handover, GoDaemonHandsToCpp) {
 
     // dir("daemon.err") is this binary's, as every test child's output is: the
     // file holds its stdin, stdout and stderr, so the daemon never holds
-    // ctest's output pipe, and the "daemon listening" line it logs at start is
-    // its readiness.
+    // ctest's output pipe.
+    //
+    // The log line is Go's, not this test's earlier assumption: a Go daemon
+    // whose start succeeded never logs "daemon listening", the refuseAll line
+    // (daemon.go:591), but "serving" (daemon.go:797), and one whose first start
+    // failed logs "daemon listening (refusing: start failed; ...)" (daemon.go:818).
+    // The test used to look for "daemon listening" alone, so it saw it only when
+    // the start happened to fail first, and under load it sometimes saw it
+    // before either line.
     const std::string err_path = dir.path() + "/daemon.err";
     ::unsetenv("NOTIFY_SOCKET");
     const pid_t go_pid = spawn_server(entry, {"daemon", "-config", cfg}, err_path, started);
     ASSERT_GT(go_pid, 0);
     Stopped go_server(go_pid);
-    bool listening = false;
-    for (int i = 0; i < 200 && !listening; ++i) {
-        listening = ws::test::read_file(err_path).find("msg=\"daemon listening\"") != std::string::npos;
+    // The readiness this test needs is "the daemon process runs and its control
+    // socket is open", which is what it then signals. Its first line is Go's
+    // "control socket open; refusing requests until the start completes"
+    // (daemon.go:404), logged before the start attempt, so no request of this
+    // test reaches the Go daemon: the only one it sends comes after the record,
+    // to the C++ successor.
+    bool bound = false;
+    for (int i = 0; i < 300 && !bound; ++i) {
+        bound = ws::test::read_file(err_path).find("msg=\"control socket open") != std::string::npos;
         if (::kill(go_pid, 0) != 0) {
             break;
         }
         ::poll(nullptr, 0, 20);
     }
-    ASSERT_TRUE(listening) << "the Go daemon's log: " << ws::test::read_file(err_path);
+    ASSERT_TRUE(bound) << "the Go daemon's log: " << ws::test::read_file(err_path);
 
     std::filesystem::remove(dir.walk("p") + "/current");
     std::filesystem::create_directory_symlink(rel_cpp, dir.walk("p") + "/current");
     ASSERT_EQ(::kill(go_pid, SIGUSR2), 0);
+    // The handover point: Go logs it when its handover goroutine takes the
+    // request (daemon.go:415), before startSuccessor dups the listener.
+    bool requested = false;
+    for (int i = 0; i < 200 && !requested; ++i) {
+        requested = ws::test::read_file(err_path).find("msg=\"handover requested") != std::string::npos;
+        if (::kill(go_pid, 0) != 0) {
+            break;
+        }
+        ::poll(nullptr, 0, 20);
+    }
+    ASSERT_TRUE(requested) << "the Go daemon's log: " << ws::test::read_file(err_path);
     const std::string record_path = sock + ".handover";
     ASSERT_TRUE(wait_file(record_path, 8000)) << ws::test::read_file(err_path);
     const std::string record = slurp(record_path);
