@@ -38,6 +38,7 @@ void write_text(const std::string &path, const std::string &text, mode_t mode) {
         return;
     }
     (void)!::write(fd, text.data(), text.size());
+    ::fchmod(fd, mode);
     ::close(fd);
 }
 
@@ -72,9 +73,9 @@ struct Fixture {
                    R"({"time":"t2","request":"0123456789ab","op":"run","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x"})" "\n"
                    R"({"time":"t3","request":"fedcba987654","msg":"client request started","op":"daemon","argv":{"command":"status","args":0,"ref":"000000000002"}})" "\n"
                    "{not json\n"
-                   R"({"time":"t4","request":"frontface0001","msg":"served","project":"alpha"})" "\n",
+                   R"({"time":"t4","request":"abababababab","msg":"served","project":"alpha"})" "\n",
                    0640);
-        write_text(dir + "/requests/frontface0001.log",
+        write_text(dir + "/requests/abababababab.log",
                    "time=2026-12-14T08:00:00Z level=INFO msg=\"started\" component=workspaced op=exec\n"
                    "the tool said echo s3cret twice, echo s3cret\n",
                    0640);
@@ -184,15 +185,20 @@ std::vector<std::string> split_lines(const std::string &text) {
 }
 /// The recording daemon's request id: the 12-hex value after "request=" in
 /// the golden's stderr (every record of the request carries it).
-std::string golden_request_id(const std::string &golden) {
-    for (const std::string &line : split_lines(golden)) {
-        for (const char *mark : {"request=", " (explain: "}) {
-            const auto at = line.find(mark);
-            if (at == std::string::npos) {
-                continue;
+std::string golden_request_id(const std::string &golden_in) {
+    // The recording daemon's id: 12 hex after an attribute " request=" or
+    // after the banner's "request " / "explain ".
+    std::string id;
+    for (const std::string &mark : {std::string(" request="), std::string("request "), std::string("explain ")}) {
+        std::size_t at = 0;
+        while ((at = golden_in.find(mark, at)) != std::string::npos) {
+            const std::size_t begin = at + mark.size();
+            ++at;
+            if (begin + 12 > golden_in.size()) {
+                break;
             }
-            const std::string id = line.substr(at + std::char_traits<char>::length(mark), 12);
-            if (id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
+            id = golden_in.substr(begin, 12);
+            if (std::all_of(id.begin(), id.end(), [](char c) {
                     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
                 })) {
                 return id;
@@ -371,11 +377,17 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         // The golden holds the recording daemon's own request id: blank it
         // too, or it survives beside this child's.
         const std::string golden_id = golden_request_id(golden);
+        std::fprintf(stderr, "DBG id=[%s] golden=[%s]\n", golden_id.c_str(), golden.substr(0, 400).c_str());
+        std::string golden_text = golden;
+        for (std::size_t at = 0; !golden_id.empty() && (at = golden_text.find(golden_id, at)) != std::string::npos;) {
+            golden_text.replace(at, golden_id.size(), "<request-id>");
+            at += 12;
+        }
         // The golden is recorded over one directory; every path in it is this
         // run's copy of it: <tmpdir> (already the recording's own root) and
         // that root with its own name are both this run's.
-        std::vector<std::string> want_out = golden_block(golden, "stdout");
-        std::vector<std::string> want_err = golden_block(golden, "stderr");
+        std::vector<std::string> want_out = golden_block(golden_text, "stdout");
+        std::vector<std::string> want_err = golden_block(golden_text, "stderr");
         for (std::vector<std::string> *block : {&want_out, &want_err}) {
             for (std::string &line : *block) {
                 for (std::size_t at = 0; (at = line.find("<tmpdir>")) != std::string::npos;) {

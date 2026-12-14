@@ -9,4 +9,4 @@ stdout: |
   version: 1
   project: alpha
   path: <tmpdir>/src/alpha
-stderr: workspaced: request 5ea109b44981 (explain: workspaced explain 5ea109b44981)
+stderr: workspaced: request <request-id> (explain: workspaced explain <request-id>)

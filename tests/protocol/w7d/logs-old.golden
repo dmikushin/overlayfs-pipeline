@@ -10,4 +10,4 @@ stdout: |
   {"argv":"exec -project p (6 arguments; -full-argv shows them)","msg":"client request started","op":"run","request":"0123456789ab","time":"t1"}
   {"error":"exit 1 after \u003carg\u003e","level":"ERROR","msg":"failed: \u003carg\u003e","op":"run","project":"alpha","request":"0123456789ab","snapshot":"alpha.1.git-x","time":"t2"}
   # the command's output went to the client and is not retained
-stderr: workspaced: request e852b536fe09 (explain: workspaced explain e852b536fe09)
+stderr: workspaced: request <request-id> (explain: workspaced explain <request-id>)

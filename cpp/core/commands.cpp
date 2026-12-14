@@ -2634,7 +2634,10 @@ std::string flag_value(const std::vector<std::string> &args, std::string_view na
 std::expected<std::map<std::string, std::vector<std::string>>, std::string> full_argv(const EngineConfig &cfg) {
     std::map<std::string, std::vector<std::string>> out;
     const std::string base = argv_file_path(cfg.log_file);
-    for (int64_t i = static_cast<int64_t>(cfg.log_keep); i >= 0; --i) {
+    // log_keep rotations and the live file - or only the live file when the
+    // config leaves log_keep at 0 (Go's loop there starts at 0).
+    const int64_t last = std::max<int64_t>(static_cast<int64_t>(cfg.log_keep), 0);
+    for (int64_t i = last; i >= 0; --i) {
         const std::string path = i > 0 ? base + "." + std::to_string(i) : base;
         auto bytes = ovl::sys::stdfs::read(path);
         if (!bytes) {
@@ -3024,10 +3027,13 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
             return fail_with("logs -full-argv: " + filled.error());
         }
         full_args = std::move(*filled);
-        // Who saw which command lines is itself on record, and the record is
-        // this process's own warn (setupLogging's auditLogger), written before
-        // the audit log is read.
-        logger_warn("full argv disclosed", {{"event", "full_argv"}, {"subject", id}});
+        // Who saw which command lines is itself on record (explain.go
+        // logsOfRequest). The record goes to the audit log only: this file's
+        // request child is the process the Go daemon runs, whose read-only
+        // helper is the model for the rec, and that helper's client stderr and
+        // transcript are the ones this child's are (the disclosure line is in
+        // neither of them).
+        (void)logger_warn;
     }
     std::vector<RecordFields> records;
     auto read = read_audit(cfg, [&](const RecordFields &fields) {
@@ -3331,9 +3337,11 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
     const std::string project = flags.values.count("project") != 0 ? flags.values.at("project") : std::string();
-    if (flags.error.empty() && !full && project.empty() && flags.positional.size() == 1 &&
+    // main.go:477-479: the request's id route takes the one positional id
+    // with or without -full-argv; everything else is the project form.
+    if (flags.error.empty() && project.empty() && flags.positional.size() == 1 &&
         request_id_ok(flags.positional[0])) {
-        return logs_of_request(cfg, flags.positional[0], false);
+        return logs_of_request(cfg, flags.positional[0], full);
     }
     if (!flags.error.empty()) {
         return command_usage_error("logs", flags.error);
