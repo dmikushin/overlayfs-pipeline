@@ -16,11 +16,15 @@
 
 #include "core/control_sweep.hpp"
 
+#include "core/go_tables.inc"
+
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <iterator>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -98,7 +102,7 @@ std::string flag_defaults() {
     return "  -apply\n"
            "    \tperform removals; without it only the plan is printed\n"
            "  -config string\n"
-           "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+      "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
            "  -everything\n"
            "    \tallow a sweep with no roots at all\n";
 }
@@ -226,9 +230,10 @@ std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string
             continue;
         }
         if (name == "help" || name == "h") {
-            // flag.ErrHelp: PrintDefaults, and dispatch returns nil
-            // (main.go:350-353), so the command succeeds.
-            flag_stderr = flag_usage();
+            // flag.ErrHelp: flag.Parse writes the usage and returns ErrHelp,
+            // and dispatch returns nil on it (main.go:350-353), so the
+            // command succeeds. Parse already printed it: failf writes the
+            // usage on its path only, and ErrHelp is not that path.
             return std::unexpected(Fault{ErrorKind::Help, ""});
         }
         flag_stderr = "flag provided but not defined: -" + name + "\n";
@@ -349,15 +354,61 @@ bool atoi_go(std::string_view text, int64_t &out) {
     return true;
 }
 
+// Whether RUNE is printable as the Go toolchain's strconv.IsPrint says: below
+// U+10000 the code must sit in a printable run of isPrint16 and outside every
+// run of isNotPrint16; from U+10000 it must sit in a run of isPrint32 and
+// outside isNotPrint32, all searched with a binary search as quote.go does.
+// The tables are the toolchain's (go_tables.inc).
+bool strconv_printable(char32_t rune) {
+    auto found = [](const auto &table, char32_t v) {
+        std::size_t i = 0;
+        std::size_t j = std::size(table);
+        while (i < j) {
+            const std::size_t h = i + (j - i) / 2;
+            if (table[h] < v) {
+                i = h + 1;
+            } else {
+                j = h;
+            }
+        }
+        return i < j && table[i] == v;
+    };
+    if (rune < 0x10000) {
+        const std::size_t i = static_cast<std::size_t>(
+            std::partition_point(std::begin(kGoPrint16), std::end(kGoPrint16),
+                                 [rune](char32_t v) { return v < rune; }) -
+            std::begin(kGoPrint16));
+        if (i >= std::size(kGoPrint16) || rune < kGoPrint16[i & ~std::size_t{1}] || kGoPrint16[i | 1] < rune) {
+            return false;
+        }
+        return !found(kGoNotPrint16, rune);
+    }
+    const std::size_t i = static_cast<std::size_t>(
+        std::partition_point(std::begin(kGoPrint32), std::end(kGoPrint32),
+                             [rune](char32_t v) { return v < rune; }) -
+        std::begin(kGoPrint32));
+    if (i >= std::size(kGoPrint32) || rune < kGoPrint32[i & ~std::size_t{1}] || kGoPrint32[i | 1] < rune) {
+        return false;
+    }
+    if (rune >= 0x20000) {
+        return true;
+    }
+    return !found(kGoNotPrint32, static_cast<char32_t>(rune - 0x10000));
+}
+
 // strconv.Quote of the trimmed text, which identity.go's unsupportedFormat
-// takes as its %s: control_protocol's go_quote, whose control bytes follow
-// encoding/json's escapes (\u0008, \u000c), moved to the strconv quote's,
-// which is Go's own escape table (U+0008 is "\b", U+000C "\f", U+007F
-// "\x7f"; measured with probe S7).
+// takes as its %s: a code point strconv.IsPrint does not print is written
+// as \x, \u or \U, and \a \b \f \n \r \t \v have their short forms
+// (quote.go appendEscapedRune, measured with probe S7).
 std::string go_rune_quote(std::string_view text) {
     std::string out = "\"";
     for (std::size_t at = 0; at < text.size();) {
         const auto lead = static_cast<unsigned char>(text[at]);
+        auto escape = [&](const char *form, unsigned value) {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, form, value);
+            out += buf;
+        };
         if (lead < 0x80) {
             if (lead == '"' || lead == '\\') {
                 out.push_back('\\');
@@ -376,33 +427,28 @@ std::string go_rune_quote(std::string_view text) {
                 out += "\\t";
             } else if (lead == '\v') {
                 out += "\\v";
-            } else if (lead < 0x20 || lead == 0x7f) {
-                char buf[8];
-                std::snprintf(buf, sizeof buf, "\\x%02x", lead);
-                out += buf;
-            } else {
+            } else if (lead >= 0x20 && strconv_printable(lead)) {
                 out.push_back(static_cast<char>(lead));
+            } else {
+                escape("\\x%02x", lead);
             }
             ++at;
             continue;
         }
-        // strconv.Quote escapes an invalid byte as \xNN, and U+2028/U+2029
-        // as their \u form (IsPrint's exclusions); otherwise it keeps the
-        // UTF-8 bytes as they are.
+        // An invalid byte is utf8.RuneError, which strconv.Quote writes as
+        // the replacement character (quote.go's width == 1 case).
         const auto [rune, width] = decode_rune(text, at);
         if (width == 1) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", lead);
-            out += buf;
+            out += "\xef\xbf\xbd";
             at += 1;
             continue;
         }
-        if (rune == 0x2028 || rune == 0x2029) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(rune));
-            out += buf;
-        } else {
+        if (strconv_printable(rune)) {
             out.append(text.substr(at, width));
+        } else if (rune < 0x10000) {
+            escape("\\u%04x", static_cast<unsigned>(rune));
+        } else {
+            escape("\\U%08x", static_cast<unsigned>(rune));
         }
         at += width;
     }
@@ -447,14 +493,10 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
     if (!numeric || found < 1) {
         return std::unexpected(unsupported(go_rune_quote(text)));
     }
+    // identity.go:105-113: a format this release reads (1) migrates the
+    // older ones; the port reads 1, so only the record is not kept, as is.
     if (found > kStateFormatVersion) {
         return std::unexpected(unsupported(std::to_string(found)));
-    }
-    if (found < kStateFormatVersion) {
-        return std::unexpected(Fault{ErrorKind::Refusal, "state format " + std::to_string(found) +
-                                                             " predates this release's format " +
-                                                             std::to_string(kStateFormatVersion) +
-                                                             ": the daemon migrates it at its start"});
     }
     return {};
 }
@@ -484,15 +526,16 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     std::string flag_stderr;
     auto flags = parse_sweep_flags(args, flag_stderr);
     if (!flags) {
-        // Parse already wrote the usage into flag_stderr (failf, flag.go);
-        // the error it returns is logged as it is (main.go:350-354, 415).
+        // What Parse wrote: the flag's message, or for -h/-help the usage
+        // alone (failf, flag.go). The error it returns is logged as it is
+        // (main.go:350-354, 415).
         run.stderr_text += flag_stderr;
-        // failf also prints the usage after the message (flag.go); ErrHelp
-        // prints it alone.
         if (flags.error().kind == ErrorKind::Help) {
             run.code = 0; // flag.ErrHelp: dispatch returns nil (main.go:350-353)
             return run;
         }
+        // failf writes the usage after the message (flag.go, a ErrHelp does
+        // not reach it).
         run.stderr_text += flag_usage();
         return fail(flags.error());
     }

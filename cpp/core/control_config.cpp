@@ -107,7 +107,10 @@ bool absolute(std::string_view path) {
     return clean == path;
 }
 
-const json::Value *field(const json::Value &doc, std::string_view key) { return doc.field(key); }
+// The number of digits a float64 holds exactly (2^53). A JSON integer beyond
+// it decodes into an int field as whatUnmarshalTypeError's value text is
+// strconv.FormatFloat(..., 'g', -1, 64) of: the same number, rounded.
+constexpr int64_t kFloatExact = int64_t{1} << 53;
 
 // encoding/json's name of a JSON value's type, for "cannot unmarshal <x>".
 std::string json_type_name(const json::Value &value) {
@@ -128,12 +131,32 @@ std::string json_type_name(const json::Value &value) {
     return "value";
 }
 
+// The text Go puts after "cannot unmarshal " for a JSON number decoded into
+// an int field: "number 1.5" names the value, a number of any other shape is
+// "number" (encoding/json stores an int field's out-of-range error with its
+// value text only when the number is not an integer).
+std::string number_text(const json::Value &value) {
+    if (value.kind() != json::Value::Kind::Int) {
+        return "number";
+    }
+    const int64_t v = value.integer();
+    if (v <= kFloatExact && v >= -kFloatExact) {
+        return "number";
+    }
+    return "number " + json::Value::number(std::to_string(v)).dump();
+}
+
 // The decoder's refusal for VALUE at a struct field of GO_TYPE: Go's
-// UnmarshalTypeError text ("json: cannot unmarshal number into Go struct
-// field Config.root of type string", s4_json.py).
-std::string type_error(const json::Value &value, std::string_view key, std::string_view go_type) {
-    return "json: cannot unmarshal " + json_type_name(value) + " into Go struct field Config." + std::string(key) +
-           " of type " + std::string(go_type);
+// UnmarshalTypeError text at a field ("json: cannot unmarshal number into Go
+// struct field Config.root of type string", s4_json.py) and at an array
+// element, which names the path and not the struct ("json: cannot unmarshal
+// number into Config.protect.0 of type string": Go's own answer on this host
+// for the element case, measured with the s9_config.py layout).
+std::string type_error(const json::Value &value, std::string_view field_path, std::string_view go_type,
+                       bool struct_field) {
+    const std::string what = value.kind() == json::Value::Kind::Int ? number_text(value) : json_type_name(value);
+    return "json: cannot unmarshal " + what + (struct_field ? " into Go struct field " : " into ") +
+           std::string(field_path) + " of type " + std::string(go_type);
 }
 
 // The struct's JSON type of a key: "string", "[]string" or "int".
@@ -178,88 +201,204 @@ bool go_type_of(std::string_view key, std::string_view &out) {
     return false;
 }
 
-// The first value of the document that the decoder cannot put into the
-// struct, as Go reports it: Go decodes in the FILE's order and stops at the
-// first such value, so the object's entries are taken in the document's order,
-// not the map's. Returns empty when every value fits.
-std::string decode_type_error(const json::Value &doc) {
-    for (const auto &[key, value] : doc.object()) {
-        std::string_view go_type;
-        if (!go_type_of(key, go_type)) {
-            continue; // a key of the struct whose value the sweep never reads
-        }
-        if (value.kind() == json::Value::Kind::Null) {
-            continue; // Go's decoder leaves the zero value for a null
-        }
-        if (go_type == kString) {
-            if (value.kind() != json::Value::Kind::String) {
-                return type_error(value, key, go_type);
-            }
-            continue;
-        }
-        if (go_type == kInt) {
-            if (value.kind() != json::Value::Kind::Int) {
-                // A fraction is json_go's own refusal before this runs (no
-                // JSON number of this parser is a float64); every other kind
-                // names only its type.
-                return type_error(value, key, go_type);
-            }
-            continue;
-        }
-        if (go_type == kStrings) {
-            if (value.kind() != json::Value::Kind::Array) {
-                return type_error(value, key, go_type);
-            }
-            // An element's refusal names its index and the ELEMENT's Go type,
-            // not the struct: "json: cannot unmarshal number into
-            // Config.protect.0 of type string" (s9_config.py, number-in-list).
-            const auto &items = value.array();
-            for (std::size_t i = 0; i < items.size(); ++i) {
-                if (items[i].kind() != json::Value::Kind::String && items[i].kind() != json::Value::Kind::Null) {
-                    return "json: cannot unmarshal " + json_type_name(items[i]) + " into Config." + std::string(key) +
-                           "." + std::to_string(i) + " of type string";
-                }
-            }
-        }
-    }
-    return {};
-}
-
-// A string field's value: absent, null and a non-string are "" (Go's decoder
-// refuses a non-string before this runs; a null leaves "").
-std::string string_field(const json::Value &doc, std::string_view key) {
-    if (const json::Value *v = field(doc, key); v != nullptr && v->kind() == json::Value::Kind::String) {
-        return v->str();
-    }
-    return {};
-}
-
-// An int field's value. Go's Default on an absent key: FALLBACK, which is the
-// struct's tag or the value initPipeline writes; the rules of validate then
-// apply to it exactly as to a value the file names.
-int64_t int_field(const json::Value &doc, std::string_view key, int64_t fallback) {
-    if (const json::Value *v = field(doc, key); v != nullptr && v->kind() == json::Value::Kind::Int) {
-        return v->integer();
-    }
-    return fallback;
-}
-
-std::vector<std::string> strings_field(const json::Value &doc, std::string_view key) {
-    std::vector<std::string> out;
-    if (const json::Value *v = field(doc, key); v != nullptr && v->is_array()) {
-        for (const json::Value &item : v->array()) {
-            if (item.kind() == json::Value::Kind::String) {
-                out.push_back(item.str());
-            } else if (item.kind() == json::Value::Kind::Null) {
-                out.emplace_back();
-            }
-        }
-    }
-    return out;
-}
-
 // strings.HasPrefix(a, b+"/") for validate's nesting rule.
 bool inside(std::string_view inner, std::string_view outer) { return inner.starts_with(std::string(outer) + "/"); }
+
+// Whether TEXT is a well-formed JSON value as encoding/json reads it. The
+// port's own json layer refuses fractions and exponents (its use is the
+// store's exact integers) and Go's decoder does not, and a config file may
+// carry either; the shape is checked here, and the typed decode in the loader
+// judges what Go's decoder would make of each value.
+class WellFormed {
+public:
+    explicit WellFormed(std::string_view text) : text_(text) {}
+
+    // Whether the text holds one value and nothing but whitespace after it.
+    bool document() {
+        space();
+        if (!one()) {
+            return false;
+        }
+        space();
+        return at_ == text_.size();
+    }
+
+private:
+    void space() {
+        while (at_ < text_.size() &&
+               (text_[at_] == ' ' || text_[at_] == '\t' || text_[at_] == '\r' || text_[at_] == '\n')) {
+            ++at_;
+        }
+    }
+
+    bool literal(std::string_view word) {
+        if (text_.substr(at_, word.size()) != word) {
+            return false;
+        }
+        at_ += word.size();
+        return true;
+    }
+
+    bool one() {
+        if (at_ >= text_.size()) {
+            return false;
+        }
+        const char ch = text_[at_];
+        if (ch == '{') {
+            ++at_;
+            space();
+            if (at_ < text_.size() && text_[at_] == '}') {
+                ++at_;
+                return true;
+            }
+            for (;;) {
+                space();
+                if (!string()) {
+                    return false;
+                }
+                space();
+                if (at_ >= text_.size() || text_[at_] != ':') {
+                    return false;
+                }
+                ++at_;
+                space();
+                if (!one()) {
+                    return false;
+                }
+                space();
+                if (at_ < text_.size() && text_[at_] == ',') {
+                    ++at_;
+                    continue;
+                }
+                if (at_ < text_.size() && text_[at_] == '}') {
+                    ++at_;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (ch == '[') {
+            ++at_;
+            space();
+            if (at_ < text_.size() && text_[at_] == ']') {
+                ++at_;
+                return true;
+            }
+            for (;;) {
+                space();
+                if (!one()) {
+                    return false;
+                }
+                space();
+                if (at_ < text_.size() && text_[at_] == ',') {
+                    ++at_;
+                    continue;
+                }
+                if (at_ < text_.size() && text_[at_] == ']') {
+                    ++at_;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (ch == '"') {
+            return string();
+        }
+        if (ch == 't') {
+            return literal("true");
+        }
+        if (ch == 'f') {
+            return literal("false");
+        }
+        if (ch == 'n') {
+            return literal("null");
+        }
+        return number();
+    }
+
+    bool string() {
+        if (at_ >= text_.size() || text_[at_] != '"') {
+            return false;
+        }
+        ++at_;
+        while (at_ < text_.size()) {
+            const unsigned char c = static_cast<unsigned char>(text_[at_]);
+            if (c == '"') {
+                ++at_;
+                return true;
+            }
+            if (c < 0x20) {
+                return false;
+            }
+            if (c == '\\') {
+                if (at_ + 1 >= text_.size()) {
+                    return false;
+                }
+                const char e = text_[at_ + 1];
+                if (e == 'u') {
+                    for (std::size_t k = 2; k < 6; ++k) {
+                        if (at_ + k >= text_.size() ||
+                            std::isxdigit(static_cast<unsigned char>(text_[at_ + k])) == 0) {
+                            return false;
+                        }
+                    }
+                    at_ += 6;
+                    continue;
+                }
+                if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't') {
+                    return false;
+                }
+                at_ += 2;
+                continue;
+            }
+            ++at_;
+        }
+        return false;
+    }
+
+    bool number() {
+        const std::size_t start = at_;
+        if (at_ < text_.size() && text_[at_] == '-') {
+            ++at_;
+        }
+        if (at_ >= text_.size() || std::isdigit(static_cast<unsigned char>(text_[at_])) == 0) {
+            at_ = start;
+            return false;
+        }
+        if (text_[at_] == '0') {
+            ++at_;
+        } else {
+            while (at_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[at_]))) {
+                ++at_;
+            }
+        }
+        if (at_ < text_.size() && text_[at_] == '.') {
+            ++at_;
+            if (at_ >= text_.size() || std::isdigit(static_cast<unsigned char>(text_[at_])) == 0) {
+                return false;
+            }
+            while (at_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[at_]))) {
+                ++at_;
+            }
+        }
+        if (at_ < text_.size() && (text_[at_] == 'e' || text_[at_] == 'E')) {
+            ++at_;
+            if (at_ < text_.size() && (text_[at_] == '+' || text_[at_] == '-')) {
+                ++at_;
+            }
+            if (at_ >= text_.size() || std::isdigit(static_cast<unsigned char>(text_[at_])) == 0) {
+                return false;
+            }
+            while (at_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[at_]))) {
+                ++at_;
+            }
+        }
+        return true;
+    }
+
+    std::string_view text_;
+    std::size_t at_ = 0;
+};
 
 } // namespace
 
@@ -277,68 +416,148 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     if (err != 0) {
         return std::unexpected("config loader: read " + at + ": " + IoError{err}.to_string());
     }
+    if (!WellFormed(data).document()) {
+        // Go's decoder refuses a text that is not one value: "invalid
+        // character ..." at the byte it first fails on (syntax checks the
+        // port's own parser also catches stay its own).
+        if (auto strict = json::parse(data); !strict) {
+            return std::unexpected("config loader: parse " + at + ": " + strict.error());
+        }
+        return std::unexpected("config loader: parse " + at + ": invalid character in the config");
+    }
     auto parsed = json::parse(data);
     if (!parsed) {
-        // encoding/json's syntax text (json_go.cpp), as parseConfig's %w
-        // carries it.
+        // Well-formed, but holding a number the port's own layer does not
+        // carry (a fraction, an exponent or an integer past int64). No case
+        // of this port reads such a config, and inventing Go's report for
+        // one would be a guess: it is refused as unsupported.
         return std::unexpected("config loader: parse " + at + ": " + parsed.error());
     }
     if (!parsed->is_object()) {
         // Go: "json: cannot unmarshal <type> into Go value of type
         // engine.Config" (the type's package name, not main.Config).
-        return std::unexpected("config loader: parse " + at + ": json: cannot unmarshal " +
-                               json_type_name(*parsed) + " into Go value of type engine.Config");
+        return std::unexpected("config loader: parse " + at + ": " + type_error(*parsed, "engine.Config", "engine.Config", false));
     }
-    // DisallowUnknownFields (config.go:264) is checked while Go decodes, so
-    // an unknown key found before a badly typed value is reported first; the
-    // document's order is what Go walks.
+    // The decoded fields: the document's members in file order, LAST wins
+    // (encoding/json decodes an object into a struct member by member), so a
+    // key twice is its later value.
+    std::vector<std::pair<std::string, const json::Value *>> members;
     for (const auto &[key, value] : parsed->object()) {
+        members.emplace_back(key, &value);
+    }
+    // Unknown fields sort into the decoder's map first and are reported in
+    // that order, nearest the struct's fields (encoding/json stores them in
+    // a map and ranges over it): the first unknown field Go's decoder tries
+    // is the smallest name.
+    std::string unknown;
+    for (const auto &[key, value] : members) {
         (void)value;
-        if (!known_key(key)) {
-            return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(key));
+        if (!known_key(key) && (unknown.empty() || key < unknown)) {
+            unknown = key;
         }
     }
-    if (const std::string type_error_text = decode_type_error(*parsed); !type_error_text.empty()) {
-        return std::unexpected("config loader: parse " + at + ": " + type_error_text);
+    if (!unknown.empty()) {
+        return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(unknown));
+    }
+    // The struct's values with the types their Go fields take: a document
+    // member's value decoded into the field, in file order, and the refused
+    // one is the FIRST the decoder meets (a null is no value: Go leaves the
+    // zero and moves on).
+    auto last = [&](std::string_view key) -> const json::Value * {
+        for (auto rs = members.rbegin(); rs != members.rend(); ++rs) {
+            if (rs->first == key) {
+                return rs->second;
+            }
+        }
+        return nullptr;
+    };
+    for (const auto &[key, value] : members) {
+        std::string_view go_type;
+        if (!go_type_of(key, go_type) || value->kind() == json::Value::Kind::Null) {
+            continue;
+        }
+        if (go_type == kString && value->kind() != json::Value::Kind::String) {
+            return std::unexpected("config loader: parse " + at + ": " + type_error(*value, "Config." + std::string(key), go_type, true));
+        }
+        if (go_type == kInt && value->kind() != json::Value::Kind::Int) {
+            return std::unexpected("config loader: parse " + at + ": " + type_error(*value, "Config." + std::string(key), go_type, true));
+        }
+        if (go_type == kStrings) {
+            if (value->kind() != json::Value::Kind::Array) {
+                return std::unexpected("config loader: parse " + at + ": " + type_error(*value, "Config." + std::string(key), go_type, true));
+            }
+            // An element's refusal names the index and the element's Go type,
+            // and not the struct: "json: cannot unmarshal number into
+            // Config.protect.0 of type string" (s9_config.py, number-in-list).
+            const auto &items = value->array();
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (items[i].kind() != json::Value::Kind::String && items[i].kind() != json::Value::Kind::Null) {
+                    return std::unexpected("config loader: parse " + at + ": " +
+                                           type_error(items[i], "Config." + std::string(key) + "." + std::to_string(i), kString, false));
+                }
+            }
+        }
     }
     ControlConfig cfg;
     cfg.path = at;
-    cfg.root = string_field(*parsed, "root");
-    cfg.socket = string_field(*parsed, "socket");
-    cfg.state = string_field(*parsed, "state");
-    cfg.view = string_field(*parsed, "view");
-    cfg.control = string_field(*parsed, "control");
-    cfg.projects = string_field(*parsed, "projects");
-    cfg.shadow_root = string_field(*parsed, "shadow_root");
-    cfg.previous_log_file = string_field(*parsed, "previous_log_file");
-    cfg.log_file = string_field(*parsed, "log_file");
-    cfg.project_paths = strings_field(*parsed, "project_paths");
-    cfg.protect = strings_field(*parsed, "protect");
-    cfg.user_quota = string_field(*parsed, "user_quota");
+    auto text_of = [&](std::string_view key) {
+        const json::Value *v = last(key);
+        return v != nullptr && v->kind() == json::Value::Kind::String ? v->str() : std::string();
+    };
+    cfg.root = text_of("root");
+    cfg.socket = text_of("socket");
+    cfg.state = text_of("state");
+    cfg.view = text_of("view");
+    cfg.control = text_of("control");
+    cfg.projects = text_of("projects");
+    cfg.shadow_root = text_of("shadow_root");
+    cfg.previous_log_file = text_of("previous_log_file");
+    cfg.log_file = text_of("log_file");
+    cfg.user_quota = text_of("user_quota");
+    auto strings_of = [&](std::string_view key) {
+        std::vector<std::string> out;
+        const json::Value *v = last(key);
+        if (v != nullptr && v->is_array()) {
+            for (const json::Value &item : v->array()) {
+                if (item.kind() == json::Value::Kind::String) {
+                    out.push_back(item.str());
+                } else if (item.kind() == json::Value::Kind::Null) {
+                    out.emplace_back(); // Go decodes a null element into ""
+                }
+            }
+        }
+        return out;
+    };
+    cfg.project_paths = strings_of("project_paths");
+    cfg.protect = strings_of("protect");
     // A key the file does not name is the struct's zero: config.go declares
     // no tag defaults (600 and 60 are initPipeline's write, not the struct's),
     // and validate judges an unnamed key's zero like any other value
     // (all-missing, s9_config.py).
-    cfg.log_max_bytes = int_field(*parsed, "log_max_bytes", 0);
-    cfg.service_memory_max_bytes = int_field(*parsed, "service_memory_max_bytes", 0);
-    cfg.line_max_bytes = int_field(*parsed, "line_max_bytes", 0);
-    cfg.log_keep = int_field(*parsed, "log_keep", 0);
-    cfg.migrations_log_max_bytes = int_field(*parsed, "migrations_log_max_bytes", 0);
-    cfg.checkpoint_depth = int_field(*parsed, "checkpoint_depth", 0);
-    cfg.maintenance_every = int_field(*parsed, "maintenance_every", 0);
-    cfg.maintenance_interval_seconds = int_field(*parsed, "maintenance_interval_seconds", 0);
-    cfg.maintenance_min_interval_seconds = int_field(*parsed, "maintenance_min_interval_seconds", 0);
-    cfg.lock_timeout_seconds = int_field(*parsed, "lock_timeout_seconds", 0);
-    cfg.publication_wait_seconds = int_field(*parsed, "publication_wait_seconds", 0);
-    cfg.max_clients = int_field(*parsed, "max_clients", 0);
-    cfg.max_clients_per_uid = int_field(*parsed, "max_clients_per_uid", 0);
-    cfg.read_only_clients = int_field(*parsed, "read_only_clients", 0);
-    cfg.readonly_plugin_timeout_seconds = int_field(*parsed, "readonly_plugin_timeout_seconds", 0);
-    cfg.sweep_timeout_seconds = int_field(*parsed, "sweep_timeout_seconds", 0);
-    cfg.restore_timeout_seconds = int_field(*parsed, "restore_timeout_seconds", 0);
-    cfg.reap_interval_seconds = int_field(*parsed, "reap_interval_seconds", 0);
-    cfg.request_timeout_seconds = int_field(*parsed, "request_timeout_seconds", 0);
-    cfg.cleanup_timeout_seconds = int_field(*parsed, "cleanup_timeout_seconds", 0);
+    auto number_of = [&](std::string_view key) -> int64_t {
+        const json::Value *v = last(key);
+        return v != nullptr && v->kind() == json::Value::Kind::Int ? v->integer() : 0;
+    };
+    cfg.log_max_bytes = number_of("log_max_bytes");
+    cfg.service_memory_max_bytes = number_of("service_memory_max_bytes");
+    cfg.line_max_bytes = number_of("line_max_bytes");
+    cfg.log_keep = number_of("log_keep");
+    cfg.migrations_log_max_bytes = number_of("migrations_log_max_bytes");
+    cfg.checkpoint_depth = number_of("checkpoint_depth");
+    cfg.maintenance_every = number_of("maintenance_every");
+    cfg.maintenance_interval_seconds = number_of("maintenance_interval_seconds");
+    cfg.maintenance_min_interval_seconds = number_of("maintenance_min_interval_seconds");
+    cfg.lock_timeout_seconds = number_of("lock_timeout_seconds");
+    cfg.publication_wait_seconds = number_of("publication_wait_seconds");
+    cfg.max_clients = number_of("max_clients");
+    cfg.max_clients_per_uid = number_of("max_clients_per_uid");
+    cfg.read_only_clients = number_of("read_only_clients");
+    cfg.readonly_plugin_timeout_seconds = number_of("readonly_plugin_timeout_seconds");
+    cfg.sweep_timeout_seconds = number_of("sweep_timeout_seconds");
+    cfg.restore_timeout_seconds = number_of("restore_timeout_seconds");
+    cfg.reap_interval_seconds = number_of("reap_interval_seconds");
+    cfg.request_timeout_seconds = number_of("request_timeout_seconds");
+    cfg.cleanup_timeout_seconds = number_of("cleanup_timeout_seconds");
 
     // validate (config.go:300-417), rule by rule in its order.
     std::vector<std::string> problems;
@@ -372,17 +591,15 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         problems.push_back("log_file must be absolute or empty, got " + go_q(cfg.log_file));
     }
     // config.go:328-345: no configured path may lie inside (or equal) another
-    // configured directory. Go reads a map here and joins its problems in
-    // Go's sorted order (README's finding 4, s9_config.py: state before
-    // socket, log_file before projects); this walks INNER and OUTER in the
-    // names' sorted order, so any two problems come out sorted too.
+    // configured directory. The paths and the directories are Go's two
+    // slices, walked in their order, so two problems join in Go's order too
+    // (view before root: s9_config.py's view-equals-root).
     {
         const std::pair<std::string_view, const std::string *> all[] = {
-            {"control", &cfg.control}, {"log_file", &cfg.log_file},   {"projects", &cfg.projects},
-            {"root", &cfg.root},       {"socket", &cfg.socket},       {"state", &cfg.state},
-            {"view", &cfg.view}};
+            {"root", &cfg.root},     {"state", &cfg.state},     {"view", &cfg.view},       {"socket", &cfg.socket},
+            {"log_file", &cfg.log_file}, {"projects", &cfg.projects}, {"control", &cfg.control}};
         const std::pair<std::string_view, const std::string *> dirs[] = {
-            {"projects", &cfg.projects}, {"root", &cfg.root}, {"state", &cfg.state}, {"view", &cfg.view}};
+            {"root", &cfg.root}, {"state", &cfg.state}, {"view", &cfg.view}, {"projects", &cfg.projects}};
         for (const auto &[inner_name, inner] : all) {
             for (const auto &[outer_name, outer] : dirs) {
                 if (inner_name == outer_name || inner->empty() || outer->empty()) {

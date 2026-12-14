@@ -239,11 +239,11 @@ TEST(ControlSweepGoValues, UnknownFlagIsExitTwo) {
         "flag provided but not defined: -verbose\n"
         "Usage of sweep:\n"
         "  -apply\n"
-        "\tperform removals; without it only the plan is printed\n"
+        "    \tperform removals; without it only the plan is printed\n"
         "  -config string\n"
-        "\tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+        "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
         "  -everything\n"
-        "\tallow a sweep with no roots at all\n";
+        "    \tallow a sweep with no roots at all\n";
     EXPECT_EQ(run.err.compare(0, wanted.size(), wanted), 0) << run.err;
     // The line after it, without its volatile time, invocation and pid.
     ASSERT_GT(run.err.size(), wanted.size()) << run.err;

@@ -396,6 +396,8 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         for (std::size_t at = want.find("<D>"); at != std::string::npos; at = want.find("<D>", at)) {
             want.replace(at, 3, d);
         }
+        // Every case runs whatever the others found: one mismatch must not
+        // hide the next (a case is ~one process, and the suite pins all 35).
         EXPECT_EQ(run.code, c.code) << c.name << ": " << run.err;
         EXPECT_EQ(error_line(run.err), want) << c.name << " config " << text;
         EXPECT_TRUE(run.out.empty()) << c.name << ": " << run.out;
