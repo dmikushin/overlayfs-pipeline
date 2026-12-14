@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // The persisted restore series against restore-state.golden (tests/formats) and
-// against Go's own output (measured, /home/marcusmae/scratch/overlayfs-pipeline/
-// swarm/w4i1/z_probe_restore_test.go: since/next as time.RFC3339, failed
+// against Go's own output (measured by the slice w4i1's z_probe_restore_test.go:
+// since/next as time.RFC3339, failed
 // omitted when empty, mode 0600, a bad time skips the record), and
 // readRestoreShadow's record check over the body of a real shadow commit (the
 // subject line takeShadow writes between git's header and the record).

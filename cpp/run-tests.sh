@@ -128,7 +128,7 @@ fi
 # <temp dir>/c.sock, and a socket path over 107 bytes is refused with EINVAL
 # (measured on this host, swarm/tmpx/socketlen: 107 binds, 108 does not). The
 # temp dir under TMPDIR is 25 bytes (/wscore-test-XXXXXX). The build root
-# /home/marcusmae/scratch/overlayfs-pipeline/swarm/tmpx/build makes:
+# ~/scratch/overlayfs-pipeline/swarm/tmpx/build makes:
 #   <build>/<config>/tmp   testhooks 73 -> s/control.sock 143, c.sock 108
 #                          release   71 -> s/control.sock 141, c.sock 106
 #   t/<config>-<8 hex>     testhooks 63 -> s/control.sock 133, c.sock 98
