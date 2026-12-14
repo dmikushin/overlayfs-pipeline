@@ -13,14 +13,21 @@
 //                                        COUNT countAdmission calls, no output
 //   <binary> --publish-cas STATE EXPECTED NEXT
 //                                        one publishHead; exit 0 or 2 (stale)
+//   <binary> --deliver op ADDRESS CHILD RECORD
+//                                        record CHILD on RECORD (leave|reap)
 //   <binary> --gtest_filter=...          gtest
 
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <gtest/gtest.h>
 
@@ -120,6 +127,36 @@ int helper_main(int argc, char **argv) {
         }
         return 0;
     }
+    // --deliver op ADDRESS CHILD RECORD: one recorded PID, put through what an
+    // exit path does to the binary running it, as Handover.NoProcessLeftFromAnEarlierRun
+    // asks. "leave" records CHILD on RECORD and returns at once, as a killed
+    // test binary leaves it (nothing here stops it: the test that finds it
+    // reaps it, as init reaps an orphan); "reap" additionally reaps it, CHILD
+    // being this process's own child. ADDRESS is the test that started this
+    // process: CHILD is only touched when its parent is this one.
+    if (mode == "--deliver" && argc == 6) {
+        const pid_t address = static_cast<pid_t>(std::stol(argv[2]));
+        const pid_t child = static_cast<pid_t>(std::stol(argv[3]));
+        const std::string op = argv[4];
+        if (child <= 0 || ws::test::proc_stat_field(child, 4) != address) {
+            std::fprintf(stderr, "helper: --deliver: pid %d is not a child of %d\n", static_cast<int>(child),
+                         static_cast<int>(address));
+            return 2;
+        }
+        ws::test::TestStarted recorder;
+        recorder.add(child, argv[5]);
+        if (op == "reap") {
+            int status = 0;
+            while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+            }
+            return 0;
+        }
+        if (op == "leave") {
+            return 0;
+        }
+        std::fprintf(stderr, "helper: --deliver op %s is not leave or reap\n", op.c_str());
+        return 2;
+    }
     // --publish-cas STATE EXPECTED NEXT: one publishHead compare-and-swap.
     // Exit 0 published, 2 the stale refusal (Go's sentence on stderr), 1 any
     // other failure.
@@ -173,6 +210,9 @@ int main(int argc, char **argv) {
     // outlives RUN_ALL_TESTS; a test that forks from a thread of its own loses
     // it.
     ws::test::set_parent_death_signal(ws::test::kChildDeathSignal);
+    // One order holds, and it is this run's own: the last Handover test reads
+    // WS_STARTED_RECORD and stops what no destructor could — a process of a
+    // binary ctest killed. A test does not take anyone else's record.
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

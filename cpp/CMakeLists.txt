@@ -298,8 +298,17 @@ endif()
 # this same value, creates the directory and removes it after the run.
 if(DEFINED ENV{OVERLAYFS_PIPELINE_SCRATCH} AND NOT "$ENV{OVERLAYFS_PIPELINE_SCRATCH}" STREQUAL "")
     set(_ws_tmp_scratch "$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+    set(WS_TEST_TMPDIR_BASE "$ENV{OVERLAYFS_PIPELINE_SCRATCH}" CACHE INTERNAL "scratch root of the test TMPDIR, kept across configures")
 else()
-    set(_ws_tmp_scratch "${CMAKE_CURRENT_SOURCE_DIR}/../.scratch")
+    # The value the first configure took: a later configure without the
+    # variable keeps the same test TMPDIR (the one the ctest tests name, and the
+    # one run-tests.sh computes), instead of .scratch under the checkout the
+    # binary is built from.
+    if(WS_TEST_TMPDIR_BASE)
+        set(_ws_tmp_scratch "${WS_TEST_TMPDIR_BASE}")
+    else()
+        set(_ws_tmp_scratch "${CMAKE_CURRENT_SOURCE_DIR}/../.scratch")
+    endif()
 endif()
 # The absolute parent path with its leading slash: run-tests.sh hashes exactly
 # this string. A split/join on "/" dropped the leading slash and the two hashes
@@ -339,13 +348,12 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
     "WS_TEST_DIR=\"${WS_TEST_TMPDIR}/audit-work\""
-    # ws::test::TestStarted records here the PIDs a handover test started, so a
-    # process a test binary could not stop before it died is adopted and stopped
-    # by the next handover test, in this binary or a later run of it (R12).
-    "WS_STARTED_RECORD=\"${WS_TEST_TMPDIR}/handover-started.pids\""
-    # The Handover suite's leak check records a process it had to stop in a
-    # test of its own here, so the case that ends on an ASSERT still reports it.
-    "WS_LEAK_RECORD=\"${WS_TEST_TMPDIR}/handover-leaks.txt\"")
+    # ws::test::TestStarted appends every PID a test records here, so that a
+    # process a killed test binary could not stop is not lost: the launched
+    # form of every test (below) empties it before the test runs, and
+    # Handover.NoProcessLeftFromAnEarlierRun fails on what it found and stops
+    # it. cpp/run-tests.sh removes the directory with it.
+    "WS_STARTED_RECORD=\"${WS_TEST_TMPDIR}/handover-started.pids\"")
 # The release stamp tests assert against (identity_test.cpp): the commit of
 # this source tree, as a release build names it. -DWS_RELEASE_COMMIT overrides.
 # A tree with no commit is refused, not stamped "unknown": the test would then
@@ -360,8 +368,50 @@ if(NOT WS_RELEASE_COMMIT)
     endif()
 endif()
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
+# ws::test::TestStarted appends every PID a test records to WS_STARTED_RECORD,
+# so that a process a killed test binary (a ctest timeout's SIGKILL; no
+# destructor runs) could not stop is not lost: the last Handover test stops it
+# and fails on it. The record must be empty when a test starts, or a test of
+# this run would be blamed for an earlier run's leak. That is what the extra
+# step per test does: wscore handover --launch --reset-started RECORD is the
+# test's own command, written as the same add_test with that prefix, from the
+# file gtest_discover_tests wrote, located here each configure (TEST_LAUNCHER
+# does not reach this CMake's discovery: measured on CMake 4.4.3, the file
+# carries no launcher). The file is <binary>[1]_tests.cmake beside the binary;
+# a build directory configuring for the first time has none yet.
+# Handover.LaunchedByLastTest holds the in-process half (the record is emptied,
+# then the command is exec'd). The original tests stay as they are; a fresh
+# build directory runs the launched ones, whose names the same discovered file
+# gives ctest.
+set(WS_TEST_TESTS_FILE "${CMAKE_CURRENT_BINARY_DIR}/wscore_tests[1]_tests.cmake")
+if(NOT EXISTS "${WS_TEST_TESTS_FILE}")
+    file(GLOB _ws_discovered_files "${CMAKE_CURRENT_BINARY_DIR}/wscore_tests*_tests.cmake")
+    if(_ws_discovered_files)
+        list(SORT _ws_discovered_files)
+        list(GET _ws_discovered_files 0 WS_TEST_TESTS_FILE)
+    endif()
+endif()
+set(_ws_launched "add_test(_wscore_tests_launched COMMAND true)\n")
+if(EXISTS "${WS_TEST_TESTS_FILE}")
+    # Each line CMake's own module wrote is "add_test([=[NAME]=]  EXE ARGS)"
+    # (the 2 spaces are the module's; the [=[...]=] bracket keeps a NAME such
+    # as a brace-typed parameter from being evaluated as a command argument).
+    file(STRINGS "${WS_TEST_TESTS_FILE}" _ws_lines REGEX "^add_test\\(\\[=\\[")
+    set(_ws_launched "")
+    foreach(_line IN LISTS _ws_lines)
+        if(_line MATCHES "^add_test\\(\\[=\\[([^]]+)\\]=\\]  [^ ]+ (.*)\\)$")
+            string(APPEND _ws_launched "add_test(${CMAKE_MATCH_1} \"$<TARGET_FILE:wscore_handover>\" --launch --reset-started
+                \"${WS_STARTED_RECORD}\" [==[${CMAKE_MATCH_2}]==])\n")
+        endif()
+    endforeach()
+    list(LENGTH _ws_lines _ws_count)
+    message(STATUS "wscore: ${_ws_count} tests run through wscore handover --launch")
+endif()
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/wscore_tests_launched.cmake" CONTENT "${_ws_launched}")
+set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${CMAKE_CURRENT_BINARY_DIR}/wscore_tests_launched.cmake")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+
 # The refusal: a test binary started with no TMPDIR must fail the test that asks
 # for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
 # is replaced here, which is also how a caller's TMPDIR stops mattering.

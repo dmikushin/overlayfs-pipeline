@@ -2,6 +2,9 @@
 //
 // wscore_handover: the process a predecessor execs, and the one a test starts.
 // `handover` with no prefix prints the usage line checkRelease searches for.
+// `--reset-started RECORD` empties the test-started record; `--launch
+// --reset-started RECORD ARGV...` does that and then execs ARGV, which is how
+// ctest empties the record before every test of the test binary.
 // A serving process is `--control PATH` or `daemon -config FILE` (the argv Go's
 // startSuccessor keeps). It never binds the live socket; serve() refuses that
 // path before socket().
@@ -10,6 +13,7 @@
 #include "core/json_go.hpp"
 
 #include <cerrno>
+#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -50,6 +54,41 @@ std::string control_from_config(const std::string &path) {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc > 1 && std::string(argv[1]) == "--launch") {
+        // ctest's wrapper for every test of the binary (TEST_LAUNCHER, see
+        // cpp/CMakeLists.txt): the started record is emptied once per run --
+        // once per process, which is once per ctest -jN worker, and emptying
+        // it again is emptying an empty file -- and then ARGV is executed.
+        // --reset-started ARG is the plain form below.
+        for (int i = 2; i < argc; ++i) {
+            if (std::string(argv[i]) == "--reset-started" && i + 1 < argc) {
+                if (::unlink(argv[i + 1]) != 0 && errno != ENOENT) {
+                    std::fprintf(stderr, "handover: --reset-started: unlink %s: %s\n", argv[i + 1],
+                                 std::strerror(errno));
+                    return 1;
+                }
+                ++i;
+            } else {
+                ::execvp(argv[i], argv + i);
+                std::fprintf(stderr, "handover: --launch: exec %s: %s\n", argv[i], std::strerror(errno));
+                return 1;
+            }
+        }
+        std::fprintf(stderr, "handover: --launch --reset-started RECORD needs a program\n");
+        return 2;
+    }
+    if (argc == 3 && std::string(argv[1]) == "--reset-started") {
+        // ctest's step before the test binary's tests (cpp/CMakeLists.txt):
+        // the record of PIDs a handover test started is emptied, so a binary
+        // killed before its last test read it (a ctest SIGKILL) cannot make
+        // the next run fail on a leak of this one. This program binds nothing.
+        if (::unlink(argv[2]) != 0 && errno != ENOENT) {
+            std::fprintf(stderr, "handover: --reset-started: unlink %s: %s\n", argv[2], std::strerror(errno));
+            return 1;
+        }
+        std::fprintf(stderr, "handover: started record emptied: %s\n", argv[2]);
+        return 0;
+    }
     if (argc >= 2 && std::string(argv[1]) == "handover") {
         // checkRelease runs `<exe> handover` and looks for this substring.
         // A prefix is the operator command (handover.go handoverCommand); this

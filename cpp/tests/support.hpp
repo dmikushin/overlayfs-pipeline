@@ -29,6 +29,8 @@
 #include <limits>
 #include <vector>
 
+#include <cstddef>
+
 #include <gtest/gtest.h>
 
 namespace ws::test {
@@ -238,6 +240,10 @@ inline bool alive(pid_t pid) {
     return errno == EPERM;
 }
 
+/// Waits up to 2 s for PID to be a live process (what it is right after
+/// fork): the process may need a scheduling round to be seen in /proc.
+bool wait_alive(pid_t pid);
+
 /// Waits up to timeout for alive(pid) to turn false.
 inline bool gone_within(pid_t pid, std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -302,81 +308,78 @@ long proc_stat_field(pid_t pid, int number);
 /// The session id of PID: /proc/<pid>/stat field 6, or -1 when unreadable.
 long proc_sid(pid_t pid);
 
-/// When a process lived, on the steady clock: START and END are /proc/<pid>/stat
-/// fields 22 and 24 against the clock's boot origin, lifted into steady_clock
-/// time here (the clocks share an origin and a unit, CLK_TCK ticks), so a
-/// process this test sees now can be told from one this uid ran before: a
-/// recycled PID has a different START_CLK (field 22), and a process that ended
-/// before NOW has END before it. START is 0 when PID cannot be read.
-struct StartWindow {
-    std::chrono::steady_clock::time_point start;
-    std::chrono::steady_clock::time_point end;
-    long start_clk = 0;
-};
-StartWindow start_window(pid_t pid);
-
-/// steady_clock now in milliseconds: the start and end of a processes_naming
-/// line.
-long long steady_ms();
-long long steady_ms(std::chrono::steady_clock::time_point at); ///< TIME_POINT::max() is the end of time
-
 /// /proc/<pid>/stat field 3, the state letter; '?' when PID is gone. 'Z'
-/// (zombie) and 'X' are dead until their parent reaps them.
+/// (zombie) and 'X' are dead until their parent reaps them, and alive() reads
+/// them as not alive.
 char process_state(pid_t pid);
 
-/// The processes, other than this one, whose /proc/<pid>/cmdline or
-/// /proc/<pid>/comm names MARK,
-/// one line per process, joined by newlines and ended by one:
-/// "pid P start S end E start_clk C cmdline ...", S and E in steady_ms (see
-/// StartWindow). A caller parses a live process and can later tell whether the
-/// same one is still there. On 2026-12-14 a handover test left its successor
-/// daemon serving under its TempDir after ctest had finished every test: the
-/// daemon still held ctest's output pipe, the run waited 19 minutes for EOF,
-/// and the coordinator killed the daemon by hand. The mark every handover
-/// test's TempDir carries finds such a process without naming an executable,
-/// because the successor of a handover is a release copy under that TempDir
-/// and its argv names the socket and ready file there.
-std::string processes_naming(const std::string &mark);
-
-/// Every process a test starts, recorded by PID before the test does anything
-/// else with it, stopped (SIGTERM, then SIGKILL, then reaped or polled until
-/// the PID is gone) when the guard goes away however the case ends: a return,
-/// an ASSERT_* return, or a std::terminate in a thread of the test. This is
-/// R12: a daemon a test starts dies with its test, and the PIDs its stop found
-/// running are what the case fails on. A PID recorded in add() is also written
-/// to WS_STARTED_RECORD, which the first handover test of the next binary run
-/// adopts and stops (AdoptsProcessesOfAnEarlierHandoverTest).
+/// The PIDs a test started, each recorded before the test does anything else
+/// with it, so that no exit path can leave one unowned: the guard's destructor
+/// SIGKILLs and reaps every one of them however the case ends (a return, an
+/// ASSERT_* return, an exception), a child of the test is reaped with waitpid,
+/// and a process the test did not fork (a successor its predecessor made) is
+/// killed and polled with kill(pid, 0) until ESRCH.
+///
+/// This is R12. On 2026-12-14 a handover test left its successor daemon
+/// serving: the daemon still held ctest's output pipe, `ctest -j16` waited 19
+/// minutes for EOF after every test had finished, and the coordinator killed
+/// it by hand. The guard cannot fail the case from its destructor (gtest may
+/// already have reported), so leaks_found() is the check a test makes on
+/// itself and Handover.NoProcessOutlivesItsTest holds that check to both
+/// answers.
 class TestStarted {
 public:
     TestStarted();
+    /// For a process no guard owns (nowhere): records nothing, stops nothing.
+    explicit TestStarted(std::nullptr_t) : parent_(0) {}
     ~TestStarted();
     TestStarted(const TestStarted &) = delete;
     TestStarted &operator=(const TestStarted &) = delete;
 
-    /// Starts recording: PIDs recorded after this call belong to the test.
-    void begin();
+    /// Records PID as a process this test started, with the start clock it
+    /// has now (a recycled PID is a different process and is never signalled).
+    /// A PID of this process, or one that is not running, is not recorded.
+    /// Everything recorded is persisted to WS_STARTED_RECORD, or to RECORD
+    /// when given (a test's own record for a child it runs this binary into).
+    void add(pid_t pid, const std::string &record = "");
 
-    /// Records PID as started by the test.
-    void add(pid_t pid);
+    /// SIGKILLs and reaps every recorded PID that is still the process that
+    /// was recorded, and returns the PIDs that were running when it looked.
+    /// Called by the destructor; a test may call it earlier to make the stop
+    /// part of the case.
+    std::vector<pid_t> stop_all();
 
-    /// Stops every recorded PID but RETIRE, and returns the PIDs that were
-    /// still running when it looked: the leak check, at the point the case
-    /// fails on it. RETIRE stays recorded.
-    std::vector<pid_t> stop_all_but(pid_t retire);
+    /// Signals nothing: the recorded PIDs that are still alive now. A start
+    /// clock that no longer matches is not a leftover, it is another process.
+    std::vector<pid_t> leftovers() const;
 
-    /// Watches PIDs the test started outside this guard (a successor a
-    /// predecessor made) plus the ones it recorded, without stopping them.
-    std::vector<pid_t> leftovers_of(const std::vector<pid_t> &pids) const;
-
-    /// A forked child's copy of the guard does not die with its parent by PID.
-    /// It leaves that to the test binary's PR_SET_PDEATHSIG, which the child's
-    /// exec keeps, so the PID must not outlive the test: this drops it from
-    /// the child's copy, before the exec.
-    void forget_own_pid();
 
 private:
-    static void stop_and_reap(pid_t pid, pid_t parent, unsigned long long start);
     pid_t parent_ = ::getpid();
-    std::size_t from_ = 0;
+    std::string record_;                       ///< where add() persists; "" is WS_STARTED_RECORD
+    std::vector<std::pair<pid_t, long>> pids_; ///< PID and its /proc/<pid>/stat start clock at add()
 };
+
+/// What a run before this one lost: the PIDs on RECORD (one "PID START" line
+/// each, the format add() persists), each still alive and still the process it
+/// was recorded as. Spyware-free and papercut-free: nothing is signalled here,
+/// the caller does that and reports, so the same call is the check a run makes
+/// on itself (nothing alive = no leak) and the stop the next run makes.
+std::vector<pid_t> leaked_from_record(const std::string &record);
+
+/// SIGKILLs each PID of PIDS and waits until none is alive (a child of this
+/// process is reaped by waitpid; one it did not fork answers ECHILD and is
+/// reaped by its own parent). Returns the PIDs that are gone.
+std::vector<pid_t> kill_and_reap(const std::vector<pid_t> &pids);
+
+
+/// A guard for a process that is stopped by hand rather than at the end of a
+/// test: it records nothing and stops nothing, so a test can start a process
+/// no guard records (the check's own control).
+TestStarted &nowhere();
+
+/// Reaps DEAD_PID, a left child (os::fork_left) whose own wait ended without
+/// it. Nothing is signalled: the kernel already ended it with this process.
+void reap_left(pid_t dead_pid);
+
 } // namespace ws::test
