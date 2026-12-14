@@ -429,6 +429,113 @@ std::string peer_cmdline(int pid) {
     return data;
 }
 
+// The record sink of the request being handled, as daemon.go handle builds it
+// with logger.With: EVERY request takes a slot from here, including the one
+// whose line could not be read, so the slot is per server and not per handler.
+// The pointer is only replaced at start and after the worker threads are
+// joined, and a handler lives between.
+std::mutex g_request_audit_mu;
+RequestAudit *g_request_audit = nullptr;
+
+// handle's log := logger.With(carrier): the attributes every record about
+// this request carries, in this order (daemon.go:1073).
+class RequestLog {
+public:
+    RequestLog(std::vector<Attr> carrier, RequestAudit *sink) : carrier_(std::move(carrier)), sink_(sink) {}
+
+    void info(std::string_view msg, std::vector<Attr> attrs) const { write(Level::Info, msg, std::move(attrs)); }
+    void warn(std::string_view msg, std::vector<Attr> attrs) const { write(Level::Warn, msg, std::move(attrs)); }
+
+private:
+    void write(Level level, std::string_view msg, std::vector<Attr> attrs) const {
+        std::vector<Attr> all = carrier_;
+        all.insert(all.end(), attrs.begin(), attrs.end());
+        if (sink_ != nullptr) {
+            sink_->request_record(level, msg, all);
+        }
+    }
+
+    std::vector<Attr> carrier_;
+    RequestAudit *sink_;
+};
+
+// The test hook (ServerOptions::request_audit_record): every request record,
+// as one line "<level> <msg> key=value ...", appended in order under a mutex.
+// It wraps the real sink and leaves what that sink writes untouched.
+class RecordingAudit : public RequestAudit {
+public:
+    RecordingAudit(RequestAudit *inner, std::string path) : inner_(inner), fd_(::open(path.c_str(), O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0600)) {}
+    ~RecordingAudit() override {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+    void request_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) override {
+        // "<LEVEL> <msg>\tkey=value key=value ...": the message ends at the
+        // tab, and every value is a JSON string (slog_json_string), so a value
+        // with spaces (the peer's command line) or a '=' (a flag of it) is one
+        // token to a reader that skips a JSON string as one unit.
+        static constexpr const char *kLevels[] = {"DEBUG", "INFO", "WARN", "ERROR"};
+        std::string line = kLevels[static_cast<int>(level)];
+        line.push_back(' ');
+        line.append(msg);
+        line.push_back('\t');
+        for (const Attr &attr : attrs) {
+            line.push_back(' ');
+            line += attr.key;
+            line.push_back('=');
+            switch (attr.kind) {
+            case Attr::Kind::Int:
+            case Attr::Kind::Duration:
+                line += std::to_string(attr.i);
+                break;
+            case Attr::Kind::Uint:
+                line += std::to_string(attr.u);
+                break;
+            case Attr::Kind::Bool:
+                line += attr.b ? "true" : "false";
+                break;
+            case Attr::Kind::Float:
+                // No request record carries a float; the text is Go's.
+                line += attr.text;
+                break;
+            case Attr::Kind::List: {
+                line.push_back('[');
+                for (std::size_t i = 0; i < attr.list.size(); ++i) {
+                    if (i != 0) {
+                        line.push_back(',');
+                    }
+                    line += slog_json_string(attr.list[i]);
+                }
+                line.push_back(']');
+                break;
+            }
+            case Attr::Kind::String:
+                line += slog_json_string(attr.text);
+                break;
+            }
+        }
+        line.push_back('\n');
+        std::lock_guard lock(mu_);
+        if (fd_ >= 0) {
+            write_all(fd_, line);
+        }
+        if (inner_ != nullptr) {
+            inner_->request_record(level, msg, attrs);
+        }
+    }
+    void request_flush() override {
+        if (inner_ != nullptr) {
+            inner_->request_flush();
+        }
+    }
+
+private:
+    RequestAudit *inner_;
+    std::mutex mu_;
+    int fd_ = -1;
+};
+
 struct Children {
     std::mutex mu;
     std::map<int, int> pgid_by_pid;
@@ -464,10 +571,11 @@ struct Spawned {
 };
 
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
-                      const Request &request, const std::vector<int> &fds) {
+                      const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
     argv.push_back(options.stub_path);
     argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+    argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
     env.push_back(std::string(kPeerUidEnv) + "=" + std::to_string(peer.uid));
@@ -572,7 +680,22 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
 }
 
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
-    const std::string request_id = new_request_id();
+    RequestAudit *sink = nullptr;
+    {
+        std::lock_guard lock(g_request_audit_mu);
+        sink = g_request_audit;
+    }
+    // daemon.go:1073-1075. The request's id is chosen before its line is read,
+    // and it is in every record about the request and (through
+    // $BUILD_SNAPSHOTTER_REQUEST) in the records of every process it starts.
+    // peer_cmdline is the peer's command line as it was at this moment (a
+    // peer that has already exited reads as unreadable: it is named so).
+    const std::string cmdline = peer_cmdline(peer.pid);
+    const std::string request_id = options.request_id.empty() ? new_request_id() : options.request_id;
+    RequestLog log({Attr::integer("peer_uid", peer.uid), Attr::integer("peer_pid", peer.pid),
+                    Attr::str("peer_cmdline", cmdline), Attr::str("request", request_id),
+                    Attr::integer("daemon_pid", sysx::get_pid())},
+                   sink);
     ReadResult read = read_request(fd, options.socket_path, options.request_timeout_seconds);
     // The watcher below reads this fd with no deadline. Clear the read timer
     // read_request armed, or a later byte from the client looks like a timeout.
@@ -591,18 +714,44 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         body.request = request_id;
         write_reply(fd, body, options.request_timeout_seconds);
     };
+    // Every refusal is in the audit log once, under the request's id, and
+    // flushed to it before the client gets its reply (daemon.go:1080-1090).
+    // The flush is bounded by the sink, so a hung log does not hold a slot
+    // past one bound. Only replies that follow a readable request line take
+    // this path: a request whose line could not be read is refused without a
+    // record (daemon.go reply runs with an empty req.Argv only for the
+    // start-gate refusal, which this server has no state for).
+    auto reply_refused = [&](int code, std::string error, std::vector<Attr> extra) {
+        std::vector<Attr> attrs{Attr::argv("argv", read.request.argv), Attr::integer("exit", code)};
+        attrs.insert(attrs.end(), extra.begin(), extra.end());
+        attrs.push_back(Attr::str("error", error));
+        log.warn("client request refused", std::move(attrs));
+        if (sink != nullptr) {
+            sink->request_flush();
+        }
+        reply(Reply{code, std::move(error), {}});
+    };
     if (!read.ok) {
         reply(Reply{kExitUsage, read.error, {}});
         return;
     }
+    // The runtime gate and the store loss gate (daemon.go:1101-1189) refuse an
+    // up of a project here, before it is admitted; this slice has neither, so
+    // no reply on that path exists. The declared-mount check of an up
+    // (daemon.go:1193-1203) refuses with these two arguments and no record.
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
-        reply(Reply{kExitUsage, why, {}});
+        if (!read.request.argv.empty() && read.request.argv[0] == "up") {
+            reply(Reply{kExitUsage, why, {}});
+        } else {
+            reply_refused(kExitUsage, why, {});
+        }
         return;
     }
     const bool read_only = !read.request.argv.empty() && read_only_command(read.request.argv[0]);
     Admission::Hold slot = admission.admit(peer.uid, read_only);
     if (!slot.why.empty()) {
-        reply(Reply{kExitTempfail, slot.why, {}});
+        // daemon.go:1136-1138: refused before its slot, with the cap named.
+        reply_refused(kExitTempfail, slot.why, {Attr::str("reason", slot.why)});
         return;
     }
     // daemon.go:1139 defers this release until runRequest returns. The client
@@ -613,12 +762,16 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         slot.release();
         reply(std::move(body));
     };
-    Spawned child = spawn_request(options, peer, request_id, read.request, read.fds);
+    Spawned child = spawn_request(options, peer, request_id, read.request, read.fds, kStubExit);
     close_fds(read.fds);
     if (child.pid < 0) {
+        // The child never started, so no "client request started" record.
         reply_admitted(Reply{kExitFailure, child.error, {}});
         return;
     }
+    // daemon.go:1279. The message is: one process now serves the request.
+    log.info("client request started",
+             {Attr::argv("argv", read.request.argv), Attr::integer("child", child.pid)});
     int hangup[2] = {-1, -1};
     if (::pipe2(hangup, O_CLOEXEC) != 0) {
         signal_group(child.pid, SIGKILL);
@@ -668,7 +821,20 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     (void)woke;
     killer.join();
     const int code = wait_status(status);
+    // daemon.go:1336. supervisor_signal: the request's supervisor itself died
+    // by a signal (empty: it exited and relayed its command's status). This
+    // server has no supervisor process: the child IS the request process, so a
+    // supervisor's own death by signal is not something it can observe, and
+    // the field keeps the shape of the record with its empty value.
+    log.info("client request finished",
+             {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
+              Attr::str("supervisor_signal", "")});
     reply_admitted(Reply{code, {}, {}});
+    // The records this request produced (started/finished, the argv ref) are
+    // on disk before a reader can observe the reply's effect (daemon.go:1338).
+    if (sink != nullptr) {
+        sink->request_flush();
+    }
     // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
     replied.store(true);
     ::shutdown(fd, SHUT_RDWR);
@@ -738,9 +904,23 @@ int stub_main(int argc, char **argv) {
         }
         ++extras;
     }
+    // --stub-exit=N: the code the request's child exits with once its command
+    // has run. The server always passes kStubExit (0, what a command that
+    // succeeded exits with); a test build accepts another value so the record
+    // of a failed request ("client request finished" with its exit) can be
+    // compared with a daemon whose command fails.
+    int stub_exit = 0;
     std::vector<std::string> args;
-    for (int i = 2; i < argc; ++i) {
-        args.emplace_back(argv[i]);
+    const int first = argc > 1 && std::string_view(argv[1]).rfind("--stub-exit=", 0) == 0 ? 1 : 2;
+    for (int i = first; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg.rfind("--stub-exit=", 0) == 0) {
+#ifdef WS_TESTHOOKS
+            stub_exit = std::atoi(std::string(arg.substr(std::strlen("--stub-exit="))).c_str());
+#endif
+            continue;
+        }
+        args.emplace_back(arg);
     }
     const bool quiet = sysx::get_env(kRequestQuietEnv) == "1";
     std::vector<std::pair<std::string, json::Value>> fields;
@@ -754,7 +934,7 @@ int stub_main(int argc, char **argv) {
     const std::string line = json::Value::object(std::move(fields)).dump() + "\n";
     const ssize_t n = ::write(STDOUT_FILENO, line.data(), line.size());
     (void)n;
-    return 0;
+    return stub_exit;
 }
 
 int serve(const ServerOptions &options) {
@@ -820,6 +1000,40 @@ int serve(const ServerOptions &options) {
             ::close(ready);
         }
     }
+    // The daemon's audit log: opened once, before the first request is
+    // handled, and closed after the last worker has returned (daemon.go
+    // setupLogging's audit.Close in the command's defer). A server given no
+    // log file and no sink keeps no audit session, as Go's logCfg nil does.
+    std::unique_ptr<AuditSession> session;
+    if (!options.log_file.empty()) {
+        LogConfig log_config;
+        log_config.log_file = options.log_file;
+        log_config.state_dir = options.state_dir;
+        log_config.append_bound = options.audit_bound;
+        auto opened = AuditSession::open(log_config, "daemon");
+        if (!opened) {
+            std::fprintf(stderr, "control: audit log %s: %s\n", options.log_file.c_str(),
+                         opened.error().to_string().c_str());
+            return 1;
+        }
+        session = std::move(*opened);
+    }
+    std::unique_ptr<RecordingAudit> recorder;
+    if (!options.request_audit_record.empty()) {
+        recorder = std::make_unique<RecordingAudit>(session.get(), options.request_audit_record);
+    }
+    RequestAudit *const sink = recorder != nullptr ? static_cast<RequestAudit *>(recorder.get())
+                                                   : static_cast<RequestAudit *>(session.get());
+    {
+        std::lock_guard lock(g_request_audit_mu);
+        g_request_audit = sink;
+    }
+    struct SlotClear {
+        ~SlotClear() {
+            std::lock_guard lock(g_request_audit_mu);
+            g_request_audit = nullptr;
+        }
+    } slot_clear;
     Admission admission(options.max_clients, options.read_only_clients, options.max_clients_per_uid);
     std::mutex threads_mu;
     std::vector<std::thread> threads;
@@ -992,6 +1206,9 @@ int serve(const ServerOptions &options) {
     g_stop_pipe = -1;
     ::close(pipes[0]);
     ::close(pipes[1]);
+    // On return, every worker has been joined (on_exit): slot_clear goes first
+    // (declared after the session, so destroyed before it), and the session's
+    // destructor appends what it still holds, as daemon.go's audit.Close does.
     return rc;
 }
 

@@ -179,11 +179,35 @@ class AuditRecordSink {
 public:
     virtual ~AuditRecordSink() = default;
     virtual void record(Level level, std::string_view message, std::vector<Attr> attrs) = 0;
+    /// daemon.go flushAudit: returns when the records queued so far are in
+    /// the log, or at the sink's bound. The control server calls it before a
+    /// refusal's reply and after a request's finished record. A sink with no
+    /// queue of its own (a recorder) returns at once.
+    virtual void flush() {}
+};
+
+/// What the control server's request records are written to: the audit log
+/// with its argv file in production (AuditSession, an AuditRecordSink), a
+/// recorder in a test that reads the records back. daemon.go handle's
+/// `logger` is the one sink of both the text log on stderr and the audit log;
+/// here only the audit log is kept, because the text log is not a file this
+/// server has.
+class RequestAudit {
+public:
+    virtual ~RequestAudit() = default;
+    /// level, msg and the attributes in the order the record carries them
+    /// (the daemon's With attributes first, then the record's).
+    virtual void request_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) = 0;
+    /// daemon.go flushAudit.
+    virtual void request_flush() = 0;
 };
 
 /// The audit log's sink. record() queues one JSON line and returns; flush()
-/// waits until that line has been appended or counted as dropped.
-class AuditSession final : public AuditRecordSink {
+/// waits until that line has been appended or counted as dropped. It is an
+/// AuditRecordSink because it is one: the control server hands it to its
+/// request records through the sink interface (control_server.hpp
+/// RequestAudit is that interface widened by flush).
+class AuditSession final : public AuditRecordSink, public RequestAudit {
 public:
     static std::expected<std::unique_ptr<AuditSession>, IoError> open(LogConfig config,
                                                                      std::string_view op);
@@ -200,7 +224,12 @@ public:
     /// append_bound elapses. On the bound, the un-drained queue and the batch
     /// the append thread is inside are counted in .reserve/audit-dropped, as
     /// Close does when its wait expires (auditbound.go).
-    void flush();
+    void flush() override;
+
+    void request_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) override {
+        record(level, msg, attrs);
+    }
+    void request_flush() override { flush(); }
 
 private:
     struct Item {

@@ -10,6 +10,8 @@
 #include <chrono>
 #include <string>
 
+#include "core/audit.hpp"
+
 namespace ws::control {
 
 struct ServerOptions {
@@ -17,6 +19,28 @@ struct ServerOptions {
     /// Touched after listen and chmod, so a driver can connect without polling
     /// a half-bound socket. Empty: no file.
     std::string ready_path;
+    /// The audit log (`log_file` of the config in Go). Every request the
+    /// server admits or refuses is recorded there and, with its command line,
+    /// in the argv file next to it (daemon.go handle/runRequest). Empty: the
+    /// daemon writes no audit log; a request process is then not told one
+    /// either.
+    std::string log_file;
+    /// The state directory whose `.reserve/audit-dropped` counts refused
+    /// records (reserve.go). Empty: no counter.
+    std::string state_dir;
+    /// Test hook: when set, every request record is also written to this
+    /// file, one per line, as level, msg and the attributes' keys and values
+    /// (a test states what the daemon records without reading the log bytes).
+    /// Empty in production.
+    std::string request_audit_record;
+    /// How long the daemon waits for a refusal's record to reach the log
+    /// before it answers the client (flushAudit; the sink's own bound).
+    std::chrono::milliseconds audit_bound{7000};
+    /// This server's own request id, used where the request line could not be
+    /// read and its id is still the one the request has in the reply
+    /// (daemon.go handle: the id is chosen before the line is read). Empty:
+    /// a fresh one.
+    std::string request_id;
     int request_timeout_seconds = 5;
     int max_clients = 1;
     int max_clients_per_uid = 1;
@@ -41,4 +65,10 @@ int serve(const ServerOptions &options);
 /// `--request-stub` / `--request-stub-hold`. Returns the process exit code.
 int stub_main(int argc, char **argv);
 
+/// The process exit code of the request stub: what a request child exits
+/// with once its command has run. The default is 0 (the command succeeded).
+/// A test sets it so two daemons can be compared on the record of a request
+/// that failed; nothing in the server reads it (the daemon only relays what
+/// the child reports).
+inline constexpr int kStubExit = 0;
 } // namespace ws::control
