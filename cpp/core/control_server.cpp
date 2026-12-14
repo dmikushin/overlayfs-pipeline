@@ -577,8 +577,7 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
     signal_group(pid, SIGKILL);
 }
 
-void handle_connection(const ServerOptions &options, const std::string &config_error, int fd, Peer peer,
-                       Admission &admission, Admission::Hold unread) {
+void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
     const std::string request_id = new_request_id();
     ReadResult read = read_request(fd, options.socket_path, options.request_timeout_seconds);
     // The watcher below reads this fd with no deadline. Clear the read timer
@@ -607,13 +606,13 @@ void handle_connection(const ServerOptions &options, const std::string &config_e
         return;
     }
     // The document this daemon was given does not load (Go's config loader
-    // refuses it in every request): nothing of it can run, and the request is
-    // answered there instead of being dispatched. Go's runtime gate refuses
-    // with the loader's sentence, exit 1.
-    if (!config_error.empty()) {
-        reply(Reply{kExitFailure, config_error, {}});
-        return;
-    }
+    // refuses it in every request). The request still runs, as it does in Go:
+    // the child reads the document, finds it refused, writes the loader's
+    // record on the request's stderr and exits 1 (commands::request_main), and
+    // the reply is that child's exit code. The outcome does not depend on the
+    // refusal, and answering before the dispatch loses the record: this
+    // handler's descriptors are closed when it returns, and the child never
+    // held them.
     const bool read_only = !read.request.argv.empty() && read_only_command(read.request.argv[0]);
     Admission::Hold slot = admission.admit(peer.uid, read_only);
     if (!slot.why.empty()) {
@@ -820,8 +819,6 @@ int serve(const ServerOptions &options) {
         return 1;
     }
 
-    // The loader's refusal of the document, answered to every request below.
-    std::string config_error;
     std::string error;
     const int listen_fd = listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
@@ -841,7 +838,6 @@ int serve(const ServerOptions &options) {
             ::close(listen_fd);
             return 1;
         }
-        config_error = cfg->error;
         if (auto prepared = commands::prepare_serving(*cfg); !prepared) {
             std::fprintf(stderr, "%s\n", prepared.error().c_str());
             ::close(listen_fd);
@@ -989,8 +985,8 @@ int serve(const ServerOptions &options) {
         // exit path kills this connection's child with the rest.
         try {
             std::lock_guard lock(threads_mu);
-            threads.emplace_back([&, fd, cred, hold = std::move(unread), refusal = config_error]() mutable {
-                handle_connection(options, refusal, fd, *cred, admission, std::move(hold));
+            threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
+                handle_connection(options, fd, *cred, admission, std::move(hold));
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {

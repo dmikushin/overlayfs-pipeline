@@ -1782,10 +1782,20 @@ bool domain_command(std::string_view name) {
     return name == "status" || name == "ps" || name == "list" || name == "head";
 }
 
-// fill_config reads the fields of PARSED into a config at PATH. The flow below
-// is one sequence: load_config raises the floor on top of it, and
+// fill_config reads the fields of PARSED into a config at PATH and says whether
+// the document is complete enough to run a command. The flow below is one
+// sequence: load_config raises the whole floor on top of it, and
 // load_config_or_refusal returns it with the loader's own refusal inside.
-EngineConfig fill_config(const json::Value &parsed, std::string path) {
+namespace {
+struct Filled {
+    EngineConfig cfg;
+    /// Every field a request needs (the paths, the thresholds) was present and
+    /// of its type, so a command can run even though validate refuses the
+    /// document for a value it does not accept (user_quota=sometimes).
+    bool complete = false;
+};
+
+Filled fill_config(const json::Value &parsed, std::string path) {
     EngineConfig cfg;
     cfg.path = std::move(path);
     cfg.root = json_string(parsed.field("root"));
@@ -1809,8 +1819,31 @@ EngineConfig fill_config(const json::Value &parsed, std::string path) {
     }
     cfg.log_max_bytes = static_cast<uint64_t>(json_int(parsed.field("log_max_bytes"), 0));
     cfg.log_keep = static_cast<uint64_t>(json_int(parsed.field("log_keep"), 0));
-    return cfg;
+    const auto string_field = [&parsed](const char *name) {
+        const json::Value *field = parsed.field(name);
+        return field == nullptr || field->kind() == json::Value::Kind::String;
+    };
+    const auto int_field = [&parsed](const char *name) {
+        const json::Value *field = parsed.field(name);
+        return field == nullptr || field->kind() == json::Value::Kind::Int;
+    };
+    bool complete = true;
+    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "user_quota"}) {
+        complete = complete && string_field(name);
+    }
+    for (const char *name : {"min_free_bytes", "max_backend_bytes", "log_max_bytes", "log_keep"}) {
+        complete = complete && int_field(name);
+    }
+    if (const json::Value *paths = parsed.field("project_paths");
+        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
+        for (const json::Value &item : paths->array()) {
+            complete = complete && item.kind() == json::Value::Kind::String;
+        }
+    }
+    return Filled{std::move(cfg), complete};
 }
+
+} // namespace
 
 std::expected<EngineConfig, std::string> load_config(std::string path) {
     bool missing = false;
@@ -1824,7 +1857,7 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
         return std::unexpected("commands: parse config " + path + ": " +
                                (parsed ? std::string("not an object") : parsed.error()));
     }
-    EngineConfig cfg = fill_config(*parsed, std::move(path));
+    EngineConfig cfg = fill_config(*parsed, std::move(path)).cfg;
     if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
         return std::unexpected("commands: config " + cfg.path + ": min_free_bytes and max_backend_bytes must be >= 0");
     }
@@ -1846,10 +1879,13 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
     // load_config without the raised floor: a document validate refuses still
     // carries every path the request needs, so the loader's error goes into
     // EngineConfig::error instead of replacing the document.
-    auto loaded = load_config(std::move(path));
+    auto loaded = load_config(path);
     if (loaded) {
         return loaded;
     }
+    // A copy: load_config took PATH by value and returned it inside the error,
+    // so PATH may be gone once the call returns (it read as an empty string
+    // here, and the document looked like a file with no root or state).
     const std::string error = loaded.error();
     if (error.starts_with("commands: ")) {
         return std::unexpected(error);
@@ -1860,9 +1896,14 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
     if (!parsed || !parsed->is_object()) {
         return std::unexpected(error);
     }
-    EngineConfig cfg = fill_config(*parsed, std::move(path));
-    cfg.error = error;
-    return cfg;
+    Filled filled = fill_config(*parsed, std::move(path));
+    if (!filled.complete) {
+        // A document whose fields are not what a command reads is Go's
+        // encoding/json failure: there is nothing to run with.
+        return std::unexpected(error);
+    }
+    filled.cfg.error = error;
+    return filled.cfg;
 }
 
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
@@ -1898,7 +1939,14 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (!drops) {
         return std::unexpected("commands: fill reserve counter: " + drops.error().to_string());
     }
-    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+    if (cfg.error.empty()) {
+        // Go's start does not build the reserve for a document its loader
+        // refuses: the refusal is validate's, found before the pool is filled.
+        // Filling it here put four 64 KiB spares into a state directory whose
+        // document names no root, and every later daemon on that directory
+        // walked them again (13.8 s in one measured start, hang/trace4.txt).
+        fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);

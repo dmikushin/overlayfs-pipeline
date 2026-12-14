@@ -32,10 +32,6 @@ struct ServerOptions {
     /// Engine config. When set, status/ps/list/head run in the request child.
     /// Empty: every allowed request stays the stub (tests that only frame).
     std::string config_path;
-    /// The loader's refusal of that document (EngineConfig::error), empty when
-    /// it loaded. A daemon whose document cannot be read keeps serving, as Go's
-    /// does, and every request is answered exit 1 with this sentence.
-    std::string config_error;
 };
 
 /// Listen, answer, and return when the process is asked to stop (SIGTERM or
