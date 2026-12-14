@@ -380,11 +380,17 @@ std::expected<void, std::string> check_release(const std::string &path) {
     return {};
 }
 
-int g_stop_pipe = -1;
-int g_handover_pipe = -1;
+} // namespace
+
+std::atomic<int> g_signal_pipe[2][2] = {{std::atomic<int> {-1}, std::atomic<int> {-1}},
+                                        {std::atomic<int> {-1}, std::atomic<int> {-1}}};
+
+namespace {
 
 void on_signal(int sig) {
-    const int fd = sig == SIGUSR2 ? g_handover_pipe : g_stop_pipe;
+    // The slot holds -1 or a number this process never closes (SignalPipe):
+    // the write cannot land on a number a later open took.
+    const int fd = g_signal_pipe[sig == SIGUSR2 ? 1 : 0][SignalPipe::WRITE].load(std::memory_order_relaxed);
     if (fd >= 0) {
         const char byte = sig == SIGUSR2 ? 2 : 1;
         const ssize_t n = ::write(fd, &byte, 1);
@@ -652,7 +658,7 @@ std::expected<void, std::string> sd_notify(std::string_view state) {
     return {};
 }
 
-std::expected<void, std::string> report_ready(int ready_fd, std::string_view control_path) {
+std::expected<void, std::string> report_ready(ovl::sys::UniqueFd ready, std::string_view control_path) {
     const std::string pid_body = std::to_string(sysx::get_pid()) + "\n";
     if (auto wrote = atomic_write(std::string(control_path) + ".pid", pid_body); !wrote) {
         std::fprintf(stderr, "daemon: pid file not written: a handover cannot find this daemon: %s\n",
@@ -662,13 +668,14 @@ std::expected<void, std::string> report_ready(int ready_fd, std::string_view con
     if (auto noted = sd_notify(state); !noted) {
         std::fprintf(stderr, "systemd notification failed: %s\n", noted.error().c_str());
     }
-    if (!write_all(ready_fd, "ready\n")) {
+    // READY is the last owner of the descriptor: it closes on return, on the
+    // failure path and the success path alike, and the caller has no copy to
+    // close again.
+    if (!write_all(ready, "ready\n")) {
         const std::string why = errno_text(errno);
-        ::close(ready_fd);
         return std::unexpected("daemon: handover: readiness not reported; the predecessor keeps serving and stops this daemon: " +
                                why);
     }
-    ::close(ready_fd);
     return {};
 }
 
@@ -877,8 +884,22 @@ int serve(const ServeOptions &options) {
         return 1;
     }
     HeldFds held;
+    // The listener is this local's alone; close_listen() is its only closer and
+    // resets it to -1, so no path can close the number twice or close it and
+    // leave the variable naming it.
     int listen_fd = -1;
-    int ready_fd = -1;
+    // close, not shutdown: the successor holds a dup of the same open file
+    // description, and shutdown would stop its accept too (Go's listener.Close
+    // only closes this process's descriptor).
+    auto close_listen = [&] {
+        if (listen_fd >= 0) {
+            ::close(listen_fd);
+            listen_fd = -1;
+        }
+    };
+    // The inherited ready pipe, owned here until report_ready takes it by
+    // value; never closed in this function.
+    ovl::sys::UniqueFd ready_fd;
     const bool successor = inherited->has_value();
     if (successor) {
         Inherited inh = std::move(**inherited);
@@ -886,7 +907,7 @@ int serve(const ServeOptions &options) {
         held.control_lock = inh.control_lock;
         held.plugin = inh.plugin;
         held.plugin_lock = inh.plugin_lock;
-        ready_fd = inh.ready;
+        ready_fd.reset(inh.ready);
         inh.control = inh.control_lock = inh.plugin = inh.plugin_lock = inh.ready = -1;
         const int flags = ::fcntl(listen_fd, F_GETFL);
         if (flags >= 0) {
@@ -921,27 +942,28 @@ int serve(const ServeOptions &options) {
         held.plugin = bind_listener(plugin_path, error);
         if (held.plugin < 0) {
             std::fprintf(stderr, "%s\n", error.c_str());
-            ::close(listen_fd);
+            close_listen();
             return 1;
         }
         const std::string plugin_lock = plugin_path + ".lock";
         held.plugin_lock = ::open(plugin_lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (held.plugin_lock < 0 || ::flock(held.plugin_lock, LOCK_EX | LOCK_NB) != 0) {
             std::fprintf(stderr, "handover: plugin lock %s: %s\n", plugin_lock.c_str(), errno_text(errno).c_str());
-            ::close(listen_fd);
+            close_listen();
             return 1;
         }
     }
 
-    int stop_pipe[2] = {-1, -1};
-    int handover_pipe[2] = {-1, -1};
-    if (::pipe2(stop_pipe, O_CLOEXEC | O_NONBLOCK) != 0 || ::pipe2(handover_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+    // Both pipes stay open until this process exits (SignalPipe): serve() has
+    // no return path that closes them, including the handover and the stop.
+    SignalPipe stop_pipe;
+    stop_pipe.make(SignalPipe::Role::Stop);
+    SignalPipe handover_pipe;
+    handover_pipe.make(SignalPipe::Role::Handover);
+    if (stop_pipe.read_end() < 0 || handover_pipe.read_end() < 0) {
         std::fprintf(stderr, "handover: pipe: %s\n", errno_text(errno).c_str());
-        ::close(listen_fd);
         return 1;
     }
-    g_stop_pipe = stop_pipe[1];
-    g_handover_pipe = handover_pipe[1];
     struct sigaction action {};
     action.sa_handler = on_signal;
     ::sigaction(SIGTERM, &action, nullptr);
@@ -958,27 +980,17 @@ int serve(const ServeOptions &options) {
         }
     }
     if (successor) {
-        if (auto reported = report_ready(ready_fd, options.socket_path); !reported) {
+        if (auto reported = report_ready(std::move(ready_fd), options.socket_path); !reported) {
             std::fprintf(stderr, "%s\n", reported.error().c_str());
-            ::close(listen_fd);
+            close_listen();
             return 1;
         }
-        ready_fd = -1;
     }
 
     std::atomic<int64_t> in_flight {0};
     std::mutex conns_mu;
     std::vector<int> conns;
     std::atomic<bool> stopping {false};
-    // close, not shutdown: the successor holds a dup of the same open file
-    // description, and shutdown would stop its accept too (Go's listener.Close
-    // only closes this process's descriptor).
-    auto close_listen = [&] {
-        if (listen_fd >= 0) {
-            ::close(listen_fd);
-            listen_fd = -1;
-        }
-    };
     auto drain = [&] {
         while (in_flight.load() > 0) {
             ::poll(nullptr, 0, 1);
@@ -986,27 +998,30 @@ int serve(const ServeOptions &options) {
     };
 
     for (;;) {
+        // The listener goes last: close_listen() puts -1 in pfds[2], and poll
+        // skips a negative fd, so the count never changes (the count cannot
+        // stay stale the way `listen_fd < 0 ? 2 : 3` could).
         pollfd pfds[3] {};
-        pfds[0].fd = listen_fd;
+        pfds[0].fd = stop_pipe.read_end();
         pfds[0].events = POLLIN;
-        pfds[1].fd = stop_pipe[0];
+        pfds[1].fd = handover_pipe.read_end();
         pfds[1].events = POLLIN;
-        pfds[2].fd = handover_pipe[0];
+        pfds[2].fd = listen_fd;
         pfds[2].events = POLLIN;
-        const int pr = ::poll(pfds, listen_fd < 0 ? 2 : 3, -1);
+        const int pr = ::poll(pfds, 3, -1);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        if ((pfds[1].revents & POLLIN) != 0) {
+        if ((pfds[0].revents & POLLIN) != 0) {
             stopping.store(true);
             break;
         }
-        if ((pfds[2].revents & POLLIN) != 0) {
+        if ((pfds[1].revents & POLLIN) != 0) {
             char byte = 0;
-            const ssize_t n = ::read(handover_pipe[0], &byte, 1);
+            const ssize_t n = ::read(handover_pipe.read_end(), &byte, 1);
             (void)n;
             StartRequest request;
             request.path = options.argv.empty() ? std::string() : options.argv[0];
@@ -1045,14 +1060,10 @@ int serve(const ServeOptions &options) {
             std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
             close_listen();
             drain();
-            ::close(stop_pipe[0]);
-            ::close(stop_pipe[1]);
-            ::close(handover_pipe[0]);
-            ::close(handover_pipe[1]);
-            g_stop_pipe = g_handover_pipe = -1;
+            // The pipes are not closed: they close with this process.
             return 0;
         }
-        if (listen_fd < 0 || (pfds[0].revents & POLLIN) == 0) {
+        if (listen_fd < 0 || (pfds[2].revents & POLLIN) == 0) {
             continue;
         }
         const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -1093,12 +1104,48 @@ int serve(const ServeOptions &options) {
         }
     }
     drain();
-    ::close(stop_pipe[0]);
-    ::close(stop_pipe[1]);
-    ::close(handover_pipe[0]);
-    ::close(handover_pipe[1]);
-    g_stop_pipe = g_handover_pipe = -1;
+    // The pipes are not closed: they close with this process.
     return 0;
+}
+
+void SignalPipe::make(Role role) {
+    role_ = role;
+    int fds[2] = {-1, -1};
+    if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        return;
+    }
+    read_ = fds[0];
+    write_ = fds[1];
+    // The number becomes the handler's only after both ends exist and stay
+    // open: a signal before this store finds -1 and writes nowhere.
+    g_signal_pipe[static_cast<int>(role_)][WRITE].store(write_, std::memory_order_release);
+}
+
+SignalPipeLocked::SignalPipeLocked() {
+    sigset_t pipe_set {};
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    ::sigprocmask(SIG_BLOCK, &pipe_set, nullptr);
+}
+
+SignalPipe::~SignalPipe() {
+    // serve()'s pipes live as long as the process and its destructors run on
+    // the exit path only; a test's pipe is closed by SignalPipeLocked.
+    close();
+}
+
+SignalPipeLocked::~SignalPipeLocked() { pipe_.close(); }
+
+void SignalPipeLocked::make(SignalPipe::Role role) { pipe_.make(role); }
+
+void SignalPipe::close() {
+    // Test only. A serving process never reaches this: keeping the write end
+    // open is what makes the handler safe, so there is no serving-path close.
+    if (write_ >= 0) {
+        g_signal_pipe[static_cast<int>(role_)][WRITE].store(-1, std::memory_order_release);
+        close_fd(write_);
+    }
+    close_fd(read_);
 }
 
 } // namespace ws::handover

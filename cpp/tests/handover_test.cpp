@@ -639,6 +639,123 @@ TEST(Handover, GoDaemonHandsToCpp) {
     std::cout << "go-to-cpp=yes handover-cut-requests=0/1\n";
 }
 
+namespace {
+
+// The two pipes a signal handler writes to, and the slots it reads them from
+// ---------------------------------------------------------------------------
+
+// This file's global pipe pair. make() is what serve() calls; close() is the
+// test's, serve() never closes its own. The object blocks SIGPIPE (see its
+// constructor), which costs nothing here: no write in these tests is sent to
+// a pipe another process holds.
+ws::handover::SignalPipeLocked &locked_signal_pipe() {
+    static ws::handover::SignalPipeLocked locked;
+    return locked;
+}
+
+TEST(Handover, ReportReadyOwnsTheDescriptor) {
+    ws::test::TempDir dir;
+    const std::string control = dir("control.sock");
+    int pipefd[2] = {-1, -1};
+    ASSERT_EQ(::pipe2(pipefd, O_CLOEXEC), 0) << std::strerror(errno);
+    const int write_end = pipefd[1];
+    // -1 writes nowhere: write_all fails at once and report_ready reports it
+    // without closing a descriptor it does not own (7, kReadyFd, is not one of
+    // this process's here, and a second close of it would be invisible).
+    {
+        auto reported = ws::handover::report_ready(ovl::sys::UniqueFd {-1}, control);
+        ASSERT_FALSE(reported);
+        EXPECT_NE(reported.error().find("readiness not reported"), std::string::npos) << reported.error();
+    }
+    // The success path: report_ready owns the descriptor it was handed and
+    // closes it on return, so a caller that kept the number (serve() did, as
+    // ready_fd, until it set -1 afterwards) names nothing any more.
+    {
+        auto reported = ws::handover::report_ready(ovl::sys::UniqueFd {write_end}, control);
+        ASSERT_TRUE(reported) << reported.error();
+    }
+    EXPECT_EQ(::fcntl(write_end, F_GETFD), -1) << "report_ready returned without closing the ready descriptor";
+    EXPECT_EQ(errno, EBADF);
+    char got[16] = {};
+    const ssize_t n = ::read(pipefd[0], got, sizeof got);
+    ASSERT_EQ(n, 6) << std::strerror(errno);
+    EXPECT_EQ(std::string(got, static_cast<std::size_t>(n)), "ready\n");
+    EXPECT_EQ(::read(pipefd[0], got, sizeof got), 0) << "the write end is still open after report_ready";
+    ::close(pipefd[0]);
+}
+
+TEST(Handover, SignalPipeHandlerAfterClose) {
+    ws::handover::SignalPipeLocked &locked = locked_signal_pipe();
+    locked.make(ws::handover::SignalPipe::Role::Stop);
+    ws::handover::SignalPipe &stop = locked.pipe();
+    ASSERT_GE(stop.write_end(), 0) << std::strerror(errno);
+    const int old_write = stop.write_end();
+    // A second pipe, made before the close, carries the child's answer: the
+    // handler's pipe is the one under test and is not used for anything else.
+    int report[2] = {-1, -1};
+    ASSERT_EQ(::pipe2(report, O_CLOEXEC), 0);
+    const pid_t probe = ::fork();
+    ASSERT_GE(probe, 0);
+    if (probe == 0) {
+        ::close(report[0]);
+        // The child closes the handler's write end and writes to the number:
+        // EBADF, because this child made it single-process. A SIGPIPE could
+        // only come from a number another process still holds.
+        ::close(old_write);
+        char answer = 'o';
+        const ssize_t wrote = ::write(old_write, "x", 1);
+        if (wrote == -1 && errno == EBADF) {
+            answer = 'a';
+        }
+        (void)::write(report[1], &answer, 1);
+        _exit(0);
+    }
+    ::close(report[1]);
+    ::close(old_write);
+    char refused = 0;
+    ASSERT_EQ(::read(report[0], &refused, 1), 1) << std::strerror(errno);
+    ASSERT_EQ(::waitpid(probe, nullptr, 0), probe);
+    ::close(report[0]);
+    ASSERT_EQ(refused, 'a') << "a closed number took a write (got '" << refused << "')";
+    // What the handler reads after a close: -1 before the ends go, so a signal
+    // after it writes nothing.
+    stop.close();
+    EXPECT_EQ(ws::handover::g_signal_pipe[0][ws::handover::SignalPipe::WRITE].load(), -1)
+        << "the handler's slot still names the closed number";
+}
+
+TEST(Handover, SignalPipeCloseUnderOrphanWrite) {
+    ws::handover::SignalPipeLocked &locked = locked_signal_pipe();
+    locked.make(ws::handover::SignalPipe::Role::Stop);
+    ws::handover::SignalPipe &stop = locked.pipe();
+    ASSERT_GE(stop.write_end(), 0) << std::strerror(errno);
+    // A second holder of the write end carries one byte while this process
+    // still has the read end, so the byte arrives through it: a real sender,
+    // not a copy this process alone owns.
+    const pid_t probe = ::fork();
+    ASSERT_GE(probe, 0);
+    if (probe == 0) {
+        const ssize_t n = ::write(stop.write_end(), "x", 1);
+        _exit(n == 1 ? 0 : 1);
+    }
+    // O_NONBLOCK: wait for the byte rather than race the holder's write.
+    pollfd ready {};
+    ready.fd = stop.read_end();
+    ready.events = POLLIN;
+    ASSERT_EQ(::poll(&ready, 1, 5000), 1) << std::strerror(errno);
+    char byte = 0;
+    const ssize_t got = ::read(stop.read_end(), &byte, 1);
+    int status = 0;
+    ASSERT_EQ(::waitpid(probe, &status, 0), probe);
+    ASSERT_EQ(got, 1) << std::strerror(errno);
+    EXPECT_EQ(byte, 'x');
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "the holder could not write";
+    // close() clears the slot before it closes the ends, and leaves the
+    // holder nowhere to write: it fails instead of signalling anybody.
+    stop.close();
+    EXPECT_EQ(ws::handover::g_signal_pipe[0][ws::handover::SignalPipe::WRITE].load(), -1);
+}
+
 TEST(Handover, BadReleaseKeepsServing) {
     ws::test::TempDir dir;
     const std::string release = dir("releases/cpp");
@@ -670,3 +787,5 @@ TEST(Handover, BadReleaseKeepsServing) {
     EXPECT_TRUE(one_request(sock, count));
     EXPECT_EQ(count.refused.load(), 0);
 }
+
+} // namespace
