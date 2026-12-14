@@ -17,7 +17,9 @@
 #include "core/snapstore.hpp"
 #include "support.hpp"
 
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -413,6 +415,38 @@ TEST(ProjectLifecycle, UpDownUpPurgeOnARealGitSource) {
     auto gone = ws::load_project(cfg, "demo");
     EXPECT_FALSE(gone);
     EXPECT_EQ(gone.error().errno_value, ENOENT);
+}
+
+// releaseProjectSnapshots takes the maintenance gate and then the maintenance
+// lock, each with a bounded wait (lockMaintenance, ops.go:252-259, not a zero
+// wait). This test holds the maintenance lock: the release refuses with
+// flockWithin's text after the 200ms wait, naming the holder, and nothing was
+// removed; released, the same call then removes the snapshot.
+TEST(ProjectDown, ReleaseRefusesAHeldMaintenanceLockNamingTheHolder) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    auto store = ws::SnapshotStore::open_meta(cfg.layout.root);
+    ASSERT_TRUE(store) << store.error().text;
+    ASSERT_TRUE(store->prepare("demo.1.dir-1", ""));
+    const std::string maint = cfg.layout.state + "/locks/maintenance.lock";
+    std::filesystem::create_directories(cfg.layout.state + "/locks");
+    const int fd = ::open(maint.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::flock(fd, LOCK_EX), 0);
+    auto released = ws::release_project_snapshots(cfg.layout, "demo", std::chrono::milliseconds{200});
+    ASSERT_FALSE(released);
+    EXPECT_EQ(released.error().errno_value, ETIMEDOUT);
+    EXPECT_EQ(released.error().to_string(), "lock maintenance (" + maint +
+                                                ") not acquired within 200ms; held by pids " +
+                                                std::to_string(::getpid()));
+    auto stayed = store->stat("demo.1.dir-1");
+    EXPECT_TRUE(stayed) << (stayed ? "" : stayed.error().text);
+    ASSERT_EQ(::flock(fd, LOCK_UN), 0);
+    ::close(fd);
+    auto after = ws::release_project_snapshots(cfg.layout, "demo", std::chrono::milliseconds{200});
+    ASSERT_TRUE(after) << after.error().to_string();
+    EXPECT_EQ(*after, 1);
+    store->close();
 }
 
 TEST(ProjectRecovery, FinishExistingUpClearsDown) {

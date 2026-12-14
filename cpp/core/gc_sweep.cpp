@@ -52,6 +52,18 @@ using Clock = std::chrono::system_clock;
 // lockDir (config.go:229) and leaseDir (config.go:197); maintLock (config.go:231).
 std::string lock_dir(const GcSweepConfig &cfg) { return join_path(cfg.state, "locks"); }
 
+// strings.Join(roots, ","), the gc.go:266 `roots` attribute.
+std::string join_roots(const std::vector<std::string> &roots) {
+    std::string out;
+    for (const std::string &root : roots) {
+        if (!out.empty()) {
+            out.push_back(',');
+        }
+        out += root;
+    }
+    return out;
+}
+
 std::string lease_dir(const GcSweepConfig &cfg) { return join_path(cfg.state, "leases"); }
 
 // time.Now().Before(stopAt).
@@ -462,6 +474,14 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
            Clock::time_point stop_at, int sweep_timeout_seconds, std::chrono::milliseconds lock_timeout,
            const LeaseProbeFn &probe, bool hold_in_prune_probe) {
     GcSweepResult result;
+    // A refusal carries the records the sweep made before it (Go's sweep logs
+    // from inside, then returns its errors): the caller writes them ahead of
+    // the error record, so a sweep refused at its bound still logs
+    // "sweep planned" and "sweep stopped at its bound".
+    auto refuse = [&result](IoError error) -> std::expected<GcSweepResult, IoError> {
+        error.logs = result.logs;
+        return std::unexpected(std::move(error));
+    };
     std::vector<std::string> failures;
     std::set<std::string> skip; // failed or now in use: not tried again by this sweep
     auto store = SnapshotStore::open_meta(cfg.root);
@@ -477,23 +497,35 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
         // gc.go:250-263: the maintenance lock, rootNames and the plan under it.
         auto lock = gc_lock_maintenance(cfg, lock_timeout);
         if (!lock) {
-            return std::unexpected(lock.error());
+            return refuse(lock.error());
         }
         auto roots = root_names(cfg, extra_roots);
         if (!roots) {
-            return std::unexpected(IoError{0, std::move(roots.error())});
+            return refuse(IoError{0, std::move(roots.error())});
         }
         auto planned = plan_batch(*store, cfg, *roots, everything, probe);
         if (!planned) {
-            return std::unexpected(IoError{0, std::move(planned.error())});
+            return refuse(IoError{0, std::move(planned.error())});
         }
         BatchPlan plan = std::move(*planned);
 
-        // gc.go:264-272: the first batch counts the plan; without apply the
-        // sweep ends here.
+        // gc.go:264-272: the first batch counts the plan and shows its names
+        // (sweep's show callback, main.go:540-544); without apply the sweep
+        // ends here.
         if (batch_no == 0) {
+            result.first_order = plan.plan.order;
             result.kept = static_cast<int>(plan.plan.keep.size());
             result.eligible = static_cast<int>(plan.plan.order.size());
+            // gc.go:266: the plan is counted and logged once, with the roots it
+            // was made from (shown after, by the caller, as sweep's show does).
+            result.roots = *roots;
+            result.logs.push_back(GcSweepLog{
+                "INFO",
+                "sweep planned",
+                {{"roots", join_roots(*roots)},
+                 {"kept", std::to_string(result.kept)},
+                 {"eligible", std::to_string(result.eligible)},
+                 {"apply", apply ? "true" : "false"}}});
         }
         if (!apply) {
             plan.close();
@@ -529,20 +561,34 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
             if (!before(Clock::now(), stop_at)) {
                 result.left = static_cast<int>(plan.plan.order.size()) - removed_now - static_cast<int>(skip.size());
                 plan.close();
+                // gc.go:300: the record before the refusal, with the stamp.
+                result.logs.push_back(GcSweepLog{
+                    "WARN",
+                    "sweep stopped at its bound",
+                    {{"sweep_timeout_seconds", std::to_string(sweep_timeout_seconds)},
+                     {"removed", std::to_string(result.removed)},
+                     {"left", std::to_string(result.left)}}});
                 (void)gc_write_reserved(cfg, stamp_path, gc_stamp_bytes(gc_stamp_pid()));
-                return std::unexpected(
-                    IoError{0, "sweep stopped after sweep_timeout_seconds=" + std::to_string(sweep_timeout_seconds) +
-                                   ": removed " + std::to_string(result.removed) + ", left " +
-                                   std::to_string(result.left) + " eligible snapshots for the next sweep"});
+                return refuse(IoError{0, "sweep stopped after sweep_timeout_seconds=" +
+                                             std::to_string(sweep_timeout_seconds) + ": removed " +
+                                             std::to_string(result.removed) + ", left " +
+                                             std::to_string(result.left) + " eligible snapshots for the next sweep"});
             }
             if (failed && err.is_failed_precondition()) {
                 // gc.go:307-311: a record that gained a child since the plan.
+                result.logs.push_back(
+                    GcSweepLog{"INFO", "sweep keeps a snapshot that gained a child since the plan",
+                               {{"snapshot", name}, {"error", snap_text(err)}}});
                 skip.insert(name);
                 blocked.insert(info.parent);
                 continue;
             }
             if (failed && !err.is_not_found()) {
                 // gc.go:312-318: the ancestors are skipped, the rest proceeds.
+                result.logs.push_back(GcSweepLog{"ERROR", "sweep removal failed; ancestors skipped",
+                                                 {{"snapshot", name},
+                                                  {"kind", std::string(snap_kind_label(info.kind))},
+                                                  {"error", snap_text(err)}}});
                 failures.push_back("remove " + name + ": " + snap_text(err));
                 skip.insert(name);
                 blocked.insert(info.parent);
@@ -553,6 +599,12 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
             ++removed_now;
             WS_KILL_POINT("sweep-removed");
             plan.records.erase(name);
+            // gc.go:323, after the kill point: one record per removal.
+            result.logs.push_back(GcSweepLog{"INFO",
+                                             "snapshot removed",
+                                             {{"snapshot", name},
+                                              {"kind", std::string(snap_kind_label(info.kind))},
+                                              {"parent", info.parent}}});
         }
         if (left > 0) {
             plan.close();
@@ -561,7 +613,11 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
         // gc.go:330-342: the batch finished its order.
         result.leases_removed = prune_leases(cfg, plan, probe, hold_in_prune_probe, true);
         plan.close();
-        (void)prune_flat_locks(cfg, probe);
+        if (const int flat = prune_flat_locks(cfg, probe); flat > 0) {
+            // gc.go:332-334: logged only when something was removed.
+            result.logs.push_back(
+                GcSweepLog{"INFO", "free checkpoint locks removed", {{"count", std::to_string(flat)}}});
+        }
         if (auto cleaned = cleanup_backend(*store); !cleaned) {
             failures.push_back(std::move(cleaned.error()));
         }
@@ -570,10 +626,19 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
         }
         break;
     }
-    // gc.go:344-348 without reclaimOverlayArchives (its caller's, after the
-    // lock) and the log line.
+    // gc.go:347, after reclaimOverlayArchives (gc.go:344-346, its caller's and
+    // not run here): the last record of every sweep, refused or not.
+    result.logs.push_back(GcSweepLog{
+        "INFO",
+        "sweep finished",
+        {{"kept", std::to_string(result.kept)},
+         {"eligible", std::to_string(result.eligible)},
+         {"removed", std::to_string(result.removed)},
+         {"failed", std::to_string(result.failed)},
+         {"leases_removed", std::to_string(result.leases_removed)},
+         {"apply", apply ? "true" : "false"}}});
     if (!failures.empty()) {
-        return std::unexpected(IoError{0, join_errors(failures)});
+        return refuse(IoError{0, join_errors(failures)});
     }
     return result;
 }

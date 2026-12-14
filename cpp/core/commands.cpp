@@ -32,6 +32,7 @@
 
 #include "core/audit.hpp"
 #include "core/control_protocol.hpp"
+#include "core/control_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
@@ -1784,6 +1785,61 @@ std::string dir_of(const std::string &path) {
     return path.substr(0, slash);
 }
 
+void fill_spares(const std::string &dir) {
+    for (int i = 0; i < kReserveSpares; ++i) {
+        const std::string path = join_path(dir, "spare-" + std::to_string(i));
+        auto existing = ovl::sys::stdfs::symlink_metadata(path);
+        if (existing && blocks_bytes(*existing) >= kReserveSpareBytes) {
+            continue;
+        }
+        auto fd = ovl::sys::stdfs::open(path, O_WRONLY | O_CREAT, 0600);
+        if (!fd) {
+            continue;
+        }
+        (void)ovl::sys::fallocate(fd->as_raw_fd(), 0, 0, kReserveSpareBytes);
+    }
+}
+
+std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                      std::string_view level = "ERROR") {
+    auto value = [](std::string_view v) {
+        const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
+        bool quote = v.empty();
+        for (const char ch : v) {
+            const unsigned char c = static_cast<unsigned char>(ch);
+            if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
+                quote = true;
+                break;
+            }
+        }
+        if (!v.empty() && v.front() == '!') {
+            quote = true;
+        }
+        return quote ? go_quote(v) : std::string(v);
+    };
+    std::string line = "time=" + utc_rfc3339(sysx::realtime_clock().sec) + " level=" + std::string(level) +
+                       " msg=" + value(message);
+    for (const auto &[key, text] : attrs) {
+        line += " " + key + "=" + value(text);
+    }
+    line.push_back('\n');
+    return line;
+}
+
+// handler at level=ERROR, the WHOLE loader sentence as the message, the
+// program as "component" and exit=1. The loader's error reaches main.go:134's
+// final logger.Error(err.Error(), "exit", code) unclipped: clipClient is
+// argv.go's redaction of a command line, and a loader path is not one
+// (measured: the Go daemon on probe6.py's badquota fixture prints
+// msg="config loader: <path>: user_quota must be auto, required or off, got
+// \"sometimes\"" in full, probe6-review.log status-json-badquota). Go's loader
+// logs through the package logger before dispatch runs, so there is no op,
+// request or invocation.
+std::string config_loader_record(const EngineConfig &cfg, std::string_view sentence) {
+    (void)cfg;
+    return slog_text(sentence, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+}
+
 } // namespace
 
 // The Go error's text of a command that failed: the deferred func's record
@@ -2221,10 +2277,45 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
         write_fd(STDOUT_FILENO, "# transcript " + transcript + " (not shown: the transcript reader is not ported)\n");
     }
     if (records.empty()) {
+        // Go's PathError from os.Open on the transcript: "open <path>: <errno>",
+        // the errno text lowercased as strerror gives it
+        // ("no such file or directory").
+        std::string why = std::strerror(ENOENT);
+        if (!why.empty()) {
+            why[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(why[0])));
+        }
         return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file +
-                         " and no transcript (open " + transcript + ": " + ovl::sys::stdfs::io_error_text(ENOENT) + ")");
+                         " and no transcript (open " + transcript + ": " + why + ")");
     }
     return 0;
+}
+
+} // namespace
+
+namespace {
+
+// The operator's `sweep` as a request child runs it (control_sweep.hpp): the
+// command line with the daemon's `-config FILE` already in it, its names and
+// result line on stdout, its refusal record on stderr, and its exit code.
+//
+// The id line is this file's, written once above (Go's setupLogging as the
+// child opens its logger), so the one control_sweep_run would write first is
+// dropped here: the same child, one line. It is Go's line for the request,
+// `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
+// stderr_text starts with when the request names an id and is not quiet.
+int cmd_sweep(const std::vector<std::string> &argv) {
+    const std::string id = sysx::get_env(control::kRequestEnv);
+    const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
+    ws::ControlSweepRun run = ws::control_sweep_run(argv, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+    std::string err = run.stderr_text;
+    const std::string id_line = std::string(kProgramName) + ": request " + id + " (explain: " + std::string(kProgramName) +
+                                " explain " + id + ")\n";
+    if (!id.empty() && err.starts_with(id_line)) {
+        err.erase(0, id_line.size());
+    }
+    write_fd(STDOUT_FILENO, run.stdout_text);
+    write_fd(STDERR_FILENO, err);
+    return run.code;
 }
 
 } // namespace
@@ -2280,20 +2371,36 @@ int request_main(int argc, char **argv) {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
         code = cmd_logs(*cfg, args);
+    } else if (command == "sweep") {
+        // The operator's sweep (W8A, control_sweep.hpp): its run writes the
+        // request's records itself, so main.go's deferred func logs nothing
+        // more (the record of a failed request is already the sweep's).
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        code = cmd_sweep(request);
+        g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
         // A command that failed without naming its error leaves main.go's
         // dispatch no error of its own, so the deferred func's record carries
-        // the exit status (logger.Error(err, "exit", code)).
-        g_last_error = "exit status " + std::to_string(code);
+        // the exit status (logger.Error(err, "exit", code)). A command that
+        // set its own message through fail_with keeps it: that text is the
+        // error Go's command returned, which the record's msg holds.
+        if (g_last_error.empty()) {
+            g_last_error = "exit status " + std::to_string(code);
+        }
         log_error(code);
     }
     return code;
 }
 
-
 bool domain_command(std::string_view name) {
-    return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" || name == "logs";
+    // sweep is W8A's domain (control_sweep.hpp) and runs here, through
+    // request_main's sweep branch: the server spawns the child as --request
+    // once this says yes, and the stub's own sweep branch is then unreachable.
+    return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
+           name == "logs" || name == "sweep";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
@@ -2506,4 +2613,6 @@ std::string config_refusal_text(const std::string &error) {
         return error + "\n";
     }
     return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+}
+
 } // namespace ws::commands

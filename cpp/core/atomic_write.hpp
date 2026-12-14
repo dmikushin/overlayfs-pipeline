@@ -12,8 +12,23 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ws {
+
+/// One log record an operation makes as it runs, in order: gc.go's sweep's
+/// (gc_sweep.hpp) "sweep planned" (gc.go:266), "sweep keeps a snapshot that
+/// gained a child since the plan" (Info, gc.go:308), "sweep removal failed;
+/// ancestors skipped" (Error, gc.go:313), "snapshot removed" (gc.go:323),
+/// "free checkpoint locks removed" (gc.go:333), "sweep stopped at its bound"
+/// (Warn, gc.go:300) and "sweep finished" (gc.go:347). The sweep records each
+/// one where Go logs it and the caller writes it there; nothing is written by
+/// the operation itself.
+struct GcSweepLog {
+    std::string level; ///< "INFO", "WARN" or "ERROR"
+    std::string msg;
+    std::vector<std::pair<std::string, std::string>> attrs; ///< slog's own order
+};
 
 /// A filesystem failure of this core: the errno of the call that failed.
 struct IoError {
@@ -21,6 +36,11 @@ struct IoError {
     /// Non-empty when the failure is a refusal sentence (Go's error text), not a
     /// bare errno. Empty for a syscall failure.
     std::string text;
+    /// The log records the failing operation had already made when it gave up,
+    /// in the order it made them (the sweep's; gc_sweep.hpp: Go's sweep logs
+    /// from inside and only then returns its error). Empty for every failure
+    /// that is not such an operation's.
+    std::vector<GcSweepLog> logs;
 
     explicit IoError(int errno_value, std::string text = {})
         : errno_value(errno_value), text(std::move(text)) {}
