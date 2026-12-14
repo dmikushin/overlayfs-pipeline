@@ -368,7 +368,10 @@ int Scanner::on(unsigned char c) {
             step = Step::E0;
             return 0;
         }
-        fail(c, "in exponent of numeric literal");
+        // scanner.go has one sentence for a number it cannot finish, after
+        // the exponent's sign included ("invalid character ']' in numeric
+        // literal"): the phrase is not state-specific.
+        fail(c, "in numeric literal");
         return kScanError;
     case Step::E0:
         if (c >= '0' && c <= '9') {
