@@ -25,11 +25,7 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <chrono>
-#include <limits>
 #include <vector>
-
-#include <cstddef>
 
 #include <gtest/gtest.h>
 
@@ -141,15 +137,12 @@ bool set_parent_death_signal(int signal);
 /// helper cannot see a variable the test process happens to hold.
 enum class ExecEnv { Inherit, Explicit };
 
-/// exec of a program started from a test. STDOUT_PATH, when not empty, is
-/// the file the program's stdout and stderr are written to, opened in the
-/// child: a child that writes to a closed pipe cannot end the test with
-/// SIGPIPE, in the test's default disposition or its own.
+/// exec of a program started from a test.
 class Exec {
 public:
     Exec(const char *program, const std::vector<std::string> &args,
          const std::vector<std::pair<std::string, std::string>> &add = {},
-         ExecEnv env = ExecEnv::Inherit, const std::string &stdout_path = {}) {
+         ExecEnv env = ExecEnv::Inherit) {
         const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ == 0) {
@@ -159,19 +152,6 @@ public:
             // never come, so the getppid check after it closes that window.
             if (!set_parent_death_signal(kChildDeathSignal) || ::getppid() != parent) {
                 ::_exit(127);
-            }
-            if (!stdout_path.empty()) {
-                // O_APPEND, so a file this process's freed-inode copy reused
-                // is not truncated: the closed pipe is what this replaces.
-                const int out = ::open(stdout_path.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
-                if (out < 0) {
-                    ::_exit(127);
-                }
-                ::dup2(out, STDOUT_FILENO);
-                ::dup2(out, STDERR_FILENO);
-                if (out > STDERR_FILENO) {
-                    ::close(out);
-                }
             }
             std::vector<char *> argv;
             argv.push_back(const_cast<char *>(program));
@@ -210,9 +190,6 @@ public:
     Exec(const Exec &) = delete;
     Exec &operator=(const Exec &) = delete;
 
-    /// The PID of the exec'd program, before wait() ends it.
-    pid_t pid() const { return pid_; }
-
     int wait() {
         if (pid_ <= 0) {
             return 127;
@@ -240,10 +217,6 @@ inline bool alive(pid_t pid) {
     return errno == EPERM;
 }
 
-/// Waits up to 2 s for PID to be a live process (what it is right after
-/// fork): the process may need a scheduling round to be seen in /proc.
-bool wait_alive(pid_t pid);
-
 /// Waits up to timeout for alive(pid) to turn false.
 inline bool gone_within(pid_t pid, std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -259,29 +232,9 @@ inline bool gone_within(pid_t pid, std::chrono::milliseconds timeout) {
 }
 
 /// The raw bytes of a file ("" when absent).
-/// The bytes of PATH, by open/read, never by a stream: a child may grow the
-/// file after it was opened (a daemon's log), which a stream that reached EOF
-/// once does not read again, and a read that fails is "" rather than a thrown
-/// exception.
 inline std::string read_file(const std::string &path) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return {};
-    }
-    std::string out;
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = ::read(fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        out.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(fd);
-    return out;
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 /// The names in DIR (without "." and "..").
@@ -307,79 +260,5 @@ long proc_stat_field(pid_t pid, int number);
 
 /// The session id of PID: /proc/<pid>/stat field 6, or -1 when unreadable.
 long proc_sid(pid_t pid);
-
-/// /proc/<pid>/stat field 3, the state letter; '?' when PID is gone. 'Z'
-/// (zombie) and 'X' are dead until their parent reaps them, and alive() reads
-/// them as not alive.
-char process_state(pid_t pid);
-
-/// The PIDs a test started, each recorded before the test does anything else
-/// with it, so that no exit path can leave one unowned: the guard's destructor
-/// SIGKILLs and reaps every one of them however the case ends (a return, an
-/// ASSERT_* return, an exception), a child of the test is reaped with waitpid,
-/// and a process the test did not fork (a successor its predecessor made) is
-/// killed and polled with kill(pid, 0) until ESRCH.
-///
-/// This is R12. On 2026-12-14 a handover test left its successor daemon
-/// serving: the daemon still held ctest's output pipe, `ctest -j16` waited 19
-/// minutes for EOF after every test had finished, and the coordinator killed
-/// it by hand. The guard cannot fail the case from its destructor (gtest may
-/// already have reported), so leaks_found() is the check a test makes on
-/// itself and Handover.NoProcessOutlivesItsTest holds that check to both
-/// answers.
-class TestStarted {
-public:
-    TestStarted();
-    /// For a process no guard owns (nowhere): records nothing, stops nothing.
-    explicit TestStarted(std::nullptr_t) : parent_(0) {}
-    ~TestStarted();
-    TestStarted(const TestStarted &) = delete;
-    TestStarted &operator=(const TestStarted &) = delete;
-
-    /// Records PID as a process this test started, with the start clock it
-    /// has now (a recycled PID is a different process and is never signalled).
-    /// A PID of this process, or one that is not running, is not recorded.
-    /// Everything recorded is persisted to WS_STARTED_RECORD, or to RECORD
-    /// when given (a test's own record for a child it runs this binary into).
-    void add(pid_t pid, const std::string &record = "");
-
-    /// SIGKILLs and reaps every recorded PID that is still the process that
-    /// was recorded, and returns the PIDs that were running when it looked.
-    /// Called by the destructor; a test may call it earlier to make the stop
-    /// part of the case.
-    std::vector<pid_t> stop_all();
-
-    /// Signals nothing: the recorded PIDs that are still alive now. A start
-    /// clock that no longer matches is not a leftover, it is another process.
-    std::vector<pid_t> leftovers() const;
-
-
-private:
-    pid_t parent_ = ::getpid();
-    std::string record_;                       ///< where add() persists; "" is WS_STARTED_RECORD
-    std::vector<std::pair<pid_t, long>> pids_; ///< PID and its /proc/<pid>/stat start clock at add()
-};
-
-/// What a run before this one lost: the PIDs on RECORD (one "PID START" line
-/// each, the format add() persists), each still alive and still the process it
-/// was recorded as. Spyware-free and papercut-free: nothing is signalled here,
-/// the caller does that and reports, so the same call is the check a run makes
-/// on itself (nothing alive = no leak) and the stop the next run makes.
-std::vector<pid_t> leaked_from_record(const std::string &record);
-
-/// SIGKILLs each PID of PIDS and waits until none is alive (a child of this
-/// process is reaped by waitpid; one it did not fork answers ECHILD and is
-/// reaped by its own parent). Returns the PIDs that are gone.
-std::vector<pid_t> kill_and_reap(const std::vector<pid_t> &pids);
-
-
-/// A guard for a process that is stopped by hand rather than at the end of a
-/// test: it records nothing and stops nothing, so a test can start a process
-/// no guard records (the check's own control).
-TestStarted &nowhere();
-
-/// Reaps DEAD_PID, a left child (os::fork_left) whose own wait ended without
-/// it. Nothing is signalled: the kernel already ended it with this process.
-void reap_left(pid_t dead_pid);
 
 } // namespace ws::test
