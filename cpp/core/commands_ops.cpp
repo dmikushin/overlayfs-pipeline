@@ -240,7 +240,12 @@ public:
     /// usage not included): what main.go:134 logs when dispatch returns it.
     std::string failure_text;
 
-    FlagSpec &string_flag(std::string flag_name, std::string usage, std::string *dest) {
+    /// Each flag's index in `flags`, not a reference to it: push_back may
+    /// reallocate, and a reference into the old block is where the ported
+    /// commands' `FlagSpec &x = flags.int64_flag(...)` (even the one
+    /// int64_flag itself held) went dangling (measured: init reported
+    /// log_max_bytes 2338053640980493422 for a flag given 16777216).
+    std::size_t string_flag(std::string flag_name, std::string usage, std::string *dest) {
         FlagSpec spec;
         spec.name = std::move(flag_name);
         spec.type = FlagType::String;
@@ -251,9 +256,9 @@ public:
         spec.has_default = !dest->empty();
         spec.default_text = go_rune_quote(*dest);
         flags.push_back(std::move(spec));
-        return flags.back();
+        return flags.size() - 1;
     }
-    FlagSpec &int_flag(std::string flag_name, std::string usage, int64_t dest) {
+    std::size_t int_flag(std::string flag_name, std::string usage, int64_t dest) {
         FlagSpec spec;
         spec.name = std::move(flag_name);
         spec.type = FlagType::Int;
@@ -262,14 +267,14 @@ public:
         spec.default_text = std::to_string(dest);
         spec.int_value = dest;
         flags.push_back(std::move(spec));
-        return flags.back();
+        return flags.size() - 1;
     }
-    FlagSpec &int64_flag(std::string flag_name, std::string usage, int64_t dest) {
-        FlagSpec &spec = int_flag(std::move(flag_name), std::move(usage), dest);
-        spec.type = FlagType::Int64;
-        return spec;
+    std::size_t int64_flag(std::string flag_name, std::string usage, int64_t dest) {
+        const std::size_t at = int_flag(std::move(flag_name), std::move(usage), dest);
+        flags[at].type = FlagType::Int64;
+        return at;
     }
-    FlagSpec &uint_flag(std::string flag_name, std::string usage, uint64_t dest) {
+    std::size_t uint_flag(std::string flag_name, std::string usage, uint64_t dest) {
         FlagSpec spec;
         spec.name = std::move(flag_name);
         spec.type = FlagType::Uint64;
@@ -278,16 +283,16 @@ public:
         spec.default_text = std::to_string(dest);
         spec.uint_value = dest;
         flags.push_back(std::move(spec));
-        return flags.back();
+        return flags.size() - 1;
     }
-    FlagSpec &list_flag(std::string flag_name, std::string usage, std::vector<std::string> *dest) {
+    std::size_t list_flag(std::string flag_name, std::string usage, std::vector<std::string> *dest) {
         FlagSpec spec;
         spec.name = std::move(flag_name);
         spec.type = FlagType::List;
         spec.usage = std::move(usage);
         spec.dest_list = dest;
         flags.push_back(std::move(spec));
-        return flags.back();
+        return flags.size() - 1;
     }
 
     /// The usage text PrintDefaults writes for this set: "Usage of NAME:" and
@@ -1293,69 +1298,68 @@ int run_init(const std::vector<std::string> &args) {
     InitConfig cfg;
     std::string out;
     flags.string_flag("config", "path of the config file to create (required)", &out);
-    FlagSpec &root = flags.string_flag("root", "backend directory (required)", &cfg.root);
-    FlagSpec &socket = flags.string_flag("socket", "plugin socket path inside a private directory (required)", &cfg.socket);
-    FlagSpec &state = flags.string_flag("state", "publication/lease state directory (required)", &cfg.state);
-    FlagSpec &view = flags.string_flag("view", "stable build mount path (required)", &cfg.view);
-    FlagSpec &projects =
-        flags.string_flag("projects", "directory of canonical project repositories and settings (empty: none)", &cfg.projects);
+    flags.string_flag("root", "backend directory (required)", &cfg.root);
+    flags.string_flag("socket", "plugin socket path inside a private directory (required)", &cfg.socket);
+    flags.string_flag("state", "publication/lease state directory (required)", &cfg.state);
+    flags.string_flag("view", "stable build mount path (required)", &cfg.view);
+    flags.string_flag("projects", "directory of canonical project repositories and settings (empty: none)", &cfg.projects);
     flags.string_flag("log-file", "JSON audit log path (empty: stderr only)", &cfg.log_file);
-    FlagSpec &log_max = flags.int64_flag("log-max-bytes", "rotate the audit log at this size", cfg.log_max_bytes);
-    FlagSpec &log_keep = flags.int_flag("log-keep", "rotated audit logs to keep", cfg.log_keep);
-    FlagSpec &migrations = flags.int64_flag("migrations-log-max-bytes",
+    const std::size_t log_max = flags.int64_flag("log-max-bytes", "rotate the audit log at this size", cfg.log_max_bytes);
+    const std::size_t log_keep = flags.int_flag("log-keep", "rotated audit logs to keep", cfg.log_keep);
+    const std::size_t migrations = flags.int64_flag("migrations-log-max-bytes",
                                             "bound of <state>/format_migrations.log (0: 1 MiB)", cfg.migrations_log_max_bytes);
-    FlagSpec &line_max = flags.int64_flag(
+    const std::size_t line_max = flags.int64_flag(
         "line-max-bytes", "bound of one pending output line held in memory while a child prints without newlines (0: 1 MiB)",
         cfg.line_max_bytes);
-    FlagSpec &checkpoint = flags.int_flag("checkpoint-depth", "flatten a parent chain of this many layers", cfg.checkpoint_depth);
-    FlagSpec &min_free = flags.uint_flag("min-free-bytes", "free bytes required to admit a build", cfg.min_free_bytes);
-    FlagSpec &default_reservation = flags.uint_flag(
+    const std::size_t checkpoint = flags.int_flag("checkpoint-depth", "flatten a parent chain of this many layers", cfg.checkpoint_depth);
+    const std::size_t min_free = flags.uint_flag("min-free-bytes", "free bytes required to admit a build", cfg.min_free_bytes);
+    const std::size_t default_reservation = flags.uint_flag(
         "default-reservation-bytes",
         "reservation floor of a ledger job kind other than worktree and folder (B3; none is admitted now)",
         cfg.default_reservation_bytes);
-    FlagSpec &default_worktree = flags.uint_flag(
+    const std::size_t default_worktree = flags.uint_flag(
         "default-worktree-reservation-bytes", "reservation of a worktree never measured for its project (B3)",
         cfg.default_worktree_reservation_bytes);
-    FlagSpec &max_backend = flags.uint_flag("max-backend-bytes", "cap on total snapshot usage; 0 disables", cfg.max_backend_bytes);
-    FlagSpec &user_quota = flags.string_flag("user-quota", "auto, required or off", &cfg.user_quota);
-    FlagSpec &maintenance_every = flags.int_flag("maintenance-every", "sweep on every Nth admission", cfg.maintenance_every);
-    FlagSpec &maintenance_min = flags.int_flag("maintenance-min-interval", "seconds between sweeps forced by low space",
+    const std::size_t max_backend = flags.uint_flag("max-backend-bytes", "cap on total snapshot usage; 0 disables", cfg.max_backend_bytes);
+    const std::size_t maintenance_every = flags.int_flag("maintenance-every", "sweep on every Nth admission", cfg.maintenance_every);
+    const std::size_t maintenance_min = flags.int_flag("maintenance-min-interval", "seconds between sweeps forced by low space",
                                                cfg.maintenance_min_interval_seconds);
-    FlagSpec &maintenance = flags.int_flag("maintenance-interval",
+    const std::size_t maintenance = flags.int_flag("maintenance-interval",
                                            "seconds between background sweeps of the serving process",
                                            cfg.maintenance_interval_seconds);
-    FlagSpec &lock_timeout = flags.int_flag("lock-timeout", "seconds to wait for the maintenance lock", cfg.lock_timeout_seconds);
-    FlagSpec &lock_wait =
+    const std::size_t lock_timeout = flags.int_flag("lock-timeout", "seconds to wait for the maintenance lock", cfg.lock_timeout_seconds);
+    const std::size_t lock_wait =
         flags.int_flag("publication-wait", "seconds the long lock waits are bounded by", cfg.lock_wait_seconds);
-    FlagSpec &cleanup = flags.int_flag("cleanup-timeout", "seconds allowed for failure-path RPCs", cfg.cleanup_timeout_seconds);
-    FlagSpec &max_clients = flags.int_flag("max-clients", "client connections the daemon serves at once", cfg.max_clients);
-    FlagSpec &max_clients_per_uid = flags.int_flag(
+    const std::size_t cleanup = flags.int_flag("cleanup-timeout", "seconds allowed for failure-path RPCs", cfg.cleanup_timeout_seconds);
+    const std::size_t max_clients = flags.int_flag("max-clients", "client connections the daemon serves at once", cfg.max_clients);
+    const std::size_t max_clients_per_uid = flags.int_flag(
         "max-clients-per-uid", "of max_clients, connections one peer uid holds at once (0: min(64, max_clients))",
         cfg.max_clients_per_uid);
-    FlagSpec &read_only_clients =
+    const std::size_t read_only_clients =
         flags.int_flag("read-only-clients", "connections kept beside max_clients for read-only commands (0: 16)",
                        cfg.read_only_clients);
-    FlagSpec &request_timeout =
+    const std::size_t request_timeout =
         flags.int_flag("request-timeout", "seconds a client may take to send its request", cfg.request_timeout_seconds);
-    FlagSpec &readonly_plugin = flags.int_flag(
+    const std::size_t readonly_plugin = flags.int_flag(
         "readonly-plugin-timeout",
         "seconds each plugin call of status, list and ps may take before it fails naming the operation",
         cfg.readonly_plugin_timeout_seconds);
-    FlagSpec &sweep_timeout = flags.int_flag(
+    const std::size_t sweep_timeout = flags.int_flag(
         "sweep-timeout", "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)",
         cfg.sweep_timeout_seconds);
-    FlagSpec &quota = flags.uint_flag("quota-bytes", "the service's configured user quota (0: none configured)", cfg.quota_bytes);
-    FlagSpec &restore = flags.int_flag(
+    const std::size_t quota = flags.uint_flag("quota-bytes", "the service's configured user quota (0: none configured)", cfg.quota_bytes);
+    const std::size_t restore = flags.int_flag(
         "restore-timeout",
         "seconds one project's restore (its seed) may run after a store loss before it is killed and retried later",
         cfg.restore_timeout_seconds);
-    FlagSpec &reap = flags.int_flag("reap-interval",
+    const std::size_t reap = flags.int_flag("reap-interval",
                                     "seconds between the daemon's removals of abandoned transient snapshots",
                                     cfg.reap_interval_seconds);
     std::vector<std::string> protect;
     flags.list_flag("protect", "snapshot name every sweep keeps (repeatable)", &protect);
     std::vector<std::string> project_paths;
     flags.list_flag("project-path", "directory under which project paths may lie (repeatable)", &project_paths);
+    flags.string_flag("user-quota", "auto, required or off", &cfg.user_quota);
     flags.string_flag("control", "the daemon's control socket for clients", &cfg.control);
     if (auto code = flags.parse(args); code) {
         // init's dispatch prints the usage of the program on an unknown command
@@ -1367,40 +1371,34 @@ int run_init(const std::vector<std::string> &args) {
         return *code;
     }
     // The flag values land in cfg through the spec's parsed int/uint values.
-    cfg.log_max_bytes = log_max.int_value.value_or(cfg.log_max_bytes);
-    cfg.log_keep = log_keep.int_value.value_or(cfg.log_keep);
-    cfg.migrations_log_max_bytes = migrations.int_value.value_or(cfg.migrations_log_max_bytes);
-    cfg.line_max_bytes = line_max.int_value.value_or(cfg.line_max_bytes);
-    cfg.checkpoint_depth = checkpoint.int_value.value_or(cfg.checkpoint_depth);
-    cfg.min_free_bytes = min_free.uint_value.value_or(cfg.min_free_bytes);
-    cfg.default_reservation_bytes = default_reservation.uint_value.value_or(cfg.default_reservation_bytes);
+    cfg.log_max_bytes = flags.flags[log_max].int_value.value_or(cfg.log_max_bytes);
+    cfg.log_keep = flags.flags[log_keep].int_value.value_or(cfg.log_keep);
+    cfg.migrations_log_max_bytes = flags.flags[migrations].int_value.value_or(cfg.migrations_log_max_bytes);
+    cfg.line_max_bytes = flags.flags[line_max].int_value.value_or(cfg.line_max_bytes);
+    cfg.checkpoint_depth = flags.flags[checkpoint].int_value.value_or(cfg.checkpoint_depth);
+    cfg.min_free_bytes = flags.flags[min_free].uint_value.value_or(cfg.min_free_bytes);
+    cfg.default_reservation_bytes = flags.flags[default_reservation].uint_value.value_or(cfg.default_reservation_bytes);
     cfg.default_worktree_reservation_bytes =
-        default_worktree.uint_value.value_or(cfg.default_worktree_reservation_bytes);
-    cfg.max_backend_bytes = max_backend.uint_value.value_or(cfg.max_backend_bytes);
-    cfg.maintenance_every = maintenance_every.int_value.value_or(cfg.maintenance_every);
+        flags.flags[default_worktree].uint_value.value_or(cfg.default_worktree_reservation_bytes);
+    cfg.max_backend_bytes = flags.flags[max_backend].uint_value.value_or(cfg.max_backend_bytes);
+    cfg.maintenance_every = flags.flags[maintenance_every].int_value.value_or(cfg.maintenance_every);
     cfg.maintenance_min_interval_seconds =
-        maintenance_min.int_value.value_or(cfg.maintenance_min_interval_seconds);
-    cfg.maintenance_interval_seconds = maintenance.int_value.value_or(cfg.maintenance_interval_seconds);
-    cfg.lock_timeout_seconds = lock_timeout.int_value.value_or(cfg.lock_timeout_seconds);
-    cfg.lock_wait_seconds = lock_wait.int_value.value_or(cfg.lock_wait_seconds);
-    cfg.cleanup_timeout_seconds = cleanup.int_value.value_or(cfg.cleanup_timeout_seconds);
-    cfg.max_clients = max_clients.int_value.value_or(cfg.max_clients);
-    cfg.max_clients_per_uid = max_clients_per_uid.int_value.value_or(cfg.max_clients_per_uid);
-    cfg.read_only_clients = read_only_clients.int_value.value_or(cfg.read_only_clients);
-    cfg.request_timeout_seconds = request_timeout.int_value.value_or(cfg.request_timeout_seconds);
-    cfg.readonly_plugin_timeout_seconds = readonly_plugin.int_value.value_or(cfg.readonly_plugin_timeout_seconds);
-    cfg.sweep_timeout_seconds = sweep_timeout.int_value.value_or(cfg.sweep_timeout_seconds);
-    cfg.quota_bytes = quota.uint_value.value_or(cfg.quota_bytes);
-    cfg.restore_timeout_seconds = restore.int_value.value_or(cfg.restore_timeout_seconds);
-    cfg.reap_interval_seconds = reap.int_value.value_or(cfg.reap_interval_seconds);
+        flags.flags[maintenance_min].int_value.value_or(cfg.maintenance_min_interval_seconds);
+    cfg.maintenance_interval_seconds = flags.flags[maintenance].int_value.value_or(cfg.maintenance_interval_seconds);
+    cfg.lock_timeout_seconds = flags.flags[lock_timeout].int_value.value_or(cfg.lock_timeout_seconds);
+    cfg.lock_wait_seconds = flags.flags[lock_wait].int_value.value_or(cfg.lock_wait_seconds);
+    cfg.cleanup_timeout_seconds = flags.flags[cleanup].int_value.value_or(cfg.cleanup_timeout_seconds);
+    cfg.max_clients = flags.flags[max_clients].int_value.value_or(cfg.max_clients);
+    cfg.max_clients_per_uid = flags.flags[max_clients_per_uid].int_value.value_or(cfg.max_clients_per_uid);
+    cfg.read_only_clients = flags.flags[read_only_clients].int_value.value_or(cfg.read_only_clients);
+    cfg.request_timeout_seconds = flags.flags[request_timeout].int_value.value_or(cfg.request_timeout_seconds);
+    cfg.readonly_plugin_timeout_seconds = flags.flags[readonly_plugin].int_value.value_or(cfg.readonly_plugin_timeout_seconds);
+    cfg.sweep_timeout_seconds = flags.flags[sweep_timeout].int_value.value_or(cfg.sweep_timeout_seconds);
+    cfg.quota_bytes = flags.flags[quota].uint_value.value_or(cfg.quota_bytes);
+    cfg.restore_timeout_seconds = flags.flags[restore].int_value.value_or(cfg.restore_timeout_seconds);
+    cfg.reap_interval_seconds = flags.flags[reap].int_value.value_or(cfg.reap_interval_seconds);
     cfg.protect = protect;
     cfg.project_paths = project_paths;
-    (void)root;
-    (void)socket;
-    (void)state;
-    (void)view;
-    (void)projects;
-    (void)user_quota;
     ::umask(was);
 
     const auto usage_error = [](const std::string &message) {
