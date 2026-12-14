@@ -1120,36 +1120,9 @@ std::uint64_t dir_bytes(const std::string &root) {
     return total;
 }
 
-struct ObjectsLock {
-    int fd = -1;
-    ~ObjectsLock() {
-        if (fd >= 0) {
-            ::flock(fd, LOCK_UN);
-            ::close(fd);
-        }
-    }
-};
-
-std::expected<ObjectsLock, IoError> lock_objects(const std::string &repo) {
-    const std::string path = repo + ".objects-lock";
-    for (;;) {
-        const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd < 0) {
-            return std::unexpected(IoError(errno, "lock " + path));
-        }
-        if (::flock(fd, LOCK_EX) != 0) {
-            const int e = errno;
-            ::close(fd);
-            return std::unexpected(IoError(e));
-        }
-        struct stat held {};
-        struct stat current {};
-        if (::fstat(fd, &held) == 0 && ::stat(path.c_str(), &current) == 0 && held.st_ino == current.st_ino) {
-            return ObjectsLock{fd};
-        }
-        ::close(fd);
-    }
-}
+// lockShadowObjects is folder_repo.cpp's lock_objects: Go has one
+// lockShadowObjects (folder_agent.go:865), and keep_plan_objects takes the
+// same lock.
 
 std::expected<void, IoError> drop_keeps(const std::string &repo) {
     auto lock = lock_objects(repo);
@@ -1572,7 +1545,21 @@ std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &fold
     if (!out.record_json.empty() && out.record_json.back() == '\n') {
         out.record_json.pop_back();
     }
+    out.body = std::move(*body);
     return out;
+}
+
+std::expected<ShadowSnapshot, RestoreRefusal> read_restore_shadow(const FolderRecord &folder) {
+    // Every refusal below Go's own, read off read_shadow_commit: readRestoreShadow
+    // stats the repository, resolves the ref and reads the commit, and each
+    // failure is one of its three sentences.
+    auto shadow = read_shadow_commit(folder);
+    if (!shadow) {
+        return std::unexpected(RestoreRefusal{shadow.error().to_string()});
+    }
+    // The record's check is read_shadow_snapshot's, over the whole body: the
+    // split, the JSON, the modes and the commit's tree (Go's WTree).
+    return read_shadow_snapshot(shadow->commit, shadow->body);
 }
 
 } // namespace ws

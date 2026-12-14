@@ -289,6 +289,11 @@ TEST(FolderRestoreState, RealShadowCommitIsAccepted) {
     EXPECT_EQ(snap->index_tree, "i");
     EXPECT_EQ(snap->taken, "t");
     EXPECT_TRUE(snap->modes_present);
+    // The record's modes map itself: path -> mode text (folder_restore_go.go
+    // shadowSnapshot.Modes, map[string]string).
+    ASSERT_EQ(snap->modes.size(), 1u);
+    EXPECT_EQ(snap->modes[0].first, "a");
+    EXPECT_EQ(snap->modes[0].second, "100755");
     // {} is a map: accepted, as Go's Unmarshal accepts it (measured PROBE
     // rec[emptyobj]).
     EXPECT_TRUE(ws::read_shadow_snapshot(commit, shadow_commit_body(kTree, "{\"modes\":{}}")));
@@ -321,6 +326,33 @@ TEST(FolderRestoreState, RealShadowCommitRefusalsMatchGo) {
     ASSERT_FALSE(list);
     EXPECT_TRUE(list.error().reason.find("of type map[string]string") != std::string::npos)
         << list.error().reason;
+}
+
+// The modes map as Go's json.Unmarshal reads it: keys sorted by path, and a
+// non-string value refused with Go's UnmarshalTypeError text (measured
+// 2026-12-13, go1.27.1: {"a":1} is "json: cannot unmarshal number into Go
+// struct field shadowSnapshot.modes.a of type string").
+TEST(FolderRestoreState, ModesMapIsParsedAndTyped) {
+    const std::string commit(kCommit);
+    auto snap_of = [&](const std::string &record) { return ws::read_shadow_snapshot(commit, shadow_commit_body(kTree, record)); };
+    auto many = snap_of("{\"modes\":{\"b/c\":\"100755\",\"a\":\"100644\",\"z\":\"100700\"}}");
+    ASSERT_TRUE(many) << many.error().reason;
+    std::vector<std::pair<std::string, std::string>> want = {
+        {"a", "100644"}, {"b/c", "100755"}, {"z", "100700"}};
+    EXPECT_EQ(many->modes, want) << "encoding/json sorts a map's keys";
+    auto empty = snap_of("{\"modes\":{}}");
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->modes.empty());
+    auto number = snap_of("{\"modes\":{\"a\":1}}");
+    ASSERT_FALSE(number);
+    EXPECT_EQ(number.error().reason, "shadow " + commit +
+                                         ": its record does not parse (json: cannot unmarshal number into Go struct field "
+                                         "shadowSnapshot.modes.a of type string)");
+    auto object = snap_of("{\"modes\":{\"a\":{}}}");
+    ASSERT_FALSE(object);
+    EXPECT_EQ(object.error().reason, "shadow " + commit +
+                                         ": its record does not parse (json: cannot unmarshal object into Go struct field "
+                                         "shadowSnapshot.modes.a of type string)");
 }
 
 // A restore job that refuses prints the sentence on stderr and ends with 3

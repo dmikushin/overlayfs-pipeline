@@ -146,6 +146,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project_claim.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore_state.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore_plan.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project.cpp"
@@ -209,6 +211,11 @@ target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>"
 # environment, not a value the test process already cached.
 add_executable(wscore_lifecycle_child "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_child_main.cpp")
 target_link_libraries(wscore_lifecycle_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# Fresh exec for the restore's kill points (folder-planned, folder-applying,
+# folder-written, folder-applied): the same reason as the rechain child.
+add_executable(wscore_restore_child "${CMAKE_CURRENT_SOURCE_DIR}/core/restore_child_main.cpp")
+target_link_libraries(wscore_restore_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -315,6 +322,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
     "WS_LIFECYCLE_CHILD=\"$<TARGET_FILE:wscore_lifecycle_child>\""
+    "WS_RESTORE_CHILD=\"$<TARGET_FILE:wscore_restore_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
