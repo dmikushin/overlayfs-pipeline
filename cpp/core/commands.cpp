@@ -1340,13 +1340,18 @@ std::string slog_text(std::string_view message, const std::vector<std::pair<std:
 }
 
 // config_loader_record is the config loader's own stderr record: slog's text
-// handler at level=ERROR, the message clipped by clipClient, the program as
-// "component" and exit=1 (Go's loader logs through the package logger before
-// dispatch runs, so there is no op, request or invocation).
+// handler at level=ERROR, the WHOLE loader sentence as the message, the
+// program as "component" and exit=1. The loader's error reaches main.go:134's
+// final logger.Error(err.Error(), "exit", code) unclipped: clipClient is
+// argv.go's redaction of a command line, and a loader path is not one
+// (measured: the Go daemon on probe6.py's badquota fixture prints
+// msg="config loader: <path>: user_quota must be auto, required or off, got
+// \"sometimes\"" in full, probe6-review.log status-json-badquota). Go's loader
+// logs through the package logger before dispatch runs, so there is no op,
+// request or invocation.
 std::string config_loader_record(const EngineConfig &cfg, std::string_view sentence) {
     (void)cfg;
-    return slog_text(ws::clip_client(sentence),
-                     {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+    return slog_text(sentence, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
 }
 
 // main.go:134: a command that fails logs its error on stderr as one structured
@@ -1877,8 +1882,8 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
     // Config.validate (config.go): user_quota is one of the three values.
     // Refused here, as Go's config loader refuses it.
     if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
-        // The sentence is not clipped here: config_refusal_text clips the whole
-        // loader error once, as clipClient does around the logger's message.
+        // The sentence is not clipped here nor in config_loader_record: the
+        // record carries the whole loader error.
         EngineConfig refused = cfg;
         refused.error = "config loader: " + cfg.path +
                         ": user_quota must be auto, required or off, got " + go_quote(cfg.user_quota);
@@ -1945,9 +1950,15 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (auto made = mkdir_all_0700(cfg.state); !made) {
         return std::unexpected("commands: create state: " + made.error().to_string());
     }
-    if (auto made = mkdir_all_0700(join_path(cfg.state, "leases")); !made) {
-        return std::unexpected("commands: create leases: " + made.error().to_string());
-    }
+    // No mkdir of <state>/leases: Go's start does not make it. Measured on
+    // this tree's Go daemon (workspaced -tags testhooks, fresh store at
+    // ~/scratch/wst/w7a7/leaseprobe/probe.py): after the start and a status,
+    // <state> holds .reserve boot-id daemon.json format_version space.json
+    // store-id and no leases, and the status omits lease_files. A lease
+    // directory that is there when the C++ daemon starts is counted as
+    // before (tests/protocol/status.golden records lease_files=0 from the Go
+    // daemon on an inited store); Go makes the directory in acquireLease
+    // (ops.go:301) and in init, never in the daemon's start.
     Layout layout;
     layout.root = cfg.root;
     layout.state = cfg.state;
@@ -1991,19 +2002,14 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
 std::string config_refusal_text(const std::string &error) {
     // The configuration is read before main.go's dispatch, in its config
     // loader, so no request id is set and the package logger carries no
-    // op/request/invocation/pid: slog's TextHandler prints the message
-    // clipped by clipClient (as log_failure does not) and the program as
+    // op/request/invocation/pid: slog's TextHandler prints the message (the
+    // WHOLE loader sentence, as in config_loader_record) and the program as
     // "component", and the loader's error wraps validate's sentence, which
     // is not a usageError, so exitCode answers exitFailure.
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    // clipClient wraps the WHOLE loader error, not the path and not the value:
-    // "config loader: <path>: <sentence>" is cut at 64 bytes, so the clipped
-    // text keeps the leading path segment and the count is what remains of the
-    // full sentence (Go, probe6.py badquota: "...(77 more bytes)").
-    return slog_text(ws::clip_client(error),
-                     {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+    return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
 }
 
 int request_main(int argc, char **argv) {

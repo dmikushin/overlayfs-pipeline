@@ -819,19 +819,25 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
 // inside every request (daemon.go runRequestRaw -> runtimeGate ->
 // loadRuntimeConfig), so a daemon given a document validate refuses keeps
 // serving: each request answers exit 1 with the loader's sentence as ONE slog
-// text record, the message clipped by Go's clipClient.
+// text record, the WHOLE sentence as the message.
 //
-// The clipping is Go's and it is measured: the record is the sentence from its
-// first byte (clipClient wraps the whole error), cut at clientClip=64 bytes, so
-// the clipped text is "config loader: <the path's first 50 bytes>" and the
-// count is what is left. Go, the same input under the probe's fixture:
-//   time=... level=ERROR msg="config loader: /home/.../swarm/w7a/probe6/goq...(77 more bytes)"
-//   component=workspaced exit=1
-// (C++ before this test gave 97, having clipped the value and not the path.)
+// The record is not clipped, and that is measured: the Go daemon on the
+// probe's badquota fixture prints the sentence from its first byte to its last
+// (probe6-review.log status-json-badquota):
+//   time=... level=ERROR msg="config loader: <tmpdir>/config.json: user_quota
+//   must be auto, required or off, got \"sometimes\"" component=workspaced exit=1
+// The loader's error goes through main.go:134's final logger.Error unclipped;
+// clipClient is argv.go's redaction of a command line and no loader record
+// passes through it. The fixture's config path is made longer than 64 bytes on
+// purpose: the clip that this test used to compute here would show.
 TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "sometimes");
+    // The sentence's first 64 bytes reach past the fixed wording into the
+    // path, so a clip of any part of it (the whole error, the path alone)
+    // shows as "...(N more bytes)".
+    ASSERT_GT(std::string("config loader: ").size() + config.size(), 64u) << config;
     Server server(dir.path());
     // A document the loader refuses does not stop the daemon: Go serves and
     // refuses each request, with the loader's sentence as the reply's error.
@@ -845,16 +851,17 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     const std::string err = slurp(server.stderr_of(1));
     const std::string sentence = "config loader: " + config +
                                  ": user_quota must be auto, required or off, got \"sometimes\"";
-    // clipClient's own shape on THIS path: whole below 64 bytes, cut on a rune
-    // boundary with the remainder counted above it (cutUTF8; the path is ASCII,
-    // so the cut is the first 64 bytes).
-    const std::string clipped = sentence.size() <= 64
-                                    ? sentence
-                                    : sentence.substr(0, 64) + "...(" + std::to_string(sentence.size() - 64) +
-                                          " more bytes)";
-    const std::string want = " level=ERROR msg=\"" + clipped + "\" component=workspaced exit=1\n";
+    // slog's text handler quotes the message, and its quotes of the go_quote'd
+    // "sometimes" are backslash-escaped: the record keeps the inner ones as
+    // \" (the probe's Go record, probe6-review.log).
+    std::string quoted = sentence;
+    for (std::size_t at = 0; (at = quoted.find('"', at)) != std::string::npos; at += 2) {
+        quoted.replace(at, 1, "\\\"");
+    }
+    const std::string want = " level=ERROR msg=\"" + quoted + "\" component=workspaced exit=1\n";
     EXPECT_EQ(err.rfind("time=", 0), 0u) << err;
     EXPECT_NE(err.find(want), std::string::npos) << err;
+    EXPECT_EQ(err.find("more bytes)"), std::string::npos) << err;
     // One record, and it is the loader's: no request banner, no op/request.
     EXPECT_EQ(static_cast<int>(std::count(err.begin(), err.end(), '\n')), 1) << err;
     EXPECT_EQ(err.find("op="), std::string::npos) << err;
