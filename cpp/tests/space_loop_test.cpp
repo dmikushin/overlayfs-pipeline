@@ -26,8 +26,10 @@
 #include "core/json_go.hpp"
 #include "core/space_ledger.hpp"
 #include "core/space_loop.hpp"
+#include "core/project.hpp"
 #include "core/space_sample.hpp"
 #include "server.hpp"
+#include "sys/stdfs.hpp"
 #include "support.hpp"
 
 namespace {
@@ -346,3 +348,121 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     EXPECT_GE(ticks[1] - ticks[0], 4800) << log; // the next tick is S after the previous
     EXPECT_LT(ticks[1] - ticks[0], 8000) << log;
 }
+
+// The W9F probe's C++ side: space_loop_start and space_loop_once on a fixture
+// laid out by w9f_probe.py, under the environment it sets (W9F_FIXTURE,
+// W9F_OUT, W9F_MODE=probe), writing OUT/cpp.json for the comparison with
+// Go's own run (probe/w9f, a copy of internal/engine). Not in the suite's
+// default run: a probe harness (like hooks_test.cpp's cases), guarded by
+// WS_TESTHOOKS and inert without W9F_MODE=probe.
+#ifdef WS_TESTHOOKS
+TEST(SpaceLoopProbe, OneIterationOnTheFixturesHost) {
+    const char *mode = ::getenv("W9F_MODE");
+    if (mode == nullptr || std::string(mode) != "probe") {
+        GTEST_SKIP() << "W9F_MODE is not probe: the probe runs only under w9f_probe.py";
+    }
+    const std::string dir = ::getenv("W9F_FIXTURE") != nullptr ? ::getenv("W9F_FIXTURE") : "";
+    const std::string out = ::getenv("W9F_OUT") != nullptr ? ::getenv("W9F_OUT") : "";
+    ASSERT_FALSE(dir.empty());
+    ASSERT_FALSE(out.empty());
+    // The fixture's own document, read the way the daemon reads it (so the
+    // project paths and the memory cap are Go's cfg fields).
+    auto cfg = ws::commands::load_serving_config(dir + "/config.json");
+    ASSERT_TRUE(cfg.has_value()) << (cfg ? "" : cfg.error());
+    SpaceLoopInputs inputs;
+    // The fixture's /proc and cgroup tree: it stands under an environ­ment
+    // root, and only this probe's sampler reads it (no other test and no
+    // daemon does; the port reads Go's literal paths).
+    const std::string world = ::getenv("W9F_ROOT") != nullptr ? ::getenv("W9F_ROOT") : "";
+    auto world_path = [&world](const std::string &p) { return world + p; };
+    std::vector<std::string> project_paths;
+    if (!cfg->projects.empty()) {
+        if (auto listing = ovl::sys::stdfs::read_dir(cfg->projects)) {
+            for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
+                if (!entry.name.ends_with(".json")) {
+                    continue;
+                }
+                ws::ProjectConfig pcfg;
+                pcfg.layout.projects = cfg->projects;
+                pcfg.project_paths = project_paths;
+                pcfg.config_path = cfg->path;
+                auto project = ws::load_project(pcfg, entry.name.substr(0, entry.name.size() - 5));
+                if (project && !project->file.path.empty()) {
+                    project_paths.push_back(project->file.path);
+                }
+            }
+        }
+    }
+    inputs.engine_paths =
+        ws::engine_paths(cfg->root, cfg->state, cfg->projects, project_paths);
+    inputs.root = cfg->root;
+    inputs.quota.user_quota = cfg->user_quota;
+    inputs.folder_state_dir = cfg->state + "/folders";
+    inputs.service_cgroup = "";
+    ws::Sampler sampler = ws::Sampler::on_this_host();
+    ws::EnginePaths spaths;
+    spaths.proc_meminfo = world_path("/proc/meminfo");
+    spaths.proc_pressure_dir = world_path("/proc/pressure");
+    spaths.cgroup_root = world_path("/sys/fs/cgroup");
+    spaths.proc_self_cgroup = world_path("/proc/self/cgroup");
+    spaths.proc_self_fd = world_path("/proc/self/fd");
+    spaths.proc_self_mountinfo = world_path("/proc/self/mountinfo");
+    spaths.fuse_conf = world_path("/etc/fuse.conf");
+    sampler.paths = spaths;
+    // The check here reads the fixture's cgroup tree, renamed to the root Go
+    // names: the probe's world root is a fixture the systemd units around
+    // this process do not live in, and Go's run reads it through the strings
+    // w9f_env_probe.go replaces. inputs.service_cgroup is Go's package
+    // variable: setupJobCgroups' service (the daemon has not moved yet, so
+    // <service>/daemon is where it would move to).
+    const char *own_file = ::getenv("W9F_OWN_CGROUP_FILE");
+    std::string own;
+    if (own_file != nullptr) {
+        ws::EnginePaths own_paths = spaths;
+        own_paths.proc_self_cgroup = own_file;
+        own = ws::self_cgroup(own_paths);
+    }
+    // Go's paths, so that Go's cleanup before a stat and the fixture agree:
+    // the fixture's cgroup root is read as /sys/fs/cgroup and its /proc as
+    // /proc, through the paths the sampler above was given.
+    ws::EnginePaths go_paths0;
+    // The delegated service stands under the RUNNING SYSTEM's cgroup path
+    // (/sys/fs/cgroup), whose root this program never reads for its own
+    // services (Go's filepath.WalkDir over it would leave the fixture), so
+    // the services are listed from the fixture's tree and the check gets the
+    // name Go's paths carry: the run's root under "/".
+    std::string service = ws::commands::probe_containing_service(spaths);
+    if (service.size() > world.size()) {
+        service = service.substr(world.size());
+    } else {
+        service = "";
+    }
+    if (const char *go_root = ::getenv("W9F_GO_CGROUP_ROOT"); go_root != nullptr) {
+        go_paths0.cgroup_root = go_root;
+    }
+    inputs.service_cgroup = service + "/daemon";
+    inputs.delegation_error = ws::commands::cgroup_delegation_check_fixture(go_paths0, service, own);
+    SpaceLoopState state = ws::space_loop_start(inputs, sampler);
+    // space_loop_once with the fixture's sampler (the probe's own).
+    ws::SpaceLoopOnce probe_once;
+    probe_once.sample = ws::take_space_sample_with(inputs, sampler);
+    probe_once.short_now = state.ledger.short_now(probe_once.sample);
+    state.ledger.sample = probe_once.sample;
+    probe_once.view = ws::space_view_bytes(state.ledger, probe_once.sample.at, state.delegation, state.running,
+                                           state.episodes);
+    state.ledger.sample = probe_once.sample;
+    write_text(cfg->state + "/space.json", probe_once.view);
+    auto once = std::optional<ws::SpaceLoopOnce>(std::move(probe_once));
+    (void)once;
+    auto oncev = *once;
+    std::vector<std::pair<std::string, ws::json::Value>> rec = {
+        {"delegation", ws::json::Value::string(state.delegation)},
+        {"service_cgroup", ws::json::Value::string(inputs.service_cgroup)},
+        {"delegation_error", ws::json::Value::string(inputs.delegation_error)},
+        {"view", ws::json::Value::string(oncev.view)},
+        {"published", ws::json::Value::string(read_text(cfg->state + "/space.json"))},
+        {"live", ws::json::Value::integer(static_cast<int64_t>(state.ledger.live.size()))},
+    };
+    write_text(out + "/cpp.json", ws::json::Value::object(std::move(rec)).dump() + "\n");
+}
+#endif

@@ -107,6 +107,10 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
 /// "ok" reaches here as an empty error; anything else is used as it stands.
 std::string cgroup_delegation_check(const SpaceLoopInputs &inputs);
 
+/// take_space_sample as the W9F probe runs it: the sampler it is given for
+/// the filesystems and the clock, and INPUTS' engine paths, quota and root.
+SpaceSample take_space_sample_with(const SpaceLoopInputs &inputs, const Sampler &sampler);
+
 } // namespace ws
 
 namespace ws::commands {
@@ -115,6 +119,18 @@ namespace ws::commands {
 /// (Go's function lives with the loop's ledger rather than with the
 /// commands): theCgroups.err as its %v prints it, "" when it is nil.
 std::string cgroup_delegation_check(const SpaceLoopInputs &inputs);
+
+/// The same refusal, reading the paths GIVEN (the probe's fixture stand-in
+/// for /proc and /sys/fs/cgroup) rather than this host's, and taking SERVICE
+/// as setupJobCgroups' service instead of deriving it from the cgroup. Go's
+/// theCgroups is package state its start sets once; this argument is the
+/// probe's way to hand it the value the cached Go side measured.
+std::string cgroup_delegation_check_fixture(const EnginePaths &paths, const std::string &service,
+                                            const std::string &own_file);
+
+/// The fixture's delegated service: the deepest directory under PATHS'
+/// cgroup root whose cgroup.controllers names memory.
+std::string probe_containing_service(const EnginePaths &paths);
 
 } // namespace ws::commands
 

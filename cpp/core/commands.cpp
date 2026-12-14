@@ -2164,11 +2164,11 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
 /// <service>/cgroup.subtree_control must carry memory. A daemon anywhere else
 /// (a session's scope, a cgroup that holds other processes) is not a leaf this
 /// port can cap, and its refusal says so with the path it was given.
-std::string cgroup_delegation_check(const SpaceLoopInputs &) {
-    // Go's selfCgroup: /proc/self/cgroup on this host, rejoined under
-    // /sys/fs/cgroup (the paths are the literal ones Go names).
-    const EnginePaths paths;
-    const std::string own = self_cgroup(paths);
+std::string cgroup_delegation_check_of(const EnginePaths &paths, const std::string *forced = nullptr,
+                                      const std::string *forced_own = nullptr) {
+    // Go's selfCgroup: /proc/self/cgroup, rejoined under /sys/fs/cgroup
+    // (the literal paths Go names, unless the probe's fixture stands in).
+    const std::string own = forced_own != nullptr ? *forced_own : self_cgroup(paths);
     if (own.empty()) {
         return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
     }
@@ -2176,7 +2176,7 @@ std::string cgroup_delegation_check(const SpaceLoopInputs &) {
         return "per-job cgroups unavailable under " + own + ": " + why +
                "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
     };
-    const std::string service = service_cgroup_of(own);
+    const std::string service = forced != nullptr ? *forced : service_cgroup_of(own);
     bool missing = false;
     // jobcgroup.go:48-54, before the leaf check: cgroup.controllers of the
     // SERVICE (which is OWN until the daemon is moved, so the same file).
@@ -2229,6 +2229,39 @@ std::string cgroup_delegation_check(const SpaceLoopInputs &) {
                        go_quote(trim_space(subtree)) + ", and +memory is not set");
     }
     return {};
+}
+
+std::string cgroup_delegation_check(const SpaceLoopInputs &) { return cgroup_delegation_check_of(EnginePaths{}); }
+
+std::string cgroup_delegation_check_fixture(const EnginePaths &paths, const std::string &service,
+                                            const std::string &own_file) {
+    return cgroup_delegation_check_of(paths, &service, &own_file);
+}
+
+std::string probe_containing_service(const EnginePaths &paths) {
+    // Go's filepath.WalkDir under the cgroup root: the deepest directory
+    // whose cgroup.controllers names memory (the units between the root and
+    // a scope name none, so the scope's service is the one that does; the
+    // root itself is no service, whatever its own file says).
+    struct Walk {
+        std::string service; // none until a directory names memory
+    } walk;
+    std::function<void(const std::string &)> visit = [&](const std::string &dir) {
+        bool missing = false;
+        const std::string controllers = read_file(join_path(dir, "cgroup.controllers"), &missing);
+        if (!missing && has_fields_word(controllers, "memory") && dir.size() > walk.service.size()) {
+            walk.service = dir;
+        }
+        if (auto listing = ovl::sys::stdfs::read_dir(dir)) {
+            for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
+                if (entry.ok() && S_ISDIR(entry.metadata->st_mode)) {
+                    visit(entry.path);
+                }
+            }
+        }
+    };
+    visit(paths.cgroup_root);
+    return walk.service;
 }
 
 std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
