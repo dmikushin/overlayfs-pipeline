@@ -50,6 +50,24 @@ void write_text(const std::string &path, const std::string &text) {
     out << text;
 }
 
+// A fixture host's cgroup tree, as EnginePaths names it: DIR/proc/self/cgroup
+// (what selfCgroup reads) and DIR/sys/fs/cgroup as the root, with
+// OWN_CGROUP's cgroup.controllers, cgroup.procs and cgroup.subtree_control
+// written under the root. Returns the EnginePaths a caller sets for
+// SpaceLoopInputs::cgroup_paths.
+ws::EnginePaths cgroup_fixture(const std::string &dir, const std::string &own_cgroup, const std::string &controllers,
+                               const std::string &procs, const std::string &subtree = "+memory") {
+    const std::string leaf = dir + "/sys/fs/cgroup" + own_cgroup;
+    write_text(dir + "/proc/self/cgroup", "0::" + own_cgroup + "\n");
+    write_text(leaf + "/cgroup.controllers", controllers + "\n");
+    write_text(leaf + "/cgroup.procs", procs + "\n");
+    write_text(leaf + "/cgroup.subtree_control", subtree + "\n");
+    ws::EnginePaths paths;
+    paths.cgroup_root = dir + "/sys/fs/cgroup";
+    paths.proc_self_cgroup = dir + "/proc/self/cgroup";
+    return paths;
+}
+
 std::string folder_record(const std::string &id, const std::string &project, uint64_t cap) {
     return "{\"id\":\"" + id + "\",\"project\":\"" + project + "\",\"owner_uid\":1000,\"owner_gid\":1000,"
            "\"generation\":\"alpha.3.git-" + std::string(40, 'a') +
@@ -174,37 +192,27 @@ TEST(SpaceLoop, StartSaysWhyTheLeafIsNotCapped) {
               "memory controller is not delegated");
 }
 
-// The check's happy path, which the fixture of StartBooksTheFoldersThatLoad
-// never reaches (its cgroup root is a directory that does not exist): a
-// fixture whole host whose daemon IS its own leaf (/proc/self/cgroup says
-// .../svc/daemon, whose service delegates memory), injected through the paths
-// a caller sets -- the same field a deployed daemon leaves at Go's literals.
-TEST(SpaceLoop, StartIsOkOnADaemonThatIsItsOwnCappedLeaf) {
+// setupJobCgroups' refusals on a fixture host whose cgroup tree the caller
+// supplies through SpaceLoopInputs::cgroup_paths (its /proc/self/cgroup by the
+// same struct), with the pid sentence the branch first got wrong.
+TEST(SpaceLoop, StartTakesGoPidsRefusalAndPassesForTheDaemonAlone) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
-    const std::string world = f.root + "/world";
-    write_text(world + "/proc/self/cgroup", "0::/user.slice/svc.scope/daemon\n");
-    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/cgroup.controllers", "cpuset cpu io memory pids\n");
-    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/cgroup.subtree_control", "+memory +pids\n");
-    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/daemon/cgroup.procs", "4242\n");
-    f.inputs.cgroup_paths.proc_self_cgroup = world + "/proc/self/cgroup";
-    f.inputs.cgroup_paths.cgroup_root = world + "/sys/fs/cgroup";
-    f.inputs.delegation_error = ws::commands::cgroup_delegation_check(f.inputs);
-    EXPECT_EQ(f.inputs.delegation_error, "");
-    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
-    EXPECT_EQ(state.delegation, "ok");
-
-    // The same leaf without the session's delegation: cgroup.controllers of
-    // the service names no memory, and the refusal names that service.
-    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/cgroup.controllers", "cpuset cpu io pids\n");
-    f.inputs.delegation_error = ws::commands::cgroup_delegation_check(f.inputs);
-    EXPECT_EQ(f.inputs.delegation_error,
-              "per-job cgroups unavailable under " + world +
-                  "/sys/fs/cgroup/user.slice/svc.scope: the memory controller is not delegated "
-                  "(cgroup.controllers: \"cpuset cpu io pids\"); run the daemon in a delegated cgroup of its own "
-                  "(systemd Delegate=yes)");
+    const std::string own = "/user.slice/user@1000.service/w9g.scope/daemon";
+    const std::string self = std::to_string(::getpid());
+    const std::string host = dir.path() + "/host";
+    auto with_pids = [&](const std::string &procs) {
+        f.inputs.cgroup_paths = cgroup_fixture(host, own, "cpuset cpu io memory pids", procs);
+        return ws::commands::cgroup_delegation_check(f.inputs);
+    };
+    // Go's own branch, one extra pid: the cgroup holds a process that is not
+    // this one, and Go names it.
+    EXPECT_NE(with_pids(self + "\n4242\n").find("the cgroup also holds pids 4242"), std::string::npos);
+    // Two extra pids: Go joins the file's order with commas.
+    EXPECT_NE(with_pids("11758\n" + self + "\n541360\n").find("the cgroup also holds pids 11758,541360"), std::string::npos);
+    // This process alone: Go reads no other pid, the leaf passes.
+    EXPECT_EQ(with_pids(self + "\n"), "");
 }
-
 TEST(SpaceLoop, OneIterationPublishesTheView) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);

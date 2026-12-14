@@ -2699,10 +2699,10 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
     inputs.quota.user_quota = cfg.user_quota;
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = service_cgroup();
-    // The check runs on startSpaceLoop's call, not here: Go reads what
-    // setupJobCgroups left in theCgroups, under this host's cgroup root. A
-    // caller that stands the host in a fixture sets cgroup_paths and runs
-    // cgroup_delegation_check itself.
+    // setupJobCgroups' refusal, read under inputs.cgroup_paths (/sys/fs/cgroup
+    // unless the caller stands the host in a fixture), which is also the root
+    // a sampler measuring these inputs reads.
+    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
     // The daemon's own memory cap, from the document it was started with
     // (service_memory_max_bytes, 0 for the default), so the view's
     // daemon_memory_max is Go's and status copies memory_limit_bytes.
@@ -2787,7 +2787,9 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
     return {};
 }
 
-std::string cgroup_delegation_check(const SpaceLoopInputs &) { return cgroup_delegation_check_of(EnginePaths{}); }
+std::string cgroup_delegation_check(const SpaceLoopInputs &inputs) {
+    return cgroup_delegation_check_of(inputs.cgroup_paths);
+}
 
 std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
     // startSpaceLoop: the ledger's folders, one sample of the engine's
