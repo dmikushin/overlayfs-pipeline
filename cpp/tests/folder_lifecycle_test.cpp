@@ -186,6 +186,10 @@ struct Fixture {
         out.fuse_bin = WS_FUSE_BIN;
         out.snaps = &store;
         out.check_linger = true;
+        // Above zero, so an up lock this create does not release shows up as a
+        // wait here, not as a silent one-try success (lock_timeout 0 is Go's
+        // upLock, not upLockWithin).
+        out.lock_timeout = std::chrono::milliseconds{5000};
         return out;
     }
 
@@ -433,11 +437,74 @@ TEST(FolderLifecycle, OverlayCreateRefusesABaseCommit) {
     EXPECT_NE(ran.error().to_string().find("overlay base"), std::string::npos);
 }
 
+// pinOverlayFolder waits on the base's up lock for upLockWithin's wait
+// (cfg.lockTimeout()) and a busy base is refused with upLockWithin's text. A
+// base with no committed version has nothing to pin: the refusal is
+// overlayCreateBase's, from folder.go:878, and it comes under that lock.
+TEST(FolderLifecycle, OverlayCreateRefusesABaseWithNoVersionYet) {
+    Fixture fixture("noversion");
+    auto world = fixture.world();
+    world.lock_timeout = std::chrono::milliseconds{200};
+    ASSERT_TRUE(std::filesystem::remove(ws::overlay_versions_path(fixture.overlay_cfg(), "ov")));
+    // A child holds the up lock; it dies at this process's end, so it cannot
+    // outlive the test.
+    const std::string up = ws::folder_up_lock_path(fixture.layout, "ov");
+    int ready[2] = {-1, -1};
+    ASSERT_EQ(::pipe(ready), 0);
+    const pid_t holder_pid = ::fork();
+    ASSERT_GE(holder_pid, 0);
+    if (holder_pid == 0) {
+        ::close(ready[0]);
+        if (!ws::test::set_parent_death_signal(ws::test::kChildDeathSignal)) {
+            ::_exit(127);
+        }
+        // The fixture leaves state/locks to whoever takes the first lock.
+        std::filesystem::create_directories(std::filesystem::path(up).parent_path());
+        const int fd = ::open(up.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        const int ok = fd >= 0 && ::flock(fd, LOCK_EX) == 0 ? 0 : errno;
+        (void)::write(ready[1], &ok, sizeof(ok));
+        // A signal (the parent's death signal, if it fires) interrupts pause
+        // and returns; the fd stays. Loop here, never back to the flock: a
+        // holder that re-entered flock(LOCK_EX) on its own fd would wait on
+        // its own lock and never answer the create.
+        for (;;) {
+            ::pause();
+        }
+    }
+    ::close(ready[1]);
+    int holder_errno = -1;
+    ASSERT_EQ(::read(ready[0], &holder_errno, sizeof(holder_errno)), static_cast<ssize_t>(sizeof(holder_errno)));
+    ::close(ready[0]);
+    ASSERT_EQ(holder_errno, 0);
+    const auto started = std::chrono::steady_clock::now();
+    auto ran = ws::folder_create(world, overlay_spec());
+    const auto took = std::chrono::steady_clock::now() - started;
+    // The held lock is waited for once, for 200ms. A create that re-entered
+    // the wait (the deleted pins list was one more full wait per create) takes
+    // a multiple of it; the bound separates that from this machine's noise.
+    EXPECT_LT(took, std::chrono::seconds{5}) << "create waited " << took.count() << " for a 200ms lock";
+    ASSERT_FALSE(ran) << ran->record.generation;
+    EXPECT_EQ(ran.error().to_string(),
+              "project ov: another up, down or restore is running (lock project ov (" + up +
+                  ") not acquired within 200ms; held by pids " + std::to_string(holder_pid) +
+                  "); retry when it is done");
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+}
+
 TEST(FolderLifecycle, OverlayCreateAndReleaseLeaveNothing) {
     Fixture fixture("life");
     auto world = fixture.world();
+    const auto started = std::chrono::steady_clock::now();
     auto ran = ws::folder_create(world, overlay_spec());
+    const auto took = std::chrono::steady_clock::now() - started;
     ASSERT_TRUE(ran) << ran.error().to_string();
+    // A create on a base with a current version and no concurrent up waits on
+    // no lock at all. The deleted pins list made this create wait its own
+    // lock_timeout (5s here, 600s in production) for a pid that was itself.
+    // Measured with the list put back: 6.7s here, and one run of this binary
+    // took 24.7s on a machine loading 60 while an unstaged create takes 0.6s
+    // to 0.9s; 5s separates the wait from that machine's noise.
+    EXPECT_LT(took, std::chrono::seconds{5}) << "create of a free base took " << took.count();
     EXPECT_EQ(ran->record.kind, "overlay");
     EXPECT_FALSE(ran->record.git);
     EXPECT_EQ(ran->record.generation, "ov.1.dir-1");

@@ -47,6 +47,10 @@ std::string folder_record_file(const Layout &layout, std::string_view id);
 std::string folder_lock_path(const Layout &layout, std::string_view id);
 std::string folder_job_lock_path(const Layout &layout, std::string_view id);
 
+/// Go's "project-<name>.up.lock" (upLockWithin, project.go:1091): the lock an
+/// up, a down -purge and an overlay folder's version pin contend on.
+std::string folder_up_lock_path(const Layout &layout, std::string_view project);
+
 /// state/folders/<id>.json, MarshalIndent("", " "), trailing newline.
 /// A null git part is JSON null, not an omitted key (journal_folder).
 std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecord &record);
@@ -75,10 +79,10 @@ std::expected<FolderLock, IoError> lock_folder_job(const Layout &layout, std::st
 /// base and gen_commit are the resolved commits; an empty base with a
 /// canonical repository is `git rev-parse refs/heads/published`.
 /// generation is not read for an overlay folder: folder_create resolves the
-/// base's CURRENT version itself, under the base's up lock (pin_overlay_folder,
-/// folder.go:831-862), so a caller's view of the version, taken before a
-/// concurrent up advanced it, cannot be pinned stale. It is still what a git
-/// folder's create reads.
+/// base's CURRENT version itself, in one read under the base's up lock
+/// (pin_overlay_folder, folder.go:831-862), so a caller's view of the version,
+/// taken before a concurrent up advanced it, cannot be pinned stale. It is
+/// still what a git folder's create reads.
 struct FolderCreateSpec {
     std::string project;
     std::string id;

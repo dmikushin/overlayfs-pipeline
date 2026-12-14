@@ -383,6 +383,10 @@ std::string folder_job_lock_path(const Layout &layout, std::string_view id) {
     return join_path(join_path(layout.state, "locks"), "job-" + std::string(id));
 }
 
+std::string folder_up_lock_path(const Layout &layout, std::string_view project) {
+    return join_path(join_path(layout.state, "locks"), "project-" + std::string(project) + ".up.lock");
+}
+
 std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecord &record) {
     if (auto made = ensure_dir(folder_state_dir(layout), 0700); !made) {
         return made;
