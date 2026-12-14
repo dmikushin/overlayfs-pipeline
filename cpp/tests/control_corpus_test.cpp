@@ -534,7 +534,7 @@ Wire round_trip(const Server &server, const Case &c) {
         const std::string path = server.dir() + "/" + name + "-" + std::to_string(paths.size());
         const int file = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
         if (name == "project-file") {
-            const std::string body = "version: 1\nproject: alpha\npath: " + server.dir() + "/src/alpha\n";
+            const std::string body = std::string(64 * 1024 + 1, 'x');
             const ssize_t n = ::write(file, body.data(), body.size());
             (void)n;
             ::lseek(file, 0, SEEK_SET);
@@ -756,7 +756,7 @@ TEST(ControlCorpus, UpDownCommands) {
             if (!line.starts_with("  ")) {
                 break;
             }
-            want += child_stderr(line.substr(2) + "\n", "<tmpdir>", "000000000000");
+            want += child_stderr(line.substr(2) + "\n", dir.path(), wire.request);
             pos = nl == std::string::npos ? golden.size() : nl + 1;
         }
         EXPECT_EQ(child_stderr(wire.stderr_text, dir.path(), wire.request), want)
