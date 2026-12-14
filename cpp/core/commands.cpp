@@ -2085,81 +2085,6 @@ bool has_fields_word(const std::string &text, std::string_view want) {
     return false;
 }
 
-/// TheCgroups.err after setupJobCgroups (jobcgroup.go:32-86): why the
-/// daemon's own leaf cgroup is not capped. This program does not move into,
-/// create or reconfigure a cgroup -- that is the unit's job (Delegate=yes) --
-/// so it answers the question for a daemon that ALREADY is its own leaf, the
-/// only kind whose memory.max can be a cap of its own: OWN must be named
-/// "daemon" (Go's filepath.Base(own) == "daemon", which skips the move), and
-/// <service>/cgroup.subtree_control must carry memory. A daemon anywhere else
-/// (a session's scope, a cgroup that holds other processes) is not a leaf this
-/// port can cap, and its refusal says so with the path it was given.
-std::string setup_job_cgroups_error(const SpaceLoopInputs &inputs) {
-    EnginePaths paths;
-    paths.cgroup_root = inputs.cgroup_root;
-    paths.proc_self_cgroup = inputs.proc_self_cgroup;
-    const std::string own = self_cgroup(paths);
-    if (own.empty()) {
-        return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
-    }
-    const auto failing = [&](const std::string &why) {
-        return "per-job cgroups unavailable under " + own + ": " + why +
-               "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
-    };
-    const std::string service = service_cgroup_of(own);
-    bool missing = false;
-    // jobcgroup.go:48-54, before the leaf check: cgroup.controllers of the
-    // SERVICE (which is OWN until the daemon is moved, so the same file).
-    const std::string controllers_path = join_path(service, "cgroup.controllers");
-    const std::string controllers = read_file(controllers_path, &missing);
-    if (missing) {
-        // Go's %v of os.ReadFile's PathError: "open <path>: <err>".
-        return failing("open " + controllers_path + ": no such file or directory");
-    }
-    if (!has_fields_word(controllers, "memory")) {
-        return failing("the memory controller is not delegated (cgroup.controllers: " + go_quote(trim_space(controllers)) + ")");
-    }
-    if (service == own) {
-        // jobcgroup.go:55-69: the daemon is not its own leaf yet. The cap this
-        // port applies is the leaf's memory.max, and this program never moves
-        // a process into <service>/daemon (Go's WriteFile of cgroup.procs), so
-        // the pids the cgroup holds beyond this process are the refusal that
-        // names them; a cgroup holding only this process would be one Go moves
-        // into a leaf, which is a move this port does not make.
-        const std::string procs_path = join_path(own, "cgroup.procs");
-        const std::string procs = read_file(procs_path, &missing);
-        if (missing) {
-            return failing("open " + procs_path + ": no such file or directory");
-        }
-        const std::string self = std::to_string(::getpid());
-        std::string others;
-        for (const std::string &pid : strings_fields(procs)) {
-            if (pid == self) {
-                continue;
-            }
-            if (!others.empty()) {
-                others.push_back(',');
-            }
-            others += pid;
-        }
-        if (!others.empty()) {
-            return failing("the cgroup also holds pids " + others);
-        }
-        std::string why = kDelegationLeafOnly;
-        why.replace(why.find("CGROUP"), 6, own);
-        return failing(why);
-    }
-    const std::string subtree_path = join_path(service, "cgroup.subtree_control");
-    const std::string subtree = read_file(subtree_path, &missing);
-    if (missing) {
-        return failing("open " + subtree_path + ": no such file or directory");
-    }
-    if (subtree.find("memory") == std::string::npos) {
-        return failing("enable +memory in cgroup.subtree_control: the line there is " +
-                       go_quote(trim_space(subtree)) + ", and +memory is not set");
-    }
-    return {};
-}
 
 } // namespace
 
@@ -2221,13 +2146,89 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
     inputs.quota.user_quota = cfg.user_quota;
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = service_cgroup();
-    inputs.delegation_error = setup_job_cgroups_error(inputs);
+    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
     // The daemon's own memory cap, from the document it was started with
     // (service_memory_max_bytes, 0 for the default), so the view's
     // daemon_memory_max is Go's and status copies memory_limit_bytes.
     inputs.project_paths = config_project_paths(cfg.path);
     inputs.service_memory_max_bytes = config_service_memory_max_bytes(cfg.path);
     return inputs;
+}
+
+/// TheCgroups.err after setupJobCgroups (jobcgroup.go:32-86): why the
+/// daemon's own leaf cgroup is not capped. This program does not move into,
+/// create or reconfigure a cgroup -- that is the unit's job (Delegate=yes) --
+/// so it answers the question for a daemon that ALREADY is its own leaf, the
+/// only kind whose memory.max can be a cap of its own: OWN must be named
+/// "daemon" (Go's filepath.Base(own) == "daemon", which skips the move), and
+/// <service>/cgroup.subtree_control must carry memory. A daemon anywhere else
+/// (a session's scope, a cgroup that holds other processes) is not a leaf this
+/// port can cap, and its refusal says so with the path it was given.
+std::string cgroup_delegation_check(const SpaceLoopInputs &) {
+    // Go's selfCgroup: /proc/self/cgroup on this host, rejoined under
+    // /sys/fs/cgroup (the paths are the literal ones Go names).
+    const EnginePaths paths;
+    const std::string own = self_cgroup(paths);
+    if (own.empty()) {
+        return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
+    }
+    const auto failing = [&](const std::string &why) {
+        return "per-job cgroups unavailable under " + own + ": " + why +
+               "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
+    };
+    const std::string service = service_cgroup_of(own);
+    bool missing = false;
+    // jobcgroup.go:48-54, before the leaf check: cgroup.controllers of the
+    // SERVICE (which is OWN until the daemon is moved, so the same file).
+    const std::string controllers_path = join_path(service, "cgroup.controllers");
+    const std::string controllers = read_file(controllers_path, &missing);
+    if (missing) {
+        // Go's %v of os.ReadFile's PathError: "open <path>: <err>".
+        return failing("open " + controllers_path + ": no such file or directory");
+    }
+    if (!has_fields_word(controllers, "memory")) {
+        return failing("the memory controller is not delegated (cgroup.controllers: " + go_quote(trim_space(controllers)) + ")");
+    }
+    if (service == own) {
+        // jobcgroup.go:55-69: the daemon is not its own leaf yet. The cap this
+        // port applies is the leaf's memory.max, and this program never moves
+        // a process into <service>/daemon (Go's WriteFile of cgroup.procs), so
+        // the pids the cgroup holds beyond this process are the refusal that
+        // names them; a cgroup holding only this process would be one Go moves
+        // into a leaf, which is a move this port does not make.
+        const std::string procs_path = join_path(own, "cgroup.procs");
+        const std::string procs = read_file(procs_path, &missing);
+        if (missing) {
+            return failing("open " + procs_path + ": no such file or directory");
+        }
+        const std::string self = std::to_string(::getpid());
+        std::string others;
+        for (const std::string &pid : strings_fields(procs)) {
+            if (pid == self) {
+                continue;
+            }
+            if (!others.empty()) {
+                others.push_back(',');
+            }
+            others += pid;
+        }
+        if (!others.empty()) {
+            return failing("the cgroup also holds pids " + others);
+        }
+        std::string why = kDelegationLeafOnly;
+        why.replace(why.find("CGROUP"), 6, own);
+        return failing(why);
+    }
+    const std::string subtree_path = join_path(service, "cgroup.subtree_control");
+    const std::string subtree = read_file(subtree_path, &missing);
+    if (missing) {
+        return failing("open " + subtree_path + ": no such file or directory");
+    }
+    if (subtree.find("memory") == std::string::npos) {
+        return failing("enable +memory in cgroup.subtree_control: the line there is " +
+                       go_quote(trim_space(subtree)) + ", and +memory is not set");
+    }
+    return {};
 }
 
 std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
@@ -2392,3 +2393,5 @@ int request_main(int argc, char **argv) {
 }
 
 } // namespace ws::commands
+
+

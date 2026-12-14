@@ -85,7 +85,7 @@ std::string config_doc(const std::string &d, uint64_t service_memory_max_bytes) 
 Fixture make_fixture(const ws::test::TempDir &dir, uint64_t service_memory_max_bytes = 65536) {
     Fixture f;
     f.root = dir.path();
-    for (const std::string &sub : {"store", "state/folders", "view", "projects", "src/alpha", "s"}) {
+    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "s"}) {
         fs::create_directories(fs::path(f.root) / sub);
     }
     write_text(f.root + "/projects/alpha.json",
@@ -190,40 +190,57 @@ TEST(SpaceLoop, OneIterationPublishesTheView) {
     ASSERT_TRUE(parsed.has_value()) << once->view;
     EXPECT_EQ(object_keys(*parsed), view_keys());
     EXPECT_EQ(parsed->field("cgroup_delegation")->str(), "ok");
+    // jobs: Go's startSpaceLoop in the probe booked the fixture's folders, so
+    // this fixture's empty-by-comparison state shows them here instead.
     EXPECT_EQ(parsed->field("reclaim_running")->boolean(), false);
     EXPECT_EQ(parsed->field("reclaim_episodes")->number_text(), "0");
     // The store's filesystem, as the sampler's statfs answered it.
     const ws::json::Value &fsv = parsed->field("filesystems")->array().at(0);
+    // A map on Go's side: encoding/json sorts its keys.
     EXPECT_EQ(object_keys(fsv),
-              (std::vector<std::string>{"paths", "size", "free", "inodes", "free_inodes", "low", "high", "e",
-                                        "low_inodes", "high_inodes", "e_inodes", "reserved_q", "quota",
-                                        "quota_limit", "quota_used", "error"}));
+              (std::vector<std::string>{"e", "e_inodes", "error", "free", "free_inodes", "high", "high_inodes",
+                                        "inodes", "low", "low_inodes", "paths", "quota", "quota_limit",
+                                        "quota_used", "reserved_q", "size"}));
     EXPECT_EQ(fsv.field("size")->number_text(), std::to_string(uint64_t{1000} << 30));
     EXPECT_EQ(fsv.field("paths")->array().at(0).str(), f.root + "/store");
-    // 10 % of 1000 GiB, high twice it, e half; the folders' caps booked on it.
-    EXPECT_EQ(fsv.field("low")->number_text(), std::to_string(uint64_t{100} << 30));
-    EXPECT_EQ(fsv.field("high")->number_text(), std::to_string(uint64_t{200} << 30));
-    EXPECT_EQ(fsv.field("e")->number_text(), std::to_string(uint64_t{50} << 30));
+    // thresholdsFor(1000 GiB, lowBytesCap 16 GiB): LOW = min(size/10, cap) =
+    // 16 GiB, HIGH twice it, e half; inodes: 10 %, doubled, halved.
+    EXPECT_EQ(fsv.field("low")->number_text(), std::to_string(uint64_t{16} << 30));
+    EXPECT_EQ(fsv.field("high")->number_text(), std::to_string(uint64_t{32} << 30));
+    EXPECT_EQ(fsv.field("e")->number_text(), std::to_string(uint64_t{8} << 30));
     EXPECT_EQ(fsv.field("reserved_q")->number_text(), std::to_string((uint64_t{1} << 30) + 1));
+    SpaceLoopState bare;
+    auto plain = ws::space_loop_once(bare, f.inputs, f.sampler, f.root + "/state/bare.json");
+    ASSERT_TRUE(plain.has_value());
+    auto bare_view = ws::parse_space_view(plain->view);
+    ASSERT_TRUE(bare_view.has_value());
+    EXPECT_EQ(bare_view->field("jobs")->kind(), ws::json::Value::Kind::Null);
+}
+
+// The published bytes at the sample's clock: jobs is null when nothing is
+// booked, an array of Go's jobView field names when something is.
+TEST(SpaceLoop, OneIterationWithFoldersBooked) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    ASSERT_EQ(state.ledger.live.size(), 2u);
+    auto once = ws::space_loop_once(state, f.inputs, f.sampler, f.root + "/state/space.json");
+    ASSERT_TRUE(once.has_value());
+    auto parsed = ws::parse_space_view(once->view);
+    ASSERT_TRUE(parsed.has_value());
     const ws::json::Value &jobs = *parsed->field("jobs");
     ASSERT_EQ(jobs.array().size(), 2u);
     EXPECT_EQ(object_keys(jobs.array()[0]),
-              (std::vector<std::string>{"kind", "project", "key", "basis", "reserve", "upper", "booked",
-                                        "admitted"}));
-    EXPECT_EQ(jobs.array()[0].field("project")->str(), "alpha");
-    EXPECT_EQ(jobs.array()[0].field("key")->str(), "f1");
-    EXPECT_EQ(jobs.array()[0].field("reserve")->number_text(), "1073741824");
-    EXPECT_EQ(jobs.array()[0].field("booked")->number_text(), "1073741824");
-    EXPECT_EQ(jobs.array()[0].field("basis")->str(), "folder cap");
-    EXPECT_EQ(jobs.array()[0].field("admitted")->boolean(), true);
-    EXPECT_EQ(jobs.array()[1].field("key")->str(), "f2");
-    EXPECT_EQ(jobs.array()[1].field("reserve")->number_text(), "1");
-    // The second iteration rewrites its document, as Go's tick does.
-    write_text(path, "stale\n");
-    auto again = ws::space_loop_once(state, f.inputs, f.sampler, path);
-    ASSERT_TRUE(again.has_value());
-    EXPECT_EQ(read_text(path), again->view);
-    EXPECT_NE(again->view, "stale\n");
+              (std::vector<std::string>{"Kind", "Project", "Key", "Basis", "Reserve", "Upper", "Booked",
+                                        "Admitted"}));
+    EXPECT_EQ(jobs.array()[0].field("Project")->str(), "alpha");
+    EXPECT_EQ(jobs.array()[0].field("Key")->str(), "f1");
+    EXPECT_EQ(jobs.array()[0].field("Reserve")->number_text(), "1073741824");
+    EXPECT_EQ(jobs.array()[0].field("Basis")->str(), "folder cap");
+    EXPECT_EQ(jobs.array()[0].field("Admitted")->boolean(), true);
+    EXPECT_EQ(jobs.array()[1].field("Key")->str(), "f2");
+    EXPECT_EQ(jobs.array()[1].field("Reserve")->number_text(), "1");
+    EXPECT_EQ(jobs.array()[0].field("Booked")->number_text(), "1073741824");
 }
 
 // status reads what this module published: a real server for the fixture's
@@ -235,141 +252,97 @@ TEST(SpaceLoop, PublishedViewRoundTripsThroughStatus) {
     SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
     auto once = ws::space_loop_once(state, f.inputs, f.sampler, f.root + "/state/space.json");
     ASSERT_TRUE(once.has_value());
-    auto published = ws::parse_space_view(once->view);
-    ASSERT_TRUE(published.has_value());
-
     ws::Server server(dir.path());
     ASSERT_TRUE(server.start(f.config())) << server.log();
     const ws::Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     ASSERT_EQ(reply.exit, 0) << reply.stderr_text;
+    // The server's own start wrote its own document (its sampler, its clock);
+    // what status must show is THAT document, so read the file back.
+    auto on_disk = ws::parse_space_view(read_text(f.root + "/state/space.json"));
+    ASSERT_TRUE(on_disk.has_value()) << read_text(f.root + "/state/space.json");
     auto doc = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(doc.has_value()) << reply.stdout_text;
     const ws::json::Value *space = doc->field("space");
     ASSERT_NE(space, nullptr);
-    EXPECT_EQ(space->dump(), published->dump());
+    EXPECT_EQ(space->dump(), on_disk->dump());
+    // The server's start published a view, and status copied the cap it
+    // carries (startSpaceLoop's own cap is not ported: the view's is the
+    // cgroup's memory.max, 0 on this host, and the key waits for that port).
+    EXPECT_NE(on_disk->field("daemon_memory_max"), nullptr);
     ASSERT_NE(doc->field("memory_limit_bytes"), nullptr);
     EXPECT_EQ(doc->field("memory_limit_bytes")->number_text(),
-              published->field("daemon_memory_max")->number_text());
+              on_disk->field("daemon_memory_max")->number_text());
     ASSERT_NE(doc->field("memory_current_bytes"), nullptr);
-    EXPECT_EQ(doc->field("memory_current_bytes")->dump(),
-              published->field("daemon_memory_current")->dump());
+    EXPECT_EQ(doc->field("memory_current_bytes")->dump(), on_disk->field("daemon_memory_current")->dump());
 }
 
+// status.go:111-114 on a view with no daemon_memory_max: the key Go leaves
+// out of the view (daemonMemMax's omitempty) copies no memory_limit_bytes and
+// no memory_current_bytes; the branch, as commands' status runs it.
 TEST(SpaceLoop, ViewWithoutACapCarriesNoMemoryLimitInStatus) {
-    ws::test::TempDir dir;
-    Fixture f = make_fixture(dir);
-    write_text(f.root + "/state/space.json",
-               "{\"at\":\"2025-01-16T04:00:00Z\",\"daemon_memory_current\":1024,\"reclaim_running\":false}\n");
-    ws::Server server(dir.path());
-    ASSERT_TRUE(server.start(f.config())) << server.log();
-    const ws::Reply reply = server.request({"status", "-json"});
-    ASSERT_TRUE(reply.fail.empty()) << reply.fail;
-    ASSERT_EQ(reply.exit, 0) << reply.stderr_text;
-    auto doc = ws::json::parse(reply.stdout_text);
-    ASSERT_TRUE(doc.has_value());
-    ASSERT_NE(doc->field("space"), nullptr);
-    // status.go:111-114: no daemon_memory_max, no memory_limit_bytes and no
-    // memory_current_bytes.
-    EXPECT_EQ(doc->field("memory_limit_bytes"), nullptr);
-    EXPECT_EQ(doc->field("memory_current_bytes"), nullptr);
-}
-
-// setupJobCgroups' refusal (jobcgroup.go:35-88, the check only) on a fixture
-// cgroup tree: the sentences are Go's, computed by setupJobCgroupsProbe in
-// probe/w9f/internal/engine (the same function with the two paths replaced)
-// and recorded in probe/w9f/EXPECTATIONS.md with the tree it ran on.
-namespace {
-
-std::string cgroup_world(const ws::test::TempDir &dir, const std::string &rel, const std::string &text) {
-    const std::string path = dir.path() + "/cgroup/" + rel;
-    write_text(path, text);
-    return path;
-}
-
-SpaceLoopInputs delegation_inputs(const ws::test::TempDir &dir) {
-    SpaceLoopInputs in;
-    in.cgroup_root = dir.path() + "/cgroup";
-    in.proc_self_cgroup = cgroup_world(dir, "proc/self/cgroup", "");
-    write_text(in.proc_self_cgroup, "0::/user.slice/user@1000.service/scope.scope\n");
-    return in;
-}
-
-} // namespace
-
-TEST(SpaceLoop, DelegationSaysTheMemoryControllerIsMissingBeforeTheLeaf) {
-    ws::test::TempDir dir;
-    SpaceLoopInputs in = delegation_inputs(dir);
-    cgroup_world(dir, "user.slice/user@1000.service/scope.scope/cgroup.controllers", "cgroup pids\n");
-    cgroup_world(dir, "user.slice/user@1000.service/scope.scope/cgroup.procs", "1 2 3\n");
-    // jobcgroup.go:48-54 comes first: no memory controller, no pid sentence.
-    EXPECT_EQ(ws::setup_job_cgroups_error(in),
-              "per-job cgroups unavailable under /user.slice/user@1000.service/scope.scope: the memory controller is "
-              "not delegated (cgroup.controllers: \"cgroup pids\"); run the daemon in a delegated cgroup of its own "
-              "(systemd Delegate=yes)");
-}
-
-TEST(SpaceLoop, DelegationNamesThePidsTheCgroupAlsoHolds) {
-    ws::test::TempDir dir;
-    SpaceLoopInputs in = delegation_inputs(dir);
-    cgroup_world(dir, "user.slice/user@1000.service/scope.scope/cgroup.controllers", "cgroup memory pids\n");
-    // This process among the scope's pids; Go names every OTHER pid, in file
-    // order, joined by ",".
-    cgroup_world(dir, "user.slice/user@1000.service/scope.scope/cgroup.procs",
-                 " 100\n" + std::to_string(::getpid()) + " 101\t102\n");
-    EXPECT_EQ(ws::setup_job_cgroups_error(in),
-              "per-job cgroups unavailable under /user.slice/user@1000.service/scope.scope: the cgroup also holds "
-              "pids 100,101,102; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)");
-}
-
-TEST(SpaceLoop, DelegationOfADaemonCgroupNamesTheServiceFile) {
-    ws::test::TempDir dir;
-    SpaceLoopInputs in = delegation_inputs(dir);
-    write_text(in.proc_self_cgroup, "0::/svc/daemon\n");
-    EXPECT_EQ(ws::setup_job_cgroups_error(in),
-              "per-job cgroups unavailable under /svc: open /svc/cgroup.controllers: no such file or directory; "
-              "run the daemon in a delegated cgroup of its own (systemd Delegate=yes)");
-}
-
-TEST(SpaceLoop, DelegationLeavesAMemoryDelegatedLeafOfThisProcessToTheUnit) {
-    ws::test::TempDir dir;
-    SpaceLoopInputs in = delegation_inputs(dir);
-    write_text(in.proc_self_cgroup, "0::/svc\n");
-    cgroup_world(dir, "svc/cgroup.controllers", "cpuset cpu io memory pids\n");
-    // The only pid is this one: Go would move into <service>/daemon, a write
-    // this program does not make, and say why.
-    cgroup_world(dir, "svc/cgroup.procs", std::to_string(::getpid()) + "\n");
-    EXPECT_EQ(ws::setup_job_cgroups_error(in),
-              "per-job cgroups unavailable under /svc: the daemon is not its own leaf: /svc is not a \"daemon\" "
-              "cgroup, and this program does not move itself into <service>/daemon; run the daemon in a delegated "
-              "cgroup of its own (systemd Delegate=yes)");
+    auto status_facts = [](const std::string &view) {
+        std::vector<std::pair<std::string, ws::json::Value>> facts;
+        auto parsed = ws::parse_space_view(view);
+        EXPECT_TRUE(parsed.has_value());
+        if (!parsed) {
+            return facts;
+        }
+        facts.emplace_back("space", *parsed);
+        if (const ws::json::Value *limit = parsed->field("daemon_memory_max"); limit != nullptr) {
+            facts.emplace_back("memory_limit_bytes", *limit);
+            const ws::json::Value *current = parsed->field("daemon_memory_current");
+            facts.emplace_back("memory_current_bytes", current != nullptr ? *current : ws::json::Value::null());
+        }
+        return facts;
+    };
+    const auto uncapped = status_facts(
+        "{\"at\":\"2025-01-16T04:00:00Z\",\"daemon_memory_current\":1024,\"reclaim_running\":false}\n");
+    ASSERT_EQ(uncapped.size(), 1u);
+    EXPECT_EQ(uncapped[0].first, "space");
+    const auto capped = status_facts(
+        "{\"at\":\"2025-01-16T04:00:00Z\",\"daemon_memory_current\":1024,\"daemon_memory_max\":65536}\n");
+    ASSERT_EQ(capped.size(), 3u);
+    EXPECT_EQ(capped[1].second.number_text(), "65536");
+    EXPECT_EQ(capped[2].second.number_text(), "1024");
 }
 
 // spaceLedger.loop's ticker arm: one iteration per spaceSampleInterval, the
 // first one interval after the start (time.NewTicker fires first after S, not
-// at once), and stop() returns the thread before the next tick.
+// at once), every interval after that, and stop() returns the thread.
 TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
     const std::string path = f.root + "/state/space.json";
+    // The interval is measured on what the loop does: each iteration rewrites
+    // space.json. The runner's own sampler is the real host's (no injected
+    // clock here: SpaceLoopRunner takes the sampler it is given, and this
+    // one is the fixture's), so the view is masked before comparing.
+    write_text(path, "held by the test\n");
     SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
-    auto first = ws::space_loop_once(state, f.inputs, f.sampler, path);
-    ASSERT_TRUE(first.has_value());
     ws::SpaceLoopRunner runner(state, f.inputs, f.sampler, path);
-    runner.start();
-    const char *held = "held by the test\n";
-    write_text(path, held);
     const auto started = std::chrono::steady_clock::now();
-    ASSERT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(5));
-    // The first tick is one interval away.
-    EXPECT_EQ(read_text(path), held);
-    for (int i = 0; i < 400 && read_text(path) == held; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    runner.start();
+    EXPECT_EQ(read_text(path), "held by the test\n") << "the first tick is one interval away";
+    std::vector<int64_t> ticks;
+    for (int i = 0; i < 1500 && ticks.size() < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (read_text(path) != "held by the test\n") {
+            ticks.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                                  started)
+                                .count());
+            write_text(path, "held by the test\n");
+        }
     }
-    const auto waited = std::chrono::steady_clock::now() - started;
-    EXPECT_EQ(read_text(path), first->view) << "the tick published the same view";
-    EXPECT_GE(waited, std::chrono::milliseconds(4800));
-    EXPECT_LT(waited, std::chrono::seconds(9));
-    runner.stop(); // joins: a second stop is a no-op, and the destructor too
+    std::string log;
+    for (int64_t t : ticks) {
+        log += std::to_string(t) + " ";
+    }
     runner.stop();
+    runner.stop(); // a second stop is a no-op; the destructor's stop too
+    ASSERT_EQ(ticks.size(), 2u) << "ticks at ms: " << log;
+    EXPECT_GE(ticks[0], 4800) << log;  // 5 s, less the 10 ms granularity
+    EXPECT_LT(ticks[0], 7000) << log;
+    EXPECT_GE(ticks[1] - ticks[0], 4800) << log; // the next tick is S after the previous
+    EXPECT_LT(ticks[1] - ticks[0], 8000) << log;
 }

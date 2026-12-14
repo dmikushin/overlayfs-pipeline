@@ -1044,4 +1044,11 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     return cfg;
 }
 
+uint64_t service_memory_max(const ControlConfig &cfg) {
+    if (cfg.service_memory_max_bytes == 0) {
+        return uint64_t{16} << 30;
+    }
+    return static_cast<uint64_t>(cfg.service_memory_max_bytes);
+}
+
 } // namespace ws

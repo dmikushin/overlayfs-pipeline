@@ -78,4 +78,8 @@ extern std::function<std::vector<std::string>(const ControlConfig &)> load_confi
 /// "config loader: ..." naming the operation that failed.
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path);
 
+/// serviceMemoryMax (config.go): the daemon's own memory ceiling -- 16 GiB
+/// unless service_memory_max_bytes says otherwise.
+uint64_t service_memory_max(const ControlConfig &cfg);
+
 } // namespace ws

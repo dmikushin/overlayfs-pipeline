@@ -32,18 +32,18 @@ namespace ws {
 #error "WS_CONTROL: the path of the wscore_control binary of this configuration"
 #endif
 
-std::string slurp(const std::string &path) {
+inline std::string slurp(const std::string &path) {
     std::ifstream in(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
-std::string request_line(const std::vector<std::string> &argv) {
+inline std::string request_line(const std::vector<std::string> &argv) {
     std::vector<std::pair<std::string, ws::json::Value>> fields;
     fields.emplace_back("argv", ws::json::Value::strings(argv));
     return ws::json::Value::object(std::move(fields)).dump() + "\n";
 }
 
-int connect_sock(const std::string &path) {
+inline int connect_sock(const std::string &path) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
@@ -62,7 +62,7 @@ int connect_sock(const std::string &path) {
     return fd;
 }
 
-std::string read_line(int fd, int seconds) {
+inline std::string read_line(int fd, int seconds) {
     timeval tv {};
     tv.tv_sec = seconds;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -81,7 +81,7 @@ std::string read_line(int fd, int seconds) {
     return out;
 }
 
-bool send_with_fds(int fd, const std::string &bytes, const std::vector<int> &rights) {
+inline bool send_with_fds(int fd, const std::string &bytes, const std::vector<int> &rights) {
     iovec iov {};
     iov.iov_base = const_cast<char *>(bytes.data());
     iov.iov_len = bytes.size();
@@ -299,7 +299,7 @@ constexpr int kReplySeconds = 10;
 // round_trip_status sends one request over a fresh connection with the three
 // descriptors on FILES under DIR (1-stdin, 1-stdout, 1-stderr) and returns the
 // reply's exit code, or -1 when the reply is not a JSON object with one.
-int round_trip_status(const std::string &dir) {
+inline int round_trip_status(const std::string &dir) {
     const int fd = connect_sock(dir + "/s/control.sock");
     if (fd < 0) {
         return -1;

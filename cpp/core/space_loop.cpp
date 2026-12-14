@@ -52,6 +52,9 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
     }
     Layout layout;
     layout.root = inputs.root;
+    // The records are loadFolder(<root>.State/folders/<id>.json), and STATE
+    // is the fixture's: Go's cfg.State.
+    layout.state = inputs.folder_state_dir.substr(0, inputs.folder_state_dir.rfind('/'));
     // Go's startSpaceLoop sets l.warm (warmSize: the base's snapshot usage via
     // the control client) and l.ceiling (reservationCeiling: 25 % of MemTotal)
     // just before it books the folders. Nothing calls either of them during

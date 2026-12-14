@@ -54,6 +54,10 @@
 
 namespace {
 
+using ws::slurp;
+using ws::round_trip_status;
+
+
 void write_file(const std::string &path, const std::string &body) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out << body;
@@ -227,10 +231,10 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     write_file(dir.path() + "/state/head", "not a snapshot\n");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log() << "\n" << dir.path();
 
-    const Reply status = server.request({"status"});
+    const ws::Reply status = server.request({"status"});
     ASSERT_TRUE(status.fail.empty()) << status.fail;
     EXPECT_EQ(status.exit, 0);
     const std::string text = status.stdout_text;
@@ -316,7 +320,7 @@ TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     write_file(dir.path() + "/state/head", "not a snapshot\n");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
     // Unverified hypothesis for the sanitizer build only: the request child
@@ -325,7 +329,7 @@ TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
     // come up as a control server that takes this fixture's socket. The
     // release and testhooks builds pass this test; the sanitizer build fails
     // it after the text-form test has run (logs/asan-status3.log).
-    const Reply reply = server.request({"head"});
+    const ws::Reply reply = server.request({"head"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
     EXPECT_EQ(reply.stdout_text, "not a snapshot\n");
@@ -339,11 +343,11 @@ TEST(StatusParity, JsonHeadErrorForAnEmptyAndABadHead) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     const std::string head = dir.path() + "/state/head";
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
     write_file(head, "   \n");
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0);
     auto facts = ws::json::parse(reply.stdout_text);
@@ -374,9 +378,9 @@ TEST(StatusParity, JsonDirsGroupCountsTheLeaseDirectory) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off", true);
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
@@ -421,10 +425,10 @@ TEST(StatusParity, JsonLastSweepPrefersTheLaterDeferredMarker) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
@@ -466,9 +470,9 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
     ASSERT_TRUE(facts->field("quota") != nullptr) << reply.stdout_text;
@@ -508,10 +512,10 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
     write_file(dir.path() + "/state/head", "not a snapshot\n");
     // make_fixture's record is stored_alpha: the probe's second status read
     // (after the record was written) counts no backend dir but reads alpha.
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
     const auto began = std::chrono::steady_clock::now();
-    const Reply reply = server.request({"status", "-json"});
+    const ws::Reply reply = server.request({"status", "-json"});
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
     ASSERT_TRUE(reply.fail.empty()) << reply.fail << " after " << took.count() << " ms";
     EXPECT_EQ(reply.exit, 0);
@@ -568,7 +572,7 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     // path, so a clip of any part of it (the whole error, the path alone)
     // shows as "...(N more bytes)".
     ASSERT_GT(std::string("config loader: ").size() + config.size(), 64u) << config;
-    Server server(dir.path());
+    ws::Server server(dir.path());
     // A document the loader refuses does not stop the daemon: Go serves and
     // refuses each request, with the loader's sentence as the reply's error.
     ASSERT_TRUE(server.start(config)) << server.log();
@@ -617,9 +621,9 @@ TEST(StatusParity, PsNamesABrokenStoredProject) {
                "{\"file\": \"version: 1\\nproject: beta\\npath: " + d +
                    "/elsewhere\\n\", \"epoch\": 1, \"down\": false}\n");
     write_file(d + "/projects/gamma.json", "{not json\n");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
-    const Reply reply = server.request({"ps"});
+    const ws::Reply reply = server.request({"ps"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
     const std::string &out = reply.stdout_text;
