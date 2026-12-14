@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -181,6 +182,26 @@ std::vector<std::string> split_lines(const std::string &text) {
     }
     return lines;
 }
+/// The recording daemon's request id: the 12-hex value after "request=" in
+/// the golden's stderr (every record of the request carries it).
+std::string golden_request_id(const std::string &golden) {
+    for (const std::string &line : split_lines(golden)) {
+        for (const char *mark : {"request=", " (explain: "}) {
+            const auto at = line.find(mark);
+            if (at == std::string::npos) {
+                continue;
+            }
+            const std::string id = line.substr(at + std::char_traits<char>::length(mark), 12);
+            if (id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
+                    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                })) {
+                return id;
+            }
+        }
+    }
+    return {};
+}
+
 
 /// The argv line of one golden, split on spaces.
 std::vector<std::string> golden_argv(const std::string &golden) {
@@ -347,8 +368,25 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
                 exit = line.substr(12);
             }
         }
-        const std::vector<std::string> out_want = replace_volatile(golden_block(golden, "stdout"), f.dir, request_id);
-        const std::vector<std::string> err_want = replace_volatile(golden_block(golden, "stderr"), f.dir, request_id);
+        // The golden holds the recording daemon's own request id: blank it
+        // too, or it survives beside this child's.
+        const std::string golden_id = golden_request_id(golden);
+        // The golden is recorded over one directory; every path in it is this
+        // run's copy of it: <tmpdir> (already the recording's own root) and
+        // that root with its own name are both this run's.
+        std::vector<std::string> want_out = golden_block(golden, "stdout");
+        std::vector<std::string> want_err = golden_block(golden, "stderr");
+        for (std::vector<std::string> *block : {&want_out, &want_err}) {
+            for (std::string &line : *block) {
+                for (std::size_t at = 0; (at = line.find("<tmpdir>")) != std::string::npos;) {
+                    line.replace(at, 8, tmp.path());
+                }
+            }
+        }
+        const std::vector<std::string> out_want =
+            replace_volatile(replace_volatile(want_out, f.dir, golden_id), f.dir, request_id);
+        const std::vector<std::string> err_want =
+            replace_volatile(replace_volatile(want_err, f.dir, golden_id), f.dir, request_id);
         const std::vector<std::string> out_got = replace_volatile(split_lines(run.out), f.dir, request_id);
         const std::vector<std::string> err_got = replace_volatile(split_lines(run.err), f.dir, request_id);
         const int want_exit = std::stoi(exit);

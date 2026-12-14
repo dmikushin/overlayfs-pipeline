@@ -2098,9 +2098,8 @@ struct FlagSet {
 FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                     const std::vector<std::string> &bools);
 
-/// usageError for one command (main.go:560-561, ops.go:35): Go's flag set
-/// writes its usage to stderr when the flags fail to parse, then the command
-/// returns the message alone, which main.go's deferred func records.
+/// usageError for one command (main.go:560-561, ops.go:35): the message Go
+/// returned, which main.go's deferred func records.
 int command_usage_error(std::string_view command, std::string_view message);
 
 /// logger_warn: a WARN record through the process's logger (slog's default
@@ -3179,22 +3178,11 @@ int show_config(const EngineConfig &cfg, const std::string &name) {
     return 0;
 }
 
-/// usageError for one command (main.go:560-561, ops.go:35): Go's flag set
-/// writes its usage to stderr when the flags fail to parse, then the command
-/// returns the message alone, which main.go's deferred func records.
+/// usageError for one command (main.go:560-561, ops.go:35): the message alone,
+/// which main.go's deferred func records. Measured on the daemon: a bad
+/// positional answers with the message only, no usage text.
 int command_usage_error(std::string_view command, std::string_view message) {
-    std::string usage;
-    if (command == "config") {
-        usage = "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
-                "  -project string\n    \tproject name\n";
-    } else if (command == "logs") {
-        usage = "Usage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
-                "  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n"
-                "  -project string\n    \tproject name\n";
-    }
-    if (!usage.empty()) {
-        write_fd(STDERR_FILENO, usage);
-    }
+    (void)command;
     g_last_error = std::string(message);
     return kExitUsage;
 }

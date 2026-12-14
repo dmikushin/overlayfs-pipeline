@@ -7,5 +7,5 @@ reply.exit: 1
 reply.error: 
 stdout: 
 stderr: |
-  workspaced: request e227d8c01f44 (explain: workspaced explain e227d8c01f44)
-  time=<time> level=ERROR msg="logs: no audit record of request 000000000000 in <tmpdir>/f/audit.jsonl and no transcript (open <tmpdir>/f/requests/000000000000.log: no such file or directory)" component=workspaced op=logs request=e227d8c01f44 invocation=<invocation> pid=<pid> exit=1
+  workspaced: request 33b8a67854e6 (explain: workspaced explain 33b8a67854e6)
+  time=<time> level=ERROR msg="logs: no audit record of request 000000000000 in <tmpdir>/f/audit.jsonl and no transcript (open <tmpdir>/f/requests/000000000000.log: no such file or directory)" component=workspaced op=logs request=33b8a67854e6 invocation=<invocation> pid=<pid> exit=1

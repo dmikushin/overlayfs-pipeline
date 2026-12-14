@@ -10,4 +10,4 @@ stdout: |
   {"argv":["exec","-project","p","--","sh","-c","echo s3cret"],"msg":"client request started","op":"run","request":"0123456789ab","time":"t1"}
   {"error":"exit 1 after echo s3cret","level":"ERROR","msg":"failed: echo s3cret","op":"run","project":"alpha","request":"0123456789ab","snapshot":"alpha.1.git-x","time":"t2"}
   # the command's output went to the client and is not retained
-stderr: workspaced: request 72e448635202 (explain: workspaced explain 72e448635202)
+stderr: workspaced: request 7ce92ee46af0 (explain: workspaced explain 7ce92ee46af0)
