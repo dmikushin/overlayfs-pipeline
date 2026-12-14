@@ -75,32 +75,6 @@ ChildResult request_child(const std::vector<std::string> &argv, const std::strin
     return run;
 }
 
-// Go's slog record, reduced to what the probes recorded: "msg=<quoted> exit=N".
-std::string error_line(const std::string &stderr) {
-    const std::size_t at = stderr.find(" level=ERROR ");
-    if (at == std::string::npos) {
-        return {};
-    }
-    // The record up to " eq=" (the attribute slog adds for a bad value) or
-    // the end: "exit=N" and the line's end, which is not part of the message.
-    std::string out = stderr.substr(at + std::string(" level=ERROR ").size());
-    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
-        out.pop_back();
-    }
-    // Drop the volatile attributes: invocation, pid, and the request's op/request.
-    for (const char *key : {" invocation=", " pid="}) {
-        if (const std::size_t k = out.find(key); k != std::string::npos) {
-            const std::size_t stop = out.find(' ', k + 1);
-            out.erase(k, stop == std::string::npos ? std::string::npos : stop - k);
-        }
-    }
-    const std::string drop = " op=sweep request=0123456789ab";
-    if (const std::size_t k = out.find(drop); k != std::string::npos) {
-        out.erase(k, drop.size());
-    }
-    return out;
-}
-
 // Writes the record's bytes to a fresh state, a Go-valid config beside it
 // (the keys validate requires), and runs the command over it.
 // The record's BYTES as WORDS: each a byte in decimal, so a caller writes
@@ -159,7 +133,7 @@ void RunCases(const FormatCase *cases, std::size_t count) {
         std::string err;
         RunOne(c.record, c.length, code, out, err);
         EXPECT_EQ(code, c.code) << "record " << i << ": " << err;
-        EXPECT_EQ(error_line(err), wanted(c.message)) << "record " << i;
+        EXPECT_EQ(the_record(err), wanted(c.message)) << "record " << i;
         EXPECT_TRUE(out.empty()) << "record " << i << ": " << out;
     }
 }
@@ -245,49 +219,49 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         const char *out = "";
     };
     static const Case kCases[] = {
-        {"unknown-field", "{\"no_such_key\":1}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"no_such_key\\\"\" component=workspaced exit=1", nullptr},
-        {"string-for-number", "{\"lock_timeout_seconds\":\"600\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.lock_timeout_seconds of type int\" component=workspaced exit=1", nullptr},
-        {"bool-for-number", "{\"log_keep\":true}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal bool into Go struct field Config.log_keep of type int\" component=workspaced exit=1", nullptr},
-        {"number-for-string", "{\"root\":7}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.root of type string\" component=workspaced exit=1", nullptr},
-        {"list-for-string", "{\"root\":[\"x\"]}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal array into Go struct field Config.root of type string\" component=workspaced exit=1", nullptr},
-        {"object-for-string", "{\"view\":{\"x\":1}}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal object into Go struct field Config.view of type string\" component=workspaced exit=1", nullptr},
-        {"null-for-string", "{\"socket\":null}", {}, 1, "msg=\"config loader: <D>/config.json: socket must be an absolute canonical path other than /, got \\\"\\\"\" component=workspaced exit=1", nullptr},
-        {"string-for-list", "{\"project_paths\":\"src\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.project_paths of type []string\" component=workspaced exit=1", nullptr},
-        {"number-for-list", "{\"protect\":5}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string\" component=workspaced exit=1", nullptr},
-        {"number-in-list", "{\"protect\":[5]}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Config.protect.0 of type string\" component=workspaced exit=1", nullptr},
-        {"control-relative", "{\"control\":\"control.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"control.sock\\\"\" component=workspaced exit=1", nullptr},
-        {"control-root", "{\"control\":\"/\"}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"/\\\"\" component=workspaced exit=1", nullptr},
-        {"projects-relative", "{\"projects\":\"relative-projects\"}", {}, 1, "msg=\"config loader: <D>/config.json: projects must be absolute or empty, got \\\"relative-projects\\\"\" component=workspaced exit=1", nullptr},
-        {"projects-inside-root", "{\"projects\":\"<D>/root/projects\"}", {}, 1, "msg=\"config loader: <D>/config.json: projects \\\"<D>/root/projects\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1", nullptr},
-        {"state-inside-root", "{\"state\":\"<D>/root/state\"}", {}, 1, "msg=\"config loader: <D>/config.json: state \\\"<D>/root/state\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1", nullptr},
-        {"view-equals-root", "{\"view\":\"<D>/root\"}", {}, 1, "msg=\"config loader: <D>/config.json: root \\\"<D>/root\\\" must not be inside or equal to view \\\"<D>/root\\\"; view \\\"<D>/root\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1", nullptr},
-        {"socket-inside-state", "{\"socket\":\"<D>/state/plugin.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: socket \\\"<D>/state/plugin.sock\\\" must not be inside or equal to state \\\"<D>/state\\\"\" component=workspaced exit=1", nullptr},
-        {"log-file-inside-view", "{\"log_file\":\"<D>/view/audit.jsonl\"}", {}, 1, "msg=\"config loader: <D>/config.json: log_file \\\"<D>/view/audit.jsonl\\\" must not be inside or equal to view \\\"<D>/view\\\"\" component=workspaced exit=1", nullptr},
-        {"control-inside-projects", "{\"control\":\"<D>/projects/control.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: control \\\"<D>/projects/control.sock\\\" must not be inside or equal to projects \\\"<D>/projects\\\"\" component=workspaced exit=1", nullptr},
-        {"log-max-low", "{\"log_max_bytes\":4095}", {}, 1, "msg=\"config loader: <D>/config.json: log_max_bytes must be at least 4096\" component=workspaced exit=1", nullptr},
-        {"log-keep-zero", "{\"log_keep\":0}", {}, 1, "msg=\"config loader: <D>/config.json: log_keep must be at least 1\" component=workspaced exit=1", nullptr},
-        {"checkpoint-depth-one", "{\"checkpoint_depth\":1}", {}, 1, "msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1", nullptr},
-        {"user-quota-maybe", "{\"user_quota\":\"maybe\"}", {}, 1, "msg=\"config loader: <D>/config.json: user_quota must be auto, required or off, got \\\"maybe\\\"\" component=workspaced exit=1", nullptr},
-        {"maintenance-every-zero", "{\"maintenance_every\":0}", {}, 1, "msg=\"config loader: <D>/config.json: maintenance_every must be at least 1\" component=workspaced exit=1", nullptr},
-        {"publication-wait-zero", "{\"publication_wait_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: publication_wait_seconds must be at least 1\" component=workspaced exit=1", nullptr},
-        {"max-clients-zero", "{\"max_clients\":0}", {}, 1, "msg=\"config loader: <D>/config.json: max_clients must be at least 1\" component=workspaced exit=1", nullptr},
-        {"reap-zero", "{\"reap_interval_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: reap_interval_seconds must be at least 1\" component=workspaced exit=1", nullptr},
-        {"request-timeout-zero", "{\"request_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: request_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
-        {"cleanup-timeout-zero", "{\"cleanup_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
-        {"sweep-timeout-zero", "{\"sweep_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: sweep_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
-        {"lock-timeout-zero", "{\"lock_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: lock_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
-        {"protect-empty-name", "{\"protect\":[\"\"]}", {}, 1, "msg=\"config loader: <D>/config.json: protect must not contain empty names\" component=workspaced exit=1", nullptr},
-        {"two-problems", "{\"control\":\"control.sock\",\"log_keep\":0}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"control.sock\\\"; log_keep must be at least 1\" component=workspaced exit=1", nullptr},
-        {"all-zero", "{}", {}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; control must be an absolute canonical path other than /, got \\\"\\\"; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got \\\"\\\"; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
-        {"all-missing", "{}", {"root", "socket", "state", "view", "log_file", "projects", "project_paths", "lock_timeout_seconds", "sweep_timeout_seconds"}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; lock_timeout_seconds must be at least 1; sweep_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"unknown-field", "{\"no_such_key\":1}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: unknown field \\\"no_such_key\\\"\" component=workspaced exit=1", nullptr},
+        {"string-for-number", "{\"lock_timeout_seconds\":\"600\"}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.lock_timeout_seconds of type int\" component=workspaced exit=1", nullptr},
+        {"bool-for-number", "{\"log_keep\":true}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal bool into Go struct field Config.log_keep of type int\" component=workspaced exit=1", nullptr},
+        {"number-for-string", "{\"root\":7}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.root of type string\" component=workspaced exit=1", nullptr},
+        {"list-for-string", "{\"root\":[\"x\"]}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal array into Go struct field Config.root of type string\" component=workspaced exit=1", nullptr},
+        {"object-for-string", "{\"view\":{\"x\":1}}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal object into Go struct field Config.view of type string\" component=workspaced exit=1", nullptr},
+        {"null-for-string", "{\"socket\":null}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: socket must be an absolute canonical path other than /, got \\\"\\\"\" component=workspaced exit=1", nullptr},
+        {"string-for-list", "{\"project_paths\":\"src\"}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.project_paths of type []string\" component=workspaced exit=1", nullptr},
+        {"number-for-list", "{\"protect\":5}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string\" component=workspaced exit=1", nullptr},
+        {"number-in-list", "{\"protect\":[5]}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Config.protect.0 of type string\" component=workspaced exit=1", nullptr},
+        {"control-relative", "{\"control\":\"control.sock\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"control.sock\\\"\" component=workspaced exit=1", nullptr},
+        {"control-root", "{\"control\":\"/\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"/\\\"\" component=workspaced exit=1", nullptr},
+        {"projects-relative", "{\"projects\":\"relative-projects\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: projects must be absolute or empty, got \\\"relative-projects\\\"\" component=workspaced exit=1", nullptr},
+        {"projects-inside-root", "{\"projects\":\"<D>/root/projects\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: projects \\\"<D>/root/projects\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1", nullptr},
+        {"state-inside-root", "{\"state\":\"<D>/root/state\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: state \\\"<D>/root/state\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1", nullptr},
+        {"view-equals-root", "{\"view\":\"<D>/root\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: root \\\"<D>/root\\\" must not be inside or equal to view \\\"<D>/root\\\"; view \\\"<D>/root\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1", nullptr},
+        {"socket-inside-state", "{\"socket\":\"<D>/state/plugin.sock\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: socket \\\"<D>/state/plugin.sock\\\" must not be inside or equal to state \\\"<D>/state\\\"\" component=workspaced exit=1", nullptr},
+        {"log-file-inside-view", "{\"log_file\":\"<D>/view/audit.jsonl\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: log_file \\\"<D>/view/audit.jsonl\\\" must not be inside or equal to view \\\"<D>/view\\\"\" component=workspaced exit=1", nullptr},
+        {"control-inside-projects", "{\"control\":\"<D>/projects/control.sock\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: control \\\"<D>/projects/control.sock\\\" must not be inside or equal to projects \\\"<D>/projects\\\"\" component=workspaced exit=1", nullptr},
+        {"log-max-low", "{\"log_max_bytes\":4095}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: log_max_bytes must be at least 4096\" component=workspaced exit=1", nullptr},
+        {"log-keep-zero", "{\"log_keep\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: log_keep must be at least 1\" component=workspaced exit=1", nullptr},
+        {"checkpoint-depth-one", "{\"checkpoint_depth\":1}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1", nullptr},
+        {"user-quota-maybe", "{\"user_quota\":\"maybe\"}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: user_quota must be auto, required or off, got \\\"maybe\\\"\" component=workspaced exit=1", nullptr},
+        {"maintenance-every-zero", "{\"maintenance_every\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: maintenance_every must be at least 1\" component=workspaced exit=1", nullptr},
+        {"publication-wait-zero", "{\"publication_wait_seconds\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: publication_wait_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"max-clients-zero", "{\"max_clients\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: max_clients must be at least 1\" component=workspaced exit=1", nullptr},
+        {"reap-zero", "{\"reap_interval_seconds\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: reap_interval_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"request-timeout-zero", "{\"request_timeout_seconds\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: request_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"cleanup-timeout-zero", "{\"cleanup_timeout_seconds\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"sweep-timeout-zero", "{\"sweep_timeout_seconds\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: sweep_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"lock-timeout-zero", "{\"lock_timeout_seconds\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: lock_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"protect-empty-name", "{\"protect\":[\"\"]}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: protect must not contain empty names\" component=workspaced exit=1", nullptr},
+        {"two-problems", "{\"control\":\"control.sock\",\"log_keep\":0}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"control.sock\\\"; log_keep must be at least 1\" component=workspaced exit=1", nullptr},
+        {"all-zero", "{}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; control must be an absolute canonical path other than /, got \\\"\\\"; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got \\\"\\\"; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"all-missing", "{}", {"root", "socket", "state", "view", "log_file", "projects", "project_paths", "lock_timeout_seconds", "sweep_timeout_seconds"}, 1, "ERROR msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; lock_timeout_seconds must be at least 1; sweep_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
         // The unknown key first, then the badly typed member: Go reports the
         // member it meets first, so APPENDED carries the second one and the
         // SET member is the first.
-        {"unknown-before-badtype", "{\"zzz\":1}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"zzz\\\"\" component=workspaced exit=1", ",\"log_keep\":\"x\""},
-        {"badtype-before-unknown", "{\"log_keep\":\"x\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.log_keep of type int\" component=workspaced exit=1", ",\"zzz\":1"},
-        {"dup-two-unknown", "{}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"bbb\\\"\" component=workspaced exit=1", ",\"bbb\":1,\"aaa\":2"},
-        {"dup-key-bad", "{}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string\" component=workspaced exit=1", ",\"protect\":1"},
-        {"dup-unknown-key", "{}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"zzz\\\"\" component=workspaced exit=1", ",\"zzz\":1"},
+        {"unknown-before-badtype", "{\"zzz\":1}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: unknown field \\\"zzz\\\"\" component=workspaced exit=1", ",\"log_keep\":\"x\""},
+        {"badtype-before-unknown", "{\"log_keep\":\"x\"}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.log_keep of type int\" component=workspaced exit=1", ",\"zzz\":1"},
+        {"dup-two-unknown", "{}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: unknown field \\\"bbb\\\"\" component=workspaced exit=1", ",\"bbb\":1,\"aaa\":2"},
+        {"dup-key-bad", "{}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string\" component=workspaced exit=1", ",\"protect\":1"},
+        {"dup-unknown-key", "{}", {}, 1, "ERROR msg=\"config loader: parse <D>/config.json: json: unknown field \\\"zzz\\\"\" component=workspaced exit=1", ",\"zzz\":1"},
         // A key twice: Go keeps the LAST value (encoding/json decodes member by
         // member), so a good second one outranks a bad first and the config is
         // taken; a bad one last is the refusal. Measured with Go on this host
@@ -300,7 +274,7 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
          "msg=\"sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything\" component=workspaced exit=1",
          ",\"checkpoint_depth\":1,\"checkpoint_depth\":2",
          "kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=false\n"},
-        {"dup-key-last-bad", "{}", {}, 1, "msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1", ",\"checkpoint_depth\":2,\"checkpoint_depth\":1"},
+        {"dup-key-last-bad", "{}", {}, 1, "ERROR msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1", ",\"checkpoint_depth\":2,\"checkpoint_depth\":1"},
     };
     // The end of the JSON value that starts at FROM: a string to its closing
     // quote, an array or an object to its balancing bracket, a literal or a
@@ -468,7 +442,7 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         // Every case runs whatever the others found: one mismatch must not
         // hide the next.
         EXPECT_EQ(run.code, c.code) << c.name << ": " << run.err;
-        EXPECT_EQ(error_line(run.err), want) << c.name << " config " << text;
+        EXPECT_EQ(the_record(run.err), want) << c.name << " config " << text;
         EXPECT_EQ(run.out, std::string(c.out)) << c.name << " config " << text;
     }
 }
