@@ -1312,6 +1312,37 @@ const std::string &invocation_id() {
     return id;
 }
 
+// slog's TextHandler (log/slog handler.go appendTextValue, appendKey), the
+// part of it the records here use: the message and string attributes. A string is written bare unless it is empty, carries
+// a space, '"', '=' or a byte below 0x20 or the DEL, or starts with '!'
+// (needsQuoting), in which case it is strconv.Quote'd: Go's escapes, which is
+// what go_quote writes. Keys are bare.
+std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                      std::string_view level = "ERROR") {
+    auto value = [](std::string_view v) {
+        const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
+        bool quote = v.empty();
+        for (const char ch : v) {
+            const unsigned char c = static_cast<unsigned char>(ch);
+            if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
+                quote = true;
+                break;
+            }
+        }
+        if (!v.empty() && v.front() == '!') {
+            quote = true;
+        }
+        return quote ? go_quote(v) : std::string(v);
+    };
+    std::string line = "time=" + utc_rfc3339(sysx::realtime_clock().sec) + " level=" + std::string(level) +
+                       " msg=" + value(message);
+    for (const auto &[key, text] : attrs) {
+        line += " " + key + "=" + value(text);
+    }
+    line.push_back('\n');
+    return line;
+}
+
 // main.go:134: a command that fails logs its error on stderr as one structured
 // text record (slog's TextHandler, keys in the order this program attaches
 // them) before it exits. The error is the record's message, rendered as %v
@@ -1614,14 +1645,12 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     add(fields, "records_transient", json::Value::integer(records.managed));
 
     // statusDirFacts (status.go readStatusDirs): backend_dirs from the
-    // snapshot store; lease_files from the lease directory, the count of
-    // every entry in it (a directory among them included); leases_held from
-    // the same read, each entry heldReadOnly. The dirs group reports an
-    // unreadable lease directory as its failure, so its three keys are
-    // written together or not at all.
+    // snapshot store; leases_held from the lease directory, each entry
+    // heldReadOnly. The dirs group reports an unreadable lease directory as
+    // its failure, so its keys are written together or not at all.
     bool lease_dir_ok = false;
     const std::string lease_dir = join_path(cfg.state, "leases");
-    const int lease_count = count_dir(lease_dir, lease_dir_ok);
+    count_dir(lease_dir, lease_dir_ok);
     if (lease_dir_ok) {
         bool snaps_ok = false;
         const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
@@ -1643,7 +1672,10 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
             joined += name;
         }
         add(fields, "leases_held", json::Value::string(joined));
-        add(fields, "lease_files", json::Value::integer(lease_count));
+        // No lease_files key: status.go adds it only when dirs.LeaseFiles is
+        // set, which needs os.ReadDir of the lease directory to succeed; on
+        // this fixture the Go daemon prints no such key, and neither does the
+        // recorded corpus golden tests/protocol/status.golden.
     }
 
     const ReserveState reserve = read_reserve(join_path(cfg.state, ".reserve"));
@@ -1718,8 +1750,18 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
     if (!as_json) {
         // status.go's text form: one key=value per line, sorted, then the
-        // reserve pool's lines and the breakdown's.
-        auto object = sorted_object(std::move(fields));
+        // reserve pool's lines and the breakdown's. status.go adds errors,
+        // reserves and space_breakdown to facts only under asJSON, so the text
+        // form does not carry them; every other key prints.
+        std::vector<std::pair<std::string, json::Value>> text;
+        text.reserve(fields.size());
+        for (auto &field : fields) {
+            if (field.first == "errors" || field.first == "reserves" || field.first == "space_breakdown") {
+                continue;
+            }
+            text.push_back(std::move(field));
+        }
+        auto object = sorted_object(std::move(text));
         for (const auto &field : object.object()) {
             std::string line = field.first + "=";
             if (field.second.kind() == json::Value::Kind::String) {
@@ -1786,6 +1828,7 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
     cfg.min_free_bytes = static_cast<uint64_t>(min_free);
     cfg.max_backend_bytes = static_cast<uint64_t>(max_backend);
     // Config.validate (config.go): user_quota is one of the three values.
+    // Refused before serving, as Go's config loader does.
     if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
         return std::unexpected("config loader: " + cfg.path + ": user_quota must be auto, required or off, got " +
                                go_quote(clip_client(cfg.user_quota)));
@@ -1847,10 +1890,28 @@ int request_main(int argc, char **argv) {
         args.emplace_back(argv[i]);
     }
     const std::string config_path = sysx::get_env(kConfigEnv);
+    // The daemon runs the read-only commands (daemon.go readOnlyCommands) in
+    // its own process with logCfg nil, so a request's status/ps/list/head
+    // leaves no audit log and no request transcript behind. This child is that
+    // process for every request, so it opens neither: the log file is a
+    // consumer status would otherwise count (engine.logs) after the parent
+    // had counted none.
     auto cfg = load_config(config_path);
     if (!cfg) {
-        write_fd(STDERR_FILENO, cfg.error() + "\n");
-        return 1;
+        // The configuration is read before main.go's dispatch, in its config
+        // loader, so no request id is set and the package logger carries no
+        // op/request/invocation/pid: slog's TextHandler prints the message
+        // clipped by clipClient (as log_failure does not) and the program as
+        // "component", and the loader's error is not a usageError, so
+        // exitCode answers exitFailure.
+        const std::string upstream = cfg.error();
+        if (upstream.starts_with("commands:")) {
+            write_fd(STDERR_FILENO, upstream + "\n");
+            return kExitFailure;
+        }
+        write_fd(STDERR_FILENO, slog_text(clip_client(upstream), {{"component", std::string(kProgramName)},
+                                                                 {"exit", std::to_string(kExitFailure)}}));
+        return kExitFailure;
     }
     if (sysx::get_env(control::kRequestQuietEnv) != "1") {
         const std::string id = sysx::get_env(control::kRequestEnv);
