@@ -39,6 +39,7 @@
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
+#include "core/request_updown.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
@@ -1875,6 +1876,8 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     cfg.projects = json_string(parsed.field("projects"));
     cfg.log_file = json_string(parsed.field("log_file"));
     cfg.user_quota = json_string(parsed.field("user_quota"));
+    cfg.control = json_string(parsed.field("control"));
+    cfg.line_max_bytes = json_int(parsed.field("line_max_bytes"), 0);
     const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
     const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
     cfg.min_free_bytes = min_free < 0 ? 0 : static_cast<uint64_t>(min_free);
@@ -2097,6 +2100,29 @@ int request_main(int argc, char **argv) {
         write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
         return kExitFailure;
     }
+    if (ws::request::handles(command)) {
+        // main.go:386-397: every command but the daemon's reads the state's
+        // format first, and a format this release does not read is refused
+        // with exit 75 before the command runs.
+        Layout layout;
+        layout.root = cfg->root;
+        layout.state = cfg->state;
+        layout.projects = cfg->projects;
+        layout.control = cfg->control;
+        if (auto format = check_state_format(layout); !format) {
+            // main.go's deferred logger.Error: the With attributes this
+            // process's records carry, the sentence as the message (quoted
+            // as slog's TextHandler quotes it), exit=75.
+            const std::string line = "time=" + utc_rfc3339(sysx::realtime_clock().sec) +
+                                     " level=ERROR msg=" + go_quote(format.error().text) + " component=" +
+                                     std::string(kProgramName) + " op=" + command +
+                                     " request=" + sysx::get_env(control::kRequestEnv) +
+                                     " invocation=" + invocation_id() + " pid=" + std::to_string(sysx::get_pid()) +
+                                     " exit=" + std::to_string(control::kExitTempfail) + "\n";
+            write_fd(STDERR_FILENO, line);
+            return control::kExitTempfail;
+        }
+    }
     if (sysx::get_env(control::kRequestQuietEnv) != "1") {
         const std::string id = sysx::get_env(control::kRequestEnv);
         const std::string name(kProgramName);
@@ -2119,6 +2145,15 @@ int request_main(int argc, char **argv) {
         request.push_back(command);
         request.insert(request.end(), args.begin(), args.end());
         return cmd_sweep(request);
+    }
+    if (ws::request::handles(command)) {
+        // main.go:449-467: up and down run in this request child, its argv the
+        // command first and the flags after (Go's dispatch passes command and
+        // args). The flags' descriptors are this process's 0, 1, 2, 3, ...
+        std::vector<std::string> updown_argv;
+        updown_argv.push_back(command);
+        updown_argv.insert(updown_argv.end(), args.begin(), args.end());
+        return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
     }
     write_fd(STDERR_FILENO, "commands: " + command + " is not a domain command of this slice\n");
     return 1;

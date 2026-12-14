@@ -239,11 +239,21 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
 }
 
 
+/// What a test server carries beyond its socket and the corpus config it
+/// writes: whether it was started with --config (control_server.hpp
+/// config_path, the switch that runs a command in the request child) and the
+/// --state-dir its audit log is opened with.
+struct ServerSetup {
+    bool command_children = false;
+    std::string state_dir;
+};
+
 class Server {
 public:
-    explicit Server(std::string dir, bool hold = false, int cleanup = 1, int request_timeout = 1)
+    explicit Server(std::string dir, bool hold = false, int cleanup = 1, int request_timeout = 1,
+                    ServerSetup setup = {})
         : dir_(std::move(dir)), sock_(dir_ + "/s/control.sock"), ready_(dir_ + "/ready"), log_(dir_ + "/server.log"),
-          hold_(hold), cleanup_(cleanup), request_timeout_(request_timeout),
+          hold_(hold), cleanup_(cleanup), request_timeout_(request_timeout), setup_(std::move(setup)),
           config_(ws::test::write_corpus_config(dir_)) {}
     ~Server() { stop(); }
     Server(const Server &) = delete;
@@ -255,8 +265,8 @@ public:
     /// root names the build root and the branch, so <dir>/server/s/control.sock
     /// is longer than sockaddr_un.sun_path and the server refuses to bind.
     static std::unique_ptr<Server> start_in(ws::test::TempDir &dir, bool hold = false, int cleanup = 1,
-                                            int request_timeout = 1) {
-        auto server = std::make_unique<Server>(dir.path(), hold, cleanup, request_timeout);
+                                            int request_timeout = 1, ServerSetup setup = {}) {
+        auto server = std::make_unique<Server>(dir.path(), hold, cleanup, request_timeout, std::move(setup));
         return server->start() ? std::move(server) : nullptr;
     }
 
@@ -288,25 +298,39 @@ public:
             // caller that omits it still matches the golden's 1 s deadline.
             std::string timeout = std::to_string(request_timeout_);
             std::string cleanup = std::to_string(cleanup_);
-            const char *argv[] = {WS_CONTROL,
-                                  "--control",
-                                  sock_.c_str(),
-                                  "--ready",
-                                  ready_.c_str(),
-                                  "--request-timeout-seconds",
-                                  timeout.c_str(),
-                                  "--max-clients",
-                                  "1",
-                                  "--max-clients-per-uid",
-                                  "1",
-                                  "--read-only-clients",
-                                  "1",
-                                  "--cleanup-timeout-seconds",
-                                  cleanup.c_str(),
-                                  hold_ ? "--stub-hold" : nullptr,
-                                  nullptr};
+            std::vector<const char *> argv{WS_CONTROL,
+                                           "--control",
+                                           sock_.c_str(),
+                                           "--ready",
+                                           ready_.c_str(),
+                                           "--request-timeout-seconds",
+                                           timeout.c_str(),
+                                           "--max-clients",
+                                           "1",
+                                           "--max-clients-per-uid",
+                                           "1",
+                                           "--read-only-clients",
+                                           "1",
+                                           "--cleanup-timeout-seconds",
+                                           cleanup.c_str()};
+            if (hold_) {
+                argv.push_back("--stub-hold");
+            }
+            if (setup_.command_children) {
+                // --config turns on the commands the request child runs
+                // (control_server.hpp config_path): status/ps/list/head and
+                // up/down. The child program is this server itself without the
+                // stub flag, as workspaced re-execs itself for a request.
+                argv.push_back("--config");
+                argv.push_back(config_.c_str());
+            }
+            if (!setup_.state_dir.empty()) {
+                argv.push_back("--state-dir");
+                argv.push_back(setup_.state_dir.c_str());
+            }
+            argv.push_back(nullptr);
             ::setenv("BUILD_SNAPSHOTTER_CONFIG", config_.c_str(), 1);
-            ::execv(WS_CONTROL, const_cast<char **>(argv));
+            ::execv(WS_CONTROL, const_cast<char **>(argv.data()));
             ::_exit(127);
         }
         for (int i = 0; i < 100; ++i) {
@@ -352,6 +376,7 @@ private:
     bool hold_;
     int cleanup_;
     int request_timeout_;
+    ServerSetup setup_;
     std::string config_;
     pid_t pid_ = -1;
 };
@@ -578,6 +603,173 @@ Wire round_trip(const Server &server, const Case &c) {
         wire.stderr_text = read_file(paths[2]);
     }
     return wire;
+}
+
+
+// ---- up and down: the corpus cases whose command the child runs ------------
+
+/// KEY=<value> to KEY=<key>, the boundary rule of Go's replaceAttr
+/// (protocol_corpus_test.go:564-597).
+void replace_attr(std::string &s, const std::string &key) {
+    const std::string prefix = key + "=";
+    std::string out;
+    std::size_t at = 0;
+    while (true) {
+        const auto found = s.find(prefix, at);
+        if (found == std::string::npos) {
+            out.append(s, at, std::string::npos);
+            break;
+        }
+        const bool boundary = found == 0 || s[found - 1] == ' ' || s[found - 1] == '\t';
+        if (!boundary) {
+            out.append(s, at, found + prefix.size() - at);
+            at = found + prefix.size();
+            continue;
+        }
+        out.append(s, at, found - at);
+        out += prefix + "<" + key + ">";
+        at = found + prefix.size();
+        while (at < s.size() && s[at] != ' ' && s[at] != '\n') {
+            ++at;
+        }
+    }
+    s = std::move(out);
+}
+
+/// One command child's stderr, normalized as the corpus normalizes an attrs
+/// line: the temp dir, this run's request id, and the value of every attribute
+/// the run owns (time, pid, invocation). op and msg are not the run's.
+std::string child_stderr(const std::string &text, const std::string &dir, const std::string &request) {
+    std::string s = text;
+    // clipClient (argv.go:282-289): a value over clientClip (64) bytes is its
+    // first 64, a rune boundary, then "...(N more bytes)". The child quotes
+    // the project path through it, as Go does; the clip is put back first, so
+    // the temp dir below is replaced in what Go's reader clips as well.
+    constexpr std::size_t kClientClip = 64;
+    if (dir.size() > kClientClip) {
+        const std::string head = dir.substr(0, kClientClip);
+        const std::string marker = "...(" + std::to_string(dir.size() - kClientClip) + " more bytes)";
+        for (std::size_t at = 0; at < s.size() && (at = s.find(head, at)) != std::string::npos; ++at) {
+            if (s.compare(at + kClientClip, marker.size(), marker) == 0) {
+                s.replace(at, kClientClip + marker.size(), dir);
+            }
+        }
+    }
+    for (std::size_t at = 0; (at = s.find(dir, at)) != std::string::npos;) {
+        s.replace(at, dir.size(), "<tmpdir>");
+        at += std::string("<tmpdir>").size();
+    }
+    s = replace_bounded(s, request, "<request-id>");
+    // slog's time is RFC3339Nano, which carries ':' and so is never
+    // Go-quoted: it is taken as the field it is.
+    for (std::size_t at = 0; (at = s.find("time=", at)) != std::string::npos;) {
+        const bool boundary = at == 0 || s[at - 1] == ' ' || s[at - 1] == '\n';
+        if (!boundary) {
+            at += 5;
+            continue;
+        }
+        std::size_t tail = at + 5;
+        while (tail < s.size() && s[tail] != ' ' && s[tail] != '\n') {
+            ++tail;
+        }
+        s.replace(at, tail - at, "time=<time>");
+        at += std::string("time=<time>").size();
+    }
+    replace_attr(s, "pid");
+    replace_attr(s, "invocation");
+    return s;
+}
+
+// The request child runs `up` and `down` through the landed ports, and what a
+// client sees is tests/protocol/up.golden and down.golden: the child's exit,
+// its empty stdout, and its stderr line for line after the same normalization.
+// Both goldens are the command's own refusal (up's project file names a path
+// overlapping the pipeline's directory, down's project does not exist), so the
+// two cases measure the argument path, the config load, the command's lookup
+// and its error's exit class, end to end.
+//
+// The fixture root is /dev/shm/w8b3-updown-XXXXXX for one test: short enough
+// that the project path up.golden quotes in full stays under Go's clientClip
+// (64 bytes), and the socket's own limit holds (<root>/s/control.sock).
+class ShortTempDir {
+public:
+    ShortTempDir() {
+        char pattern[] = "/dev/shm/w8b3-updown-XXXXXX";
+        char *made = ::mkdtemp(pattern);
+        if (made != nullptr) {
+            path_ = made;
+        }
+    }
+    ~ShortTempDir() {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path_, ec);
+        }
+    }
+    ShortTempDir(const ShortTempDir &) = delete;
+    ShortTempDir &operator=(const ShortTempDir &) = delete;
+    std::string path() const { return path_; }
+    std::string operator()(std::string_view name) const { return path_ + "/" + std::string(name); }
+
+private:
+    std::string path_;
+};
+
+TEST(ControlCorpus, UpDownCommands) {
+    ShortTempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    // The corpus config Go's init wrote, at this run's own root and with the
+    // directory up.golden's case needs: src/alpha, beside the pipeline's
+    // own directories the file's path is checked against.
+    std::filesystem::create_directories(dir("src/alpha"));
+    ServerSetup setup;
+    setup.command_children = true;
+    setup.state_dir = dir("server-state");
+    auto server_holder = std::make_unique<Server>(dir.path(), false, 1, 1, setup);
+    ASSERT_TRUE(server_holder->start()) << "server did not start: " << ws::test::read_file(dir("server.log"));
+    const Server &server = *server_holder;
+
+    int compared = 0;
+    const std::vector<Case> cases = corpus_cases();
+    for (const char *name : {"up", "down"}) {
+        const Case *found = nullptr;
+        for (const Case &c : cases) {
+            if (c.name == name) {
+                found = &c;
+            }
+        }
+        ASSERT_TRUE(found != nullptr) << name << " is not a corpus case";
+        const Wire wire = round_trip(server, *found);
+        ASSERT_TRUE(wire.fail.empty()) << name << " " << wire.fail << "\n" << server.log();
+        // daemon.go:1336-1337: a command that ran reports through stderr, and
+        // its own status is relayed as the exit.
+        EXPECT_TRUE(wire.error.empty()) << name << " " << wire.error;
+        EXPECT_TRUE(wire.stdout_text.empty()) << name << " " << wire.stdout_text;
+        const std::string golden = read_file(std::string(WS_PROTOCOL) + "/" + name + ".golden");
+        const std::string marker = "stderr: |\n";
+        const auto at = golden.find(marker);
+        ASSERT_NE(at, std::string::npos) << name << " golden has no stderr block";
+        std::string want;
+        for (std::size_t pos = at + marker.size(); pos < golden.size();) {
+            const auto nl = golden.find('\n', pos);
+            const std::string line = golden.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            if (!line.starts_with("  ")) {
+                break;
+            }
+            want += child_stderr(line.substr(2) + "\n", "<tmpdir>", "000000000000");
+            pos = nl == std::string::npos ? golden.size() : nl + 1;
+        }
+        EXPECT_EQ(child_stderr(wire.stderr_text, dir.path(), wire.request), want)
+            << name << " stderr " << wire.stderr_text << "\nnorm "
+            << child_stderr(wire.stderr_text, dir.path(), wire.request);
+        const std::string exit_marker = "reply.exit: ";
+        const auto exit_at = golden.find(exit_marker);
+        ASSERT_NE(exit_at, std::string::npos) << name;
+        const int want_exit = std::stoi(golden.substr(exit_at + exit_marker.size(), 2));
+        EXPECT_EQ(wire.exit_code, want_exit) << name << " raw " << wire.raw;
+        ++compared;
+    }
+    EXPECT_EQ(compared, 2);
 }
 
 } // namespace

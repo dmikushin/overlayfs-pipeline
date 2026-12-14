@@ -30,6 +30,13 @@ struct EngineConfig {
     std::string projects;
     std::string log_file;
     std::string user_quota;
+    /// control (Go's Config.Control): the daemon's control socket for
+    /// clients. pipelineDirs (project.go:1189-1197) reads its directory, so
+    /// a project file's path that lies there does not load.
+    std::string control;
+    /// line_max_bytes (Go's Config.LineMaxBytes, 0: 1 MiB): the bound of one
+    /// pending stderr line (ops.go setupLogging:141-146).
+    int64_t line_max_bytes = 0;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
     /// log_max_bytes truncates the audit log's positioning header (Go's LogMaxBytes); log_keep is how many rotated

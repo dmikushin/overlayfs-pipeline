@@ -7,6 +7,8 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 
+#include "core/request_updown.hpp"
+
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -629,8 +631,14 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
+    // status/ps/list/head and up/down run in the request child when the child
+    // has a document to run them with (options.config_path): Go's dispatch
+    // needs -config or $BUILD_SNAPSHOTTER_CONFIG for both groups, and says so
+    // otherwise (config.go loadConfig's "no config"). The sweep below is the
+    // one command dispatched without it.
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
-                        commands::domain_command(request.argv[0]);
+                        (commands::domain_command(request.argv[0]) ||
+                         ws::request::handles(request.argv[0]));
     // The sweep runs in the request child whether or not this server was
     // started with --config: the child reads its config from
     // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
