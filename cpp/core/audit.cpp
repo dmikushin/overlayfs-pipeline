@@ -508,6 +508,24 @@ std::vector<std::string> fields_of(std::string_view text) {
     return words;
 }
 
+// One line of the argv file (argv.go argvSink.write): the full words, the
+// key they were redacted under, the ref, the request and the time.
+std::string argv_line(const std::vector<std::string> &words, std::string_view key, std::string_view ref,
+                      std::string_view request) {
+    std::string line = "{\"argv\":";
+    line += json_array(words, true);
+    line += ",\"key\":";
+    line += json_string(key, true);
+    line += ",\"ref\":";
+    line += json_string(ref, true);
+    line += ",\"request\":";
+    line += json_string(request, true);
+    line += ",\"time\":";
+    line += json_string(now_rfc3339(), true);
+    line += "}\n";
+    return line;
+}
+
 std::string encode_attr(const Attr &attr) {
     switch (attr.kind) {
     case Attr::Kind::String:
@@ -524,6 +542,8 @@ std::string encode_attr(const Attr &attr) {
         return attr.b ? "true" : "false";
     case Attr::Kind::List:
         return json_array(attr.list, false);
+    case Attr::Kind::Json:
+        return attr.text;
     }
     return "null";
 }
@@ -601,6 +621,13 @@ std::string format_rfc3339_nano(int year, int month, int day, int hour, int minu
     std::snprintf(zone, sizeof zone, "%c%02d:%02d", sign, off / 3600, (off % 3600) / 60);
     out += zone;
     return out;
+}
+
+std::string new_short_id() { return new_id12(); }
+
+std::string redacted_argv_json(const std::vector<std::string> &words, std::string_view ref,
+                               bool with_command) {
+    return redacted_group(words, ref, with_command);
 }
 
 std::string slog_json_string(std::string_view s) { return json_string(s, false); }
@@ -808,6 +835,14 @@ Attr Attr::duration(std::string key, std::chrono::nanoseconds value) {
     return a;
 }
 
+Attr Attr::json(std::string key, std::string encoded) {
+    Attr a;
+    a.key = std::move(key);
+    a.kind = Kind::Json;
+    a.text = std::move(encoded);
+    return a;
+}
+
 Attr Attr::argv(std::string key, std::vector<std::string> words) {
     Attr a;
     a.key = std::move(key);
@@ -988,6 +1023,14 @@ std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(LogConf
         new AuditSession(std::move(config), std::move(identity), std::move(impl)));
 }
 
+void AuditSession::request_command_line(std::string_view key, const std::vector<std::string> &words,
+                                        std::string_view ref, std::string_view request) {
+    Item item;
+    item.argv = true;
+    item.line = argv_line(words, key, ref, request);
+    enqueue(std::move(item));
+}
+
 void AuditSession::enqueue(Item item) {
     std::lock_guard lock(impl_->mu);
     if (impl_->closed) {
@@ -999,10 +1042,24 @@ void AuditSession::enqueue(Item item) {
 }
 
 void AuditSession::record(Level level, std::string_view message, std::vector<Attr> attrs) {
+    // Why an argv line names the request: the argv file is per go the file's
+    // reader (explain/logs -full-argv join an audit record's ref to it), and
+    // Go writes the id the environment gave THAT process (argv.go argvSink:
+    // requestID). A daemon has no request of its own; the record's "request"
+    // attribute names the one it serves, so that value is the file's.
+    std::string argv_request = identity_.request;
+    for (const Attr &attr : attrs) {
+        if (attr.key == "request" && attr.kind == Attr::Kind::String) {
+            argv_request = attr.text;
+            break;
+        }
+    }
     std::vector<Attr> rendered;
     rendered.reserve(attrs.size());
     for (Attr &attr : attrs) {
         const bool list_key = attr.kind == Attr::Kind::List && (attr.key == "argv" || attr.key == "args");
+        // A Json attribute is a group a caller already redacted (RequestLog's
+        // carrier): not a command line to rewrite, and inlined as it is.
         const bool cmdline_key = attr.kind == Attr::Kind::String &&
                                  (attr.key == "peer_cmdline" || attr.key == "caller_cmdline");
         if (list_key || cmdline_key) {
@@ -1012,17 +1069,7 @@ void AuditSession::record(Level level, std::string_view message, std::vector<Att
             const bool with_command = attr.key != "args";
             Item argv_item;
             argv_item.argv = true;
-            argv_item.line = "{\"argv\":";
-            argv_item.line += json_array(words, true);
-            argv_item.line += ",\"key\":";
-            argv_item.line += json_string(attr.key, true);
-            argv_item.line += ",\"ref\":";
-            argv_item.line += json_string(ref, true);
-            argv_item.line += ",\"request\":";
-            argv_item.line += json_string(identity_.request, true);
-            argv_item.line += ",\"time\":";
-            argv_item.line += json_string(now_rfc3339(), true);
-            argv_item.line += "}\n";
+            argv_item.line = argv_line(words, attr.key, ref, argv_request);
             enqueue(std::move(argv_item));
             // '\x01' marks text as an already-encoded JSON value (the redacted
             // group). A string attribute is quoted; this one must be inlined.

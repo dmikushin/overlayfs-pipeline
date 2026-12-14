@@ -437,11 +437,55 @@ std::string peer_cmdline(int pid) {
 std::mutex g_request_audit_mu;
 RequestAudit *g_request_audit = nullptr;
 
+// strings.Fields: the words of a command line at its whitespace runs.
+std::vector<std::string> fields_of_text(std::string_view text) {
+    static constexpr std::string_view kSpace = " \t\n\v\f\r";
+    std::vector<std::string> words;
+    std::size_t at = text.find_first_not_of(kSpace);
+    while (at != std::string_view::npos) {
+        const std::size_t end = text.find_first_of(kSpace, at);
+        words.emplace_back(text.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at));
+        at = end == std::string_view::npos ? std::string_view::npos : text.find_first_not_of(kSpace, end);
+    }
+    return words;
+}
+
 // handle's log := logger.With(carrier): the attributes every record about
-// this request carries, in this order (daemon.go:1073).
+// this request carries, in this order (daemon.go:1073). One of them,
+// peer_cmdline, is a command line: the audit log holds its redacted group
+// under a ref, and the argv file its full words (argv.go redactingHandler).
+// Go's With rewrites the carrier once, so its argv file gets ONE peer_cmdline
+// line per request (measured: three requests, three lines); this class does
+// the same here by writing that line and the ref down before any record, and
+// the AuditSession then sees the redacted group already made.
 class RequestLog {
 public:
-    RequestLog(std::vector<Attr> carrier, RequestAudit *sink) : carrier_(std::move(carrier)), sink_(sink) {}
+    // The carrier's command line (peer_cmdline) is rewritten once, here: its
+    // full words go to the argv file under one ref, and every record carries
+    // the redacted group, as Go's With does (measured: one argv line per
+    // request, not one per record). The session's own rewriting leaves a
+    // group that is already encoded alone.
+    RequestLog(std::vector<Attr> carrier, RequestAudit *sink) : sink_(sink) {
+        for (Attr &attr : carrier) {
+            if (attr.kind == Attr::Kind::String && (attr.key == "peer_cmdline" || attr.key == "caller_cmdline")) {
+                const std::vector<std::string> words = fields_of_text(attr.text);
+                const std::string ref = new_short_id();
+                if (sink_ != nullptr) {
+                    // The argv file names the request (argvSink.write: requestID);
+                    // the carrier's own "request" is that id for a daemon.
+                    std::string request;
+                    for (const Attr &other : carrier) {
+                        if (other.key == "request" && other.kind == Attr::Kind::String) {
+                            request = other.text;
+                        }
+                    }
+                    sink_->request_command_line(attr.key, words, ref, request);
+                }
+                attr = Attr::json(attr.key, redacted_argv_json(words, ref, true));
+            }
+        }
+        carrier_ = std::move(carrier);
+    }
 
     void info(std::string_view msg, std::vector<Attr> attrs) const { write(Level::Info, msg, std::move(attrs)); }
     void warn(std::string_view msg, std::vector<Attr> attrs) const { write(Level::Warn, msg, std::move(attrs)); }
@@ -511,6 +555,7 @@ public:
                 break;
             }
             case Attr::Kind::String:
+            case Attr::Kind::Json:
                 line += slog_json_string(attr.text);
                 break;
             }
@@ -522,6 +567,12 @@ public:
         }
         if (inner_ != nullptr) {
             inner_->request_record(level, msg, attrs);
+        }
+    }
+    void request_command_line(std::string_view key, const std::vector<std::string> &words,
+                              std::string_view ref, std::string_view request) override {
+        if (inner_ != nullptr) {
+            inner_->request_command_line(key, words, ref, request);
         }
     }
     void request_flush() override {

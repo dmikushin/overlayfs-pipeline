@@ -167,6 +167,7 @@ struct Answer {
     bool replied = false;
     int code = -1;
     std::string error;
+    std::string request; ///< the daemon's id for the request (the reply's request)
 };
 
 Answer ask(const std::string &sock, const std::vector<std::string> &argv, const std::string &dir, const std::string &tag) {
@@ -197,7 +198,7 @@ Answer ask(const std::string &sock, const std::vector<std::string> &argv, const 
     for (int fd : {in, out, err}) {
         ::close(fd);
     }
-    return Answer{outcome.replied, outcome.exit_code, outcome.reply.error};
+    return Answer{outcome.replied, outcome.exit_code, outcome.reply.error, outcome.reply.request};
 }
 
 // The sequence both daemons are driven with: a served request, one the server
@@ -210,6 +211,20 @@ struct Step {
 
 std::vector<Step> sequence() {
     return {{"status", {"status"}}, {"refuse", {"frobnicate"}}, {"head", {"head"}}};
+}
+
+std::vector<std::string> lines_of(const std::string &data) {
+    std::vector<std::string> lines;
+    std::size_t at = 0;
+    while (at < data.size()) {
+        std::size_t end = data.find('\n', at);
+        if (end == std::string::npos) {
+            end = data.size();
+        }
+        lines.push_back(data.substr(at, end - at));
+        at = end + 1;
+    }
+    return lines;
 }
 
 // The Go daemon in DIR: `init` writes the config and `daemon -config` serves.
@@ -253,7 +268,12 @@ public:
         if (pid_ < 0) {
             return false;
         }
-        for (int i = 0; i < 1500; ++i) {
+        // The gate opens only after the start attempt has run, and each probe
+        // is a request the daemon must also finish inside that attempt. A
+        // probe every 10 ms gave the attempt 3000 requests and it timed out
+        // 30 s in ("start attempt timed out"), so the probe is spaced out: the
+        // start completes in a few seconds on an idle machine.
+        for (int i = 0; i < 240; ++i) {
             if (::waitpid(pid_, nullptr, WNOHANG) == pid_) {
                 pid_ = -1;
                 ADD_FAILURE() << "the go daemon exited:\n" << ws::test::read_file(dir_ + "/daemon.log");
@@ -263,16 +283,35 @@ public:
                 wait_code(run_process({workspace_, "status"}, child_env(),
                                       {{STDOUT_FILENO, dir_ + "/probe.out"}, {STDERR_FILENO, dir_ + "/probe.out"}}),
                           30000ms) == 0) {
-                ::usleep(100000);
-                for (const char *name : {"audit.jsonl", "audit-argv.jsonl"}) {
-                    const int fd = ::open((dir_ + "/" + name).c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
-                    if (fd >= 0) {
-                        ::close(fd);
+                // The probe's own records go to the audit log and the argv file
+                // through the daemon's bounded writer: wait for them to land
+                // (a status probe leaves two argv lines) and then cut both
+                // files, so the probe's records are not compared. The daemon's
+                // start and stop records are cut with them: this server has no
+                // start or maintenance and writes none of them.
+                for (int k = 0; k < 500; ++k) {
+                    int lines = 0;
+                    for (const std::string &line : lines_of(ws::test::read_file(dir_ + "/audit-argv.jsonl"))) {
+                        lines += line.empty() ? 0 : 1;
                     }
+                    if (lines >= 3) {
+                        break;
+                    }
+                    ::usleep(10000);
                 }
+                // Not truncated: a record the daemon queued before this point
+                // can be appended after any cut, and a cut between two appends
+                // of one batch loses a line that was written. The audit log
+                // grows from here (the daemon writes nothing between requests),
+                // so where each file stood when the daemon first served is the
+                // mark (skip_ marks a file too short to read).
+                ::usleep(200000);
+                skip_audit = std::filesystem::file_size(dir_ + "/audit.jsonl");
+                skip_argv = std::filesystem::file_size(dir_ + "/audit-argv.jsonl");
+                ready_ = true;
                 return true;
             }
-            ::usleep(10000);
+            ::usleep(250000);
         }
         ADD_FAILURE() << "the go daemon did not serve:\n" << ws::test::read_file(dir_ + "/daemon.log");
         return false;
@@ -285,6 +324,13 @@ public:
 
     std::string sock() const { return dir_ + "/s/control.sock"; }
 
+    /// Bytes of each audit file that belong to the daemon before its gate
+    /// opened (the probe's records, the start records); a comparison reads the
+    /// file from here.
+    std::size_t audit_mark() const { return skip_audit; }
+    std::size_t argv_mark() const { return skip_argv; }
+    bool ready() const { return ready_; }
+
 private:
     std::vector<std::string> child_env() const {
         return {std::string("PATH=") + (std::getenv("PATH") ? std::getenv("PATH") : ""),
@@ -296,6 +342,9 @@ private:
     std::string workspaced_;
     std::string workspace_;
     pid_t pid_ = -1;
+    std::size_t skip_audit = 0;
+    std::size_t skip_argv = 0;
+    bool ready_ = false;
 };
 
 // ---- normalization ------------------------------------------------------
@@ -436,27 +485,17 @@ std::string normalize_audit(const std::string &data) {
     return out;
 }
 
-std::vector<std::string> lines_of(const std::string &data) {
-    std::vector<std::string> lines;
-    std::size_t at = 0;
-    while (at < data.size()) {
-        std::size_t end = data.find('\n', at);
-        if (end == std::string::npos) {
-            end = data.size();
-        }
-        lines.push_back(data.substr(at, end - at));
-        at = end + 1;
-    }
-    return lines;
+// DATA from byte FROM on (a file's part written after a mark).
+std::string tail_from(const std::string &data, std::size_t from) {
+    return from < data.size() ? data.substr(from) : std::string();
 }
 
 // The daemon's records about requests, normalized, one per line.
 std::vector<std::string> request_lines(const std::string &audit) {
     std::vector<std::string> out;
     for (const std::string &line : lines_of(audit)) {
-        const std::string normalized = normalize_audit(line);
-        if (normalized.find("\"msg\":\"client request") != std::string::npos) {
-            out.push_back(normalized);
+        if (line.find("\"msg\":\"client request") != std::string::npos) {
+            out.push_back(normalize_audit(line));
         }
     }
     return out;
@@ -641,8 +680,10 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
     GoDaemon go(go_root, workspaced, workspace);
     ASSERT_TRUE(go.start());
 
-    ControlServer cpp(cpp_root, {"--log-file", cpp_root + "/audit.jsonl", "--state-dir", cpp_root + "/state",
-                                 "--request-id", "0123456789ab"});
+    // No fixed --request-id here: each request must have its own id, as the
+    // daemon gives it, or the three requests' records share one id and the
+    // per-request filter below cannot tell them apart.
+    ControlServer cpp(cpp_root, {"--log-file", cpp_root + "/audit.jsonl", "--state-dir", cpp_root + "/state"});
     ASSERT_TRUE(cpp.start());
 
     for (const Step &step : sequence()) {
@@ -656,14 +697,11 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
     // Both stop before their logs are read: the records are then all appended.
     go.stop();
     cpp.stop();
-    if (const char *keep = std::getenv("WSC_KEEP_TMP"); keep != nullptr && keep[0] != '\0') {
-        std::error_code ec;
-        std::filesystem::copy(go_root, std::string(keep) + "/go", std::filesystem::copy_options::recursive, ec);
-        std::filesystem::copy(cpp_root, std::string(keep) + "/cpp", std::filesystem::copy_options::recursive, ec);
-    }
 
-    const std::vector<std::string> go_lines = request_lines(ws::test::read_file(go_root + "/audit.jsonl"));
-    const std::vector<std::string> cpp_lines = request_lines(ws::test::read_file(cpp_root + "/audit.jsonl"));
+    const std::vector<std::string> go_lines =
+        request_lines(tail_from(ws::test::read_file(go_root + "/audit.jsonl"), go.audit_mark()));
+    const std::vector<std::string> cpp_lines =
+        request_lines(ws::test::read_file(cpp_root + "/audit.jsonl"));
     EXPECT_EQ(go_lines.size(), 5u) << ws::test::read_file(go_root + "/audit.jsonl");
     ASSERT_EQ(cpp_lines.size(), go_lines.size()) << "cpp:\n"
                                                  << ws::test::read_file(cpp_root + "/audit.jsonl") << "\ngo:\n"
@@ -674,18 +712,40 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
 
     // The command lines: the same refs, the same keys and the same arguments
     // (each daemon's own request and peer values normalized).
-    auto argv_lines = [](const std::string &path) {
+    // A line of the argv file belongs to one of WANTED when its request is
+    // one of them (the probe's lines name the probe's request).
+    auto argv_lines = [](const std::string &data) {
         std::vector<std::string> out;
-        for (const std::string &line : lines_of(ws::test::read_file(path))) {
+        for (const std::string &line : lines_of(data)) {
             out.push_back(normalize_audit(line));
         }
         return out;
     };
-    const std::vector<std::string> go_argv = argv_lines(go_root + "/audit-argv.jsonl");
-    const std::vector<std::string> cpp_argv = argv_lines(cpp_root + "/audit-argv.jsonl");
-    ASSERT_EQ(cpp_argv.size(), go_argv.size()) << ws::test::read_file(cpp_root + "/audit-argv.jsonl");
-    for (std::size_t i = 0; i < go_argv.size(); ++i) {
-        EXPECT_EQ(cpp_argv[i], go_argv[i]) << "argv record " << i;
+    const std::vector<std::string> go_argv =
+        argv_lines(tail_from(ws::test::read_file(go_root + "/audit-argv.jsonl"), go.argv_mark()));
+    const std::vector<std::string> cpp_argv = argv_lines(ws::test::read_file(cpp_root + "/audit-argv.jsonl"));
+    // The argv file holds the same records (the same keys, arguments and
+    // normalized values), but the two writers interleave when a record's line
+    // is appended (Go appends after the audit record of the request; C++
+    // appends its batch), which is not part of what either file means: a ref
+    // joins an audit record to its line. So both are compared as sets, and
+    // the audit log above is the ordered comparison.
+    std::multiset<std::string> go_set(go_argv.begin(), go_argv.end());
+    std::multiset<std::string> cpp_set(cpp_argv.begin(), cpp_argv.end());
+    EXPECT_EQ(cpp_set.size(), go_set.size()) << "cpp:\n" << ws::test::read_file(cpp_root + "/audit-argv.jsonl")
+                                             << "\ngo:\n" << ws::test::read_file(go_root + "/audit-argv.jsonl");
+    for (const std::string &line : go_set) {
+        EXPECT_TRUE(cpp_set.contains(line)) << "missing from cpp:\n" << line;
+    }
+    {
+        std::multiset<std::string> extra = cpp_set;
+        for (const std::string &line : go_set) {
+            const auto found = extra.find(line);
+            if (found != extra.end()) {
+                extra.erase(found);
+            }
+        }
+        EXPECT_TRUE(extra.empty()) << "only in cpp:\n" << (extra.empty() ? "" : *extra.begin());
     }
 }
 } // namespace

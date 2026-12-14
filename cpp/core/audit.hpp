@@ -76,6 +76,15 @@ std::string argv_json_string(std::string_view s);
 /// stripped from a negative exponent. -0 stays -0.
 std::string json_float_text(double value);
 
+/// A 12-hex id (ops.go newID()[:12]), for an argv record's ref.
+std::string new_short_id();
+
+/// redactedArgv (argv.go): the object the audit log holds in place of a
+/// command line, as JSON text — {"command","project","args","commits","ref"}.
+/// WITH_COMMAND is argv/peer_cmdline/caller_cmdline; false is args.
+std::string redacted_argv_json(const std::vector<std::string> &words, std::string_view ref,
+                               bool with_command);
+
 /// <log_file> with ".jsonl" stripped and "-argv.jsonl" added (argv.go argvFile).
 std::string argv_file_path(std::string_view log_file);
 
@@ -126,7 +135,10 @@ enum class Level { Debug, Info, Warn, Error };
 /// One attribute of a record. A list is an argv/args value: the audit line
 /// gets the redacted group, the argv file gets the full list.
 struct Attr {
-    enum class Kind { String, Int, Uint, Float, Bool, Duration, List };
+    /// Json: TEXT is already-encoded JSON and is inlined as it is (the
+    /// redacted group a caller made itself, an argv reference). Its value for
+    /// a reader is that object, never a string.
+    enum class Kind { String, Int, Uint, Float, Bool, Duration, List, Json };
 
     std::string key;
     Kind kind = Kind::String;
@@ -144,6 +156,8 @@ struct Attr {
     static Attr boolean(std::string key, bool value);
     static Attr duration(std::string key, std::chrono::nanoseconds value);
     static Attr argv(std::string key, std::vector<std::string> words);
+    /// Attr::Kind::Json: TEXT is a JSON value already encoded.
+    static Attr json(std::string key, std::string encoded);
 };
 
 /// What setupLogging attaches to every record of one process.
@@ -198,6 +212,12 @@ public:
     /// level, msg and the attributes in the order the record carries them
     /// (the daemon's With attributes first, then the record's).
     virtual void request_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) = 0;
+    /// The full words of a request's command line (its carrier's
+    /// peer_cmdline), under REF: the argv file holds them, the audit records
+    /// carry the redacted group under the same ref. Go's With writes this
+    /// once per request (redactingHandler.WithAttrs).
+    virtual void request_command_line(std::string_view key, const std::vector<std::string> &words,
+                                      std::string_view ref, std::string_view request) = 0;
     /// daemon.go flushAudit.
     virtual void request_flush() = 0;
 };
@@ -229,6 +249,8 @@ public:
     void request_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) override {
         record(level, msg, attrs);
     }
+    void request_command_line(std::string_view key, const std::vector<std::string> &words,
+                              std::string_view ref, std::string_view request) override;
     void request_flush() override { flush(); }
 
 private:
