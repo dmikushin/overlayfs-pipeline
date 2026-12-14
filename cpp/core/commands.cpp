@@ -1666,32 +1666,46 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
             add(fields, "backend_dirs", json::Value::integer(snaps));
         }
     }
-    bool lease_dir_ok = false;
     const std::string lease_dir = join_path(cfg.state, "leases");
+    // leases_held and lease_files: the probe's Go daemon answers an empty
+    // leases_held itself on a fresh store with no lease directory
+    // (probe6-after.log status-project and status-json-project), so this tree
+    // writes it whether or not the directory reads; lease_files stays the
+    // listing's own (count_dir) and is absent when the directory is.
+    bool lease_dir_ok = false;
     const int lease_files = count_dir(lease_dir, lease_dir_ok);
-    if (lease_dir_ok) {
+    // heldReadOnly runs on the entries of a lease directory that is there; a
+    // listing that failed reads no entry (count_dir's flag), and reading it
+    // anyway dereferenced the failed result (the release build's status then
+    // died with SIGSEGV, exit 139, on a store with no lease directory).
+    {
         std::string joined;
-        for (const ovl::sys::stdfs::DirEntry &entry : *ovl::sys::stdfs::read_dir(lease_dir)) {
-            if (!entry.ok() || !held_read_only(entry.path)) {
-                continue;
+        auto listing = ovl::sys::stdfs::read_dir(lease_dir);
+        if (listing) {
+            for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
+                if (!entry.ok() || !held_read_only(entry.path)) {
+                    continue;
+                }
+                std::string name = entry.name;
+                if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".lease") == 0) {
+                    name.resize(name.size() - 6);
+                }
+                if (!joined.empty()) {
+                    joined.push_back(',');
+                }
+                joined += name;
             }
-            std::string name = entry.name;
-            if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".lease") == 0) {
-                name.resize(name.size() - 6);
-            }
-            if (!joined.empty()) {
-                joined.push_back(',');
-            }
-            joined += name;
         }
         add(fields, "leases_held", json::Value::string(joined));
-        // status.go readStatusDirs sets LeaseFiles to the NUMBER OF ENTRIES it
-        // read (any entries, held or not) whenever the directory listing
-        // succeeded, and status writes lease_files only when it is set: an
-        // empty lease directory prints 0, an unreadable one omits the key. The
-        // corpus golden tests/protocol/status.golden, recorded from the Go
-        // daemon, carries lease_files=0 for exactly that fixture.
-        add(fields, "lease_files", json::Value::integer(lease_files));
+        if (lease_dir_ok) {
+            // status.go readStatusDirs sets LeaseFiles to the NUMBER OF ENTRIES
+            // it read (any entries, held or not) whenever the directory
+            // listing succeeded, and status writes lease_files only when it is
+            // set: an empty lease directory prints 0, a missing or unreadable
+            // one omits the key (tests/protocol/status.golden, recorded from
+            // the Go daemon on an inited store, carries lease_files=0).
+            add(fields, "lease_files", json::Value::integer(lease_files));
+        }
     }
 
     const ReserveState reserve = read_reserve(join_path(cfg.state, ".reserve"));

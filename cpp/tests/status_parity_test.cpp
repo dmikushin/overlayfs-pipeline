@@ -18,7 +18,9 @@
 //    with the clipped message (W7-A2 G4).
 //  - status -json: head_error for an empty and an unparsable head;
 //    last_sweep, the later of the stamp and the deferred marker; the
-//    backend_dirs/leases_held group without lease_files; the quota sentence
+//    backend_dirs with the empty leases_held and no lease_files on a store
+//    without a lease directory, lease_files as the directory's entry count;
+//    the quota sentence
 //    and the fs_avail/quota_checked/admission_space trio (space_error= when
 //    user_quota=required); space cannot be measured identically twice, so
 //    its group is asserted by key.
@@ -533,11 +535,12 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     EXPECT_EQ(text.find("reserves="), std::string::npos) << text;
     EXPECT_EQ(text.find("space_breakdown="), std::string::npos) << text;
     // The probe fixture has no state/leases, and neither a fresh Go store nor
-    // this server's start makes one: the dirs group then has no lease key at
-    // all (Go's reply for probe6.py's store, probe6-review.log status-project;
-    // lease_files=0 is the inited store's, tests/protocol/status.golden).
+    // this server's start makes one: the reply then carries the empty
+    // leases_held and no lease_files (the Go daemon's on probe6.py's store,
+    // probe6-after.log status-project; lease_files=0 is the inited store's,
+    // tests/protocol/status.golden).
     EXPECT_EQ(text.find("lease_files="), std::string::npos) << text;
-    EXPECT_EQ(text.find("leases_held="), std::string::npos) << text;
+    EXPECT_NE(text.find("\nleases_held=\n"), std::string::npos) << text;
     // The facts Go prints for this fixture, verbatim (recorded reply).
     EXPECT_NE(text.find("\nbackend_dirs=1\n"), std::string::npos) << text;
     const std::string quota = quota_header(config);
@@ -690,17 +693,19 @@ TEST(StatusParity, JsonDirsGroupCountsTheLeaseDirectory) {
     EXPECT_EQ(facts->field("lease_files")->integer(), 1) << reply.stdout_text;
     EXPECT_EQ(facts->field("leases_held")->str(), "") << reply.stdout_text;
 
-    // The directory gone: no lease key at all, while backend_dirs stays
-    // (status.go reads the two independently). This is the probe fixture's
-    // state: a fresh store has no state/leases, and neither does this server
-    // after its start (probe6-review.log status-project).
+    // The directory gone: no lease_files, an empty leases_held, backend_dirs
+    // unchanged. This is the probe fixture's state (a fresh store has no
+    // state/leases, and neither does this server after its start), and it is
+    // what the Go daemon answers there (probe6-after.log status-json-project:
+    // "leases_held":"" and no lease_files, next to "backend_dirs":1).
     ASSERT_EQ(::unlink((dir.path() + "/state/leases/alpha.lease").c_str()), 0);
     ASSERT_EQ(::rmdir((dir.path() + "/state/leases").c_str()), 0);
     reply = server.request({"status", "-json"});
     facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
     EXPECT_TRUE(facts->field("lease_files") == nullptr) << reply.stdout_text;
-    EXPECT_TRUE(facts->field("leases_held") == nullptr) << reply.stdout_text;
+    ASSERT_TRUE(facts->field("leases_held") != nullptr) << reply.stdout_text;
+    EXPECT_EQ(facts->field("leases_held")->str(), "") << reply.stdout_text;
     ASSERT_TRUE(facts->field("backend_dirs") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("backend_dirs")->integer(), 1) << reply.stdout_text;
 }
