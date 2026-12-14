@@ -60,9 +60,12 @@ std::string read_file(const std::string &path, int &err) {
 // and for user_quota).
 std::string go_q(std::string_view text) { return json::Value::string(std::string(text)).dump(); }
 
-// strconv.Quote of ONE code point, as encoding/json's scanner.go writes the
-// byte it broke on in "invalid character %q": a printable character stands
-// for itself (quotes and the backslash escaped), ' ' is ' ', \t \n \v \f \r
+// strconv.QuoteRune of ONE code point, as encoding/json's scanner writes the
+// byte it broke on: scanner.go's "invalid character %q" takes a rune, and
+// %q of a rune quotes it with single quotes, so '1' is '1' and not "1"
+// (measured: Go's own workspaced on the w8a5 probe's zero-leading number,
+// "invalid character '1' after object key:value pair"). A printable
+// character stands for itself, \' and \\ escaped, ' ' is ' ', \t \n \v \f \r
 // \a \b have their short forms, and every other byte is \xNN (a multi-byte
 // UTF-8 sequence is quoted whole when strconv.IsPrint takes its rune:
 // "invalid character 'é' ...", 'U+00E9' in Go's notation).
@@ -71,31 +74,31 @@ std::string go_char_quote(std::string_view rune) {
     if (rune.size() == 1 && lead < 0x80) {
         switch (lead) {
         case '\\':
-            return "\"\\\\\"";
-        case '"':
-            return "\"\\\"\"";
+            return "'\\\\'";
+        case '\'':
+            return "'\\''";
         case '\a':
-            return "\"\\a\"";
+            return "'\\a'";
         case '\b':
-            return "\"\\b\"";
+            return "'\\b'";
         case '\f':
-            return "\"\\f\"";
+            return "'\\f'";
         case '\n':
-            return "\"\\n\"";
+            return "'\\n'";
         case '\r':
-            return "\"\\r\"";
+            return "'\\r'";
         case '\t':
-            return "\"\\t\"";
+            return "'\\t'";
         case '\v':
-            return "\"\\v\"";
+            return "'\\v'";
         default:
             break;
         }
         if (lead >= 0x20 && lead < 0x7f) {
-            return std::string("\"") + static_cast<char>(lead) + "\"";
+            return std::string("'") + static_cast<char>(lead) + "'";
         }
         char buf[8];
-        std::snprintf(buf, sizeof buf, "\"\\x%02x\"", lead);
+        std::snprintf(buf, sizeof buf, "'\\x%02x'", lead);
         return buf;
     }
     // A UTF-8 sequence (or a malformed byte, written one byte at a time).
@@ -117,10 +120,10 @@ std::string go_char_quote(std::string_view rune) {
     }
     if (code == 0) { // one malformed byte
         char buf[8];
-        std::snprintf(buf, sizeof buf, "\"\\x%02x\"", lead);
+        std::snprintf(buf, sizeof buf, "'\\x%02x'", lead);
         return buf;
     }
-    std::string out = "\"";
+    std::string out = "'";
     if (code < 0x80) {
         out.push_back(static_cast<char>(code));
     } else if (code < 0x10000) {
@@ -132,7 +135,7 @@ std::string go_char_quote(std::string_view rune) {
         std::snprintf(buf, sizeof buf, "\\U%08x", static_cast<unsigned>(code));
         out += buf;
     }
-    out.push_back('"');
+    out.push_back('\'');
     return out;
 }
 
@@ -500,8 +503,12 @@ struct DocReader {
             if (i < in.size() && (in[i] == '+' || in[i] == '-')) {
                 ++i;
             }
+            // scanner.go's state has one sentence for a number it cannot
+            // finish after the exponent's sign too: "invalid character '}'
+            // in numeric literal" (Go's own workspaced, w8a5 probe's
+            // min-free-exponent-bad), not a phrase of its own.
             if (i >= in.size() || in[i] < '0' || in[i] > '9') {
-                return syntax(i, "in exponent of numeric literal");
+                return syntax(i, "in numeric literal");
             }
             while (i < in.size() && in[i] >= '0' && in[i] <= '9') {
                 ++i;
