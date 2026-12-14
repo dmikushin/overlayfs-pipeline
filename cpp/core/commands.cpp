@@ -1652,19 +1652,24 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     add(fields, "records_transient", json::Value::integer(records.managed));
 
-    // statusDirFacts (status.go readStatusDirs): backend_dirs from the
-    // snapshot store; leases_held from the lease directory, each entry
-    // heldReadOnly. The dirs group reports an unreadable lease directory as
-    // its failure, so its keys are written together or not at all.
-    bool lease_dir_ok = false;
-    const std::string lease_dir = join_path(cfg.state, "leases");
-    const int lease_files = count_dir(lease_dir, lease_dir_ok);
-    if (lease_dir_ok) {
+    // statusDirFacts (status.go readStatusDirs), each group on its own:
+    // backend_dirs when the snapshot store reads, leases_held and
+    // lease_files when the lease directory reads. They are independent in Go,
+    // and a fresh store has no <state>/leases at all (the start does not make
+    // it), so the lease keys are then absent while backend_dirs stays
+    // (probe6-review.log status-project: the Go reply has backend_dirs=1 and
+    // no lease_files).
+    {
         bool snaps_ok = false;
         const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
         if (snaps_ok) {
             add(fields, "backend_dirs", json::Value::integer(snaps));
         }
+    }
+    bool lease_dir_ok = false;
+    const std::string lease_dir = join_path(cfg.state, "leases");
+    const int lease_files = count_dir(lease_dir, lease_dir_ok);
+    if (lease_dir_ok) {
         std::string joined;
         for (const ovl::sys::stdfs::DirEntry &entry : *ovl::sys::stdfs::read_dir(lease_dir)) {
             if (!entry.ok() || !held_read_only(entry.path)) {

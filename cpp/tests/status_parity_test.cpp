@@ -416,13 +416,18 @@ std::string config_doc(const std::string &d, const std::string &user_quota) {
 }
 
 // The probe fixture (probe6.py) after the snapshot, the stamp and the stored
-// project exist; the head file is left to the caller.
-std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota) {
+// project exist; the head file is left to the caller. LEASES is the probe's
+// state/leases, which the test that reads the dirs group makes and every other
+// test leaves absent, as a fresh store of the Go daemon does.
+std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota, bool leases = false) {
     const std::string d = dir.path();
-    for (const auto &[sub, mode] : std::vector<std::pair<std::string, mode_t>>{
-             {"root", 0700}, {"root/snapshots", 0700}, {"root/snapshots/1", 0700}, {"root/snapshots/1/fs", 0750},
-             {"s", 0700}, {"state", 0700}, {"state/leases", 0700}, {"view", 0755}, {"projects", 0750},
-             {"src", 0700}, {"src/alpha", 0700}}) {
+    std::vector<std::pair<std::string, mode_t>> dirs{
+        {"root", 0700}, {"root/snapshots", 0700}, {"root/snapshots/1", 0700}, {"root/snapshots/1/fs", 0750},
+        {"s", 0700}, {"state", 0700}, {"view", 0755}, {"projects", 0750}, {"src", 0700}, {"src/alpha", 0700}};
+    if (leases) {
+        dirs.emplace_back("state/leases", 0700);
+    }
+    for (const auto &[sub, mode] : dirs) {
         // Every directory mode is probe6.py's, not the test's umask's: the
         // breakdown of the space a directory occupies is not what this test
         // reads, but the server's own store checks are.
@@ -527,9 +532,12 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     EXPECT_EQ(text.find("errors="), std::string::npos) << text;
     EXPECT_EQ(text.find("reserves="), std::string::npos) << text;
     EXPECT_EQ(text.find("space_breakdown="), std::string::npos) << text;
-    // Test 1 includes the dirs group: an empty lease directory counts 0
-    // (Go's status.golden for this fixture).
-    EXPECT_NE(text.find("\nlease_files=0\n"), std::string::npos) << text;
+    // The probe fixture has no state/leases, and neither a fresh Go store nor
+    // this server's start makes one: the dirs group then has no lease key at
+    // all (Go's reply for probe6.py's store, probe6-review.log status-project;
+    // lease_files=0 is the inited store's, tests/protocol/status.golden).
+    EXPECT_EQ(text.find("lease_files="), std::string::npos) << text;
+    EXPECT_EQ(text.find("leases_held="), std::string::npos) << text;
     // The facts Go prints for this fixture, verbatim (recorded reply).
     EXPECT_NE(text.find("\nbackend_dirs=1\n"), std::string::npos) << text;
     const std::string quota = quota_header(config);
@@ -648,16 +656,16 @@ TEST(StatusParity, JsonHeadErrorForAnEmptyAndABadHead) {
     EXPECT_EQ(facts->field("head")->str(), "not a snapshot");
 }
 
-// status -json's dirs group: backend_dirs, leases_held and lease_files. Go
-// (status.go readStatusDirs) sets lease_files to the NUMBER OF ENTRIES of the
-// lease directory whenever it could read it, held or not; status writes the
-// key only when it is set. An unreadable directory therefore omits both
-// leases_held and lease_files, which status.go's statusDirFacts cannot have
-// without one another.
+// status -json's dirs group: backend_dirs, leases_held and lease_files, each
+// read on its own (status.go readStatusDirs). backend_dirs is there whenever
+// the snapshot store reads; leases_held and lease_files only when the lease
+// directory does. lease_files is the NUMBER OF ENTRIES of it, held or not, and
+// an empty one carries 0 (tests/protocol/status.golden, recorded from the Go
+// daemon on an inited store).
 TEST(StatusParity, JsonDirsGroupCountsTheLeaseDirectory) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    const std::string config = make_fixture(dir, "off");
+    const std::string config = make_fixture(dir, "off", true);
     Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
     Reply reply = server.request({"status", "-json"});
@@ -668,8 +676,6 @@ TEST(StatusParity, JsonDirsGroupCountsTheLeaseDirectory) {
     EXPECT_EQ(facts->field("backend_dirs")->integer(), 1);
     ASSERT_TRUE(facts->field("leases_held") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("leases_held")->str(), "");
-    // A fixture lease directory is empty: Go's reply for an empty one carries
-    // lease_files=0 (tests/protocol/status.golden, recorded from the daemon).
     ASSERT_TRUE(facts->field("lease_files") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("lease_files")->integer(), 0);
 
@@ -683,6 +689,20 @@ TEST(StatusParity, JsonDirsGroupCountsTheLeaseDirectory) {
     ASSERT_TRUE(facts->field("lease_files") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("lease_files")->integer(), 1) << reply.stdout_text;
     EXPECT_EQ(facts->field("leases_held")->str(), "") << reply.stdout_text;
+
+    // The directory gone: no lease key at all, while backend_dirs stays
+    // (status.go reads the two independently). This is the probe fixture's
+    // state: a fresh store has no state/leases, and neither does this server
+    // after its start (probe6-review.log status-project).
+    ASSERT_EQ(::unlink((dir.path() + "/state/leases/alpha.lease").c_str()), 0);
+    ASSERT_EQ(::rmdir((dir.path() + "/state/leases").c_str()), 0);
+    reply = server.request({"status", "-json"});
+    facts = ws::json::parse(reply.stdout_text);
+    ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
+    EXPECT_TRUE(facts->field("lease_files") == nullptr) << reply.stdout_text;
+    EXPECT_TRUE(facts->field("leases_held") == nullptr) << reply.stdout_text;
+    ASSERT_TRUE(facts->field("backend_dirs") != nullptr) << reply.stdout_text;
+    EXPECT_EQ(facts->field("backend_dirs")->integer(), 1) << reply.stdout_text;
 }
 
 // status -json's last_sweep: the maintenance stamp, and the deferred marker
