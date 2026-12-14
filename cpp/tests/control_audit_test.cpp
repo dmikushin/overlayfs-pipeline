@@ -318,6 +318,8 @@ public:
                     quiet = now_sizes;
                 }
                 ::usleep(200000);
+                skip_audit = std::filesystem::file_size(dir_ + "/audit.jsonl");
+                skip_argv = std::filesystem::file_size(dir_ + "/audit-argv.jsonl");
                 ready_ = true;
                 return true;
             }
@@ -338,6 +340,10 @@ public:
     /// opened (the probe's records, the start records); a comparison reads the
     /// file from here.
     bool ready() const { return ready_; }
+    /// Bytes of each audit file that belong to the daemon before the test's
+    /// first request (its start probe's records): a comparison reads from here.
+    std::size_t audit_mark() const { return skip_audit; }
+    std::size_t argv_mark() const { return skip_argv; }
 
 private:
     std::vector<std::string> child_env() const {
@@ -351,6 +357,8 @@ private:
     std::string workspace_;
     pid_t pid_ = -1;
     bool ready_ = false;
+    std::size_t skip_audit = 0;
+    std::size_t skip_argv = 0;
 };
 
 // ---- normalization ------------------------------------------------------
@@ -492,23 +500,19 @@ std::string normalize_audit(const std::string &data) {
 }
 
 // The daemon's records about requests, normalized, one per line.
-std::vector<std::string> request_lines(const std::string &audit, const std::set<std::string> &wanted) {
+std::vector<std::string> request_lines(const std::string &audit) {
     std::vector<std::string> out;
     for (const std::string &line : lines_of(audit)) {
-        if (line.find("\"msg\":\"client request") == std::string::npos) {
-            continue;
-        }
-        const std::string head = ",\"request\":\"";
-        const std::size_t at = line.find(head);
-        if (at == std::string::npos) {
-            continue;
-        }
-        const std::size_t begin = at + head.size();
-        if (wanted.contains(line.substr(begin, line.find('"', begin) - begin))) {
+        if (line.find("\"msg\":\"client request") != std::string::npos) {
             out.push_back(normalize_audit(line));
         }
     }
     return out;
+}
+
+// DATA from byte FROM on (a file's part written after a mark).
+std::string tail_from(const std::string &data, std::size_t from) {
+    return from < data.size() ? data.substr(from) : std::string();
 }
 
 // ---- tests --------------------------------------------------------------
@@ -698,11 +702,6 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
     ControlServer cpp(cpp_root, {"--log-file", cpp_root + "/audit.jsonl", "--state-dir", cpp_root + "/state"});
     ASSERT_TRUE(cpp.start());
 
-    // The ids the steps' requests got, one per daemon: they tell their
-    // records apart from the daemon's own (the start probe's, which begin
-    // before this test's first request and can be appended after the marks).
-    std::set<std::string> go_requests;
-    std::set<std::string> cpp_requests;
     for (const Step &step : sequence()) {
         const Answer go_answer = ask(go.sock(), step.argv, go_root, step.name, step.framing);
         const Answer cpp_answer = ask(cpp.sock(), step.argv, cpp_root, step.name, step.framing);
@@ -710,8 +709,6 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
         EXPECT_TRUE(cpp_answer.replied) << step.name;
         EXPECT_EQ(cpp_answer.code, go_answer.code) << step.name;
         EXPECT_EQ(cpp_answer.error, go_answer.error) << step.name;
-        go_requests.insert(go_answer.request);
-        cpp_requests.insert(cpp_answer.request);
     }
     // Both stop before their logs are read: the records are then all appended.
     go.stop();
@@ -719,10 +716,10 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
 
     const std::string go_audit = ws::test::read_file(go_root + "/audit.jsonl");
     const std::string cpp_audit = ws::test::read_file(cpp_root + "/audit.jsonl");
-    // The records of the steps' requests only: the daemon's own probe records
-    // are not among them, wherever in the file they landed.
-    const std::vector<std::string> go_lines = request_lines(go_audit, go_requests);
-    const std::vector<std::string> cpp_lines = request_lines(cpp_audit, cpp_requests);
+    // From the marks: the daemon's start probe's records (written before the
+    // test's first request) are not compared.
+    const std::vector<std::string> go_lines = request_lines(tail_from(go_audit, go.audit_mark()));
+    const std::vector<std::string> cpp_lines = request_lines(cpp_audit);
     // Two served requests (started and finished each) and three refusals.
     EXPECT_EQ(go_lines.size(), 7u) << go_audit;
     ASSERT_EQ(cpp_lines.size(), go_lines.size()) << "cpp:\n" << cpp_audit << "\ngo:\n" << go_audit;
@@ -741,82 +738,38 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
         return line.substr(begin, line.find('"', begin) - begin);
     };
 
-    // The command lines the steps' requests left: the same refs, the same keys
-    // and the same arguments (each daemon's own ids normalized). A line
-    // belongs to a step when its ref is one a step's record carries: the
-    // request a line names is the daemon's invocation, the same on its own
-    // (probe) lines too, so it does not tell them apart; a ref does.
-    auto refs_of = [](const std::string &data, const std::set<std::string> &wanted) {
-        std::set<std::string> refs;
-        for (const std::string &line : lines_of(data)) {
-            if (line.find("\"msg\":\"client request") == std::string::npos) {
-                continue;
-            }
-            const std::string rq = ",\"request\":\"";
-            const std::size_t at = line.find(rq);
-            if (at == std::string::npos) {
-                continue;
-            }
-            const std::size_t begin = at + rq.size();
-            if (!wanted.contains(line.substr(begin, line.find('"', begin) - begin))) {
-                continue;
-            }
-            const std::string rf = "\"ref\":\"";
-            for (std::size_t r = line.find(rf); r != std::string::npos; r = line.find(rf, r + 1)) {
-                const std::size_t b = r + rf.size();
-                refs.insert(line.substr(b, line.find('"', b) - b));
-            }
-        }
-        return refs;
-    };
-    auto argv_lines = [](const std::string &data, const std::set<std::string> &refs, bool normalize) {
+    // The command lines: the same refs, the same keys and the same arguments
+    // (each daemon's own ids normalized), from the marks as the records above.
+    auto argv_lines = [](const std::string &data, bool normalize) {
         std::vector<std::string> out;
         for (const std::string &line : lines_of(data)) {
-            const std::string head = "\"ref\":\"";
-            const std::size_t at = line.find(head);
-            if (at == std::string::npos) {
-                continue;
-            }
-            const std::size_t begin = at + head.size();
-            if (refs.contains(line.substr(begin, line.find('"', begin) - begin))) {
-                out.push_back(normalize ? normalize_audit(line) : line);
-            }
+            out.push_back(normalize ? normalize_audit(line) : line);
         }
         return out;
     };
-    const std::set<std::string> go_refs = refs_of(go_audit, go_requests);
-    const std::set<std::string> cpp_refs = refs_of(cpp_audit, cpp_requests);
-    const std::string go_argv_raw = ws::test::read_file(go_root + "/audit-argv.jsonl");
+    const std::string go_argv_raw =
+        tail_from(ws::test::read_file(go_root + "/audit-argv.jsonl"), go.argv_mark());
     const std::string cpp_argv_raw = ws::test::read_file(cpp_root + "/audit-argv.jsonl");
-    const std::vector<std::string> go_argv_raw_lines = argv_lines(go_argv_raw, go_refs, false);
-    const std::vector<std::string> cpp_argv_raw_lines = argv_lines(cpp_argv_raw, cpp_refs, false);
-    const std::vector<std::string> go_argv = argv_lines(go_argv_raw, go_refs, true);
-    const std::vector<std::string> cpp_argv = argv_lines(cpp_argv_raw, cpp_refs, true);
+    const std::vector<std::string> go_argv_raw_lines = argv_lines(go_argv_raw, false);
+    const std::vector<std::string> cpp_argv_raw_lines = argv_lines(cpp_argv_raw, false);
+    const std::vector<std::string> go_argv = argv_lines(go_argv_raw, true);
+    const std::vector<std::string> cpp_argv = argv_lines(cpp_argv_raw, true);
 
     // Every line names the writer's invocation and not the request it is
     // about: Go's requestID, which a daemon takes from its own invocation
     // (ops.go setupLogging). A served request's id differs from the invocation,
     // so the two are told apart on the RAW first record (normalized, both are
     // the short_id placeholder and the comparison above could not see it).
-    auto first_request_line = [](const std::string &data, const std::set<std::string> &wanted) {
+    auto first_request_line = [](const std::string &data) {
         for (const std::string &line : lines_of(data)) {
-            if (line.find("\"msg\":\"client request") == std::string::npos) {
-                continue;
-            }
-            const std::string head = ",\"request\":\"";
-            const std::size_t at = line.find(head);
-            if (at == std::string::npos) {
-                continue;
-            }
-            const std::size_t begin = at + head.size();
-            if (wanted.contains(line.substr(begin, line.find('"', begin) - begin))) {
+            if (line.find("\"msg\":\"client request") != std::string::npos) {
                 return line;
             }
         }
         return std::string();
     };
-    const std::string go_first = first_request_line(go_audit, go_requests);
-    const std::string cpp_first = first_request_line(cpp_audit, cpp_requests);
+    const std::string go_first = first_request_line(tail_from(go_audit, go.audit_mark()));
+    const std::string cpp_first = first_request_line(cpp_audit);
     ASSERT_FALSE(go_first.empty());
     ASSERT_FALSE(cpp_first.empty());
     for (const std::string *line : {&go_first, &cpp_first}) {
@@ -836,32 +789,14 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
         }
     }
 
-    // A peer_cmdline group reaches the C++ writer twice: RequestLog writes its
-    // line and the session rewrites the same group, and AuditSession::record
-    // renders an already-encoded group as it stands, so the line is written
-    // once. A writer that rewrote it would emit a byte-identical line under a
-    // second ref, which is what Go does not: each line's ref is blanked, and
-    // a shape that then repeats is the extra one.
-    auto blank_ref = [](const std::string &line) {
-        const std::string head = "\"ref\":\"";
-        const std::size_t at = line.find(head);
-        if (at == std::string::npos) {
-            return line;
-        }
-        const std::size_t begin = at + head.size();
-        return line.substr(0, begin) + line.substr(line.find('"', begin));
-    };
+    // The argv file holds the same records (the same keys, arguments and
+    // normalized values), but the two writers interleave when a record's line
+    // is appended (Go appends after the audit record of the request; C++
+    // appends its batch), which is not part of what either file means: a ref
+    // joins an audit record to its line. So both are compared as sets, and
+    // the audit log above is the ordered comparison. A line written twice is
+    // NOT forgiven: Go writes one line per redaction, and so must this server.
     std::multiset<std::string> cpp_set(cpp_argv.begin(), cpp_argv.end());
-    std::set<std::string> seen_shapes;
-    for (const std::string &line : cpp_argv) {
-        const std::string shape = blank_ref(line);
-        if (!seen_shapes.insert(shape).second) {
-            const auto found = cpp_set.find(line);
-            if (found != cpp_set.end()) {
-                cpp_set.erase(found);
-            }
-        }
-    }
     std::multiset<std::string> go_set(go_argv.begin(), go_argv.end());
     EXPECT_EQ(cpp_set.size(), go_set.size()) << "cpp:\n" << ws::test::read_file(cpp_root + "/audit-argv.jsonl")
                                              << "\ngo:\n" << ws::test::read_file(go_root + "/audit-argv.jsonl");

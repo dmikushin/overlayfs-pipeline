@@ -1064,7 +1064,7 @@ void AuditSession::record(Level level, std::string_view message, std::vector<Att
         // it; this loop would write an empty list) and whose record group is
         // the group of no words, which redacted_group makes here.
         const bool nil_argv = list_key && attr.list.empty();
-        if ((list_key || cmdline_key) && (!nil_argv || list_key)) {
+        if (list_key || cmdline_key) {
             const std::vector<std::string> words =
                 list_key ? attr.list : fields_of(attr.text);
             const std::string ref = new_id12();
