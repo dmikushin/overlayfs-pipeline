@@ -151,8 +151,7 @@ std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &fold
 /// why the restore cannot use it. Over read_shadow_commit's body and
 /// read_shadow_snapshot — no second git reader: the ref, cat-file and the
 /// missing-object check are read_shadow_commit's. The refusal's wording is
-/// Go's (measured 2026-12-13, go1.27.1, /home/marcusmae/scratch/overlayfs-
-/// pipeline/swarm/w4i2/probe):
+/// Go's (measured 2026-12-13, go1.27.1, probe in slice w4i2):
 ///   no repo     "no shadow repository <repo>" (read_shadow_commit's)
 ///   no ref      "no shadow ref refs/overlayfs-pipeline/shadow/<id> in <repo>"
 ///   unreadable  "shadow <commit> unreadable: <git's error>"
