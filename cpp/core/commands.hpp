@@ -71,6 +71,24 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 /// document with a zero sample, which is enough for the keys status copies.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
+/// The operator and client commands this slice added to main.go's dispatch:
+/// pause, resume, generation, project, check-state and journal-points. Each
+/// takes the words after the command name as the Go flag set takes them (the
+/// flag package's messages and `--` on stderr), and returns the process exit
+/// code. All but journal-points read the config named by -config or
+/// $BUILD_SNAPSHOTTER_CONFIG.
+int run_pause(const std::vector<std::string> &args);
+int run_resume(const std::vector<std::string> &args);
+int run_generation(const std::vector<std::string> &args);
+int run_project(const std::vector<std::string> &args);
+int run_check_state(const std::vector<std::string> &args);
+int run_journal_points(const std::vector<std::string> &args);
+
+/// `init`: the flag set of config.go initPipeline with every Config default,
+/// the private directories it makes, and one JSON object written atomically.
+/// Returns the process exit code.
+int run_init(const std::vector<std::string> &args);
+
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.
 int request_main(int argc, char **argv);
