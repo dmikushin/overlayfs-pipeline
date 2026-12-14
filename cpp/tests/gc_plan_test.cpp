@@ -604,6 +604,19 @@ TEST(GcProjectRoots, BrokenProjectSnapshotsProtectedBySweep) {
     EXPECT_EQ(*roots, (std::vector<std::string>{qflat, qa}));
 }
 
+// A stored project whose name loadProject refuses (usage error, not
+// ErrNotExist) is broken in loadProjectsForPass, so its committed snapshots
+// are roots. Go's roots, measured by the W5B2 review: ["UPPER.1.git-aaaa"].
+TEST(GcProjectRoots, AnInvalidlyNamedStoredProjectIsBroken) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_project(cfg, "UPPER");
+    const auto records = records_of({"UPPER.1.git-aaaa"}, ws::SnapKind::Committed);
+    auto roots = ws::project_root_generations(cfg, records);
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    EXPECT_EQ(*roots, (std::vector<std::string>{"UPPER.1.git-aaaa"}));
+}
+
 // overlay_base_test.go TestProjectGenerationsForAnOverlayBase: an overlay
 // base's roots are the versions its kind names, the current one alone here -
 // not every committed snapshot whose name starts with the project's, which is
