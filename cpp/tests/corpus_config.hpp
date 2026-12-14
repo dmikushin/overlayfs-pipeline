@@ -16,6 +16,12 @@
 
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <string>
 #include <vector>
 
@@ -40,9 +46,35 @@ inline std::vector<std::string> corpus_init_args(const std::string &root) {
 /// directories it makes and the one JSON document it writes. Before this, the
 /// fixture wrote the text itself, and nothing proved the port's writer equal to
 /// Go's; now every corpus test that reads this file also runs init.
+///
+/// Go never forks: initPipeline's one line on clientStdout is the caller's
+/// stdout, which here is the test binary's. This fixture takes that line back
+/// out of stdout while it calls init: ControlCorpus.
+/// ServerDiesWithTheTestProcessThatStartedIt forks a server child from a test
+/// whose body wrote the config first, and an inherited line would arrive at the
+/// test as the child's report (measured: the child's report began with this
+/// config path, then the pid line).
 inline std::string write_corpus_config(const std::string &root) {
+    std::fflush(stdout);
+    const int saved = ::dup(STDOUT_FILENO);
+    const int sink = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (saved < 0 || sink < 0 || ::dup2(sink, STDOUT_FILENO) < 0) {
+        ADD_FAILURE() << "write_corpus_config: cannot set stdout aside: " << std::strerror(errno);
+        if (saved >= 0) {
+            ::close(saved);
+        }
+        if (sink >= 0) {
+            ::close(sink);
+        }
+        return {};
+    }
     const std::vector<std::string> args = corpus_init_args(root);
-    if (ws::commands::run_init(args) != 0) {
+    const int code = ws::commands::run_init(args);
+    std::fflush(stdout);
+    ::dup2(saved, STDOUT_FILENO);
+    ::close(saved);
+    ::close(sink);
+    if (code != 0) {
         ADD_FAILURE() << "init " << root << "/config.json failed; see stderr";
         return {};
     }

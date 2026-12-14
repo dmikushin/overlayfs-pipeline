@@ -1021,7 +1021,6 @@ TEST(ControlCorpus, ServerDiesWithTheTestProcessThatStartedIt) {
     ASSERT_EQ(WTERMSIG(status), SIGKILL);
     const std::string line = ws::test::read_file(report);
     ASSERT_FALSE(line.empty()) << "child reported no server pid";
-    std::fprintf(stderr, "DIAG report=[%s] len=%zu\n", line.c_str(), line.size());
     int server_pid = std::stoi(line);
     const bool died = ws::test::gone_within(server_pid, std::chrono::milliseconds(1000));
     if (!died) {
