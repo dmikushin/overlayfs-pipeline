@@ -300,9 +300,8 @@ public:
                 // gate refuses or holds it until the attempt ends, so the
                 // client retries), so a fixed line count is not the end of its
                 // records: the wait is for both files to stand still for a
-                // stretch longer than the writer's wake-up. The probe's records
-                // are not compared: the test reads the records of its own
-                // requests, by the ids they got.
+                // stretch longer than the writer's wake-up, and the mark is
+                // taken after it, so none of the probe's records is compared.
                 auto sizes = [this]() {
                     std::error_code ec;
                     const auto a = std::filesystem::file_size(dir_ + "/audit.jsonl", ec);
@@ -697,8 +696,7 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
     ASSERT_TRUE(go.start());
 
     // No fixed --request-id here: each request must have its own id, as the
-    // daemon gives it, or the requests' records share one id and the
-    // per-request filter below cannot tell them apart.
+    // daemon gives it, or the requests' records share one id.
     ControlServer cpp(cpp_root, {"--log-file", cpp_root + "/audit.jsonl", "--state-dir", cpp_root + "/state"});
     ASSERT_TRUE(cpp.start());
 
@@ -716,8 +714,8 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
 
     const std::string go_audit = ws::test::read_file(go_root + "/audit.jsonl");
     const std::string cpp_audit = ws::test::read_file(cpp_root + "/audit.jsonl");
-    // From the marks: the daemon's start probe's records (written before the
-    // test's first request) are not compared.
+    // From the marks: the daemon's start probe's records, written before the
+    // test's first request, are not compared.
     const std::vector<std::string> go_lines = request_lines(tail_from(go_audit, go.audit_mark()));
     const std::vector<std::string> cpp_lines = request_lines(cpp_audit);
     // Two served requests (started and finished each) and three refusals.
