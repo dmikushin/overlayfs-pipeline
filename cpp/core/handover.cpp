@@ -28,9 +28,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -401,6 +403,10 @@ void on_signal(int sig) {
         (void)n;
     }
 }
+
+// Any byte on the handover pipe wakes the accept loop's poll; the loop reads
+// it before it looks at whether stopping was set by the handover thread.
+void wake_loop() { on_signal(SIGUSR2); }
 
 int bind_listener(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -991,14 +997,23 @@ int serve(const ServeOptions &options) {
         }
     }
 
+    // Go's per-connection goroutine and its WaitGroup (daemon.go:513-578,
+    // 520): each accepted descriptor is owned by the one thread that answers
+    // it and closes it, and no other thread holds its number; the drain waits
+    // until every such thread has decremented live (running.Wait), then joins
+    // them. in_flight is the same count for the record.
     std::atomic<int64_t> in_flight {0};
-    std::mutex conns_mu;
-    std::vector<int> conns;
+    std::mutex live_mu;
+    std::condition_variable live_done;
+    int live = 0;
+    std::vector<std::thread> threads;
+    // The single handover thread; joined on every exit path below, never
+    // detached, so a failure path cannot leave it using this frame.
+    std::optional<std::thread> handover;
     std::atomic<bool> stopping {false};
     auto drain = [&] {
-        while (in_flight.load() > 0) {
-            ::poll(nullptr, 0, 1);
-        }
+        std::unique_lock lock(live_mu);
+        live_done.wait(lock, [&] { return live == 0; });
     };
 
     for (;;) {
@@ -1027,6 +1042,12 @@ int serve(const ServeOptions &options) {
             char byte = 0;
             const ssize_t n = ::read(handover_pipe.read_end(), &byte, 1);
             (void)n;
+            if (stopping.load()) {
+                // The handover thread's wake_loop byte after it set stopping:
+                // the record is written, this loop closes the listener and
+                // drains (daemon.go:447, 515-525).
+                break;
+            }
             StartRequest request;
             request.path = options.argv.empty() ? std::string() : options.argv[0];
             for (std::size_t i = 1; i < options.argv.size(); ++i) {
@@ -1036,36 +1057,54 @@ int serve(const ServeOptions &options) {
             request.control_lock_fd = held.control_lock;
             request.plugin_fd = held.plugin;
             request.plugin_lock_fd = held.plugin_lock;
-            auto started = start_successor(request);
-            Record rec;
-            rec.old_pid = sysx::get_pid();
-            const auto now = sysx::realtime_clock();
-            rec.time = rfc3339_nano(now.sec, now.nsec);
-            if (!started) {
-                std::fprintf(stderr, "handover failed; this daemon keeps serving: %s\n", started.error().error.c_str());
-                rec.new_pid = started.error().pid;
-                rec.new_exe = started.error().exe;
-                rec.outcome = "failed: " + started.error().error;
+            // Go runs the handover in its own goroutine (daemon.go:408-461)
+            // while the accept loop keeps accepting (daemon.go:513-578), and
+            // the loop ends only after the record, when the listener is
+            // closed (daemon.go:447, 515-525). A start_successor on this loop
+            // instead stops accepting for as long as the successor takes to
+            // report ready: a client that connects in that window queues, the
+            // successor answers it, and Handover.ZeroCutAndRecord's read
+            // deadline expires (4 cut). The thread reads options.argv and the
+            // request's numbers, all fixed here, and one handover runs at a
+            // time, as Go's single reader of handoverRequests does.
+            handover.emplace([&, request] {
+                auto started = start_successor(request);
+                Record rec;
+                rec.old_pid = sysx::get_pid();
+                const auto now = sysx::realtime_clock();
+                rec.time = rfc3339_nano(now.sec, now.nsec);
+                if (!started) {
+                    std::fprintf(stderr, "handover failed; this daemon keeps serving: %s\n", started.error().error.c_str());
+                    rec.new_pid = started.error().pid;
+                    rec.new_exe = started.error().exe;
+                    rec.outcome = "failed: " + started.error().error;
+                    rec.in_flight = in_flight.load();
+                    if (auto wrote = write_record(options.socket_path, rec); !wrote) {
+                        std::fprintf(stderr, "handover: write record: %s\n", wrote.error().to_string().c_str());
+                    }
+                    const std::string pid_body = std::to_string(sysx::get_pid()) + "\n";
+                    (void)atomic_write(options.socket_path + ".pid", pid_body);
+                    return;
+                }
+                rec.new_pid = started->pid;
+                rec.new_exe = started->exe;
+                rec.outcome = "handed over";
                 rec.in_flight = in_flight.load();
+                // The record is written before the listener closes: a daemon
+                // without requests exits right after, and `handover` waits
+                // for it (daemon.go:437-447).
                 if (auto wrote = write_record(options.socket_path, rec); !wrote) {
                     std::fprintf(stderr, "handover: write record: %s\n", wrote.error().to_string().c_str());
                 }
-                const std::string pid_body = std::to_string(sysx::get_pid()) + "\n";
-                (void)atomic_write(options.socket_path + ".pid", pid_body);
-                continue;
-            }
-            rec.new_pid = started->pid;
-            rec.new_exe = started->exe;
-            rec.outcome = "handed over";
-            rec.in_flight = in_flight.load();
-            if (auto wrote = write_record(options.socket_path, rec); !wrote) {
-                std::fprintf(stderr, "handover: write record: %s\n", wrote.error().to_string().c_str());
-            }
-            std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
-            close_listen();
-            drain();
-            // The pipes are not closed: they close with this process.
-            return 0;
+                std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
+                // stopping makes the accept loop's next poll wake return at
+                // once, and it is the loop that closes the listener (this
+                // process's descriptor only; the successor holds its own),
+                // drains and joins, as Go's loop does.
+                stopping.store(true);
+                wake_loop();
+            });
+            continue;
         }
         if (listen_fd < 0 || (pfds[2].revents & POLLIN) == 0) {
             continue;
@@ -1077,37 +1116,41 @@ int serve(const ServeOptions &options) {
             }
             continue;
         }
+        // Counted, created and queued under one lock: the drain, which holds
+        // the same lock, sees a connection live before its thread exists, so
+        // it can never return while a handler is still about to run. The
+        // thread is the only owner of the descriptor; no number is kept
+        // anywhere else and nobody else shuts it down (Go waits, it does not
+        // interrupt). Its last action makes it not live.
         {
-            std::lock_guard lock(conns_mu);
-            conns.push_back(fd);
+            std::lock_guard lock(live_mu);
+            ++live;
+            std::thread conn([conn = ovl::sys::UniqueFd(fd), &in_flight, &live, &live_mu, &live_done]() mutable {
+                answer(conn.as_raw_fd());
+                ::shutdown(conn.as_raw_fd(), SHUT_RDWR);
+                conn.reset();
+                in_flight.fetch_sub(1);
+                {
+                    std::lock_guard lock(live_mu);
+                    --live;
+                }
+                live_done.notify_all();
+            });
+            threads.push_back(std::move(conn));
         }
         in_flight.fetch_add(1);
-        std::thread([fd, &in_flight, &conns, &conns_mu] {
-            answer(fd);
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
-            {
-                std::lock_guard lock(conns_mu);
-                for (int &slot : conns) {
-                    if (slot == fd) {
-                        slot = -1;
-                    }
-                }
-            }
-            in_flight.fetch_sub(1);
-        }).detach();
     }
     stopping.store(true);
     close_listen();
-    {
-        std::lock_guard lock(conns_mu);
-        for (int fd : conns) {
-            if (fd >= 0) {
-                ::shutdown(fd, SHUT_RDWR);
-            }
+    drain();
+    if (handover) {
+        handover->join();
+    }
+    for (std::thread &thread : threads) {
+        if (thread.joinable()) {
+            thread.join();
         }
     }
-    drain();
     // The pipes are not closed: they close with this process.
     return 0;
 }
