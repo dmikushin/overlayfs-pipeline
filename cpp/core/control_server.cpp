@@ -4,6 +4,7 @@
 // SO_PEERCRED, fork, execve) is called in this file, the same boundary lock.cpp
 // uses for flock. The fork is not edited (R9).
 
+#include "core/commands.hpp"
 #include "core/control_server.hpp"
 
 #include "core/child_env.hpp"
@@ -625,18 +626,38 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
+    const bool domain = !options.config_path.empty() && !request.argv.empty() &&
+                        commands::domain_command(request.argv[0]);
     argv.push_back(options.stub_path);
-    argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
-    argv.push_back("--stub-exit=" + std::to_string(stub_exit));
+    argv.push_back(options.stub_hold ? "--request-stub-hold" : (domain ? "--request" : "--request-stub"));
+    // The code the stub exits with belongs to the stub mode, which reads the
+    // flag after its own two words (stub_main). The command child never reads
+    // it, and it would land between "--request" and the command name, which
+    // request_main takes as the command ("--stub-exit=0 is not a domain
+    // command of this slice").
+    if (!domain && !options.stub_hold) {
+        argv.push_back("--stub-exit=" + std::to_string(stub_exit));
+    }
     argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
-    env.push_back(std::string(kPeerUidEnv) + "=" + std::to_string(peer.uid));
-    env.push_back(std::string(kPeerPidEnv) + "=" + std::to_string(peer.pid));
-    env.push_back(std::string(kPeerCmdlineEnv) + "=" + peer_cmdline(peer.pid));
-    env.push_back(std::string(kDaemonPidEnv) + "=" + std::to_string(sysx::get_pid()));
-    env.push_back(std::string(kRequestEnv) + "=" + request_id);
+    // The server's values replace any inherited entry of the same name: an
+    // appended duplicate is shadowed by the first one getenv finds (W7A review:
+    // a stale BUILD_SNAPSHOTTER_CONFIG made the child read a deleted config).
+    const auto set = [&env](std::string_view name, const std::string &value) {
+        const std::string prefix = std::string(name) + "=";
+        std::erase_if(env, [&prefix](const std::string &item) { return item.starts_with(prefix); });
+        env.push_back(prefix + value);
+    };
+    set(kPeerUidEnv, std::to_string(peer.uid));
+    set(kPeerPidEnv, std::to_string(peer.pid));
+    set(kPeerCmdlineEnv, peer_cmdline(peer.pid));
+    set(kDaemonPidEnv, std::to_string(sysx::get_pid()));
+    set(kRequestEnv, request_id);
     if (request.quiet) {
-        env.push_back(std::string(kRequestQuietEnv) + "=1");
+        set(kRequestQuietEnv, "1");
+    }
+    if (!options.config_path.empty()) {
+        set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
     }
     std::vector<char *> argv_p;
     argv_p.reserve(argv.size() + 1);
@@ -806,6 +827,14 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         reply_refused(kExitUsage, why, {});
         return;
     }
+    // The document this daemon was given does not load (Go's config loader
+    // refuses it in every request). The request still runs, as it does in Go:
+    // the child reads the document, finds it refused, writes the loader's
+    // record on the request's stderr and exits 1 (commands::request_main), and
+    // the reply is that child's exit code. The outcome does not depend on the
+    // refusal, and answering before the dispatch loses the record: this
+    // handler's descriptors are closed when it returns, and the child never
+    // held them.
     const bool read_only = !read.request.argv.empty() && read_only_command(read.request.argv[0]);
     Admission::Hold slot = admission.admit(peer.uid, read_only);
     if (!slot.why.empty()) {
@@ -1049,6 +1078,25 @@ int serve(const ServerOptions &options) {
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
+    }
+    if (!options.config_path.empty()) {
+        // daemon.go start: a document the loader REFUSES (validate's sentence)
+        // does not stop the daemon; Go reads it again in every request and
+        // answers that request with the refusal. Measured the same way here: a
+        // C++ server told user_quota=required, then rewritten to sometimes,
+        // keeps serving and answers exit 1.
+        auto cfg = commands::load_serving_config(options.config_path);
+        if (!cfg) {
+            // The file cannot be read at all, which stops Go's start too.
+            std::fputs(commands::config_refusal_text(cfg.error()).c_str(), stderr);
+            ::close(listen_fd);
+            return 1;
+        }
+        if (auto prepared = commands::prepare_serving(*cfg); !prepared) {
+            std::fprintf(stderr, "%s\n", prepared.error().c_str());
+            ::close(listen_fd);
+            return 1;
+        }
     }
     if (!options.ready_path.empty()) {
         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);

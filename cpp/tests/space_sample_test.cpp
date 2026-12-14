@@ -451,7 +451,8 @@ TEST(SpaceSample, ThisHost) {
 // The store's filesystem carries measure's quota branch: with user_quota=off
 // the sample is the statfs reading, and the sampler never asks the quota
 // reads; with a required quota that answers, the filesystem shows the limit
-// and the usage and its free becomes the quota's remainder, not f_bavail.
+// and the usage and its free becomes Go's headroom.available(), which here is
+// the smaller quota remainder rather than the statfs reading.
 TEST(SpaceSample, StoreQuotaOnTheStoresFilesystem) {
     const ws::test::TempDir dir;
     Sampler s = fixture_sampler(dir);
@@ -490,7 +491,7 @@ TEST(SpaceSample, StoreQuotaOnTheStoresFilesystem) {
     EXPECT_TRUE(store.quota);
     EXPECT_EQ(store.quota_limit, 2048u);
     EXPECT_EQ(store.quota_used, 512u);
-    EXPECT_EQ(store.free, 1536u) << "Go's sampleSpace sets Free to the quota's remainder";
+    EXPECT_EQ(store.free, 1536u) << "Go's sampleSpace sets Free to min(f_bavail, limit-used)";
     EXPECT_TRUE(store.error.empty());
     // Only the store's filesystem is measured (Go: path == cfg.Root).
     EXPECT_FALSE(required.filesystems[1].quota);
@@ -513,6 +514,57 @@ TEST(SpaceSample, StoreQuotaOnTheStoresFilesystem) {
         ws::take_space_sample({"/t"}, "/s", QuotaSettings{"required", 0}, "", s);
     ASSERT_EQ(elsewhere.filesystems.size(), 1u);
     EXPECT_TRUE(elsewhere.filesystems[0].error.empty());
+}
+
+// The two checked-quota cases Go's headroom.available() decides
+// (space.go:27-38), through the sampler: (a) limit > 0 with the quota's
+// remainder above the filesystem's f_bavail gives Free = f_bavail, and
+// (b) limit == 0 (an accounting-only quota) gives Free = f_bavail too, not 0.
+// statfs's f_bavail is 3000; the wanted Free values are Go's own, printed by
+// a probe of headroom.available and sampleSpace's step (go-probe.log: free=3000
+// for both, and 1536 for the case the other test covers).
+TEST(SpaceSample, CheckedQuotaFreeIsGoHeadroom) {
+    const ws::test::TempDir dir;
+    Sampler s = fixture_sampler(dir);
+    s.stat_device = [](std::string_view) { return std::optional<uint64_t>(10); };
+    s.statfs = [](std::string_view) {
+        FsView v;
+        v.size = 4096;
+        v.free = 3000;
+        v.inodes = 100;
+        v.free_inodes = 50;
+        return v;
+    };
+    s.quota.mount_has_quota = [](std::string_view) -> std::expected<bool, std::string> { return true; };
+    s.quota.uid = [] { return 1000u; };
+
+    // (a) limit-used = 488000 > f_bavail = 3000.
+    s.quota.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
+        return std::make_pair(uint64_t{1000000}, uint64_t{512000});
+    };
+    const FsView big = ws::take_space_sample({"/s"}, "/s", QuotaSettings{"required", 0}, "", s).filesystems.at(0);
+    EXPECT_TRUE(big.quota);
+    EXPECT_EQ(big.quota_limit, 1000000u);
+    EXPECT_EQ(big.quota_used, 512000u);
+    EXPECT_EQ(big.free, 3000u) << "Go Free = min(f_bavail, limit-used) = f_bavail";
+
+    // (b) limit == 0: checked, unlimited, Free = f_bavail.
+    s.quota.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
+        return std::make_pair(uint64_t{0}, uint64_t{512});
+    };
+    const FsView unlimited = ws::take_space_sample({"/s"}, "/s", QuotaSettings{"required", 0}, "", s).filesystems.at(0);
+    EXPECT_TRUE(unlimited.quota) << "a limit-0 quota is still checked";
+    EXPECT_EQ(unlimited.quota_limit, 0u);
+    EXPECT_EQ(unlimited.quota_used, 512u);
+    EXPECT_EQ(unlimited.free, 3000u) << "Go Free = f_bavail when the limit is 0, not 0";
+
+    // auto reaches the same branch when the mount carries a quota option.
+    s.quota.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
+        return std::make_pair(uint64_t{1000000}, uint64_t{512000});
+    };
+    const FsView auto_view = ws::take_space_sample({"/s"}, "/s", QuotaSettings{"auto", 0}, "", s).filesystems.at(0);
+    EXPECT_TRUE(auto_view.quota);
+    EXPECT_EQ(auto_view.free, 3000u);
 }
 
 // user_quota=auto that finds no usrquota: measure's checked branch does not

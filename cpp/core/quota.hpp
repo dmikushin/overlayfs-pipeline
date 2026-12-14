@@ -43,15 +43,7 @@ struct QuotaSettings {
 
 /// measure's quota branch (space.go:66-90): whether the quota is checked,
 /// the limit and the usage in bytes, and the remaining available bytes
-/// (quota_available).
-///
-/// OPEN DIFFERENCE FROM GO, not settled here: Go's headroom.available()
-/// combines the filesystem's f_bavail with the quota's remainder and reads
-/// FsAvail 0 when the quota was not checked, so Go's sampleSpace sets
-/// v.Free = 0 for user_quota=auto on a mount without usrquota. This struct
-/// carries no filesystem byte count, and the sampler keeps f_bavail unless
-/// the quota was checked (the decision space_ledger.hpp documents). Whether
-/// that or Go is right is the Go author's call.
+/// (headroom_available).
 ///
 /// ERROR is the Go text of a configured check that could not be read.
 ///
@@ -62,8 +54,8 @@ struct QuotaObservation {
     bool checked = false;
     uint64_t limit = 0;
     uint64_t used = 0;
-    /// The quota's remaining bytes, saturating at 0 when used exceeds the
-    /// limit (Go computes the difference only when limit > used).
+    /// go_headroom()'s free bytes for the checked quota over ROOT's
+    /// filesystem (see headroom_available); 0 when unchecked.
     uint64_t available = 0;
     /// Go's refusal for a configured quota that reads no limit, or the text
     /// of a failed read; empty when the observation is whole.
@@ -89,8 +81,24 @@ struct QuotaReads {
 };
 
 /// measure_quota: measure's quota branch for the store at ROOT, whose
-/// user_quota and quota_bytes are CFG.
-QuotaObservation measure_quota(const QuotaSettings &cfg, const std::string &root, const QuotaReads &reads);
+/// user_quota and quota_bytes are CFG. F_BAVAIL is the free space statfs
+/// reports for ROOT's filesystem (Go's FsAvail = f_bavail * f_bsize), which
+/// the checked observation's available is computed against; it is ignored
+/// when the branch does not check the quota.
+QuotaObservation measure_quota(const QuotaSettings &cfg, const std::string &root, uint64_t f_bavail,
+                               const QuotaReads &reads);
+
+/// go_headroom: Go's headroom{...}.available() (space.go:27-38), which is
+/// what sampleSpace assigns to FsView.Free. The smaller of F_BAVAIL and the
+/// remaining user quota, but only when the quota was checked AND its limit is
+/// nonzero:
+///   - checked, limit > 0 and limit - used > f_bavail: min(f_bavail, limit-used) = f_bavail;
+///   - checked, limit > 0 and limit - used < f_bavail: min(f_bavail, limit-used) = limit-used;
+///   - checked, limit == 0 (unlimited, an accounting-only quota): f_bavail;
+///   - unchecked: f_bavail.
+/// A used above the limit leaves 0 (Go computes the difference only when
+/// limit > used), so the result is then 0 too.
+uint64_t go_headroom(bool checked, uint64_t f_bavail, uint64_t limit, uint64_t used);
 
 /// headroom.available's quota part: LIMIT - USED, and 0 when the usage has
 /// reached the limit (Go computes the difference only when limit > used).
