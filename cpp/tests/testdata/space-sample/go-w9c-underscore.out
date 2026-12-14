@@ -1,0 +1,15 @@
+=== RUN   TestW9CUsProbe
+w9c us "1e_3" -> 0 err=strconv.ParseFloat: parsing "1e_3": invalid syntax
+w9c us "1e-_3" -> 0 err=strconv.ParseFloat: parsing "1e-_3": invalid syntax
+w9c us ".5_" -> 0 err=strconv.ParseFloat: parsing ".5_": invalid syntax
+w9c us "_5" -> 0 err=strconv.ParseFloat: parsing "_5": invalid syntax
+w9c us "0x_1p0" -> 1 err=<nil>
+w9c us "0x__1p0" -> 0 err=strconv.ParseFloat: parsing "0x__1p0": invalid syntax
+w9c us "0x1p_3" -> 0 err=strconv.ParseFloat: parsing "0x1p_3": invalid syntax
+w9c us "1_e3" -> 0 err=strconv.ParseFloat: parsing "1_e3": invalid syntax
+w9c us "_1e3" -> 0 err=strconv.ParseFloat: parsing "_1e3": invalid syntax
+w9c us "1.5_e3" -> 0 err=strconv.ParseFloat: parsing "1.5_e3": invalid syntax
+w9c us "5_e3" -> 0 err=strconv.ParseFloat: parsing "5_e3": invalid syntax
+--- PASS: TestW9CUsProbe (0.00s)
+PASS
+ok  	build-snapshotter/internal/engine	0.058s

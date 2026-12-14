@@ -93,10 +93,12 @@ struct SpaceSample {
     double psi_mem = 0;
     double psi_cpu = 0;
     uint64_t swap_used = 0;
-    int fds = 0;
-    int procs = 0;
-    int fuse_mounts = 0;
-    int fuse_mount_max = 0;
+    // Go's int on a 64-bit platform: strconv.Atoi carries 3000000000 through
+    // both fuseMounts' mount_max and Procs (measured 2026-12-16).
+    int64_t fds = 0;
+    int64_t procs = 0;
+    int64_t fuse_mounts = 0;
+    int64_t fuse_mount_max = 0;
 
     const FsView *fs(uint64_t dev) const;
     /// thresholds of memory, from MemTotal (spaceloop.go:121).
