@@ -388,12 +388,8 @@ std::atomic<int> g_signal_pipe[2][2] = {{std::atomic<int> {-1}, std::atomic<int>
 namespace {
 
 void on_signal(int sig) {
-    // The slot, not a copy taken at install time: close() clears it with an
-    // atomic store before it closes the number, so a signal delivered after
-    // close() reads -1 and writes nothing into a number a later open may own.
-    // A plain relaxed load of a lock-free int: the compiler emits the same
-    // move for it as for load(relaxed) on every target this builds for, and
-    // coherence orders it against close()'s store.
+    // The slot holds -1 or a number this process never closes (SignalPipe):
+    // the write cannot land on a number a later open took.
     const int fd = g_signal_pipe[sig == SIGUSR2 ? 1 : 0][SignalPipe::WRITE].load(std::memory_order_relaxed);
     if (fd >= 0) {
         const char byte = sig == SIGUSR2 ? 2 : 1;
@@ -949,8 +945,8 @@ int serve(const ServeOptions &options) {
         }
     }
 
-    // Both pipes are held by these two locals until serve returns; their
-    // handler-visible write ends are cleared before they close (SignalPipe).
+    // Both pipes stay open until this process exits (SignalPipe): serve() has
+    // no return path that closes them, including the handover and the stop.
     SignalPipe stop_pipe;
     stop_pipe.make(SignalPipe::Role::Stop);
     SignalPipe handover_pipe;
@@ -1064,13 +1060,7 @@ int serve(const ServeOptions &options) {
             std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
             close_listen();
             drain();
-            // The signal that ended an in-flight request (drain() waits for
-            // all of them) left SIGPIPE at SIG_DFL in the thread that handled
-            // it, and an orphaned write can still land on the pipe being
-            // closed here. This process ignores SIGPIPE since before its
-            // first connection, so close() guards as it does for any owner.
-            stop_pipe.close(false);
-            handover_pipe.close(false);
+            // The pipes are not closed: they close with this process.
             return 0;
         }
         if (listen_fd < 0 || (pfds[2].revents & POLLIN) == 0) {
@@ -1114,12 +1104,7 @@ int serve(const ServeOptions &options) {
         }
     }
     drain();
-    // The signal that ended an in-flight request (drain() waits for all of
-    // them) left SIGPIPE at SIG_DFL in the thread that handled it, and an
-    // orphaned write can still land on the pipe being closed here. This
-    // process ignores SIGPIPE since before its first connection.
-    stop_pipe.close(false);
-    handover_pipe.close(false);
+    // The pipes are not closed: they close with this process.
     return 0;
 }
 
@@ -1131,49 +1116,10 @@ void SignalPipe::make(Role role) {
     }
     read_ = fds[0];
     write_ = fds[1];
+    // The number becomes the handler's only after both ends exist and stay
+    // open: a signal before this store finds -1 and writes nowhere.
     g_signal_pipe[static_cast<int>(role_)][WRITE].store(write_, std::memory_order_release);
 }
-
-void SignalPipe::close(bool a_handler_owns_sigpipe) {
-    std::atomic<int> &slot = g_signal_pipe[static_cast<int>(role_)][WRITE];
-    // The order is the fix: a handler that runs after this store (or between
-    // the store and ::close) reads -1; a handler that already read the number
-    // writes it while it is still open, because ::close comes after.
-    slot.store(-1, std::memory_order_release);
-    close_fd(write_);
-    // Past the two write ends nothing can legitimately reach the pipe: senders
-    // see EPIPE without a SIGPIPE. A handler that read the number just before
-    // the store is the one exception, and it runs in a thread SIGTERM may have
-    // cut off, whose SIGPIPE the kernel has set back to SIG_DFL. When a handler
-    // of ours is installed and this thread can take it, that thread is held
-    // here with a process-directed SIGPIPE, ignored as every serving process
-    // ignores it, and its orphaned write finds the pipe still open.
-    struct sigaction previous {};
-    sigset_t mask {};
-    bool held = false;
-    (void)a_handler_owns_sigpipe;
-    if (false && ::sigaction(SIGPIPE, nullptr, &previous) == 0 &&
-        previous.sa_handler == on_signal && ::sigprocmask(SIG_BLOCK, nullptr, &mask) == 0 &&
-        sigismember(&mask, SIGPIPE) == 0) {
-        const int sig = SIGPIPE;
-        sigset_t held_set {};
-        sigemptyset(&held_set);
-        sigaddset(&held_set, sig);
-        held = ::sigprocmask(SIG_BLOCK, &held_set, nullptr) == 0;
-        ::sigprocmask(SIG_SETMASK, &mask, nullptr);
-    }
-    close_fd(read_);
-    if (held) {
-        const int sig = SIGPIPE;
-        sigset_t pick {};
-        sigemptyset(&pick);
-        sigaddset(&pick, sig);
-        int taken = 0;
-        sigwait(&pick, &taken);
-    }
-}
-
-SignalPipe::~SignalPipe() { close(); }
 
 SignalPipeLocked::SignalPipeLocked() {
     sigset_t pipe_set {};
@@ -1182,8 +1128,24 @@ SignalPipeLocked::SignalPipeLocked() {
     ::sigprocmask(SIG_BLOCK, &pipe_set, nullptr);
 }
 
-SignalPipeLocked::~SignalPipeLocked() { pipe_.close(true); }
+SignalPipe::~SignalPipe() {
+    // serve()'s pipes live as long as the process and its destructors run on
+    // the exit path only; a test's pipe is closed by SignalPipeLocked.
+    close();
+}
+
+SignalPipeLocked::~SignalPipeLocked() { pipe_.close(); }
 
 void SignalPipeLocked::make(SignalPipe::Role role) { pipe_.make(role); }
+
+void SignalPipe::close() {
+    // Test only. A serving process never reaches this: keeping the write end
+    // open is what makes the handler safe, so there is no serving-path close.
+    if (write_ >= 0) {
+        g_signal_pipe[static_cast<int>(role_)][WRITE].store(-1, std::memory_order_release);
+        close_fd(write_);
+    }
+    close_fd(read_);
+}
 
 } // namespace ws::handover

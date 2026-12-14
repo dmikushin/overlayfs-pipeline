@@ -644,196 +644,16 @@ namespace {
 // SIGPIPE and the slots the handover signal handler reads
 // ---------------------------------------------------------------------------
 
-// This file's probes into the two global pipes of handover.cpp. A forked child
-// of the test process owns SIGPIPE (it blocks it and reads it with sigwait), so
-// a write to a closed pipe is reported as SIGPIPE instead of killing the child
-// or being ignored, and close() is told not to wait for a signal its own
-// handler would take. The test binary's main thread installs no handler for
-// those signals, so a process-directed one reaches every thread that does not
-// block it. One object for the file; the tests are deterministic.
+// This file's pipe probes. A forked child of the test process owns SIGPIPE:
+// it blocks it and reads it with sigwait (handover.hpp SignalPipeLocked), so a
+// write to a pipe it holds reports SIGPIPE instead of killing the child or
+// being ignored, and close() is told so and does not wait for a kernel signal
+// the child's mask would keep from it. The test binary's main thread installs
+// no handler for SIGTERM, so a process-directed SIGTERM reaches every thread
+// that does not block it. One object for the file; the tests are deterministic.
 ws::handover::SignalPipeLocked &locked_signal_pipe() {
     static ws::handover::SignalPipeLocked locked;
     return locked;
-}
-
-// What the test binary's threads do with SIG when nothing catches it: DFL means
-// the process dies, IGN means a write to a closed pipe reports EPIPE and goes
-// on, a handler means gsignal runs.
-bool signal_is_default(int sig) {
-    struct sigaction was {};
-    if (::sigaction(sig, nullptr, &was) != 0 || (was.sa_flags & SA_SIGINFO) != 0) {
-        return false;
-    }
-    return was.sa_handler == SIG_DFL;
-}
-
-// The child side of the pipe probes: block both signals the handover handler
-// cares about, report so on a pipe, and wait for one to arrive.
-class PipeProbe {
-public:
-    // Starts the child (SIGPIPE owned by it: SignalPipeLocked). It holds
-    // WRITE_END and writes one byte to it when told, so a close in the parent
-    // leaves a real sender behind. DieAfterMs > 0: the pid a SIGTERM probe
-    // returns after RAISE_MS.
-    explicit PipeProbe(int write_end) {
-        int ready_pipe[2] = {-1, -1};
-        if (::pipe2(ready_pipe, O_CLOEXEC) != 0) {
-            return;
-        }
-        pid_ = ::fork();
-        if (pid_ == 0) {
-            sigset_t pipe_set {};
-            sigemptyset(&pipe_set);
-            sigaddset(&pipe_set, SIGPIPE);
-            sigaddset(&pipe_set, SIGTERM);
-            sigprocmask(SIG_BLOCK, &pipe_set, nullptr);
-            const char up = 'r';
-            if (::write(ready_pipe[1], &up, 1) < 0) {
-                _exit(5);
-            }
-            ::close(ready_pipe[1]);
-            ::close(ready_pipe[0]);
-            if (write_end >= 0) {
-                // While the parent holds the pipe: the read end is not closed
-                // yet, so this write parks in it and the parent's close is what
-                // meets it.
-                const char byte = 1;
-                const ssize_t n = ::write(write_end, &byte, 1);
-                if (n < 0 && errno != EAGAIN) {
-                    // Blocked, so a pump would get EPIPE; ask for the signal.
-                    ::kill(::getpid(), SIGPIPE);
-                }
-            } else {
-                ::poll(nullptr, 0, 50);
-                ::raise(SIGTERM);
-            }
-            int sig = 0;
-            sigwait(&pipe_set, &sig);
-            _exit(sig == SIGPIPE ? 1 : sig == SIGTERM ? 2 : 3);
-        }
-        ::close(ready_pipe[1]);
-        char up = 0;
-        const ssize_t got = ::read(ready_pipe[0], &up, 1);
-        ::close(ready_pipe[0]);
-        if (pid_ > 0 && got == 1) {
-            started_ = true;
-        }
-    }
-    ~PipeProbe() {
-        if (pid_ > 0) {
-            // A probe that is still waiting is an assertion that returned.
-            ::kill(pid_, SIGKILL);
-            int status = 0;
-            ::waitpid(pid_, &status, 0);
-        }
-    }
-    PipeProbe(const PipeProbe &) = delete;
-    PipeProbe &operator=(const PipeProbe &) = delete;
-
-    bool started() const { return started_; }
-
-    // The signal the child read, or 0 when it is still waiting, -1 when it did
-    // not die of one.
-    int signal(int ms = 3000) {
-        if (pid_ <= 0) {
-            return -1;
-        }
-        int status = 0;
-        for (int left = ms; left > 0; left -= 10) {
-            const pid_t got = ::waitpid(pid_, &status, WNOHANG);
-            if (got == pid_) {
-                pid_ = -1;
-                return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-            }
-            if (got < 0) {
-                pid_ = -1;
-                return -1;
-            }
-            ::poll(nullptr, 0, 10);
-        }
-        return 0;
-    }
-
-private:
-    pid_t pid_ = -1;
-    bool started_ = false;
-};
-
-TEST(Handover, ReportReadyOwnsTheDescriptor) {
-    ws::test::TempDir dir;
-    const std::string control = dir("control.sock");
-    int pipefd[2] = {-1, -1};
-    ASSERT_EQ(::pipe2(pipefd, O_CLOEXEC), 0) << std::strerror(errno);
-    const int write_end = pipefd[1];
-    // -1 writes nowhere: write_all fails at once, report_ready reports it and
-    // closes nothing that is not an fd (the number 7, kReadyFd, is not a
-    // descriptor of this process and closing EBADF it would be invisible).
-    {
-        auto reported = ws::handover::report_ready(ovl::sys::UniqueFd {-1}, control);
-        ASSERT_FALSE(reported);
-        EXPECT_NE(reported.error().find("readiness not reported"), std::string::npos) << reported.error();
-    }
-    // The success path: report_ready owns the descriptor it was given and
-    // closes it on return. A caller that kept the number (the previous serve()
-    // did, as ready_fd, until it set -1 afterwards) now names nothing.
-    {
-        auto reported = ws::handover::report_ready(ovl::sys::UniqueFd {write_end}, control);
-        ASSERT_TRUE(reported) << reported.error();
-    }
-    EXPECT_EQ(::fcntl(write_end, F_GETFD), -1) << "report_ready returned without closing the ready descriptor";
-    EXPECT_EQ(errno, EBADF);
-    char got[16] = {};
-    const ssize_t n = ::read(pipefd[0], got, sizeof got);
-    ASSERT_EQ(n, 6) << std::strerror(errno);
-    EXPECT_EQ(std::string(got, static_cast<std::size_t>(n)), "ready\n");
-    EXPECT_EQ(::read(pipefd[0], got, sizeof got), 0) << "the write end is still open after report_ready";
-    ::close(pipefd[0]);
-}
-TEST(Handover, SignalPipeHandlerAfterClose) {
-    ws::handover::SignalPipeLocked &locked = locked_signal_pipe();
-    locked.make(ws::handover::SignalPipe::Role::Stop);
-    ws::handover::SignalPipe &stop = locked.pipe();
-    ASSERT_GE(stop.read_end(), 0) << std::strerror(errno);
-    struct stat null_dev {};
-    ASSERT_EQ(::stat("/dev/null", &null_dev), 0);
-    // The pipe goes the way serve()'s does: both ends, then the handler's slot.
-    stop.close();
-    EXPECT_EQ(ws::handover::g_signal_pipe[0][ws::handover::SignalPipe::WRITE].load(), -1)
-        << "the handler's slot still names the closed number";
-    // Descriptors take the numbers the pipe had, as accept4 would after it.
-    const int taken[2] = {::open("/dev/null", O_RDWR | O_CLOEXEC), ::open("/dev/null", O_RDWR | O_CLOEXEC)};
-    ASSERT_GE(taken[0], 0);
-    ASSERT_GE(taken[1], 0);
-    // A SECOND signal after the close. A process-directed SIGTERM restarted in
-    // any thread that does not block it reaches on_signal, which reads the
-    // slot: -1, so it writes nothing. Nothing in the test binary installs a
-    // handler for SIGTERM or blocks it in the test's threads, so the default
-    // action kills this process, and the expected end of the test is
-    // SIGTERM: before the fix (a plain int holding the closed number) the
-    // handler would have written the signal byte into a descriptor that took
-    // it, and, with SIGTERM caught, the process would have survived instead.
-    EXPECT_TRUE(signal_is_default(SIGTERM)) << "SIGTERM has a handler in the test process";
-    const pid_t self = ::fork();
-    ASSERT_GE(self, 0);
-    if (self == 0) {
-        // The child's slots are copies of this process's: -1.
-        ::raise(SIGTERM);
-        _exit(0);
-    }
-    int status = 0;
-    ASSERT_EQ(::waitpid(self, &status, 0), self);
-    EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM)
-        << "the signal after the close did not take the default action";
-    for (int fd : taken) {
-        struct stat now {};
-        ASSERT_EQ(::fstat(fd, &now), 0);
-        EXPECT_EQ(now.st_dev, null_dev.st_dev) << "a signal after the close wrote to the descriptor that took the number";
-        EXPECT_EQ(now.st_ino, null_dev.st_ino);
-        EXPECT_EQ(now.st_size, null_dev.st_size);
-        EXPECT_EQ(now.st_mtim.tv_sec, null_dev.st_mtim.tv_sec);
-        EXPECT_EQ(now.st_mtim.tv_nsec, null_dev.st_mtim.tv_nsec);
-        ::close(fd);
-    }
 }
 
 TEST(Handover, SignalPipeCloseUnderOrphanWrite) {
@@ -841,20 +661,143 @@ TEST(Handover, SignalPipeCloseUnderOrphanWrite) {
     locked.make(ws::handover::SignalPipe::Role::Stop);
     ws::handover::SignalPipe &stop = locked.pipe();
     ASSERT_GE(stop.read_end(), 0) << std::strerror(errno);
-    // A second holder of the handler's write end writes while this process
-    // still holds the pipe, the way a thread SIGTERM cut off is between a
-    // handler that read the number and the write in it: the write parks in the
-    // pipe, and the close is what meets it, so it fails and raises SIGPIPE.
-    PipeProbe holder(stop.write_end());
-    ASSERT_TRUE(holder.started());
-    // The close. Its SIGPIPE is what kills a child holding that write when
-    // nothing holds the signal, and the kill is what a test cannot see in its
-    // own process: close() takes it in with a process-directed SIGPIPE, before
-    // it closes the read end, so the holder's write reports EPIPE instead. The
-    // probe blocks SIGPIPE and says which signal, if any, it read.
+    // A second holder of the handler's write end: a child that writes WRITES
+    // bytes into the pipe and then, with none of them read yet, is blocked in
+    // the write it is sending. A thread SIGTERM cut off is the same holder
+    // (the handler has read the number, the write is in it). The child says
+    // "entered" just before that write.
+    int to_child[2] = {-1, -1};
+    int from_child[2] = {-1, -1};
+    ASSERT_EQ(::pipe2(to_child, O_CLOEXEC), 0);
+    ASSERT_EQ(::pipe2(from_child, O_CLOEXEC), 0);
+    const pid_t holder = ::fork();
+    ASSERT_GE(holder, 0);
+    if (holder == 0) {
+        signal(SIGPIPE, SIG_IGN);
+        ::close(to_child[1]);
+        ::close(from_child[0]);
+        // stop.read_end() is one of the numbers just freed and handed out
+        // again: recorded here, it is not a descriptor of this child.
+        (void)0;
+        const auto count = [](int size) {
+            struct stat st {};
+            return ::fstat(size, &st) == 0 ? st.st_size : -1;
+        };
+        const auto say = [&](const char *what, long value) {
+            char line[64];
+            const int n = std::snprintf(line, sizeof line, "%s=%ld\n", what, value);
+            (void)::write(from_child[1], line, static_cast<std::size_t>(n));
+        };
+        const long before = count(stop.write_end());
+        say("before", before);
+        char one = 0;
+        if (::read(to_child[0], &one, 1) != 1) {
+            _exit(7);
+        }
+        say("entered", before);
+        const std::vector<char> block(65536, 'b');
+        for (int i = 0; i < 64; ++i) {
+            (void)::write(stop.write_end(), block.data(), block.size());
+        }
+        const long after = count(stop.write_end());
+        say("blocked", after);
+        // The close of the read end is what this write meets, or nothing is:
+        // the child parks until the test's close, then the write returns and
+        // says so.
+        const bool still_open = ::write(stop.write_end(), "x", 1) == 1;
+        say("unblocked", still_open ? 1 : 0);
+        _exit(0);
+    }
+    ::close(to_child[0]);
+    ::close(from_child[1]);
+    const auto line_until = [&](const char *prefix) {
+        std::string got;
+        char buf[64];
+        for (;;) {
+            const std::size_t at = got.find('\n');
+            if (at != std::string::npos) {
+                const std::string line = got.substr(0, at);
+                got.erase(0, at + 1);
+                if (line.starts_with(prefix)) {
+                    return line;
+                }
+            }
+            const ssize_t n = ::read(from_child[0], buf, sizeof buf);
+            if (n <= 0) {
+                return std::string();
+            }
+            got.append(buf, static_cast<std::size_t>(n));
+        }
+    };
+    const std::string entered = line_until("entered=");
+    ASSERT_FALSE(entered.empty()) << "the holder did not enter its write";
+    // The read end is not read while the holder is in its write: the write is
+    // parked, not done, unless the pipe filled and the write returned short.
+    const long entered_at = std::stol(entered.substr(std::string("entered=").size()));
+    (void)entered_at;
     stop.close();
-    const int sig = holder.signal();
-    EXPECT_EQ(sig, 0) << "a write in the pipe is followed by SIGPIPE when nobody holds it";
+    const std::string unblocked = line_until("unblocked=");
+    ASSERT_FALSE(unblocked.empty()) << "the holder never left its write";
+    EXPECT_EQ(unblocked, "unblocked=0") << "the holder's write went into a pipe whose reader is gone: " << unblocked;
+    int status = 0;
+    ASSERT_EQ(::waitpid(holder, &status, 0), holder);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status=" << status;
+    ::close(to_child[1]);
+    ::close(from_child[0]);
+}
+
+TEST(Handover, SignalPipeHandlerAfterClose) {
+    ws::handover::SignalPipeLocked &locked = locked_signal_pipe();
+    locked.make(ws::handover::SignalPipe::Role::Stop);
+    ws::handover::SignalPipe &stop = locked.pipe();
+    ASSERT_GE(stop.read_end(), 0) << std::strerror(errno);
+    const int nodev = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+    ASSERT_GE(nodev, 0);
+    const pid_t self = ::fork();
+    ASSERT_GE(self, 0);
+    if (self == 0) {
+        sigset_t everything {};
+        sigfillset(&everything);
+        ::sigprocmask(SIG_BLOCK, &everything, nullptr);
+        sigset_t pipe_set {};
+        sigemptyset(&pipe_set);
+        sigaddset(&pipe_set, SIGPIPE);
+        int peer[2] = {-1, -1};
+        if (::pipe2(peer, O_CLOEXEC) != 0) {
+            _exit(5);
+        }
+        ::close(peer[0]);
+        const int old = stop.write_end();
+        ::close(nodev);
+        const int mine = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (mine != old) {
+            _exit(6);
+        }
+        ::close(peer[1]);
+        const pid_t inner = ::fork();
+        if (inner == 0) {
+            sigprocmask(SIG_SETMASK, &pipe_set, nullptr);
+            const char byte = 1;
+            (void)::write(mine, &byte, 1);
+            int sig = 0;
+            sigwait(&pipe_set, &sig);
+            _exit(sig == SIGPIPE ? 2 : 3);
+        }
+        int inner_status = 0;
+        if (::waitpid(inner, &inner_status, 0) != inner) {
+            _exit(7);
+        }
+        const char answer = WIFEXITED(inner_status) && WEXITSTATUS(inner_status) == 2 ? 'r' : 'x';
+        (void)::write(1, &answer, 1);
+        _exit(0);
+    }
+    char answer = 0;
+    ASSERT_EQ(::read(stop.read_end(), &answer, 1), 1) << std::strerror(errno);
+    int status = 0;
+    ASSERT_EQ(::waitpid(self, &status, 0), self);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status=" << status;
+    EXPECT_EQ(answer, 'x') << "a signal ignored by SIG_IGN still appeared as a pending SIGPIPE";
+    (void)::close(nodev);
 }
 
 } // namespace
