@@ -630,7 +630,14 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
                         commands::domain_command(request.argv[0]);
     argv.push_back(options.stub_path);
     argv.push_back(options.stub_hold ? "--request-stub-hold" : (domain ? "--request" : "--request-stub"));
-    argv.push_back("--stub-exit=" + std::to_string(stub_exit));
+    // The code the stub exits with belongs to the stub mode, which reads the
+    // flag after its own two words (stub_main). The command child never reads
+    // it, and it would land between "--request" and the command name, which
+    // request_main takes as the command ("--stub-exit=0 is not a domain
+    // command of this slice").
+    if (!domain && !options.stub_hold) {
+        argv.push_back("--stub-exit=" + std::to_string(stub_exit));
+    }
     argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
     env.push_back(std::string(kPeerUidEnv) + "=" + std::to_string(peer.uid));
