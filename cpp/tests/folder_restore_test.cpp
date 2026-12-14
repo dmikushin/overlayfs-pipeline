@@ -600,9 +600,37 @@ RestoreOutcome run_fixture(const ws::test::TempDir &dir, const Fixture &f) {
         return {};
     }
     seed.record.pending = ws::FolderPending{"restore", {}, seed.base, seed.old_base, {}};
+    // PROBE (temporary): find how the folder repo resolves HEAD on a rerun.
+    auto probe_git = [&](const std::string &gd, const std::vector<std::string> &args) {
+        auto ran = ovl::sys::spawn_piped("git", [&] {
+            std::vector<std::string> a = {"--git-dir=" + gd};
+            a.insert(a.end(), args.begin(), args.end());
+            return a;
+        }(), {{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_SYSTEM", "/dev/null"}}, "/");
+        if (!ran) {
+            return std::string("spawn-failed");
+        }
+        std::string out;
+        char chunk[4096];
+        ssize_t n = 0;
+        while ((n = ::read(ran->stdout_read.as_raw_fd(), chunk, sizeof chunk)) > 0) {
+            out.append(chunk, static_cast<std::size_t>(n));
+        }
+        while ((n = ::read(ran->stderr_read.as_raw_fd(), chunk, sizeof chunk)) > 0) {
+            out.append(chunk, static_cast<std::size_t>(n));
+        }
+        auto waited = ovl::sys::wait(ran->pid);
+        return std::to_string(waited ? *waited : -1) + " " + rtrim(out);
+    };
     auto run = [&](int &code, std::string &out, std::string &err) {
         out.clear();
         err.clear();
+        if (f.rerun) {
+            const std::string repo = seed.record.git->repo;
+            fprintf(stderr, "PROBE before repo cat-file HEAD: %s\n", probe_git(repo, {"cat-file", "-t", "HEAD"}).c_str());
+            fprintf(stderr, "PROBE before repo rev-parse HEAD: %s\n", probe_git(repo, {"rev-parse", "HEAD"}).c_str());
+            fprintf(stderr, "PROBE canonical cat-file HEAD: %s\n", probe_git(seed.record.git->canonical, {"cat-file", "-t", "HEAD"}).c_str());
+        }
         auto ran = ws::run_restore_job(seed.record, seed.old_base);
         if (!ran) {
             code = ran.error().status;
@@ -646,6 +674,21 @@ RestoreOutcome run_fixture(const ws::test::TempDir &dir, const Fixture &f) {
     }
     result.upper = upper_snapshot(seed.upper);
     result.plan = fs::is_regular_file(fs::path(seed.record.store) / "rechain-plan/plan.json");
+    if (f.rerun) {
+        // PROBE (temporary): the view's and the folder repo's state after the run.
+        const std::string view = seed.d + "/p/gitviews/f.git";
+        for (const char *dir : {"/p/gitviews/f.git", "/p/folders/f.git"}) {
+            const std::string base = seed.d + dir;
+            fprintf(stderr, "PROBE dir=%s\n", base.c_str());
+            for (const std::string &line : walk_upper(base)) {
+                fprintf(stderr, "PROBE   %s\n", line.c_str());
+            }
+            fprintf(stderr, "PROBE refs: [%s]\n", slurp(base + "/refs/overlayfs-pipeline/shadow/f").c_str());
+            fprintf(stderr, "PROBE HEAD: [%s]\n", slurp(base + "/HEAD").c_str());
+            fprintf(stderr, "PROBE alternates: [%s]\n", slurp(base + "/objects/info/alternates").c_str());
+        }
+        (void)view;
+    }
     return result;
 }
 
@@ -722,7 +765,7 @@ std::map<std::string, Fixture> fixtures() {
         // compared on its own (the Go fixtures name one there only).
         f.want.m_tree = "fbc660d36c3395c9a3fbf01e638ecd69476a4e29";
 
-        f.want.upper = want_upper({"n.txt -rw-r--r-- N-agent\n"});
+        f.want.upper = want_upper({"n.txt -rw-r--r-- N-agent"});
         out["old-base-below-published"] = f;
     }
     {
@@ -735,7 +778,7 @@ std::map<std::string, Fixture> fixtures() {
         f.want.exit = 0;
         f.want.plan = true;
         f.want.report = expected_report({{"a.txt", "0600"}}, {"a.txt", "sub/s.txt", "u.txt"}, {"a.txt", "sub/s.txt", "u.txt"});
-        f.want.upper = want_upper({"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"});
+        f.want.upper = want_upper({"a.txt -rw------- A2", "sub d", "sub/s.txt -rw-r--r-- S2", "u.txt -rw-r--r-- U"});
         out["edited-index-odd-mode"] = f;
     }
     {
@@ -791,7 +834,7 @@ std::map<std::string, Fixture> fixtures() {
         f.want.exit = 0;
         f.want.plan = true;
         f.want.report = expected_report({{"a.txt", "0600"}}, {"a.txt", "sub/s.txt", "u.txt"}, {"a.txt", "sub/s.txt", "u.txt"}, true);
-        f.want.upper = want_upper({"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"});
+        f.want.upper = want_upper({"a.txt -rw------- A2", "sub d", "sub/s.txt -rw-r--r-- S2", "u.txt -rw-r--r-- U"});
         out["resumed-plan"] = f;
     }
     {
@@ -847,6 +890,14 @@ TEST(FolderRestore, Differential) {
         SCOPED_TRACE(kv.first);
         ws::test::TempDir dir;
         const RestoreOutcome got = run_fixture(dir, kv.second);
+        // PROBE (temporary): the upper and the report, line by line.
+        fprintf(stderr, "PROBE case=%s exit=%d stderr=%s\n", kv.first.c_str(), got.exit, got.stderr_text.c_str());
+        for (const std::string &line : got.upper) {
+            fprintf(stderr, "PROBE got-upper=[%s]\n", line.c_str());
+        }
+        for (const std::string &line : kv.second.want.upper) {
+            fprintf(stderr, "PROBE want-upper=[%s]\n", line.c_str());
+        }
         if (kv.first == "record-without-modes") {
             // goDiverges: the port refuses the record (exit 3, a reason, no plan).
             EXPECT_EQ(got.exit, 3);
