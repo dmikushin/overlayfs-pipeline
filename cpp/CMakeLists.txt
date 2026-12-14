@@ -309,10 +309,12 @@ string(SHA1 _ws_build_hex "${_ws_build_root}")
 string(SUBSTRING "${_ws_build_hex}" 0 8 _ws_build_hex)
 set(WS_TEST_TMPDIR "${_ws_tmp_scratch}/t/${_ws_build_config}-${_ws_build_hex}")
 message(STATUS "wscore: test TMPDIR ${WS_TEST_TMPDIR}")
-# The directory itself is made here rather than by a test that runs first,
-# because ctest's own tests (CTest.NoTmpdirFailsWhenAsked) need it to exist too
-# and a test cannot be the creator without depending on the order.
-file(MAKE_DIRECTORY "${WS_TEST_TMPDIR}")
+# The directory must exist when the tests run: ctest's own tests
+# (CTest.NoTmpdirFailsWhenAsked) need it too and a test cannot be the creator
+# without depending on the order. cpp/run-tests.sh CREATES it fresh before
+# every run (its reset_test_tmpdir), so it is not made here: a directory made
+# at configure time is emptied by nothing, and every test run this scratch root
+# ever served kept its results in one that no run owned.
 target_compile_definitions(wscore_tests PRIVATE
     "WS_FUSE_BIN=\"${WS_FUSE_BIN}\""
     "WS_FOLDER_FUSE_WORK=\"${WS_TEST_TMPDIR}/folder-fuse-work\""
@@ -335,7 +337,14 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
-    "WS_TEST_DIR=\"${WS_TEST_TMPDIR}/audit-work\"")
+    "WS_TEST_DIR=\"${WS_TEST_TMPDIR}/audit-work\""
+    # ws::test::TestStarted records here the PIDs a handover test started, so a
+    # process a test binary could not stop before it died is adopted and stopped
+    # by the next handover test, in this binary or a later run of it (R12).
+    "WS_STARTED_RECORD=\"${WS_TEST_TMPDIR}/handover-started.pids\""
+    # The Handover suite's leak check records a process it had to stop in a
+    # test of its own here, so the case that ends on an ASSERT still reports it.
+    "WS_LEAK_RECORD=\"${WS_TEST_TMPDIR}/handover-leaks.txt\"")
 # The release stamp tests assert against (identity_test.cpp): the commit of
 # this source tree, as a release build names it. -DWS_RELEASE_COMMIT overrides.
 # A tree with no commit is refused, not stamped "unknown": the test would then

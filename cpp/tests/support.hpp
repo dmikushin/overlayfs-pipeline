@@ -261,4 +261,87 @@ long proc_stat_field(pid_t pid, int number);
 /// The session id of PID: /proc/<pid>/stat field 6, or -1 when unreadable.
 long proc_sid(pid_t pid);
 
+/// When a process lived, on the steady clock: START and END are /proc/<pid>/stat
+/// fields 22 and 24 against the clock's boot origin, lifted into steady_clock
+/// time here (the clocks share an origin and a unit, CLK_TCK ticks), so a
+/// process this test sees now can be told from one this uid ran before: a
+/// recycled PID has a different START_CLK (field 22), and a process that ended
+/// before NOW has END before it. START is 0 when PID cannot be read.
+struct StartWindow {
+    std::chrono::steady_clock::time_point start;
+    std::chrono::steady_clock::time_point end;
+    long start_clk = 0;
+};
+StartWindow start_window(pid_t pid);
+
+/// steady_clock now in milliseconds: the start and end of a processes_naming
+/// line.
+long long steady_ms();
+std::chrono::steady_clock::time_point from_steady_ms(long long ms);
+
+/// /proc/<pid>/stat field 3, the state letter; '?' when PID is gone. 'Z'
+/// (zombie) and 'X' are dead until their parent reaps them.
+char process_state(pid_t pid);
+
+/// The processes, other than this one, whose /proc/<pid>/cmdline or
+/// /proc/<pid>/comm names MARK,
+/// one line per process, joined by newlines and ended by one:
+/// "pid P start S end E start_clk C cmdline ...", S and E in steady_ms (see
+/// StartWindow). A caller parses a live process and can later tell whether the
+/// same one is still there. On 2026-12-14 a handover test left its successor
+/// daemon serving under its TempDir after ctest had finished every test: the
+/// daemon still held ctest's output pipe, the run waited 19 minutes for EOF,
+/// and the coordinator killed the daemon by hand. The mark every handover
+/// test's TempDir carries finds such a process without naming an executable,
+/// because the successor of a handover is a release copy under that TempDir
+/// and its argv names the socket and ready file there.
+std::string processes_naming(const std::string &mark);
+
+/// Stops TestStarted, the processes a test started, whenever it goes away:
+/// normally, through an ASSERT_* return, or through a std::terminate in a
+/// thread. Every add() is also written to WS_STARTED_RECORD before the test
+/// does anything else with the PID, so the first handover test of a binary
+/// adopts and stops what a binary that died on an ASSERT without unwinding
+/// (SIGABRT: no atexit) left behind. This is R12: a daemon a test starts dies
+/// with the test.
+///
+/// A PID is only stopped when /proc/<pid>/stat field 22 (start time) still
+/// equals the one recorded with it, so a recycled PID is never signalled.
+class TestStarted {
+public:
+    TestStarted();
+    ~TestStarted();
+    TestStarted(const TestStarted &) = delete;
+    TestStarted &operator=(const TestStarted &) = delete;
+
+    /// Starts recording: PIDs recorded after this call belong to the test.
+    void begin();
+
+    /// Records PID as started by the test, before the test does anything else
+    /// with it, so FAIL-ing between the fork and this call cannot leak it.
+    void add(pid_t pid);
+
+    /// Stops PID (SIGTERM, then SIGKILL) and reaps it if this process is its
+    /// parent. The PID is forgotten whether or not it was still alive.
+    void stop(pid_t pid);
+
+    /// PIDs recorded since begin() that are still alive.
+    std::vector<pid_t> live() const;
+
+    /// Stops every recorded PID but RETIRE, which stops being this guard's
+    /// (it is retired after the test proved it stops it itself).
+    void stop_all_but(pid_t retire);
+
+    /// A forked child's copy of the guard does not die with its parent by PID.
+    /// It leaves that to the test binary's PR_SET_PDEATHSIG, which the child's
+    /// exec keeps, so the PID must not outlive the test: this drops it from
+    /// the child's copy, before the exec.
+    void forget_own_pid();
+
+private:
+    static int record_fd();
+    pid_t parent_ = ::getpid();
+    std::size_t from_ = 0;
+};
+
 } // namespace ws::test
