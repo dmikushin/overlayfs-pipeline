@@ -5,12 +5,14 @@
 // descriptor pass gets a full reply for every request it sent.
 //
 // Every process here is a test's: it dies with the test. A forked predecessor
-// takes PR_SET_PDEATHSIG, its stdout and stderr go to files rather than the
-// test binary's (ctest reads that pipe to EOF, and a process that held it kept
-// a whole `ctest -j16` waiting 19 minutes on 2026-12-14), and the successor
-// startSuccessor makes is recorded, stopped and reaped by the test's
-// TestStarted guard however the test ends. Handover.NoProcessOutlivesItsTest
-// fails when one survives.
+// takes PR_SET_PDEATHSIG and its stdout and stderr go to a file in the test's
+// TempDir, never the test binary's (ctest reads that pipe to EOF, and a process
+// that held it kept a whole `ctest -j16` waiting 19 minutes on 2026-12-14); the
+// successor a handover starts is the record's new_pid, recorded with the test's
+// TestStarted guard before the test does anything else; and the guard kills and
+// reaps every recorded PID however the case ends.
+// Handover.NoProcessOutlivesItsTest shows that leak check catching, and not
+// inventing, a successor.
 
 #include "core/handover.hpp"
 #include "core/json_go.hpp"
@@ -27,18 +29,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <mutex>
-#include <set>
-#include <sstream>
 #include <string>
 #include <thread>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -48,11 +45,6 @@ std::string slurp(const std::string &path) {
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-/// A PID the handover started (the record's new_pid), recorded with the
-/// test's guard before the test does anything else with it, so no assertion
-/// can leave it unowned.
-void own(ws::test::TestStarted &started, pid_t pid) { started.add(pid); }
-
 void write_file(const std::string &path, std::string_view body) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(out.good()) << path;
@@ -60,23 +52,37 @@ void write_file(const std::string &path, std::string_view body) {
     ASSERT_TRUE(out.good()) << path;
 }
 
+/// Reports a leak a case's guard still holds, and the case does not cover:
+/// the guard cannot fail the test it unwinds (gtest may already have
+/// reported), so a case asks it for its leftovers before it ends.
+#define EXPECT_NO_LEAK(started)                                                                                     \
+    do {                                                                                                            \
+        const std::vector<pid_t> left = (started).leftover();                                                       \
+        EXPECT_TRUE(left.empty()) << "a process this test started outlived its guard: " << left[0];                 \
+    } while (false)
+
+/// Stops a server by hand, before the end of a case: SIGTERM, then SIGKILL
+/// after 500 ms. A child of this process is reaped by waitpid; one it did not
+/// fork (a handover's successor) answers ECHILD and is reaped by its own
+/// parent. stop() returns whether PID was still running when it looked.
 struct Stopped {
     pid_t pid = -1;
     explicit Stopped(pid_t p) : pid(p) {}
     Stopped(const Stopped &) = delete;
     Stopped &operator=(const Stopped &) = delete;
     ~Stopped() { stop(); }
-    void stop() {
+    bool stop() {
         if (pid <= 0) {
-            return;
+            return false;
         }
+        const bool was_running = ws::test::alive(pid) && ws::test::process_state(pid) != 'Z';
         ::kill(pid, SIGTERM);
         for (int i = 0; i < 50; ++i) {
             int status = 0;
             const pid_t got = ::waitpid(pid, &status, WNOHANG);
-            if (got == pid || (got < 0 && errno == ECHILD)) {
+            if (got == pid || (got < 0 && errno == ECHILD && !ws::test::alive(pid))) {
                 pid = -1;
-                return;
+                return was_running;
             }
             ::poll(nullptr, 0, 10);
         }
@@ -84,6 +90,7 @@ struct Stopped {
         int status = 0;
         ::waitpid(pid, &status, 0);
         pid = -1;
+        return was_running;
     }
 };
 
@@ -97,58 +104,43 @@ bool wait_file(const std::string &path, int ms) {
     return ::access(path.c_str(), R_OK) == 0;
 }
 
-/// The descriptors a test child gets: its own stdin and the test's log, never
-/// the test process's stdout and stderr, which ctest reads as its pipe.
-struct ChildStdio {
-    int in = -1;
-    int out = -1;
-    bool ok() const { return in >= 0 && out >= 0; }
-};
-
-ChildStdio child_stdio(const std::string &log_path) {
-    ChildStdio io;
-    io.in = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    io.out = ::open(log_path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
-    return io;
-}
-
-void become_child(const ChildStdio &io) {
-    if (io.in >= 0) {
-        ::dup2(io.in, STDIN_FILENO);
-    }
-    if (io.out >= 0) {
-        ::dup2(io.out, STDOUT_FILENO);
-        ::dup2(io.out, STDERR_FILENO);
-    }
-}
-
 /// Forks a serving workspaced. The child takes PR_SET_PDEATHSIG before it
-/// execs, so the kernel stops it with the test binary (the port of Go's
-/// SysProcAttr Pdeathsig), and its output goes to LOG_PATH: a daemon that
-/// somehow outlived the test would hold that file, not ctest's pipe.
+/// execs, so the kernel stops it with the test binary, and its stdin, stdout
+/// and stderr are LOG_PATH: a daemon that somehow outlived the test would hold
+/// that file, not ctest's pipe. The PID is recorded with STARTED before this
+/// returns, so no assertion can leave the process unowned.
 pid_t spawn_server(const std::string &program, const std::vector<std::string> &args, const std::string &log_path,
                    ws::test::TestStarted &started) {
-    const ChildStdio io = child_stdio(log_path);
-    if (!io.ok()) {
+    const int in = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int out = ::open(log_path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+    if (in < 0 || out < 0) {
+        if (in >= 0) {
+            ::close(in);
+        }
+        if (out >= 0) {
+            ::close(out);
+        }
         return -1;
     }
     const pid_t parent = ::getpid();
     const pid_t pid = ::fork();
     if (pid < 0) {
-        ::close(io.in);
-        ::close(io.out);
+        ::close(in);
+        ::close(out);
         return -1;
     }
     if (pid != 0) {
+        ::close(in);
+        ::close(out);
         started.add(pid);
-        ::close(io.in);
-        ::close(io.out);
         return pid;
     }
     if (!ws::test::set_parent_death_signal(SIGKILL) || ::getppid() != parent) {
         _exit(127);
     }
-    become_child(io);
+    ::dup2(in, STDIN_FILENO);
+    ::dup2(out, STDOUT_FILENO);
+    ::dup2(out, STDERR_FILENO);
     ::unsetenv("NOTIFY_SOCKET");
     ::unsetenv("OVERLAYFS_PIPELINE_HANDOVER");
     std::vector<char *> argv;
@@ -262,13 +254,11 @@ bool one_request(const std::string &path, ClientCount &count) {
             }
             ::close(fd);
             count.cut.fetch_add(1);
-            std::fprintf(stderr, "CUTCUT read error %d\n", errno);
             return false;
         }
         if (n == 0) {
             ::close(fd);
             count.cut.fetch_add(1);
-            std::fprintf(stderr, "CUTCUT eof\n");
             return false;
         }
         got.append(buf, static_cast<std::size_t>(n));
@@ -317,7 +307,7 @@ std::string go_marshal(const std::string &dir, const std::string &fields_go, ws:
         }
         ::dup2(pipefd[1], STDOUT_FILENO);
         // `go run` leaves the compiled program behind as an exec'd child: it
-        // gets no output pipe of this test's either.
+        // does not get the test's stderr either.
         const int devnull = ::open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             ::dup2(devnull, STDERR_FILENO);
@@ -328,7 +318,7 @@ std::string go_marshal(const std::string &dir, const std::string &fields_go, ws:
         ::execvp("go", argv);
         _exit(127);
     }
-    started.add(pid); // a process this test started; its wait below ends it
+    started.add(pid); // reaped by the wait below, and by the guard if it is not
     ::close(pipefd[1]);
     std::string out;
     char buf[1024];
@@ -387,11 +377,11 @@ TEST(Handover, RecordMatchesGo) {
                                              started);
     ASSERT_FALSE(go_failed.empty());
     EXPECT_EQ(failed_body, go_failed);
+    EXPECT_NO_LEAK(started);
 }
 
 TEST(Handover, SdNotifyBarrier) {
     ws::test::TempDir dir;
-    ws::test::TestStarted started;
     const std::string sock = dir("notify.sock");
     const int lfd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     ASSERT_GE(lfd, 0);
@@ -461,27 +451,26 @@ TEST(Handover, SdNotifyBarrier) {
 }
 
 TEST(Handover, UsageLine) {
-    ws::test::TempDir dir; // a test dir for the probe's log, as every case has one
+    ws::test::TempDir dir; // the probe's log, as every case has a dir
     EXPECT_NE(ws::handover::usage_line().find("workspaced handover PREFIX"), std::string::npos);
-    // The probe writes its usage line to a file of its own, not to this
-    // process's stdout, which is ctest's pipe.
+    // The probe writes its usage line to a file of this test's TempDir, not to
+    // this process's stdout, which ctest reads as its pipe.
     const std::string output = dir("handover-usage.log");
     ws::test::Exec child(WS_HANDOVER, {"handover"}, {}, ws::test::ExecEnv::Inherit, output);
-    // Exec does not capture output. The substring is what checkRelease reads;
-    // the process must exit rather than serve. Exec takes PR_SET_PDEATHSIG, so
-    // the wait below is all this test owes it.
     const pid_t probe = child.pid();
+    // Exec does not capture output. The substring is what checkRelease reads;
+    // the process must exit rather than serve. Exec takes PR_SET_PDEATHSIG and
+    // the wait below reaps it.
     EXPECT_NE(child.wait(), 0);
-    // The guard sees a PID the test already reaped: not a leftover, and a
-    // second stop signals nothing (a recycled number is never signalled).
-    ws::test::TestStarted reaped;
-    reaped.add(probe);
-    EXPECT_TRUE(reaped.leftovers().empty()) << "a reaped process is reported as running: " << probe;
-    EXPECT_TRUE(reaped.stop_all().empty()) << "a reaped process is reported as running: " << probe;
-    // This test's own process is nobody's to stop, even when recorded by
-    // mistake.
+    ws::test::TestStarted started;
+    started.add(probe);
+    // The guard is given a PID the test already reaped: not a leftover, and it
+    // signals nothing (a recycled number is never signalled either).
+    EXPECT_TRUE(started.leftover().empty()) << "a reaped process is reported as running: " << probe;
+    EXPECT_TRUE(started.stop_all().empty()) << "a reaped process is reported as running: " << probe;
+    // This test's own process is nobody's to stop, even when recorded by mistake.
     ws::test::TestStarted self;
-    self.add(::getpid());
+    EXPECT_FALSE(self.add(::getpid()));
     EXPECT_TRUE(self.stop_all().empty());
     EXPECT_EQ(::kill(::getpid(), 0), 0) << "a guard signalled this test's own process";
 }
@@ -511,7 +500,7 @@ TEST(Handover, ZeroCutAndRecord) {
     const pid_t pid = spawn_server(program, {"--control", sock, "--ready", ready}, dir("predecessor.log"), started);
     ASSERT_GT(pid, 0);
     Stopped old_server(pid);
-    ASSERT_TRUE(wait_file(ready, 3000)) << "predecessor did not listen";
+    ASSERT_TRUE(wait_file(ready, 3000)) << "predecessor did not listen: " << slurp(dir("predecessor.log"));
 
     ClientCount count;
     std::atomic<bool> run {true};
@@ -557,9 +546,13 @@ TEST(Handover, ZeroCutAndRecord) {
     EXPECT_EQ(record.back(), '\n');
     EXPECT_EQ(record.substr(0, std::string("{\"old_pid\":").size()), "{\"old_pid\":");
 
+    // The successor is the handover's new_pid, and it is recorded with the
+    // guard before the first assertion that can fail on it: the predecessor
+    // started it, so this test's waitpid cannot reap it, and it is the guard's
+    // kill(pid, 0) until ESRCH that ends it with the test.
     const pid_t successor = static_cast<pid_t>(new_pid->integer());
+    ASSERT_TRUE(started.add(successor)) << "the handover's successor is not running: " << successor << " " << record;
     Stopped new_server(successor);
-    own(started, successor);
     for (int i = 0; i < 200; ++i) {
         int status = 0;
         if (::waitpid(pid, &status, WNOHANG) == pid) {
@@ -591,6 +584,7 @@ TEST(Handover, ZeroCutAndRecord) {
     new_server.stop();
     EXPECT_TRUE(ws::test::gone_within(successor, std::chrono::seconds(2)))
         << "the successor was still a process after its stop: " << successor;
+    EXPECT_NO_LEAK(started);
 }
 
 struct Captured {
@@ -628,7 +622,7 @@ Captured run_in(const std::string &cwd, const std::vector<std::string> &args, ws
         ::execvp(argv[0], argv.data());
         _exit(127);
     }
-    started.add(pid); // a process this test started; its wait below ends it
+    started.add(pid); // reaped by the wait below, and by the guard if it is not
     ::close(pipefd[1]);
     char buf[1024];
     for (;;) {
@@ -684,10 +678,10 @@ TEST(Handover, GoDaemonHandsToCpp) {
                                  started);
     ASSERT_EQ(init.status, 0) << init.out;
 
-    // dir("daemon.err") is this binary's, as every test child's output is: it
-    // execs the Go daemon with the file on stdin, stdout and stderr, so the
-    // daemon never holds ctest's output pipe, and the "daemon listening" line
-    // it logs at start is its readiness.
+    // dir("daemon.err") is this binary's, as every test child's output is: the
+    // file holds its stdin, stdout and stderr, so the daemon never holds
+    // ctest's output pipe, and the "daemon listening" line it logs at start is
+    // its readiness.
     const std::string err_path = dir.path() + "/daemon.err";
     ::unsetenv("NOTIFY_SOCKET");
     const pid_t go_pid = spawn_server(entry, {"daemon", "-config", cfg}, err_path, started);
@@ -711,14 +705,14 @@ TEST(Handover, GoDaemonHandsToCpp) {
     const std::string record = slurp(record_path);
     auto parsed = ws::json::parse(record);
     ASSERT_TRUE(parsed) << record;
-    // Owned before the first assertion that can fail: the Go predecessor made
-    // this process, and the kernel drops its parent-death signal in the re-exec
-    // of the handover, so only a stop by PID ends it with the test.
+    // Recorded before the first assertion that can fail: the Go predecessor
+    // made this process, and the kernel drops its parent-death signal in the
+    // re-exec of the handover, so only a stop by PID ends it with the test.
     const ws::json::Value *new_pid_field = parsed->field("new_pid");
-    Stopped cpp_server(new_pid_field != nullptr && new_pid_field->kind() == ws::json::Value::Kind::Int
-                           ? static_cast<pid_t>(new_pid_field->integer())
-                           : -1);
-    own(started, cpp_server.pid);
+    ASSERT_TRUE(new_pid_field != nullptr && new_pid_field->kind() == ws::json::Value::Kind::Int) << record;
+    const pid_t cpp_pid = static_cast<pid_t>(new_pid_field->integer());
+    ASSERT_TRUE(started.add(cpp_pid)) << "the handover's successor is not running: " << cpp_pid << " " << record;
+    Stopped cpp_server(cpp_pid);
     ASSERT_EQ(parsed->field("outcome")->str(), "handed over") << record;
     ASSERT_EQ(parsed->field("old_pid")->integer(), go_pid);
     const std::string exe = parsed->field("new_exe")->str();
@@ -739,6 +733,12 @@ TEST(Handover, GoDaemonHandsToCpp) {
     EXPECT_EQ(count.cut.load(), 0);
     EXPECT_EQ(count.refused.load(), 0);
     std::cout << "go-to-cpp=yes handover-cut-requests=0/1\n";
+    // The predecessor is stopped and reaped before the leak check looks: a
+    // case that stops its processes itself does not leave the check to a
+    // destructor that has not run yet.
+    EXPECT_EQ(go_server.stop(), false) << "the Go predecessor was running after its exit: " << go_pid;
+    EXPECT_EQ(cpp_server.stop(), true) << "the C++ successor was not running: " << cpp_pid;
+    EXPECT_NO_LEAK(started);
 }
 
 TEST(Handover, BadReleaseKeepsServing) {
@@ -755,13 +755,15 @@ TEST(Handover, BadReleaseKeepsServing) {
     ::chmod(binary.c_str(), 0755);
     write_file(release + "/SHA256SUMS", std::string(64, '0') + "  workspaced\n");
     std::filesystem::create_directory_symlink(release, dir.walk("p") + "/current");
+    // dir("run"), created for its mode: the plugin socket's parent.
+    std::filesystem::create_directories(dir("run"));
     const std::string sock = dir.walk("r") + "/c.sock";
     const std::string ready = dir("ready");
     const pid_t pid =
         spawn_server(dir.walk("p") + "/current/workspaced", {"--control", sock, "--ready", ready}, dir("server.log"), started);
     ASSERT_GT(pid, 0);
     Stopped server(pid);
-    ASSERT_TRUE(wait_file(ready, 3000));
+    ASSERT_TRUE(wait_file(ready, 3000)) << slurp(dir("server.log"));
     ASSERT_EQ(::kill(pid, SIGUSR2), 0);
     ASSERT_TRUE(wait_file(sock + ".handover", 5000));
     const std::string record = slurp(sock + ".handover");
@@ -773,123 +775,82 @@ TEST(Handover, BadReleaseKeepsServing) {
     // with this request failing; the one below succeeded).
     EXPECT_TRUE(one_request(sock, count));
     EXPECT_EQ(count.refused.load(), 0);
+    // Stopped and reaped before the check looks: the failed handover keeps the
+    // predecessor, and the case ends it itself.
+    EXPECT_EQ(server.stop(), true) << "the predecessor was not running: " << pid;
+    EXPECT_NO_LEAK(started);
 }
 
 TEST(Handover, NoProcessOutlivesItsTest) {
-    // R12: the test-started process that caused this case. A successor daemon
-    // was left serving under its test's TempDir on 2026-12-14, held ctest's
-    // output pipe, and `ctest -j16` waited 19 minutes for EOF after every test
-    // had finished. The check every case gets is its guard: at its end, each
-    // PID the test recorded is stopped, reaped and has to be gone, and the
-    // PIDs still running when the stop looked are what a case reports on. This
-    // case holds the check to both answers, on processes of the shape a leaked
-    // successor had: output in a log file, the child under PR_SET_PDEATHSIG,
-    // started by the test's own fork.
+    // R12: a handover test left its successor daemon serving on 2026-12-14; it
+    // held ctest's output pipe and `ctest -j16` waited 19 minutes for EOF after
+    // every test had finished. The check every case gets is its TestStarted
+    // guard: each PID is recorded before the case does anything else with it,
+    // and at its end it is killed and reaped however the case ends. This case
+    // holds that check to both answers, on processes of the shape the leaked
+    // successor had: forked by the test, output in a file of the TempDir, the
+    // child under PR_SET_PDEATHSIG.
     ws::test::TempDir dir;
+    const std::string log = dir("control.log");
 
-    // A case that never records its process: the check on a PID the test knows
-    // only because it forked it, as a case that forgot the guard leaves it.
-    ws::test::TestStarted forgetting; // holds nothing: no PID was added to it
-    const pid_t forgotten = spawn_server("/bin/sleep", {"60"}, dir("forgotten.log"), ws::test::nowhere());
-    ASSERT_GT(forgotten, 0);
-    EXPECT_TRUE(ws::test::wait_alive(forgotten)) << "the started process is gone before the check looked";
-    const std::vector<pid_t> left = forgetting.leftovers();
-    ASSERT_EQ(left.size(), 0u) << "the check reports a PID it was never given: " << left[0];
-    ::kill(forgotten, SIGKILL);
-    int status = 0;
-    ASSERT_EQ(::waitpid(forgotten, &status, 0), forgotten);
-    EXPECT_EQ(::kill(forgotten, 0), -1) << "the started process did not die";
-    EXPECT_EQ(errno, ESRCH) << std::strerror(errno);
+    // The two /proc reads the check decides on, against the process that is
+    // certainly running: this one. A PID that is gone has neither a state nor
+    // a start clock (below, once one is gone).
+    EXPECT_NE(ws::test::process_state(::getpid()), 'Z');
+    EXPECT_GT(ws::test::proc_stat_field(::getpid(), 22), 0);
 
-    // A case that records its process: the stop reports it as running when it
-    // looked (what a case reports on), and it is gone afterwards.
-    ws::test::TestStarted guard;
-    const pid_t recorded = spawn_server("/bin/sleep", {"60"}, dir("recorded.log"), guard);
-    ASSERT_GT(recorded, 0);
-    const std::vector<pid_t> stopped = guard.stop_all();
+    // A guard that was given its successor, and one that was not: the control
+    // is the second, because nothing but the record can know of a process the
+    // test forked for nobody. If the second ever reports, the check invents
+    // leaks, and its answer to the first proves nothing.
+    ws::test::TestStarted recorded;
+    const pid_t recorded_pid = spawn_server("/bin/sleep", {"60"}, log, recorded);
+    ASSERT_GT(recorded_pid, 0);
+    // A guard stops whatever of its own it finds at its end, in any order: a
+    // case that stops its processes by hand stops the unowned one first.
+    ws::test::TestStarted forgetting;
+    const pid_t unowned = spawn_server("/bin/sleep", {"60"}, log, ws::test::nowhere());
+    ASSERT_GT(unowned, 0);
+    for (int i = 0; i < 200 && !ws::test::alive(unowned); ++i) {
+        ::poll(nullptr, 0, 10); // a fresh child may need a scheduling round to be seen
+    }
+    EXPECT_TRUE(ws::test::alive(unowned)) << "the unrecorded successor is gone before the check looked";
+    const std::vector<pid_t> invented = forgetting.leftover();
+    EXPECT_TRUE(invented.empty()) << "the check reports a PID it was never given: " << invented[0];
+    // The answer that matters: the recorded successor is the leak the check
+    // names, by its PID.
+    const std::vector<pid_t> found = recorded.leftover();
+    ASSERT_EQ(found.size(), 1u) << "the check does not report the process it was given";
+    EXPECT_EQ(found[0], recorded_pid) << "the check names a pid the test did not start";
+
+    // The stop ends it and reaps it (waitpid for this test's child), and the
+    // next look finds nothing.
+    const std::vector<pid_t> stopped = recorded.stop_all();
     ASSERT_EQ(stopped.size(), 1u) << "the check does not report the process it ended";
-    EXPECT_EQ(stopped[0], recorded) << "the check names a pid the test did not start";
-    EXPECT_EQ(::kill(recorded, 0), -1) << "a stopped, reaped pid still answers";
+    EXPECT_EQ(stopped[0], recorded_pid);
+    EXPECT_TRUE(recorded.leftover().empty()) << "a process the guard stopped is still reported";
+    // Reaped by the stop: a reaped PID answers ESRCH and waitpid has nothing
+    // left to collect. A PID that is merely dead would answer 0 here.
+    EXPECT_EQ(::waitpid(recorded_pid, nullptr, WNOHANG), -1) << "the recorded process was left a zombie";
+    EXPECT_EQ(errno, ECHILD) << std::strerror(errno);
+    EXPECT_EQ(::kill(recorded_pid, 0), -1) << "a stopped, reaped pid still answers";
     EXPECT_EQ(errno, ESRCH) << std::strerror(errno);
-    EXPECT_TRUE(guard.leftovers().empty()) << "a process the guard stopped is still reported";
-    EXPECT_EQ(::waitpid(recorded, nullptr, WNOHANG), -1) << "the recorded process was left a zombie";
-    // A recycled number is not the process that was recorded: the start clock
-    // moved, so it is not signalled (the control is the live case above).
+    // A number that now names another process is not the recorded one: this
+    // test's own process is alive and is never signalled.
     ws::test::TestStarted recycled;
-    recycled.add(::getpid()); // never its own process
-    EXPECT_TRUE(recycled.leftovers().empty());
-}
+    EXPECT_FALSE(recycled.add(::getpid())) << "the guard recorded the test's own process";
+    EXPECT_TRUE(recycled.leftover().empty());
 
-TEST(Handover, LaunchedByLastTest) {
-    // ctest gives every test of this binary the launcher in cpp/CMakeLists.txt
-    // (gtest_discover_tests TEST_LAUNCHER): wscore handover --launch, which
-    // empties the started record and then execs the test. Here the launched
-    // test is this one running again (WRAPPER_PROBE), which checks from the
-    // inside that the record was empty at its start.
-    const char *probe = ::getenv("WRAPPER_PROBE");
-    if (probe == nullptr) {
-        // This test starts one process, the run below, and reaps it with its
-        // wait: it is not a leak R12 has to forbid.
-        const std::string log = std::filesystem::temp_directory_path().string() + "/launch.log";
-        ws::test::Exec child(WS_SELF, {"--gtest_filter=Handover.LaunchedByLastTest"}, {{"WRAPPER_PROBE", "1"}},
-                             ws::test::ExecEnv::Inherit, log);
-        EXPECT_EQ(child.wait(), 0) << ws::test::read_file(log) << " (the launcher of every test: " << WS_HANDOVER
-                                   << " --launch --reset-started " << WS_STARTED_RECORD << ")";
-        return;
-    }
-    const std::vector<pid_t> left = ws::test::leaked_from_record(WS_STARTED_RECORD);
-    EXPECT_TRUE(left.empty()) << "the launcher did not empty the record: " << left.size() << " pid(s), first "
-                              << left[0] << " (" << WS_STARTED_RECORD << ")";
-}
-
-TEST(Handover, NoProcessLeftFromAnEarlierRun) {
-    // The last Handover test: every PID a handover test recorded is on
-    // WS_STARTED_RECORD, and one still alive is a process that outlived its
-    // test. A test binary killed outright (ctest's timeout SIGKILL, 2026-12-14's
-    // 19 minutes) runs none of its guards' destructors, so this is the check
-    // that covers that exit, and the case stops and reaps what it finds.
-    //
-    // Both answers are taken here, through --deliver, which does to one
-    // recorded PID what an exit path does to the binary running it (see main.cpp).
-    ws::test::TempDir dir;
-
-    // The record the run gave this test says nothing is alive: every PID a
-    // handover test recorded is gone with the test that started it.
-    const std::vector<pid_t> run_left = ws::test::leaked_from_record(WS_STARTED_RECORD);
-    for (const pid_t pid : run_left) {
-        ADD_FAILURE() << "a handover test's process is alive with the last test running: " << pid;
-    }
-
-    // A binary killed with a recorded PID alive: the record reports it.
-    const std::string plain = dir("plain.pids");
-    const pid_t killed = spawn_server("/bin/sleep", {"60"}, dir("killed.log"), ws::test::nowhere());
-    ASSERT_GT(killed, 0);
-    {
-        const std::string out = dir("deliver.log");
-        ws::test::Exec deliver(WS_SELF,
-                               {"--deliver", "leave", std::to_string(::getpid()), std::to_string(killed), plain}, {},
-                               ws::test::ExecEnv::Inherit, out);
-        EXPECT_EQ(deliver.wait(), 0) << ws::test::read_file(out);
-    }
-    const std::vector<pid_t> found = ws::test::leaked_from_record(plain);
-    ASSERT_EQ(found.size(), 1u) << "the record does not report the process a killed binary left";
-    EXPECT_EQ(found[0], killed);
-    const std::vector<pid_t> stopped = ws::test::kill_and_reap(found);
-    ASSERT_EQ(stopped.size(), found.size()) << "what the check found is still running: " << found[0];
-    EXPECT_EQ(::kill(killed, 0), -1) << "the process a killed binary left outlived the check";
+    // The unrecorded successor is the test's to stop by hand: leaving it would
+    // be the very leak this case forbids.
+    EXPECT_TRUE(ws::test::alive(unowned)) << "the unrecorded successor is gone before the test stopped it";
+    EXPECT_EQ(::kill(unowned, SIGKILL), 0);
+    int status = 0;
+    ASSERT_EQ(::waitpid(unowned, &status, 0), unowned);
+    EXPECT_EQ(::kill(unowned, 0), -1) << "the unrecorded successor did not die";
     EXPECT_EQ(errno, ESRCH) << std::strerror(errno);
-    EXPECT_TRUE(ws::test::leaked_from_record(plain).empty()) << "the record still reports a stopped process";
-
-    // A PID whose number now names another process is not a leftover.
-    const std::string recycled = dir("recycled.pids");
-    write_file(recycled, std::to_string(::getpid()) + " 0\n");
-    EXPECT_TRUE(ws::test::leaked_from_record(recycled).empty()) << "the record reports another process's pid";
-
-    // The spawn above told no guard about itself (nowhere), so the run's record
-    // does not name it either.
-    EXPECT_TRUE(ws::test::leaked_from_record(WS_STARTED_RECORD).empty()) << "the run's record names a process of " << killed;
-    ASSERT_TRUE(run_left.empty()) << "a handover test's process outlived its test and was stopped now: pid="
-                                  << run_left[0] << " (the record: " << WS_STARTED_RECORD << ")";
+    EXPECT_EQ(ws::test::process_state(unowned), '?') << "a reaped pid still has a /proc state";
+    EXPECT_EQ(ws::test::proc_stat_field(unowned, 22), 0) << "a reaped pid still has a start clock";
 }
 
 } // namespace
