@@ -1062,21 +1062,27 @@ TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
     MissingStore store;
     // "Does not wait" is an event, not a duration. A wall clock said otherwise
     // under load: 409 ms and 2870 ms against a 400 ms bound, correct code both
-    // times (2026-12-16). A thread holds the lock and only lets go when this
-    // test says so, and it does not say so until the call has returned. A call
-    // that returned while the lock was still held cannot have waited on it. A
-    // bounded wait against a lock released on a signal is none: the flock is
-    // there until release, so a waiting reclaim burns its whole timeout and
-    // returns ETIMEDOUT, or hangs here if it waits without one.
-    // The deadline below fails instead of hanging when reclaim never returns;
-    // it is not the property and no passing run depends on its value.
+    // times (2026-12-16).
+    //
+    // A thread holds the busy base's up lock and lets go only when this test
+    // says so, and the test says so only after the reclaim call has returned. A
+    // call that returned while the lock was still held cannot have waited on
+    // it. Bounded or not, a wait cannot pass: the flock stays held until the
+    // release, long past any timeout the call could have used.
+    //
+    // A waiting call that runs out its timeout returns no refusal, so a reclaim
+    // that waited still reports success and leaves the busy base alone, exactly
+    // what a skip leaves. The result of the call is therefore not the property;
+    // the lock still being held when it returned is. The 60 s deadline below
+    // fails instead of hanging when the call never returns; it is not the
+    // property, and no passing run depends on its value.
     int release[2] = {-1, -1};
     ASSERT_EQ(::pipe(release), 0);
     std::atomic<bool> holding{false};
     std::atomic<bool> holder_done{false};
-    // Close the read end on the thread's exit, never before: the flock is held by
-    // the open file, and a closed read end turns a late write into SIGPIPE. The
-    // holder's own close, after the lock is gone, cannot race with the write.
+    // The holder closes its own read end, after the lock is gone: a closed read
+    // end under a live writer is SIGPIPE, and a reader that hit EOF at once
+    // would drop the lock the test means to keep.
     std::thread holder([&] {
         auto lock = ws::acquire_up_lock(cfg, "busy", "holding the base");
         EXPECT_TRUE(lock.has_value()) << lock.error().to_string();
@@ -1087,13 +1093,13 @@ TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
         ::close(release[0]);
         holder_done = true;
     });
-    std::atomic<bool> returned{false};
-    std::expected<void, ws::IoError> reclaimed;
     while (!holding && !holder_done) {
         std::this_thread::yield();
     }
     EXPECT_TRUE(holding) << "the holder did not take the busy base's lock";
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    std::expected<void, ws::IoError> reclaimed;
+    std::atomic<bool> returned{false};
     std::thread caller([&] {
         reclaimed = ws::reclaim_overlay_archives(cfg, store);
         returned = true;
