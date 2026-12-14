@@ -11,7 +11,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <expected>
+#include <future>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1041,7 +1046,10 @@ TEST(OverlayBase, UpLoadsANestedFolderBlock) {
 TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
     ws::test::TempDir dir;
     ws::OverlayConfig cfg = config_of(dir.path());
-    cfg.lock_timeout = std::chrono::seconds{2};
+    // An hour: a reclaim that waits on the busy base's up lock cannot return
+    // before this expires, so only a reclaim that skips can return inside the
+    // 60 s fail-safe below.
+    cfg.lock_timeout = std::chrono::hours{1};
     auto write_base = [&](const std::string &name) {
         write_file(cfg.layout.projects + "/" + name + ".json",
                    "{\"file\":\"x\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n");
@@ -1055,19 +1063,39 @@ TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
     };
     write_base("busy");
     write_base("free");
+    MissingStore store;
+    // "Does not wait" is an event, not a duration. A wall clock said otherwise
+    // under load: 409 ms and 2870 ms against a 400 ms bound on 2026-12-16,
+    // correct code both times; strace -T showed the call's time going to fsync
+    // (up to 227 ms per fsync over two bases), so that bound measured the disk.
+    //
+    // Here waiting is unbounded on the code's own terms. This thread holds the
+    // busy base's up lock for the whole call. acquire_up_lock waits 0 and
+    // refuses at once; a wait would be acquire_up_lock_within(cfg.lock_timeout)
+    // and that timeout is one hour, so a reclaim that waits cannot return
+    // within the 60 s fail-safe, whatever the disk does. The 60 s is a guard
+    // against hanging, not the property: no passing run depends on its value.
+    //
+    // On a fail this thread releases the lock and the future's thread then
+    // finishes against a free lock (one 20 ms poll), so the fixture unwinds and
+    // the 1 h is never paid.
     auto held = ws::acquire_up_lock(cfg, "busy", "holding the base");
     ASSERT_TRUE(held.has_value()) << held.error().to_string();
-    MissingStore store;
-    const auto started = std::chrono::steady_clock::now();
-    auto reclaimed = ws::reclaim_overlay_archives(cfg, store);
-    const auto elapsed = std::chrono::steady_clock::now() - started;
+    auto fut = std::async(std::launch::async, [&] { return ws::reclaim_overlay_archives(cfg, store); });
+    const auto status = fut.wait_for(std::chrono::seconds{60});
+    const bool skipped = status == std::future_status::ready;
+    if (skipped) {
+        // Still held while the call is back: the busy base's archive stays, and
+        // nothing else was skipped.
+        EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "busy", 1)));
+        EXPECT_FALSE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 1)));
+        EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 2)));
+    }
+    held = ws::UpLock{};
+    EXPECT_TRUE(skipped) << "reclaim waited on a held up lock instead of skipping the busy base";
+    auto reclaimed = fut.get();
     ASSERT_TRUE(reclaimed.has_value()) << reclaimed.error().to_string();
-    EXPECT_LT(elapsed, std::chrono::milliseconds{400}) << "reclaim waited on a busy up lock";
-    EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "busy", 1)));
-    EXPECT_FALSE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 1)));
-    EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 2)));
 }
-
 #if defined(WS_TESTHOOKS)
 
 TEST(OverlayBase, KillPointsDieInAForkedChild) {
