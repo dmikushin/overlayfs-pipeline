@@ -14,9 +14,11 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 
 #include <cstdio>
+#include <exception>
 #include <cstring>
 #include <string>
 
@@ -110,33 +112,6 @@ long long steady_ms(std::chrono::steady_clock::time_point at) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
 }
 
-namespace {
-
-/// The bytes of PATH in one read(2) loop: no stream, so a process that ends
-/// between open and read is an empty string, never a thrown exception (which
-/// std::ifstream raises on ENOPROCS for /proc/<pid>/cmdline).
-std::string slurp_fd(const std::string &path) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return {};
-    }
-    std::string out;
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = ::read(fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        out.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(fd);
-    return out;
-}
-
-} // namespace
 
 std::string processes_naming(const std::string &mark) {
     std::string found;
@@ -158,8 +133,8 @@ std::string processes_naming(const std::string &mark) {
             continue;
         }
         const std::string base = "/proc/" + name + "/";
-        std::string body = slurp_fd(base + "cmdline");
-        body += slurp_fd(base + "comm");
+        std::string body = read_file(base + "cmdline");
+        body += read_file(base + "comm");
         if (body.find(mark) == std::string::npos) {
             continue;
         }
@@ -188,6 +163,14 @@ std::vector<Started> &started() {
     static std::vector<Started> table;
     return table;
 }
+std::set<TestStarted *> &guards() {
+    static std::set<TestStarted *> live;
+    return live;
+}
+std::vector<TestStarted *> guards_of_process() {
+    std::lock_guard lock(started_mutex());
+    return {guards().begin(), guards().end()};
+}
 
 unsigned long long start_time(pid_t pid) {
     const long field = proc_stat_field(pid, 22);
@@ -203,18 +186,27 @@ char process_state(pid_t pid) {
     return raw[close + 2];
 }
 
-/// Writes an entry to the record file as "pid start parent\n", which the next
-/// handover test reads in the fork of its first TempDir.
-void record_entry(FILE *out, pid_t pid) {
-    std::fprintf(out, "%d %llu %d\n", static_cast<int>(pid), start_time(pid), static_cast<int>(::getpid()));
-    std::fflush(out);
+/// Writes an entry to WS_STARTED_RECORD (WS_STARTED_RECORD, cpp/CMakeLists.txt)
+/// as "pid start parent\n": the first handover test of the next binary run
+/// reads it and adopts what this one could not stop.
+void record_entry(pid_t pid) {
+#ifdef WS_STARTED_RECORD
+    const int fd = ::open(WS_STARTED_RECORD, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    std::unique_ptr<FILE, int (*)(FILE *)> out(::fdopen(fd, "a"), &::fclose);
+    if (out) {
+        std::fprintf(out.get(), "%d %llu %d\n", static_cast<int>(pid), start_time(pid), static_cast<int>(::getpid()));
+        std::fflush(out.get());
+    }
+#else
+    (void)pid;
+#endif
 }
 
-namespace {
 
-/// Stops PID and waits for it when this process is its parent. SIGTERM first,
-/// so a daemon removes its readiness file and socket; SIGKILL after 500 ms.
-void stop_and_reap(pid_t pid, pid_t parent, unsigned long long start) {
+void TestStarted::stop_and_reap(pid_t pid, pid_t parent, unsigned long long start) {
     if (pid <= 0) {
         return;
     }
@@ -223,13 +215,13 @@ void stop_and_reap(pid_t pid, pid_t parent, unsigned long long start) {
     }
     ::kill(pid, SIGTERM);
     for (int i = 0; i < 50; ++i) {
-        const long state = process_state(pid);
+        const char state = process_state(pid);
         if (state == '?' || state == 'Z' || state == 'X') {
             break;
         }
         ::poll(nullptr, 0, 10);
     }
-    const long state = process_state(pid);
+    const char state = process_state(pid);
     if (state != '?' && state != 'Z' && state != 'X') {
         ::kill(pid, SIGKILL);
     }
@@ -238,55 +230,47 @@ void stop_and_reap(pid_t pid, pid_t parent, unsigned long long start) {
         while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
     }
-}
-
-} // namespace
-
-int TestStarted::record_fd() {
-#ifdef WS_STARTED_RECORD
-    // Opened once per process and left open: a process started later by the
-    // library or a child never holds it (O_CLOEXEC), and the record of a test
-    // that dies without unwinding stays on disk.
-    static const int fd = ::open(WS_STARTED_RECORD, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
-    return fd;
-#else
-    return -1;
-#endif
+    // A process this one did not fork (a successor its predecessor made) is
+    // reaped by its own parent: the pid is gone when the kernel hands the
+    // number out again, and that is what the check asks for.
+    for (int i = 0; i < 500 && (::kill(pid, 0) == 0 || errno == EPERM); ++i) {
+        ::poll(nullptr, 0, 1);
+    }
 }
 
 TestStarted::TestStarted() {
     std::lock_guard lock(started_mutex());
     from_ = started().size();
-    // The record belongs to one handover test: the entries of the previous one
-    // were stopped by its guard.
-    const int fd = record_fd();
-    if (fd >= 0) {
-        ::ftruncate(fd, 0);
-    }
+    guards().insert(this);
+    // The record belongs to one handover test's attention: what an earlier run
+    // left was adopted by this run's first handover test.
+#ifdef WS_STARTED_RECORD
+    ::unlink(WS_STARTED_RECORD);
+#endif
 }
 
 TestStarted::~TestStarted() {
     if (::getpid() != parent_) {
         return; // a fork's copy of the guard: its PIDs are the parent's
     }
-    std::vector<Started> mine;
-    {
-        std::lock_guard lock(started_mutex());
-        mine.assign(started().begin() + static_cast<std::ptrdiff_t>(from_), started().end());
-        started().resize(from_);
-    }
-    const int fd = record_fd();
-    std::unique_ptr<FILE, int (*)(FILE *)> out(fd >= 0 ? ::fdopen(fd, "a") : nullptr, &::fclose);
-    for (const Started &s : mine) {
-        if (alive(s.pid) && (s.start == 0 || start_time(s.pid) == s.start)) {
-            if (out) {
-                std::fprintf(out.get(), "leaked %d %llu %d\n", static_cast<int>(s.pid), s.start,
-                             static_cast<int>(s.parent));
-                std::fflush(out.get());
+    // A case ended by an ASSERT unwinds to here; one a std::terminate in its
+    // thread takes down first is stopped by the process's terminate handler
+    // (set here, once), which stops every guard of this process before it
+    // reports that failure.
+    static const bool terminates = [] {
+        std::set_terminate([] {
+            for (TestStarted *guard : guards_of_process()) {
+                guard->stop_all_but(-1);
             }
-        }
-        stop_and_reap(s.pid, s.parent, s.start);
-    }
+            FAIL() << "an uncaught exception terminated the test process: every process a test started was "
+                      "stopped here";
+            std::abort();
+        });
+        return true;
+    }();
+    (void)terminates;
+    stop_all_but(-1);
+    guards().erase(this);
 }
 
 void TestStarted::begin() {
@@ -306,50 +290,13 @@ void TestStarted::add(pid_t pid) {
         std::lock_guard lock(started_mutex());
         started().push_back(s);
     }
-    const int fd = record_fd();
-    std::unique_ptr<FILE, int (*)(FILE *)> out(fd >= 0 ? ::fdopen(fd, "a") : nullptr, &::fclose);
-    if (out) {
-        record_entry(out.get(), pid);
-    }
+    // Before the test does anything else with the PID: a test binary that dies
+    // (an ASSERT out of a non-main thread) leaves no destructor behind, and
+    // the next run adopts what this line recorded.
+    record_entry(pid);
 }
 
-void TestStarted::stop(pid_t pid) {
-    Started s;
-    {
-        std::lock_guard lock(started_mutex());
-        for (auto it = started().begin(); it != started().end(); ++it) {
-            if (it->pid == pid) {
-                s = *it;
-                started().erase(it);
-                break;
-            }
-        }
-    }
-    stop_and_reap(pid, s.parent >= 0 ? s.parent : ::getpid(), s.start);
-}
-
-std::vector<pid_t> TestStarted::live() const {
-    std::vector<pid_t> out;
-    std::lock_guard lock(started_mutex());
-    for (std::size_t i = from_; i < started().size(); ++i) {
-        const Started &s = started()[i];
-        if (alive(s.pid) && (s.start == 0 || start_time(s.pid) == s.start)) {
-            out.push_back(s.pid);
-        }
-    }
-    return out;
-}
-
-void TestStarted::forget_own_pid() {
-    std::lock_guard lock(started_mutex());
-    const pid_t self = ::getpid();
-    started().erase(std::remove_if(started().begin() + static_cast<std::ptrdiff_t>(from_), started().end(),
-                                   [self](const Started &s) { return s.pid == self; }),
-                    started().end());
-    parent_ = -1;
-}
-
-void TestStarted::stop_all_but(pid_t retire) {
+std::vector<pid_t> TestStarted::stop_all_but(pid_t retire) {
     std::vector<Started> mine;
     {
         std::lock_guard lock(started_mutex());
@@ -362,9 +309,47 @@ void TestStarted::stop_all_but(pid_t retire) {
                                        [retire](const Started &s) { return s.pid != retire; }),
                         started().end());
     }
+    // What was still running when the stop looked: the PIDs a case fails on.
+    std::vector<pid_t> left;
+    for (const Started &s : mine) {
+        if (s.pid > 0 && (::kill(s.pid, 0) == 0 || errno == EPERM) &&
+            (s.start == 0 || start_time(s.pid) == s.start)) {
+            left.push_back(s.pid);
+        }
+    }
     for (const Started &s : mine) {
         stop_and_reap(s.pid, s.parent, s.start);
     }
+    return left;
+}
+
+std::vector<pid_t> TestStarted::leftovers_of(const std::vector<pid_t> &pids) const {
+    std::vector<pid_t> left;
+    for (pid_t pid : pids) {
+        if (pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM)) {
+            left.push_back(pid);
+        }
+    }
+    std::lock_guard lock(started_mutex());
+    for (std::size_t i = from_; i < started().size(); ++i) {
+        const Started &s = started()[i];
+        if (s.pid > 0 && (::kill(s.pid, 0) == 0 || errno == EPERM)) {
+            left.push_back(s.pid);
+        }
+    }
+    return left;
+}
+
+void TestStarted::forget_own_pid() {
+    {
+        std::lock_guard lock(started_mutex());
+        const pid_t self = ::getpid();
+        started().erase(std::remove_if(started().begin() + static_cast<std::ptrdiff_t>(from_), started().end(),
+                                       [self](const Started &s) { return s.pid == self; }),
+                        started().end());
+        guards().erase(this);
+    }
+    parent_ = -1;
 }
 
 } // namespace ws::test
