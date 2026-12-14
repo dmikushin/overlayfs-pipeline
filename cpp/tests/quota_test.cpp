@@ -145,7 +145,7 @@ TEST(Quota, InterpretQuota) {
 // and reads the quota only when it carries a quota option.
 TEST(Quota, MeasureDecidesWhetherToCheck) {
     QuotaReads reads = unused_reads();
-    const QuotaObservation off = ws::measure_quota(QuotaSettings{"off", 0}, "/p/backend", reads);
+    const QuotaObservation off = ws::measure_quota(QuotaSettings{"off", 0}, "/p/backend", 3000, reads);
     EXPECT_FALSE(off.checked);
     EXPECT_TRUE(off.error.empty());
 
@@ -155,13 +155,15 @@ TEST(Quota, MeasureDecidesWhetherToCheck) {
         auto_reads.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
             return std::make_pair(uint64_t{100 << 20}, uint64_t{1 << 20});
         };
-        const QuotaObservation auto_obs = ws::measure_quota(QuotaSettings{"auto", 0}, "/p/backend", auto_reads);
+        const QuotaObservation auto_obs = ws::measure_quota(QuotaSettings{"auto", 0}, "/p/backend", 3000, auto_reads);
         ASSERT_TRUE(auto_obs.error.empty());
         EXPECT_EQ(auto_obs.checked, enabled);
         if (enabled) {
             EXPECT_EQ(auto_obs.limit, 100u << 20);
             EXPECT_EQ(auto_obs.used, 1u << 20);
-            EXPECT_EQ(auto_obs.available, (100u << 20) - (1u << 20));
+            // f_bavail 3000 is below the quota's remainder, so Go's Free is
+            // f_bavail (CheckedQuotaFreeFollowsGoHeadroom covers the rest).
+            EXPECT_EQ(auto_obs.available, 3000u);
         }
     }
 
@@ -169,7 +171,7 @@ TEST(Quota, MeasureDecidesWhetherToCheck) {
     reads.mount_has_quota = [](std::string_view) -> std::expected<bool, std::string> {
         return std::unexpected(std::string("open /proc/self/mountinfo: No such file or directory (os error 2)"));
     };
-    const QuotaObservation inspect = ws::measure_quota(QuotaSettings{"auto", 0}, "/p/backend", reads);
+    const QuotaObservation inspect = ws::measure_quota(QuotaSettings{"auto", 0}, "/p/backend", 3000, reads);
     EXPECT_FALSE(inspect.checked);
     EXPECT_FALSE(inspect.refusal);
     EXPECT_EQ(inspect.error,
@@ -184,7 +186,7 @@ TEST(Quota, MeasureRequiredReadFailure) {
     reads.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
         return std::unexpected(std::string("quotactl_fd: quota not enabled (ESRCH)"));
     };
-    const QuotaObservation obs = ws::measure_quota(QuotaSettings{"required", 0}, "/p/backend", reads);
+    const QuotaObservation obs = ws::measure_quota(QuotaSettings{"required", 0}, "/p/backend", 3000, reads);
     EXPECT_FALSE(obs.checked);
     EXPECT_FALSE(obs.refusal);
     EXPECT_EQ(obs.error, "space check: read user quota of uid 4242 on /p/backend (user_quota=required): "
@@ -195,7 +197,7 @@ TEST(Quota, MeasureRequiredReadFailure) {
     reads.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
         return std::make_pair(uint64_t{0}, uint64_t{4096});
     };
-    const QuotaObservation gone = ws::measure_quota(QuotaSettings{"required", 4096}, "/p/backend", reads);
+    const QuotaObservation gone = ws::measure_quota(QuotaSettings{"required", 4096}, "/p/backend", 3000, reads);
     EXPECT_FALSE(gone.checked);
     EXPECT_TRUE(gone.refusal);
     EXPECT_EQ(gone.error,
@@ -204,12 +206,54 @@ TEST(Quota, MeasureRequiredReadFailure) {
 
     // The same reading without quota_bytes is an unlimited quota with
     // accounting: checked, limit 0.
-    const QuotaObservation unlimited = ws::measure_quota(QuotaSettings{"required", 0}, "/p/backend", reads);
+    const QuotaObservation unlimited = ws::measure_quota(QuotaSettings{"required", 0}, "/p/backend", 3000, reads);
     EXPECT_TRUE(unlimited.checked);
     EXPECT_TRUE(unlimited.error.empty());
     EXPECT_EQ(unlimited.limit, 0u);
     EXPECT_EQ(unlimited.used, 4096u);
-    EXPECT_EQ(unlimited.available, 0u);
+    EXPECT_EQ(unlimited.available, 3000u) << "limit 0 means Go's Free is f_bavail";
+}
+
+// The two checked-quota cases headroom.available() (space.go:27-38) decides
+// and that sampleSpace assigns to FsView.Free. Expected values are Go's own,
+// printed by a probe of this repository's headroom.available and
+// sampleSpace's step: a required quota on a store whose f_bavail is 3000.
+// See go_headroom's comment for the formula.
+TEST(Quota, CheckedQuotaFreeFollowsGoHeadroom) {
+    QuotaReads reads = unused_reads();
+    struct Reply {
+        uint64_t limit;
+        uint64_t used;
+        uint64_t want;
+    };
+    // go-probe lines (go-probe.log): free=3000, 1536, 3000, 3000.
+    const std::vector<Reply> replies = {
+        // (a) limit-used (488000) > f_bavail (3000): Go Free = f_bavail.
+        {1000000, 512000, 3000},
+        // limit-used (1536) < f_bavail: Go Free = limit-used.
+        {2048, 512, 1536},
+        // (b) limit == 0, an accounting-only quota: Go Free = f_bavail.
+        {0, 512, 3000},
+        {0, 0, 3000},
+    };
+    for (const Reply &r : replies) {
+        reads.user_quota = [r](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
+            return std::make_pair(r.limit, r.used);
+        };
+        const QuotaObservation obs = ws::measure_quota(QuotaSettings{"required", 0}, "/p/backend", 3000, reads);
+        ASSERT_TRUE(obs.checked) << "limit=" << r.limit << " used=" << r.used;
+        ASSERT_TRUE(obs.error.empty());
+        EXPECT_EQ(obs.available, r.want) << "limit=" << r.limit << " used=" << r.used;
+    }
+
+    // go_headroom itself, the same cases plus the unchecked and past-the-limit
+    // ones (used > limit leaves 0, so Free is 0 whatever f_bavail is).
+    EXPECT_EQ(ws::go_headroom(true, 3000, 1000000, 512000), 3000u);
+    EXPECT_EQ(ws::go_headroom(true, 3000, 2048, 512), 1536u);
+    EXPECT_EQ(ws::go_headroom(true, 3000, 0, 512), 3000u);
+    EXPECT_EQ(ws::go_headroom(true, 3000, 100, 100), 0u);
+    EXPECT_EQ(ws::go_headroom(true, 3000, 100, 101), 0u);
+    EXPECT_EQ(ws::go_headroom(false, 3000, 2048, 512), 3000u);
 }
 
 // headroom.available's quota part saturates at 0 past the limit.

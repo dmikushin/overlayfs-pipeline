@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cerrno>
 #include <optional>
@@ -190,7 +191,16 @@ std::expected<std::pair<uint64_t, uint64_t>, std::string> interpret_quota(const 
 
 uint64_t quota_available(uint64_t limit, uint64_t used) { return limit > used ? limit - used : 0; }
 
-QuotaObservation measure_quota(const QuotaSettings &cfg, const std::string &root, const QuotaReads &reads) {
+uint64_t go_headroom(bool checked, uint64_t f_bavail, uint64_t limit, uint64_t used) {
+    uint64_t avail = f_bavail;
+    if (checked && limit != 0) {
+        avail = std::min(avail, quota_available(limit, used));
+    }
+    return avail;
+}
+
+QuotaObservation measure_quota(const QuotaSettings &cfg, const std::string &root, uint64_t f_bavail,
+                               const QuotaReads &reads) {
     QuotaObservation h;
     bool check = cfg.user_quota == "required";
     if (cfg.user_quota == "auto") {
@@ -227,7 +237,7 @@ QuotaObservation measure_quota(const QuotaSettings &cfg, const std::string &root
     h.checked = true;
     h.limit = limit;
     h.used = used;
-    h.available = quota_available(limit, used);
+    h.available = go_headroom(true, f_bavail, limit, used);
     return h;
 }
 

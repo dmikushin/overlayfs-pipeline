@@ -631,7 +631,8 @@ SpaceSample take_space_sample(const std::vector<std::string> &paths, const std::
         v.paths = {path};
         if (path == root) {
             // The service's user quota on the store (measure: B9 fails closed).
-            const QuotaObservation h = measure_quota(quota, root, sampler.quota);
+            // v.free is the statfs reading, Go's FsAvail for this filesystem.
+            const QuotaObservation h = measure_quota(quota, root, v.free, sampler.quota);
             if (!h.error.empty()) {
                 v.error = h.error;
             } else if (h.checked) {
