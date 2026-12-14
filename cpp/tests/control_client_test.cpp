@@ -144,6 +144,36 @@ std::string replace_bounded(std::string s, const std::string &token, const std::
 std::string corpus_text(const Case &c, int exit_code, const std::string &error, const std::string &request,
                         const std::string &stdout_text, const std::string &stderr_text, const std::string &dir) {
     auto norm = [&](std::string s) {
+        // The run values of every slog line, one line at a time (the same
+        // zeros as Go's corpusNormalize: replaceAttr "time=<time>=\"<time>\""
+        // and normalizeAttrs over corpusVolatileKeys). `time` starts the line;
+        // `pid` and `invocation` follow a space.
+        std::string out;
+        std::size_t begin = 0;
+        while (begin <= s.size()) {
+            const std::size_t nl = s.find('\n', begin);
+            std::string line = s.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            if (const std::size_t space = line.find(' '); line.starts_with("time=") && space != std::string::npos) {
+                line.replace(0, space, "time=<time>");
+            }
+            for (const char *key : {"pid", "invocation"}) {
+                const std::string prefix = std::string(" ") + key + "=";
+                const std::string replacement = prefix + "<" + key + ">";
+                for (std::size_t at = 0; (at = line.find(prefix, at)) != std::string::npos;) {
+                    const std::size_t value_begin = at + prefix.size();
+                    const std::size_t stop = line.find(' ', value_begin);
+                    line.replace(at, (stop == std::string::npos ? line.size() : stop) - at, replacement);
+                    at += replacement.size();
+                }
+            }
+            out += line;
+            if (nl == std::string::npos) {
+                break;
+            }
+            out += '\n';
+            begin = nl + 1;
+        }
+        s = std::move(out);
         if (!dir.empty()) {
             for (std::size_t at = 0; (at = s.find(dir, at)) != std::string::npos;) {
                 s.replace(at, dir.size(), "<tmpdir>");
@@ -229,6 +259,12 @@ public:
             const char *argv[] = {WS_CONTROL, "--control", sock_.c_str(), "--ready", ready_.c_str(),
                                   "--request-timeout-seconds", "5", "--max-clients", "1", "--max-clients-per-uid", "1",
                                   "--read-only-clients", "1", "--cleanup-timeout-seconds", "1", nullptr};
+            // The config a request child reads: a pipeline laid out as
+            // protocol_corpus_test.go's initPipeline lays it out, with none
+            // of its directories made (openShared and the lock helpers create
+            // what they open, as for the Go corpus's daemon).
+            const std::string config = dir_ + "/config.json";
+            ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
             ::execv(WS_CONTROL, const_cast<char **>(argv));
             ::_exit(127);
         }
@@ -700,6 +736,21 @@ TEST(ControlClient, CorpusAgainstCppServer) {
     ASSERT_FALSE(dir.path().empty());
     ::mkdir((dir.path() + "/src").c_str(), 0700);
     ::mkdir((dir.path() + "/src/alpha").c_str(), 0700);
+    {
+        const std::string root = dir.path();
+        std::ofstream out(root + "/config.json", std::ios::binary | std::ios::trunc);
+        out << "{\n"
+               "  \"root\": \"" + root + "/root\",\n"
+               "  \"socket\": \"" + root + "/s/plugin.sock\",\n"
+               "  \"state\": \"" + root + "/state\",\n"
+               "  \"view\": \"" + root + "/view\",\n"
+               "  \"log_file\": \"" + root + "/audit.jsonl\",\n"
+               "  \"projects\": \"" + root + "/projects\",\n"
+               "  \"project_paths\": [\"" + root + "/src\"],\n"
+               "  \"lock_timeout_seconds\": 600,\n"
+               "  \"sweep_timeout_seconds\": 60\n"
+               "}\n";
+    }
     CppServer server(dir.path());
     ASSERT_TRUE(server.start());
     EnvGuard guard(std::string(ws::control::kControlEnv), server.sock());
@@ -718,6 +769,17 @@ TEST(ControlClient, CorpusAgainstCppServer) {
             }
             continue;
         }
+        if (c.name == "sweep") {
+            // The sweep is a domain command now: it answers as Go does
+            // (tests/protocol/sweep.golden's exit and result line), not as
+            // the stub report.
+            const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
+            EXPECT_EQ(corpus_text(c, obs.outcome.exit_code, obs.outcome.reply.error, obs.outcome.reply.request,
+                                  obs.stdout_text, obs.stderr_text, dir.path()),
+                      want)
+                << c.name;
+            continue;
+        }
         EXPECT_EQ(obs.outcome.exit_code, 0) << c.name << " " << obs.outcome.reply.error;
         EXPECT_EQ(obs.outcome.reply.request.size(), 12u);
         auto report = ws::json::parse(obs.stdout_text);
@@ -732,7 +794,7 @@ TEST(ControlClient, CorpusAgainstCppServer) {
         ++domain;
     }
     EXPECT_EQ(refusals, 16);
-    EXPECT_EQ(domain, 13);
+    EXPECT_EQ(domain, 12);
     const pid_t was = server.pid();
     server.stop();
     EXPECT_NE(::kill(was, 0), 0);
