@@ -709,6 +709,24 @@ TEST(Handover, GoDaemonHandsToCpp) {
         ::poll(nullptr, 0, 20);
     }
     ASSERT_TRUE(bound) << "the Go daemon's log: " << ws::test::read_file(err_path);
+    // And its start must have finished: runStart starts as the goroutine that
+    // runs next after the line above (daemon.go:406), and Go's handover
+    // goroutine refuses with "this daemon's plugin server is not running (its
+    // start has not succeeded)" (daemon.go:420) if SIGUSR2 wins that race.
+    // Measured under a full ctest -j16 alongside: the record said
+    // outcome="failed: ... its start has not succeeded" and this test failed.
+    // So this waits for msg="daemon listening" (daemon.go:797), the line a
+    // start that succeeded logs; a start attempt that was still running logs
+    // no earlier line that says the same.
+    bool started_up = false;
+    for (int i = 0; i < 1500 && !started_up; ++i) {
+        started_up = ws::test::read_file(err_path).find("msg=\"daemon listening\"") != std::string::npos;
+        if (::kill(go_pid, 0) != 0) {
+            break;
+        }
+        ::poll(nullptr, 0, 20);
+    }
+    ASSERT_TRUE(started_up) << "the Go daemon's log: " << ws::test::read_file(err_path);
 
     std::filesystem::remove(dir.walk("p") + "/current");
     std::filesystem::create_directory_symlink(rel_cpp, dir.walk("p") + "/current");
