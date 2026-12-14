@@ -58,10 +58,11 @@ struct EngineConfig {
     /// file's path must lie under.
     std::vector<std::string> project_paths;
     /// error is the loader's own refusal (Go's "config loader: <path>: ...")
-    /// when the document the daemon was given is not acceptable. Go reads the
-    /// file inside every request child, so its daemon keeps serving and each
-    /// request answers exit 75 with this text; this program refuses to serve
-    /// that document and says so. Empty when the document loaded.
+    /// when the document the daemon was given is not acceptable. The request
+    /// child answers its own request with this text (exit 1 for a loader
+    /// refusal). The server's start goes on serving without the recovery
+    /// pass, as it does for every refused document. Empty when the document
+    /// loaded.
     std::string error;
     /// error_record is stderr's text when `error` is the config loader's own
     /// record (slog text with time=, level=ERROR, msg=, component=, exit=);

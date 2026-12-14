@@ -17,7 +17,6 @@
 #include "core/store_loss.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
-#include "sys/stdfs.hpp"
 
 #include <cstddef>
 #include <fcntl.h>
@@ -1129,24 +1128,11 @@ int serve(const ServerOptions &options) {
         return 1;
     }
     // Store recovery and the recovery pass write Go's logger lines (slog
-    // text: journal.go, storeloss.go) to the daemon's stderr, which Go's
-    // service unit discards. This server's stderr is the stream a test reads
-    // as the server's own log, and nothing of a start belongs there
-    // (StatusParity: "the request child wrote it, and it ended when the reply
-    // did"). So note() writes to its own stream while the start runs; with no
-    // --lines it is discarded, as Go's unit does with its stderr.
-    auto lines = ovl::sys::stdfs::open(options.lines_path.empty() ? "/dev/null" : options.lines_path,
-                                       O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0644);
-    if (!lines) {
-        std::fprintf(stderr, "control: --lines %s: %s\n", options.lines_path.c_str(),
-                     ovl::sys::stdfs::io_error_text(lines.error()).c_str());
-        ::close(listen_fd);
-        return 1;
-    }
-    ws::set_note_fd(lines->as_raw_fd());
-    struct NotesRestore {
-        ~NotesRestore() { ws::set_note_fd(-1); }
-    } notes_restore;
+    // text: journal.go, storeloss.go) to the daemon's stderr (ops.go: the
+    // logger's handler is os.Stderr), and this server's stderr is where they
+    // go, exactly as Go's. note() already writes there (path_util.cpp); this
+    // start keeps no second stream for them.
+    //
     // The serving document, kept for the start-time store recovery and the
     // recovery pass (daemon.go startAttempt / startMaintenance).
     std::optional<ws::commands::EngineConfig> serving_config;
@@ -1328,12 +1314,22 @@ int serve(const ServerOptions &options) {
     // reads the serving_config duplicate, so it outlives this function's
     // view of it; it is stopped and joined before the session closes.
     // The ticker is reap_interval_seconds, the config's value: one second in
-    // a test's document, a minute in the service's. The guard stops and joins
-    // the runner before this function's scopes end, which is before stop()
-    // closes the pipes the panic callback writes to and before the session
-    // the pass records into is destroyed.
+    // a test's document, a minute in the service's. A document validate
+    // refuses (including one whose reap_interval_seconds is missing or below
+    // 1) never reaches Go's startMaintenance: Go's start loads it through
+    // loadConfig, and validate's "reap_interval_seconds must be at least 1"
+    // stops the daemon before it serves (measured: the Go daemon exits 1
+    // with the unclipped logger record; see ReapIntervalBelowOneIsTheLoadersRefusal
+    // in daemon_recovery_test.cpp). So a refused document advances NO
+    // integration: a 0 s ticker would be a wakeup storm, and Go has no ticker
+    // on that document at all. The refusal is already on stderr, as Go's
+    // logger puts it there; this server keeps serving, as it does for every
+    // refused document (the corpus's ConfigLoaderRefusalIsOneSlogRecord).
+    // The guard stops and joins the runner before this function's scopes end,
+    // which is before stop() closes the pipes the panic callback writes to and
+    // before the session the pass records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
-    if (serving_config) {
+    if (serving_config && serving_config->error.empty()) {
         recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
         recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
                         std::chrono::seconds{serving_config->reap_interval_seconds});

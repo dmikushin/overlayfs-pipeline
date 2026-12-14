@@ -86,15 +86,10 @@ std::string read_trim(std::string_view path) {
     return trim_space(*data);
 }
 
-namespace {
-int g_note_fd = STDERR_FILENO;
-} // namespace
-
-void set_note_fd(int fd) { g_note_fd = fd >= 0 ? fd : STDERR_FILENO; }
-
 void note(const char *level, std::string_view msg) {
-    // One write(2) of the whole line on the configured descriptor: stderr
-    // unless the daemon pointed it at its own stream (set_note_fd).
+    // One write(2) of the whole line on stderr, where Go's daemon puts its own
+    // logger lines (ops.go: the handler's writer is os.Stderr). There is no
+    // other destination: Go has none.
     std::string line = "component=wscore level=";
     line += level;
     line += " msg=";
@@ -102,7 +97,7 @@ void note(const char *level, std::string_view msg) {
     line.push_back('\n');
     std::size_t at = 0;
     while (at < line.size()) {
-        const ssize_t n = ::write(g_note_fd, line.data() + at, line.size() - at);
+        const ssize_t n = ::write(STDERR_FILENO, line.data() + at, line.size() - at);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
