@@ -3,6 +3,7 @@
 #include "support.hpp"
 
 #include <sys/prctl.h>
+#include <dirent.h>
 
 #include <poll.h>
 #include <sys/stat.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -99,45 +101,75 @@ StartWindow start_window(pid_t pid) {
     return window;
 }
 
-long long steady_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+long long steady_ms() { return steady_ms(std::chrono::steady_clock::now()); }
+
+long long steady_ms(std::chrono::steady_clock::time_point at) {
+    if (at == std::chrono::steady_clock::time_point::max()) {
+        return std::numeric_limits<long long>::max();
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
 }
 
-std::chrono::steady_clock::time_point from_steady_ms(long long ms) {
-    return std::chrono::steady_clock::time_point(std::chrono::milliseconds(ms));
+namespace {
+
+/// The bytes of PATH in one read(2) loop: no stream, so a process that ends
+/// between open and read is an empty string, never a thrown exception (which
+/// std::ifstream raises on ENOPROCS for /proc/<pid>/cmdline).
+std::string slurp_fd(const std::string &path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return out;
 }
+
+} // namespace
 
 std::string processes_naming(const std::string &mark) {
     std::string found;
-    std::error_code ec;
-    for (const auto &entry : std::filesystem::directory_iterator("/proc", ec)) {
-        const std::string name = entry.path().filename().string();
+    // readdir, not std::filesystem: the iteration there read /proc/<pid>/cmdline
+    // and comm as empty for a live process of this uid that readdir showed,
+    // through the same open/read calls (measured 2026-12-14 on this host).
+    DIR *dir = ::opendir("/proc");
+    if (dir == nullptr) {
+        return found;
+    }
+    const pid_t self = ::getpid();
+    while (const ::dirent *entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
         if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) {
             continue;
         }
         const pid_t pid = static_cast<pid_t>(std::stol(name));
-        if (pid == ::getpid()) {
+        if (pid == self) {
             continue;
         }
-        std::string cmdline = read_file(entry.path() / "cmdline");
-        cmdline += read_file(entry.path() / "comm");
-        if (cmdline.find(mark) == std::string::npos) {
+        const std::string base = "/proc/" + name + "/";
+        std::string body = slurp_fd(base + "cmdline");
+        body += slurp_fd(base + "comm");
+        if (body.find(mark) == std::string::npos) {
             continue;
         }
-        std::string argv = cmdline;
-        std::replace(argv.begin(), argv.end(), '\0', ' ');
+        std::replace(body.begin(), body.end(), '\0', ' ');
         const StartWindow window = start_window(pid);
-        const long long start = std::chrono::duration_cast<std::chrono::milliseconds>(window.start.time_since_epoch()).count();
-        const long long end = window.end == std::chrono::steady_clock::time_point::max()
-                                  ? std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::time_point::max().time_since_epoch())
-                                        .count()
-                                  : std::chrono::duration_cast<std::chrono::milliseconds>(window.end.time_since_epoch())
-                                        .count();
-        found += "pid " + std::to_string(pid) + " start " + std::to_string(start) + " end " +
-                 std::to_string(end) + " start_clk " + std::to_string(window.start_clk) + " cmdline " + argv + "\n";
+        found += "pid " + name + " start " + std::to_string(steady_ms(window.start)) + " end " +
+                 std::to_string(steady_ms(window.end)) + " start_clk " + std::to_string(window.start_clk) +
+                 " cmdline " + body + "\n";
     }
+    ::closedir(dir);
     return found;
 }
 

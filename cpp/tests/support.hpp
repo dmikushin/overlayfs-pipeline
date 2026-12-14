@@ -25,6 +25,8 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <chrono>
+#include <limits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -277,7 +279,7 @@ StartWindow start_window(pid_t pid);
 /// steady_clock now in milliseconds: the start and end of a processes_naming
 /// line.
 long long steady_ms();
-std::chrono::steady_clock::time_point from_steady_ms(long long ms);
+long long steady_ms(std::chrono::steady_clock::time_point at); ///< TIME_POINT::max() is the end of time
 
 /// /proc/<pid>/stat field 3, the state letter; '?' when PID is gone. 'Z'
 /// (zombie) and 'X' are dead until their parent reaps them.

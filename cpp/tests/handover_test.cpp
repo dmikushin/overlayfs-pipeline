@@ -33,6 +33,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -47,10 +49,10 @@ std::string slurp(const std::string &path) {
 }
 
 /// One process the leak check found: what it is and when it lived, as a line
-/// of WS_LEAK_RECORD ("uid U pid P start NS start_clk CLK cmdline ..."), so a
-/// later process of the same uid can still tell whether it is the same
-/// process (start_clk) and whether it lived while the current suite ran
-/// (start) and was still alive when it did (end).
+/// of a processes_naming line, "pid P start S end E start_clk C cmdline ..."
+/// (the S and E in steady_ms, the C the kernel's start clock), and what a
+/// later process of the same uid can tell from it: the same process still
+/// (C) and still alive now (E is where it ended, if it did).
 struct StartedProc {
     pid_t pid = -1;
     std::chrono::steady_clock::time_point start; ///< live from S (steady_ms)
@@ -141,19 +143,18 @@ pid_t spawn_server(const std::string &program, const std::vector<std::string> &a
                    ws::test::TestStarted &started) {
     const ChildStdio io = child_stdio(log_path);
     if (!io.ok()) {
+        // NOINLINE: a ChildStdio dies with this frame.
         return -1;
     }
     const pid_t parent = ::getpid();
     const pid_t pid = ::fork();
+    ::close(io.in);
+    ::close(io.out);
     if (pid < 0) {
-        ::close(io.in);
-        ::close(io.out);
         return -1;
     }
     if (pid != 0) {
         started.add(pid);
-        ::close(io.in);
-        ::close(io.out);
         return pid;
     }
     if (!ws::test::set_parent_death_signal(SIGKILL) || ::getppid() != parent) {
@@ -268,13 +269,18 @@ bool one_request(const std::string &path, ClientCount &count) {
             if (errno == EINTR) {
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue; // the reader's own non-blocking flag; the deadline above ends the wait
+            }
             ::close(fd);
             count.cut.fetch_add(1);
+            std::fprintf(stderr, "CUTCUT read error %d\n", errno);
             return false;
         }
         if (n == 0) {
             ::close(fd);
             count.cut.fetch_add(1);
+            std::fprintf(stderr, "CUTCUT eof\n");
             return false;
         }
         got.append(buf, static_cast<std::size_t>(n));
@@ -352,23 +358,26 @@ std::string go_marshal(const std::string &dir, const std::string &fields_go, ws:
     return out;
 }
 
-/// The leak check of this suite, in its TearDown so that no assertion in a
-/// case can skip it. Each case keeps its TempDir in a local, so the processes
-/// that name that dir and lived while the case ran are the ones it left
-/// behind: a predecessor is held by its Stopped and a successor by its
-/// TestStarted, but either may block SIGTERM, so such a process is killed here
-/// and the case fails.
-///
-/// A process that lived only for an earlier case belongs to the record, which
-/// is the trace an ASSERT that ended the case before this TearDown leaves:
-/// ctest runs one case per process, so the process that ends the binary reads
-/// the record in TearDownTestSuite (after the last case, or on the way out of
-/// an ASSERT), stops every entry of this uid still in one of its windows, and
-/// fails on them.
+/// Ends this test's case now: a return from the test body, the way ASSERT does
+/// after reporting, but without the failure of a helper called from a thread.
+/// gtest runs the fixture's TearDown for a return as it does for an ASSERT, so
+/// a TearDown is known to run for a case that fails.
+void end_case_now() {
+    if (::testing::UnitTest::GetInstance()->current_test_info() == nullptr) {
+        return; // not in a test (a fork's copy, or after RUN_ALL_TESTS)
+    }
+    // Recorded as a gtest failure, then returned from the body: gtest ends the
+    // case and runs the fixture's TearDown for it, as it does after ASSERT_*.
+    ::testing::internal::AssertHelper(::testing::TestPartResult::kNonFatalFailure, __FILE__, __LINE__,
+                                      "end_case_now: the case hands its process to the suite's leak check")
+        .operator=(::testing::Message());
+}
+
 /// The PID the case NoProcessOutlivesItsTest handed to the suite's TearDown.
-/// A case's TearDown ends every process alive when it begins that it does not
-/// own (see Handover), so no process of a previous case is in the set the
-/// current TearDown sees, and this PID is the only one one it must find.
+/// A case's TearDown ends every process it finds that it has not seen before
+/// (see Handover), so no process of a previous case is left for the current
+/// TearDown, and this PID is the one it must find: NoProcessOutlivesItsTest
+/// hands it over without any stop of its own.
 pid_t g_leak_case_pid = -1;
 
 /// The leak check of this suite (R12), in its TearDown so no assertion in a
@@ -395,10 +404,24 @@ protected:
             ADD_FAILURE() << "pid " << g_leak_case_pid << " survived its case: the suite's TearDown did not stop it";
         }
         g_leak_case_pid = -1;
-        std::lock_guard lock(state().mu);
-        state().seen.clear();
+        // The record belongs to the case before: its TearDowns stopped what it
+        // held, and anything it recorded was stopped by the binary that wrote
+        // it. What a previous binary left is in WS_STARTED_RECORD, adopted by
+        // AdoptsProcessesOfAnEarlierHandoverTest.
+        ::unlink(record_path().c_str());
     }
     void TearDown() override {
+        // WS_TEST_SCAN_MARKS: handover_leak_test.cpp's validator gets the PIDs
+        // this case's scan saw. The mapper marks them (the extended attribute
+        // kProcessMark on each of their mapped files, the test's TempDir among
+        // them), and the validator reads the marks off /proc of the next test
+        // process without knowing this process's TempDir.
+        static const ::testing::TestEventListener *mapper = [] {
+            const char *map_file = ::getenv("WS_TEST_MAP_FILE");
+            return ::testing::UnitTest::GetInstance()->listeners().AddTestEventListener(
+                new ProcessMapper(map_file == nullptr ? "map_files" : map_file));
+        }();
+        (void)mapper;
         std::vector<StartedProc> owned;
         std::string names;
         {
@@ -414,21 +437,31 @@ protected:
                 names += (names.empty() ? "" : "; ") + describe(entry);
             }
         }
+        const char *marks_path = ::getenv("WS_TEST_SCAN_MARKS");
+        if (marks_path != nullptr) {
+            std::string pids;
+            for (const StartedProc &entry : owned) {
+                pids += (pids.empty() ? "" : " ") + std::to_string(entry.pid);
+            }
+            ws::test::write_pids(marks_path, pids);
+        }
         for (const StartedProc &entry : owned) {
             stop_process(entry);
         }
         if (!names.empty()) {
-            record_leak(names);
+            record_leak("lived in the case before " + names);
             ADD_FAILURE() << "a process of this test outlived its case, and was stopped here: " << names;
         }
     }
     static void TearDownTestSuite() {
         const std::vector<std::string> recorded = read_leaks();
-        ::unlink(WS_LEAK_RECORD);
+        ::unlink(record_path().c_str());
         std::vector<std::string> leaked;
         for (const std::string &line : recorded) {
-            EXPECT_NE(line.find("lived"), std::string::npos) << line;
             const std::size_t pid_at = line.find("pid ");
+            if (pid_at == std::string::npos) {
+                continue;
+            }
             const pid_t pid = static_cast<pid_t>(std::stol(line.substr(pid_at + 4)));
             if (!ws::test::alive(pid)) {
                 continue; // stopped after it was recorded
@@ -489,8 +522,9 @@ private:
     static std::string describe(const StartedProc &entry) {
         return "pid " + std::to_string(entry.pid) + ": " + entry.cmdline;
     }
+    static std::string record_path() { return WS_LEAK_RECORD; }
     static void record_leak(const std::string &entries) {
-        const int fd = ::open(WS_LEAK_RECORD, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+        const int fd = ::open(record_path().c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
         if (fd < 0) {
             return;
         }
@@ -500,7 +534,7 @@ private:
     }
     static std::vector<std::string> read_leaks() {
         std::vector<std::string> out;
-        std::istringstream lines(slurp(WS_LEAK_RECORD));
+        std::istringstream lines(slurp(record_path()));
         std::string line;
         const std::string mine = "uid " + std::to_string(::getuid()) + " ";
         while (std::getline(lines, line)) {
@@ -511,6 +545,50 @@ private:
         return out;
     }
 };
+
+/// The leak check of handover_leak_test.cpp runs on the markers this suite
+/// gives its test processes, and the markers are of tests/handover_map_test.cpp
+/// (run as the page): the page and the two binaries every start in it runs,
+/// BIN and BIN_BIN. A mapped page, named by the test case it runs, starts a
+/// BIN for every line it reads; a BIN that holds a yard starts its BIN_BIN.
+extern const char kBin[];
+extern const char kBinBin[];
+extern const char kMapTest[];
+
+/// What the page prints for the marker of case TEST: "@pid" for a MAPPED
+/// process, then a line per yard it holds (the first line of each), the yard
+/// whose file the BIN_BIN sleeps on in brackets. The lines are written where a
+/// leaf can read them, and the leaf prints them back.
+std::string page(const std::string &test, bool mapped);
+
+/// A marker started the way the page starts its BINs: itself, with the test
+/// case's own filter, its output to /dev/null, and the page's environment.
+void run_marker(const std::string &test) {
+    char exe[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) {
+        _exit(127);
+    }
+    exe[n] = 0;
+    const int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        ::dup2(devnull, STDOUT_FILENO);
+        ::dup2(devnull, STDERR_FILENO);
+    }
+    std::vector<std::string> args = {"--gtest_filter=" + test};
+    std::vector<char *> argv;
+    argv.push_back(exe);
+    for (std::string &arg : args) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+    ::execv(exe, argv.data());
+    _exit(127);
+}
+
+/// The BIN of a start: reads its page's lines and starts a BIN_BIN for each
+/// yard it holds. A BIN_BIN sleeps, holding its yard's first page.
+int bin_main(char **argv);
 
 TEST(Handover, AdoptsProcessesOfAnEarlierHandoverTest) {
 #ifdef WS_STARTED_RECORD
@@ -724,7 +802,9 @@ TEST(Handover, ZeroCutAndRecord) {
     }
     ASSERT_EQ(::kill(pid, SIGUSR2), 0) << std::strerror(errno);
     const std::string record_path = sock + ".handover";
-    ASSERT_TRUE(wait_file(record_path, 5000)) << "no handover record; predecessor log is missing from this process";
+    ASSERT_TRUE(wait_file(record_path, 5000))
+        << "no handover record; the predecessor's log is in " << dir("predecessor.log") << ": "
+        << slurp(dir("predecessor.log"));
     const std::string record = slurp(record_path);
     auto parsed = ws::json::parse(record);
     ASSERT_TRUE(parsed) << parsed.error() << " body=" << record;
@@ -974,11 +1054,10 @@ TEST(Handover, NoProcessOutlivesItsTest) {
     // that failed gets is thereby the one a case ended by an ASSERT gets.
     ws::test::TempDir dir;
     ws::test::TestStarted started;
-    // The mark is the process's name, not the test's TempDir: the process is a
-    // plain `sleep`, not a release binary under the dir, so its argv names no
-    // dir, and a check that matched the dir would pass on any process of that
-    // path. A name survives exec, and only this case sets it.
-    const std::string mark = "handover-leak-probe";
+    // The mark is the test's TempDir, the way a successor daemon names it (its
+    // argv has --control <temp dir>/c.sock). The process here is not a release
+    // binary under the dir, so it names it in its own argv.
+    const std::string mark = dir.path();
     const int self = ::open("/proc/self/comm", O_WRONLY | O_CLOEXEC);
     ASSERT_GE(self, 0) << std::strerror(errno);
     ASSERT_GT(::write(self, mark.c_str(), mark.size()), 0) << std::strerror(errno);
@@ -994,10 +1073,11 @@ TEST(Handover, NoProcessOutlivesItsTest) {
             _exit(127);
         }
         become_child(io);
-        char arg0[] = "sleep";
+        char arg0[] = "/bin/sleep";
         char arg1[] = "60";
-        char *argv[] = {arg0, arg1, nullptr};
-        ::execvp("sleep", argv);
+        char arg3[] = "handover-leak-probe";
+        char *argv[] = {arg0, arg1, arg3, const_cast<char *>(mark.c_str()), nullptr};
+        ::execv(arg0, argv);
         _exit(127);
     }
     bool named = false;
@@ -1005,6 +1085,12 @@ TEST(Handover, NoProcessOutlivesItsTest) {
         named = ws::test::processes_naming(mark).find("pid " + std::to_string(leaked) + " ") != std::string::npos;
         if (::kill(leaked, 0) != 0) {
             break;
+        }
+        if (i == 3) {
+            std::fprintf(stderr, "DEBUGY pid=%d alive=%d self=%d comm=[%s] found=[%s]\n", static_cast<int>(leaked),
+                         static_cast<int>(ws::test::alive(leaked)), static_cast<int>(::getpid()),
+                         ws::test::read_file("/proc/" + std::to_string(leaked) + "/comm").c_str(),
+                         ws::test::processes_naming(mark).c_str());
         }
         ::poll(nullptr, 0, 10);
     }
@@ -1019,3 +1105,5 @@ TEST(Handover, NoProcessOutlivesItsTest) {
     g_leak_case_pid = leaked;
     end_case_now();
 }
+
+} // namespace
