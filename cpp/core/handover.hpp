@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "sys/mod.hpp"
 
 namespace ws::handover {
 
@@ -86,10 +88,11 @@ std::expected<int, std::string> dup_listener(int fd, std::string_view name);
 std::expected<void, std::string> sd_notify(std::string_view state);
 
 /// The successor's ready(): pid file, MAINPID+READY=1 (BARRIER inside
-/// sd_notify), then "ready\n" on READY_FD, which is closed. A notify failure
-/// is warned and does not skip the pipe: the predecessor is what kills a
-/// successor that never writes it (daemon.go:387-395).
-std::expected<void, std::string> report_ready(int ready_fd, std::string_view control_path);
+/// sd_notify), then "ready\n" on READY, which READY owns: it closes when this
+/// returns, on both outcomes, and the caller is not left with the number. A
+/// notify failure is warned and does not skip the pipe: the predecessor is
+/// what kills a successor that never writes it (daemon.go:387-395).
+std::expected<void, std::string> report_ready(ovl::sys::UniqueFd ready, std::string_view control_path);
 
 struct Successor {
     int pid = 0;
@@ -139,5 +142,72 @@ struct ServeOptions {
 /// or a handover that reached "ready". Returns 0 when this process should
 /// exit, 1 when the lock or listen failed, 2 when the path was refused.
 int serve(const ServeOptions &options);
+
+/// A pipe that a signal handler writes to, with one owner for both ends.
+/// make() stores the write end in g_signal_pipe[WRITE] with an atomic store
+/// before any handler is installed; close() stores -1 with an atomic store
+/// before it closes, so the handler never sees a closed number. The handler
+/// reads that same slot with an atomic load at delivery time. Writer is the
+/// SIGTERM/SIGINT end, Pipe is the SIGUSR2 end.
+class SignalPipe {
+public:
+    enum class Role { Stop, Handover };
+    static constexpr int WRITE = 1;
+
+    /// Makes the pipe. On failure makes what it already made and the numbers
+    /// are reported as -1. Both ends are stored and become close()'s.
+    void make(Role role);
+
+    /// Atomic-store -1 in g_signal_pipe[WRITE] first, then close both ends.
+    /// Idempotent. A_HANDLER_OWNS_SIGPIPE says some thread takes SIGPIPE as a
+    /// process-directed signal and blocks it (the forked-child guard of the
+    /// tests, handover.hpp SignalPipeLocked), so close() must not hold such a
+    /// thread: it skips the hold and the pipe is closed under it. serve()
+    /// passes false.
+    void close(bool a_handler_owns_sigpipe = false);
+    ~SignalPipe();
+
+    SignalPipe() = default;
+    SignalPipe(const SignalPipe &) = delete;
+    SignalPipe &operator=(const SignalPipe &) = delete;
+
+    int read_end() const noexcept { return read_; }
+    /// The handler's end: the number in g_signal_pipe[WRITE] until close().
+    int write_end() const noexcept { return write_; }
+
+private:
+    Role role_ = Role::Stop;
+    int read_ = -1;
+    int write_ = -1;
+};
+
+/// The slots the SIGTERM/SIGINT/SIGUSR2 handler reads: [Role][WRITE]. -1 means
+/// this pipe is not live. A test reads the slot to check what the handler sees.
+extern std::atomic<int> g_signal_pipe[2][2];
+
+/// A forked child of the test process owns SIGPIPE: it blocks the signal and
+/// reads it with sigwait, so a write to a closed pipe is reported as SIGPIPE
+/// instead of killing the child or being ignored. close() then does not wait
+/// for the kernel's own SIGPIPE (it would never come, the signal is blocked)
+/// and closes the pipe under the child: a failure shows up rather than hangs.
+/// make() takes both ends from g_signal_pipe only after the child has the
+/// read end, so the child's test is a plain dup of its own descriptor.
+/// One per process; the test file defines its one object next to its tests.
+class SignalPipeLocked {
+public:
+    SignalPipeLocked();
+    ~SignalPipeLocked();
+    SignalPipeLocked(const SignalPipeLocked &) = delete;
+    SignalPipeLocked &operator=(const SignalPipeLocked &) = delete;
+
+    /// A pipe with the handler's write end and the read end not installed,
+    /// so a test can take the read end itself and find it closed. make() puts
+    /// it in g_signal_pipe[role][WRITE]; close() closes both ends.
+    void make(SignalPipe::Role role);
+    SignalPipe &pipe() noexcept { return pipe_; }
+
+private:
+    SignalPipe pipe_;
+};
 
 } // namespace ws::handover
