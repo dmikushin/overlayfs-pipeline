@@ -23,6 +23,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -655,6 +656,11 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
     // Both stop before their logs are read: the records are then all appended.
     go.stop();
     cpp.stop();
+    if (const char *keep = std::getenv("WSC_KEEP_TMP"); keep != nullptr && keep[0] != '\0') {
+        std::error_code ec;
+        std::filesystem::copy(go_root, std::string(keep) + "/go", std::filesystem::copy_options::recursive, ec);
+        std::filesystem::copy(cpp_root, std::string(keep) + "/cpp", std::filesystem::copy_options::recursive, ec);
+    }
 
     const std::vector<std::string> go_lines = request_lines(ws::test::read_file(go_root + "/audit.jsonl"));
     const std::vector<std::string> cpp_lines = request_lines(ws::test::read_file(cpp_root + "/audit.jsonl"));
