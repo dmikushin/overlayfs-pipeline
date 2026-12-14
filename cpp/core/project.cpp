@@ -16,6 +16,7 @@
 #include "core/control_protocol.hpp"
 #include "core/git_source.hpp"
 #include "core/json_go.hpp"
+#include "core/control_config.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/overlay_base.hpp"
@@ -678,38 +679,66 @@ std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std
         }
         return fail(bytes.error());
     }
-    auto parsed = json::parse(*bytes);
-    if (!parsed || !parsed->is_object()) {
-        return fail(EINVAL, "project " + std::string(name) + ": parse its record: " + path);
+    // json.Unmarshal into projectState (project.go:419-437). A record Go
+    // cannot read is an ordinary error, so the exit is 1 and not 2 (measured:
+    // Go's own workspaced on each malformed record below). Its sentences are
+    // the decoder's control_config.cpp already states for the config file:
+    // the scanner's syntax text, "json: cannot unmarshal <type> into Go
+    // struct field projectState.<field> of type <go type>", and, for a
+    // document that is not an object, "json: cannot unmarshal <type> into Go
+    // value of type engine.projectState". Go fills the fields in declaration
+    // order and stops at the first it cannot take; so does the walk here.
+    auto parse_its_record = [&](const std::string &why) {
+        return fail(0, "project " + std::string(name) + ": parse its record: " + why);
+    };
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(*bytes, "engine.projectState", members, decode_error)) {
+        return parse_its_record(decode_error);
     }
-    const json::Value *file = parsed->field("file");
-    if (!file || file->kind() != json::Value::Kind::String) {
-        return fail(EINVAL, "project " + std::string(name) + ": parse its record: file is not a string");
-    }
-    record.file_text = file->str();
-    if (const json::Value *epoch = parsed->field("epoch")) {
-        if (epoch->kind() != json::Value::Kind::Int) {
-            return fail(EINVAL, "project " + std::string(name) + ": parse its record: epoch is not an integer");
+    const auto member = [&members](std::string_view key) -> const JsonMember * {
+        for (const auto &[member_key, value] : members) {
+            if (member_key == key) {
+                return &value;
+            }
         }
-        record.epoch = epoch->integer();
-    }
-    if (const json::Value *down = parsed->field("down")) {
-        if (down->kind() != json::Value::Kind::Bool) {
-            return fail(EINVAL, "project " + std::string(name) + ": parse its record: down is not a bool");
+        return nullptr;
+    };
+    // The refusal at a field: KIND is the value's encoding/json type name,
+    // the number's own text included for a number ("number 1.5").
+    const auto type_error = [&](const JsonMember &value, const char *go_field, const char *go_type) {
+        const std::string kind = value.kind == "number" ? "number " + value.text : value.kind;
+        return parse_its_record(go_json_field_type_error(kind, "projectState", go_field, go_type));
+    };
+    if (const JsonMember *file = member("file"); file != nullptr && file->kind != "null") {
+        if (file->kind != "string") {
+            return type_error(*file, "file", "string");
         }
-        record.down = down->boolean();
+        record.file_text = file->text;
     }
-    if (const json::Value *owner = parsed->field("owner")) {
-        if (owner->kind() != json::Value::Kind::Int) {
-            return fail(EINVAL, "project " + std::string(name) + ": parse its record: owner is not an integer");
+    if (const JsonMember *epoch = member("epoch"); epoch != nullptr && epoch->kind != "null") {
+        if (epoch->kind != "number" || !go_json_int64_takes(epoch->text)) {
+            return type_error(*epoch, "epoch", "int");
         }
-        record.owner = owner->integer();
+        record.epoch = go_json_int64(epoch->text);
     }
-    if (const json::Value *kind = parsed->field("kind")) {
-        if (kind->kind() != json::Value::Kind::String) {
-            return fail(EINVAL, "project " + std::string(name) + ": parse its record: kind is not a string");
+    if (const JsonMember *down = member("down"); down != nullptr && down->kind != "null") {
+        if (down->kind != "bool") {
+            return type_error(*down, "down", "bool");
         }
-        record.kind = kind->str();
+        record.down = down->boolean;
+    }
+    if (const JsonMember *owner = member("owner"); owner != nullptr && owner->kind != "null") {
+        if (owner->kind != "number" || !go_json_int64_takes(owner->text)) {
+            return type_error(*owner, "owner", "int");
+        }
+        record.owner = go_json_int64(owner->text);
+    }
+    if (const JsonMember *kind = member("kind"); kind != nullptr && kind->kind != "null") {
+        if (kind->kind != "string") {
+            return type_error(*kind, "kind", "string");
+        }
+        record.kind = kind->text;
     }
     auto spec = parse_project_file(cfg, record.file_text);
     if (!spec) {

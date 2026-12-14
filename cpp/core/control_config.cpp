@@ -231,8 +231,19 @@ std::string type_error(Kind kind, std::string_view value, std::string_view field
     if (kind == Kind::Number && !value.empty()) {
         what += " " + std::string(value);
     }
-    return "json: cannot unmarshal " + what + (struct_field ? " into Go struct field " : " into ") +
-           std::string(field_path) + " of type " + std::string(go_type);
+    // At a struct field the number's text is carried only when the field is
+    // numeric (UnmarshalTypeError: an int field records the value, a string
+    // field does not: Go 1 for a string field reads "number", 1.5 for an int
+    // field "number 1.5"); at the document itself it never is.
+    const bool numeric_field = struct_field && (go_type == "int" || go_type == "int64" || go_type == "uint64");
+    if (kind == Kind::Number && !numeric_field) {
+        what = json_type_name(kind);
+    }
+    if (struct_field) {
+        return "json: cannot unmarshal " + what + " into Go struct field " + std::string(field_path) + " of type " +
+               std::string(go_type);
+    }
+    return "json: cannot unmarshal " + what + " into Go value of type " + std::string(field_path);
 }
 
 // Whether an int64 field of Go takes the number's decimal text: strconv.
@@ -365,6 +376,7 @@ bool inside(std::string_view inner, std::string_view outer) { return inner.start
 
 struct DocValue {
     Kind kind = Kind::Null;
+    bool boolean = false; ///< a bool's value
     std::string text;  ///< a string's decoded bytes, or a number's text as the file has it
     std::vector<DocValue> items;                              ///< an array's elements
     std::vector<std::pair<std::string, DocValue>> members;    ///< an object's members, in file order
@@ -447,11 +459,13 @@ struct DocReader {
         if (ch == 'n') {
             return word("null", Kind::Null, out);
         }
-        if (ch == 't') {
-            return word("true", Kind::Bool, out);
-        }
-        if (ch == 'f') {
-            return word("false", Kind::Bool, out);
+        if (ch == 't' || ch == 'f') {
+            const bool value = ch == 't';
+            if (!word(value ? "true" : "false", Kind::Bool, out)) {
+                return false;
+            }
+            out.boolean = value;
+            return true;
         }
         if (ch == '-' || (ch >= '0' && ch <= '9')) {
             return number(out);
@@ -459,9 +473,23 @@ struct DocReader {
         return syntax(i, "looking for beginning of value");
     }
 
+    // scanner.go's stateNull/stateTrue/stateFalse match the literal byte by
+    // byte and break AT the first byte that differs: "not json" is "invalid
+    // character 'o' in literal null (expecting 'u')" in Go, not the byte
+    // where the word began.
     bool word(std::string_view literal, Kind kind, DocValue &out) {
-        if (in.substr(i, literal.size()) != literal) {
-            return syntax(i, "looking for beginning of value");
+        // What the scanner says when it runs out of text inside the literal
+        // ("looking for beginning of value" from value()'s caller's view) is
+        // "unexpected end of JSON input": syntax() states that for AT past
+        // the end.
+        for (std::size_t k = 1; k < literal.size(); ++k) {
+            if (i + k >= in.size()) {
+                return syntax(in.size(), "in literal null (expecting ' ')");
+            }
+            if (in[i + k] != literal[k]) {
+                std::string what = "in literal " + std::string(literal) + " (expecting '" + std::string(1, literal[k]) + "')";
+                return syntax(i + k, what.c_str());
+            }
         }
         i += literal.size();
         out.kind = kind;
@@ -740,6 +768,48 @@ bool parse_document(std::string_view text, DocValue &out, std::string &error) {
 }
 
 } // namespace
+
+// The decoder helpers project.cpp's record reader shares: this file's decoder
+// and the sentences encoding/json states with it.
+
+bool go_json_members(std::string_view text, std::string_view go_type,
+                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+    DocValue document;
+    if (!parse_document(text, document, error)) {
+        return false;
+    }
+    if (document.kind != Kind::Object) {
+        error = type_error(document.kind, {}, go_type, go_type, false);
+        return false;
+    }
+    for (const auto &[key, value] : document.members) {
+        JsonMember member;
+        member.kind = json_type_name(value.kind);
+        if (value.kind == Kind::String || value.kind == Kind::Number) {
+            member.text = value.text;
+        }
+        member.boolean = value.boolean;
+        out.emplace_back(key, std::move(member));
+    }
+    return true;
+}
+
+std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,
+                                     std::string_view go_type) {
+    const std::string_view name = kind.substr(0, kind.find(' '));
+    const Kind named = name == "number"   ? Kind::Number
+                       : name == "string" ? Kind::String
+                       : name == "array"  ? Kind::Array
+                       : name == "object" ? Kind::Object
+                       : name == "bool"   ? Kind::Bool
+                                          : Kind::Null;
+    const std::string_view value = name == "number" ? kind.substr(kind.find(' ') + 1) : std::string_view();
+    return type_error(named, value, std::string(go_struct) + "." + std::string(field), go_type, true);
+}
+
+bool go_json_int64_takes(std::string_view text) { return int64_takes(text); }
+
+int64_t go_json_int64(std::string_view text) { return int64_value(text); }
 
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path) {
     std::string at = path;

@@ -13,6 +13,7 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ws {
@@ -70,5 +71,35 @@ struct ControlConfig {
 /// The error text is Go's: a usage sentence without a config path, else
 /// "config loader: ..." naming the operation that failed.
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path);
+
+/// One member of a decoded JSON document, for the readers outside the config
+/// loader that take Go's own sentences from its decoder (project.cpp's record).
+struct JsonMember {
+    /// encoding/json's name of the value's type: "null", "bool", "number",
+    /// "string", "array", "object".
+    std::string kind;
+    std::string text;  ///< a string's bytes, or a number's text as the file has it
+    bool boolean = false;  ///< a bool's value
+};
+
+/// Go's json.Unmarshal of TEXT into a struct, which is what Go's
+/// "cannot unmarshal" sentences name: OUT gets every member in file order,
+/// unknown members included (the caller ignores what it does not know), and
+/// ERROR is the sentence when TEXT is not one JSON value ("invalid character
+/// 'o' in literal null (expecting 'u')") or is not an object ("json: cannot
+/// unmarshal array into Go value of type <GO_TYPE>").
+bool go_json_members(std::string_view text, std::string_view go_type,
+                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error);
+
+/// "json: cannot unmarshal <KIND> into Go struct field <GO_STRUCT>.<FIELD> of
+/// type <GO_TYPE>"; KIND is "number 1.5" for a refused number.
+std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,
+                                     std::string_view go_type);
+
+/// strconv.ParseInt(TEXT, 10, 64) takes TEXT: what an int field of Go takes.
+bool go_json_int64_takes(std::string_view text);
+
+/// TEXT as that int64.
+int64_t go_json_int64(std::string_view text);
 
 } // namespace ws
