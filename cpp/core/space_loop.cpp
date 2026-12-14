@@ -38,8 +38,7 @@ std::vector<std::string> folder_record_files(const std::string &dir) {
 
 } // namespace
 
-SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const std::string &folder_state_dir,
-                                const Sampler &sampler) {
+SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sampler) {
     SpaceLoopState state;
     // startSpaceLoop: l.delegation is "ok", or why the leaf is not capped.
     if (inputs.delegation_error.empty()) {
@@ -53,7 +52,7 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const std::string
     // its recorded cap, for its lifetime, on the store's device (devOf).
     const uint64_t dev = sampler.stat_device(inputs.root).value_or(0);
     uint64_t next_id = 0;
-    for (const std::string &file : folder_record_files(folder_state_dir)) {
+    for (const std::string &file : folder_record_files(inputs.folder_state_dir)) {
             const std::string base = file.substr(file.rfind('/') + 1);
         auto record = load_folder(layout, base.substr(0, base.size() - 5));
         if (!record) {

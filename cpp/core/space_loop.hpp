@@ -55,6 +55,8 @@ struct SpaceLoopInputs {
     /// delegation_error: theCgroups.err (jobcgroup.go setupJobCgroups), empty
     /// when the daemon's own leaf is capped.
     std::string delegation_error;
+    /// <state>/folders: startSpaceLoop books every record there that loads.
+    std::string folder_state_dir;
 };
 
 /// What one iteration did with the ledger.
@@ -77,11 +79,10 @@ struct SpaceLoopState {
 };
 
 /// startSpaceLoop's ledger before its first sample: the delegation sentence,
-/// and a folder job per record in FOLDER_STATE_DIR that loads (loadFolder),
-/// booked at max(its MaxUpperBytes, 1) on the store's device (bookFolder).
-/// A record that does not load is skipped, as startSpaceLoop's loop does.
-SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const std::string &folder_state_dir,
-                                const Sampler &sampler);
+/// and a folder job per record in inputs.folder_state_dir that loads
+/// (loadFolder), booked at max(its MaxUpperBytes, 1) on the store's device
+/// (bookFolder). A record that does not load is skipped, as Go's is.
+SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sampler);
 
 /// One iteration: sample the engine paths and the host (SAMPLER), observe,
 /// and publish to STATE_PATH (nothing when it is empty, as Go's statePath).

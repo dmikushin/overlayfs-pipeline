@@ -366,6 +366,172 @@ std::string space_view_bytes(const SpaceLedgerState &state, std::string_view at,
     return out;
 }
 
+namespace {
+
+/// The end of the JSON string opening at AT; DATA.size() when it never
+/// closes, which the token's own json::parse then refuses.
+std::size_t string_token_end(std::string_view data, std::size_t at) {
+    ++at;
+    while (at < data.size()) {
+        if (data[at] == '\\') {
+            at += 2;
+            continue;
+        }
+        if (data[at] == '"') {
+            return at + 1;
+        }
+        ++at;
+    }
+    return data.size();
+}
+
+/// The end of the JSON number starting at AT: '-'? int frac? exp?.
+std::size_t number_token_end(std::string_view data, std::size_t at) {
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    if (at < data.size() && data[at] == '-') {
+        ++at;
+    }
+    while (at < data.size() && digit(data[at])) {
+        ++at;
+    }
+    if (at < data.size() && data[at] == '.') {
+        ++at;
+        while (at < data.size() && digit(data[at])) {
+            ++at;
+        }
+    }
+    if (at < data.size() && (data[at] == 'e' || data[at] == 'E')) {
+        ++at;
+        if (at < data.size() && (data[at] == '+' || data[at] == '-')) {
+            ++at;
+        }
+        while (at < data.size() && digit(data[at])) {
+            ++at;
+        }
+    }
+    return at;
+}
+
+/// One token under encoding/json's rules: a string inside an array, so its
+/// escapes and UTF-8 are json::parse's own.
+std::expected<json::Value, std::string> parse_token(std::string_view token) {
+    auto parsed = token.starts_with('"') ? json::parse("[" + std::string(token) + "]") : json::parse(token);
+    if (!parsed) {
+        return parsed;
+    }
+    if (token.starts_with('"')) {
+        return std::move(parsed->array().front());
+    }
+    return parsed;
+}
+
+std::size_t nested_end(std::string_view data, std::size_t at, char open, char close) {
+    int depth = 0;
+    while (at < data.size()) {
+        if (data[at] == '"') {
+            at = string_token_end(data, at);
+            continue;
+        }
+        if (data[at] == open) {
+            ++depth;
+        } else if (data[at] == close) {
+            if (--depth == 0) {
+                return at + 1;
+            }
+        }
+        ++at;
+    }
+    return at;
+}
+
+} // namespace
+
+std::expected<json::Value, std::string> parse_space_view(std::string_view data) {
+    std::size_t i = 0;
+    const auto ws = [&] {
+        while (i < data.size() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r')) {
+            ++i;
+        }
+    };
+    ws();
+    if (i >= data.size() || data[i] != '{') {
+        // Unmarshal into map[string]any of a document that is no object.
+        return std::unexpected(std::string("space view: not a JSON object"));
+    }
+    ++i;
+    std::vector<std::pair<std::string, json::Value>> object;
+    ws();
+    if (i < data.size() && data[i] == '}') {
+        ++i;
+    } else {
+        while (true) {
+            if (i >= data.size() || data[i] != '"') {
+                return std::unexpected(std::string("space view: expected a key"));
+            }
+            const std::size_t key_end = string_token_end(data, i);
+            auto key = parse_token(data.substr(i, key_end - i));
+            if (!key || key->kind() != json::Value::Kind::String) {
+                return std::unexpected(key ? std::string("space view: a key is not a string") : key.error());
+            }
+            i = key_end;
+            ws();
+            if (i >= data.size() || data[i] != ':') {
+                return std::unexpected(std::string("space view: expected ':'"));
+            }
+            ++i;
+            ws();
+            if (i >= data.size()) {
+                return std::unexpected(std::string("space view: expected a value"));
+            }
+            json::Value value;
+            std::size_t end = i;
+            const char c = data[i];
+            if (c == '"') {
+                end = string_token_end(data, i);
+            } else if (c == '{') {
+                end = nested_end(data, i, '{', '}');
+            } else if (c == '[') {
+                end = nested_end(data, i, '[', ']');
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                end = number_token_end(data, i);
+            } else if (data.substr(i, 4) == "true" || data.substr(i, 4) == "null") {
+                end = i + 4;
+            } else if (data.substr(i, 5) == "false") {
+                end = i + 5;
+            } else {
+                return std::unexpected("space view: unexpected byte at " + std::to_string(i));
+            }
+            auto parsed = parse_token(data.substr(i, end - i));
+            if (parsed) {
+                value = std::move(*parsed);
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                // A fraction or an exponent: its digits as written.
+                value = json::Value::number(std::string(data.substr(i, end - i)));
+            } else {
+                return std::unexpected(parsed.error());
+            }
+            i = end;
+            object.emplace_back(key->str(), std::move(value));
+            ws();
+            if (i < data.size() && data[i] == ',') {
+                ++i;
+                ws();
+                continue;
+            }
+            if (i < data.size() && data[i] == '}') {
+                ++i;
+                break;
+            }
+            return std::unexpected(std::string("space view: expected ',' or '}'"));
+        }
+    }
+    ws();
+    if (i != data.size()) {
+        return std::unexpected(std::string("space view: trailing bytes after the object"));
+    }
+    return json::Value::object(std::move(object));
+}
+
 std::expected<void, IoError> publish_space_view(std::string_view state_path,
                                                 const SpaceLedgerState &state, std::string_view at,
                                                 std::string_view delegation, bool reclaim_running,

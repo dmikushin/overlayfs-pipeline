@@ -41,6 +41,7 @@
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
+#include "core/space_loop.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
@@ -1605,24 +1606,22 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
     bool space_missing = false;
     const std::string space_body = read_file(join_path(cfg.state, "space.json"), &space_missing);
-    // The published view may contain float64 fields (PSI). The corpus replaces
-    // the whole "space" value, and this tree's JSON parser rejects fractions, so
-    // the object status prints keeps only the integer fields it also copies out.
+    // readStatusState (status.go:272-278): the daemon's view as its sampler
+    // last wrote it, printed whole as "space". A document that is not a JSON
+    // object leaves the key out, as Go's failed Unmarshal does; the view's
+    // float64 PSI keys need parse_space_view (json::parse holds integers).
     if (!space_missing && !space_body.empty()) {
-        auto parsed = json::parse(space_body);
-        if (parsed && parsed->is_object()) {
-            std::vector<std::pair<std::string, json::Value>> space_fields;
-            if (const json::Value *limit = parsed->field("daemon_memory_max")) {
-                space_fields.emplace_back("daemon_memory_max", *limit);
+        auto parsed = parse_space_view(space_body);
+        if (parsed) {
+            add(fields, "space", *parsed);
+            // status.go:111-114: memory_limit_bytes and memory_current_bytes
+            // are the view's daemon_memory_max and its current, present only
+            // when the view carries the cap.
+            if (const json::Value *limit = parsed->field("daemon_memory_max"); limit != nullptr) {
                 add(fields, "memory_limit_bytes", *limit);
-                if (const json::Value *current = parsed->field("daemon_memory_current")) {
-                    space_fields.emplace_back("daemon_memory_current", *current);
-                    add(fields, "memory_current_bytes", *current);
-                } else {
-                    add(fields, "memory_current_bytes", json::Value::null());
-                }
+                const json::Value *current = parsed->field("daemon_memory_current");
+                add(fields, "memory_current_bytes", current != nullptr ? *current : json::Value::null());
             }
-            add(fields, "space", sorted_object(std::move(space_fields)));
         }
     }
 
@@ -1966,6 +1965,140 @@ std::expected<EngineConfig, std::string> load_serving_config(const std::string &
     return load_config_or_refusal(path);
 }
 
+namespace {
+
+/// loadProjectsForPass(cfg, "engine paths") (project.go:496): every stored
+/// project that loads, in name order, for its file's path. Only a projects
+/// directory that cannot be listed fails the pass, and enginePaths ignores
+/// that failure (Go's `loaded, _, _ :=`), so an unreadable one has no files.
+std::vector<std::string> engine_project_paths(const EngineConfig &cfg) {
+    if (cfg.projects.empty()) {
+        return {};
+    }
+    std::vector<std::string> names;
+    if (auto listing = ovl::sys::stdfs::read_dir(cfg.projects)) {
+        for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
+            if (entry.name.size() >= 5 && entry.name.ends_with(".json")) {
+                names.push_back(entry.name.substr(0, entry.name.size() - 5));
+            }
+        }
+    }
+    std::sort(names.begin(), names.end());
+    ProjectConfig projects_cfg;
+    projects_cfg.layout.projects = cfg.projects;
+    projects_cfg.project_paths = cfg.project_paths;
+    projects_cfg.config_path = cfg.path;
+    std::vector<std::string> paths;
+    for (const std::string &name : names) {
+        auto project = load_project(projects_cfg, name);
+        if (project && !project->file.path.empty()) {
+            paths.push_back(project->file.path);
+        }
+    }
+    return paths;
+}
+
+/// serviceCgroup (spaceloop.go:758): the daemon's delegated cgroup, "" when
+/// none (the sampler then reads selfCgroup, as Go's sampleSpace does). This
+/// daemon joins no cgroup of its own (setupJobCgroups is jobcgroup.go), so
+/// Go's package variable stays empty and the sample reads the cgroup the
+/// daemon was started in.
+std::string service_cgroup() { return {}; }
+
+/// Under what service Cgroups.service would be after setupJobCgroups
+/// (jobcgroup.go): OWN, or its parent when OWN is already the leaf.
+std::string service_cgroup_of(const std::string &own) {
+    const std::size_t slash = own.rfind('/');
+    const std::string_view base = own.substr(slash == std::string::npos ? 0 : slash + 1);
+    if (base != "daemon") {
+        return own;
+    }
+    return own.substr(0, slash);
+}
+
+const char kDelegationLeafOnly[] = "the daemon is not its own leaf: CGROUP is not a \"daemon\" cgroup, and this program does not move itself into <service>/daemon";
+
+/// TheCgroups.err after setupJobCgroups (jobcgroup.go:32-86): why the
+/// daemon's own leaf cgroup is not capped. This program does not move into,
+/// create or reconfigure a cgroup -- that is the unit's job (Delegate=yes) --
+/// so it answers the question for a daemon that ALREADY is its own leaf, the
+/// only kind whose memory.max can be a cap of its own: OWN must be named
+/// "daemon" (Go's filepath.Base(own) == "daemon", which skips the move), and
+/// <service>/cgroup.subtree_control must carry memory. A daemon anywhere else
+/// (a session's scope, a cgroup that holds other processes) is not a leaf this
+/// port can cap, and its refusal says so with the path it was given.
+std::string cgroup_delegation_error() {
+    const EnginePaths paths;
+    const std::string own = self_cgroup(paths);
+    if (own.empty()) {
+        return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
+    }
+    const auto failing = [&](const std::string &why) {
+        return "per-job cgroups unavailable under " + own + ": " + why +
+               "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
+    };
+    const std::string service = service_cgroup_of(own);
+    if (service == own) {
+        std::string why = kDelegationLeafOnly;
+        why.replace(why.find("CGROUP"), 6, own);
+        return failing(why);
+    }
+    bool missing = false;
+    const std::string controllers_path = join_path(service, "cgroup.controllers");
+    const std::string controllers = read_file(controllers_path, &missing);
+    if (missing) {
+        // Go's %v of os.ReadFile's PathError: "open <path>: <err>".
+        return failing("open " + controllers_path + ": no such file or directory");
+    }
+    const std::string words = trim_space(controllers);
+    bool has_memory = false;
+    for (std::size_t at = 0; at <= words.size();) {
+        const std::size_t end = words.find(' ', at);
+        has_memory = has_memory || words.substr(at, end == std::string::npos ? std::string::npos : end - at) == "memory";
+        if (end == std::string::npos) {
+            break;
+        }
+        at = end + 1;
+    }
+    if (!has_memory) {
+        return failing("the memory controller is not delegated (cgroup.controllers: " + go_quote(words) + ")");
+    }
+    const std::string subtree_path = join_path(service, "cgroup.subtree_control");
+    const std::string subtree = read_file(subtree_path, &missing);
+    if (missing) {
+        return failing("open " + subtree_path + ": no such file or directory");
+    }
+    if (subtree.find("memory") == std::string::npos) {
+        return failing("enable +memory in cgroup.subtree_control: the line there is " +
+                       go_quote(trim_space(subtree)) + ", and +memory is not set");
+    }
+    return {};
+}
+
+} // namespace
+
+std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
+    // startSpaceLoop and the first iteration of its loop: the ledger's
+    // folders, one sample of the engine's filesystems and the host, and the
+    // view written to <state>/space.json, which status reads back. Go runs
+    // the loop in a goroutine on a 5 s ticker; this program samples once.
+    SpaceLoopInputs inputs;
+    inputs.engine_paths = engine_paths(cfg.root, cfg.state, cfg.projects, engine_project_paths(cfg));
+    inputs.root = cfg.root;
+    inputs.quota.user_quota = cfg.user_quota;
+    inputs.folder_state_dir = join_path(cfg.state, "folders");
+    inputs.service_cgroup = service_cgroup();
+    inputs.delegation_error = cgroup_delegation_error();
+    const Sampler sampler = Sampler::on_this_host();
+    SpaceLoopState state = space_loop_start(inputs, sampler);
+    auto once = space_loop_once(state, inputs, sampler, join_path(cfg.state, "space.json"));
+    if (!once) {
+        // publish logs its write failure and the daemon goes on (Go).
+        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+    }
+    return {};
+}
+
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (auto made = mkdir_all_0700(cfg.state); !made) {
         return std::unexpected("commands: create state: " + made.error().to_string());
@@ -2008,15 +2141,7 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
     }
     store->close();
-    // status copies daemon_memory_max out of this file and prints the object as
-    // "space". The sampler's full view (space_view) also carries float64 PSI
-    // fields, which this tree's JSON parser refuses, so the object written here
-    // is the integer fields status reads. The corpus replaces the whole value.
-    const std::string space = "{\"daemon_memory_current\":0,\"daemon_memory_max\":0}\n";
-    if (auto wrote = atomic_write(join_path(cfg.state, "space.json"), space); !wrote) {
-        return std::unexpected("commands: write space.json: " + wrote.error().to_string());
-    }
-    return {};
+    return publish_space_loop(cfg);
 }
 
 std::string config_refusal_text(const std::string &error) {
