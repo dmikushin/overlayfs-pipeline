@@ -2600,8 +2600,6 @@ std::string service_cgroup_of(const std::string &own) {
     return own.substr(0, slash);
 }
 
-const char kDelegationLeafOnly[] = "the daemon is not its own leaf: CGROUP is not a \"daemon\" cgroup, and this program does not move itself into <service>/daemon";
-
 /// strings.Fields: the runs of Go's White_Space (space, tab, newline, the
 /// other Unicode spaces); the config documents in these tests use ASCII, and
 /// a cgroup.procs or cgroup.controllers line holds digits and spaces.
@@ -2688,6 +2686,10 @@ uint64_t config_service_memory_max_bytes(const std::string &path) {
 
 } // namespace
 
+/// cgroup_delegation_check_of, defined below its own description with the rest
+/// of setupJobCgroups' check.
+std::string cgroup_delegation_check_of(const EnginePaths &paths);
+
 /// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
 /// Config and the package variables before the ledger exists.
 SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
@@ -2697,10 +2699,10 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
     inputs.quota.user_quota = cfg.user_quota;
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = service_cgroup();
-    // The check reads the cgroup tree the loop's sampler measures, so both
-    // name the daemon's leaf the same way (the sampler's paths are Go's
-    // literals unless the caller stands them in a fixture).
-    inputs.delegation_error = cgroup_delegation_check_of(inputs.cgroup_paths);
+    // The check runs on startSpaceLoop's call, not here: Go reads what
+    // setupJobCgroups left in theCgroups, under this host's cgroup root. A
+    // caller that stands the host in a fixture sets cgroup_paths and runs
+    // cgroup_delegation_check itself.
     // The daemon's own memory cap, from the document it was started with
     // (service_memory_max_bytes, 0 for the default), so the view's
     // daemon_memory_max is Go's and status copies memory_limit_bytes.
@@ -2709,15 +2711,18 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
     return inputs;
 }
 
-/// TheCgroups.err after setupJobCgroups (jobcgroup.go:32-86): why the
-/// daemon's own leaf cgroup is not capped. This program does not move into,
-/// create or reconfigure a cgroup -- that is the unit's job (Delegate=yes) --
-/// so it answers the question for a daemon that ALREADY is its own leaf, the
-/// only kind whose memory.max can be a cap of its own: OWN must be named
-/// "daemon" (Go's filepath.Base(own) == "daemon", which skips the move), and
-/// <service>/cgroup.subtree_control must carry memory. A daemon anywhere else
-/// (a session's scope, a cgroup that holds other processes) is not a leaf this
-/// port can cap, and its refusal says so with the path it was given.
+/// TheCgroups.err after setupJobCgroups (jobcgroup.go:35-88): why the
+/// daemon's own leaf cgroup is not capped. Go's order and sentences: the
+/// cgroup's v2 directory (selfCgroup), the controllers of the SERVICE (OWN
+/// until OWN is already the "daemon" leaf), then, when the daemon is not its
+/// own leaf yet, the pids the cgroup holds beyond this process, then
+/// subtree_control and the job-* cleanup.
+///
+/// The one step Go takes that is not a reading -- moving this process into
+/// <service>/daemon (the Mkdir and the cgroup.procs write) -- belongs to the
+/// daemon's start and not to a request child, which is what runs this check,
+/// so the check does not take it; every branch's refusal, "the cgroup also
+/// holds pids N" included, is Go's.
 ///
 /// PATHS is the root the daemon's cgroup joins a leaf under: the sampler of
 /// SpaceLoopInputs::cgroup_paths, which is /sys/fs/cgroup unless the caller
@@ -2746,12 +2751,10 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
         return failing("the memory controller is not delegated (cgroup.controllers: " + go_quote(trim_space(controllers)) + ")");
     }
     if (service == own) {
-        // jobcgroup.go:55-69: the daemon is not its own leaf yet. The cap this
-        // port applies is the leaf's memory.max, and this program never moves
-        // a process into <service>/daemon (Go's WriteFile of cgroup.procs), so
-        // the pids the cgroup holds beyond this process are the refusal that
-        // names them; a cgroup holding only this process would be one Go moves
-        // into a leaf, which is a move this port does not make.
+        // jobcgroup.go:55-69: the daemon is not its own leaf yet. Go reads
+        // the cgroup's pids and refuses when any of them is not this process;
+        // Go's move into the leaf that follows a pass is not taken here (see
+        // above), so a pass ends at subtree_control.
         const std::string procs_path = join_path(own, "cgroup.procs");
         const std::string procs = read_file(procs_path, &missing);
         if (missing) {
@@ -2771,9 +2774,6 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
         if (!others.empty()) {
             return failing("the cgroup also holds pids " + others);
         }
-        std::string why = kDelegationLeafOnly;
-        why.replace(why.find("CGROUP"), 6, own);
-        return failing(why);
     }
     const std::string subtree_path = join_path(service, "cgroup.subtree_control");
     const std::string subtree = read_file(subtree_path, &missing);

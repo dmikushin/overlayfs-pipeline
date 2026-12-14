@@ -26,7 +26,6 @@
 #include "core/json_go.hpp"
 #include "core/space_ledger.hpp"
 #include "core/space_loop.hpp"
-#include "core/project.hpp"
 #include "core/space_sample.hpp"
 #include "server.hpp"
 #include "sys/stdfs.hpp"
@@ -173,6 +172,37 @@ TEST(SpaceLoop, StartSaysWhyTheLeafIsNotCapped) {
     EXPECT_EQ(state.delegation,
               "cgroup delegation missing: the unit needs Delegate=yes: per-job cgroups unavailable under /svc: the "
               "memory controller is not delegated");
+}
+
+// The check's happy path, which the fixture of StartBooksTheFoldersThatLoad
+// never reaches (its cgroup root is a directory that does not exist): a
+// fixture whole host whose daemon IS its own leaf (/proc/self/cgroup says
+// .../svc/daemon, whose service delegates memory), injected through the paths
+// a caller sets -- the same field a deployed daemon leaves at Go's literals.
+TEST(SpaceLoop, StartIsOkOnADaemonThatIsItsOwnCappedLeaf) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    const std::string world = f.root + "/world";
+    write_text(world + "/proc/self/cgroup", "0::/user.slice/svc.scope/daemon\n");
+    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/cgroup.controllers", "cpuset cpu io memory pids\n");
+    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/cgroup.subtree_control", "+memory +pids\n");
+    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/daemon/cgroup.procs", "4242\n");
+    f.inputs.cgroup_paths.proc_self_cgroup = world + "/proc/self/cgroup";
+    f.inputs.cgroup_paths.cgroup_root = world + "/sys/fs/cgroup";
+    f.inputs.delegation_error = ws::commands::cgroup_delegation_check(f.inputs);
+    EXPECT_EQ(f.inputs.delegation_error, "");
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    EXPECT_EQ(state.delegation, "ok");
+
+    // The same leaf without the session's delegation: cgroup.controllers of
+    // the service names no memory, and the refusal names that service.
+    write_text(world + "/sys/fs/cgroup/user.slice/svc.scope/cgroup.controllers", "cpuset cpu io pids\n");
+    f.inputs.delegation_error = ws::commands::cgroup_delegation_check(f.inputs);
+    EXPECT_EQ(f.inputs.delegation_error,
+              "per-job cgroups unavailable under " + world +
+                  "/sys/fs/cgroup/user.slice/svc.scope: the memory controller is not delegated "
+                  "(cgroup.controllers: \"cpuset cpu io pids\"); run the daemon in a delegated cgroup of its own "
+                  "(systemd Delegate=yes)");
 }
 
 TEST(SpaceLoop, OneIterationPublishesTheView) {
@@ -349,118 +379,65 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     EXPECT_LT(ticks[1] - ticks[0], 8000) << log;
 }
 
-// The W9F probe's C++ side: space_loop_start and space_loop_once on a fixture
-// laid out by w9f_probe.py, under the environment it sets (W9F_FIXTURE,
-// W9F_OUT, W9F_MODE=probe), writing OUT/cpp.json for the comparison with
-// Go's own run (probe/w9f, a copy of internal/engine). Not in the suite's
-// default run: a probe harness (like hooks_test.cpp's cases), guarded by
-// WS_TESTHOOKS and inert without W9F_MODE=probe.
+// The W9G probe's C++ side: space_loop_inputs, space_loop_start and
+// space_loop_once on the fixture host w9g_probe.py lays out (the repo's compact
+// space-view fixture), writing OUT/cpp.json for the comparison with Go's own
+// startSpaceLoop on the same fixture (probe/w9g, a copy of internal/engine in
+// ~/scratch/wst/w9g/probe, never the repository).
+//
+// Nothing here is an entry point of the port made for this test: the fixture
+// host stands in the paths a caller sets -- SpaceLoopInputs::cgroup_paths for
+// setupJobCgroups' check, and the sampler's EnginePaths (what the daemon
+// leaves at Go's literals). The C++ side runs in a private mount namespace
+// where W9G_DATA is mounted at /etc/overlayfs-pipeline-w9g and the fixture's
+// cgroup root at /sys/fs/cgroup -- the same host Go's run sees through
+// W9G_ROOT -- and W9G_REAL_PROC is the real /proc, which Go reads for
+// /proc/self/cgroup and fd counts.
+//
+// Not in the suite's default run: a probe harness (like hooks_test.cpp's
+// cases), guarded by WS_TESTHOOKS and inert without W9G_MODE=probe.
 #ifdef WS_TESTHOOKS
 TEST(SpaceLoopProbe, OneIterationOnTheFixturesHost) {
-    const char *mode = ::getenv("W9F_MODE");
+    const char *mode = ::getenv("W9G_MODE");
     if (mode == nullptr || std::string(mode) != "probe") {
-        GTEST_SKIP() << "W9F_MODE is not probe: the probe runs only under w9f_probe.py";
+        GTEST_SKIP() << "W9G_MODE is not probe: the probe runs only under w9g_probe.py";
     }
-    const std::string dir = ::getenv("W9F_FIXTURE") != nullptr ? ::getenv("W9F_FIXTURE") : "";
-    const std::string out = ::getenv("W9F_OUT") != nullptr ? ::getenv("W9F_OUT") : "";
+    const std::string dir = ::getenv("W9G_FIXTURE") != nullptr ? ::getenv("W9G_FIXTURE") : "";
+    const std::string out = ::getenv("W9G_OUT") != nullptr ? ::getenv("W9G_OUT") : "";
+    const std::string data = ::getenv("W9G_DATA") != nullptr ? ::getenv("W9G_DATA") : "";
+    const std::string real_proc =
+        ::getenv("W9G_REAL_PROC") != nullptr ? ::getenv("W9G_REAL_PROC") : data + "/proc";
     ASSERT_FALSE(dir.empty());
     ASSERT_FALSE(out.empty());
-    // The fixture's own document, read the way the daemon reads it (so the
-    // project paths and the memory cap are Go's cfg fields).
+    // The fixture's own document, read the way the daemon reads it, and
+    // startSpaceLoop's inputs: the engine paths (the loaded project's path is
+    // the mount-point spelling), the quota, the folder records' directory,
+    // and setupJobCgroups' refusal from SpaceLoopInputs::cgroup_paths.
     auto cfg = ws::commands::load_serving_config(dir + "/config.json");
     ASSERT_TRUE(cfg.has_value()) << (cfg ? "" : cfg.error());
-    SpaceLoopInputs inputs;
-    // The fixture's /proc and cgroup tree: it stands under an environ­ment
-    // root, and only this probe's sampler reads it (no other test and no
-    // daemon does; the port reads Go's literal paths).
-    const std::string world = ::getenv("W9F_ROOT") != nullptr ? ::getenv("W9F_ROOT") : "";
-    auto world_path = [&world](const std::string &p) { return world + p; };
-    std::vector<std::string> project_paths;
-    if (!cfg->projects.empty()) {
-        if (auto listing = ovl::sys::stdfs::read_dir(cfg->projects)) {
-            for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
-                if (!entry.name.ends_with(".json")) {
-                    continue;
-                }
-                ws::ProjectConfig pcfg;
-                pcfg.layout.projects = cfg->projects;
-                pcfg.project_paths = project_paths;
-                pcfg.config_path = cfg->path;
-                auto project = ws::load_project(pcfg, entry.name.substr(0, entry.name.size() - 5));
-                if (project && !project->file.path.empty()) {
-                    project_paths.push_back(project->file.path);
-                }
-            }
-        }
-    }
-    inputs.engine_paths =
-        ws::engine_paths(cfg->root, cfg->state, cfg->projects, project_paths);
-    inputs.root = cfg->root;
-    inputs.quota.user_quota = cfg->user_quota;
-    inputs.folder_state_dir = cfg->state + "/folders";
-    inputs.service_cgroup = "";
+    ws::SpaceLoopInputs inputs = ws::commands::space_loop_inputs(*cfg);
+    inputs.cgroup_paths.cgroup_root = "/sys/fs/cgroup";
+    inputs.cgroup_paths.proc_self_cgroup = real_proc + "/self/cgroup";
+    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
+    // The sampler's reads of the fixture host: its /proc files, and its cgroup
+    // tree for the daemon's own memory.max/current.
     ws::Sampler sampler = ws::Sampler::on_this_host();
-    ws::EnginePaths spaths;
-    spaths.proc_meminfo = world_path("/proc/meminfo");
-    spaths.proc_pressure_dir = world_path("/proc/pressure");
-    spaths.cgroup_root = world_path("/sys/fs/cgroup");
-    spaths.proc_self_cgroup = world_path("/proc/self/cgroup");
-    spaths.proc_self_fd = world_path("/proc/self/fd");
-    spaths.proc_self_mountinfo = world_path("/proc/self/mountinfo");
-    spaths.fuse_conf = world_path("/etc/fuse.conf");
-    sampler.paths = spaths;
-    // The check here reads the fixture's cgroup tree, renamed to the root Go
-    // names: the probe's world root is a fixture the systemd units around
-    // this process do not live in, and Go's run reads it through the strings
-    // w9f_env_probe.go replaces. inputs.service_cgroup is Go's package
-    // variable: setupJobCgroups' service (the daemon has not moved yet, so
-    // <service>/daemon is where it would move to).
-    const char *own_file = ::getenv("W9F_OWN_CGROUP_FILE");
-    std::string own;
-    if (own_file != nullptr) {
-        ws::EnginePaths own_paths = spaths;
-        own_paths.proc_self_cgroup = own_file;
-        own = ws::self_cgroup(own_paths);
-    }
-    // Go's paths, so that Go's cleanup before a stat and the fixture agree:
-    // the fixture's cgroup root is read as /sys/fs/cgroup and its /proc as
-    // /proc, through the paths the sampler above was given.
-    ws::EnginePaths go_paths0;
-    // The delegated service stands under the RUNNING SYSTEM's cgroup path
-    // (/sys/fs/cgroup), whose root this program never reads for its own
-    // services (Go's filepath.WalkDir over it would leave the fixture), so
-    // the services are listed from the fixture's tree and the check gets the
-    // name Go's paths carry: the run's root under "/".
-    std::string service = ws::commands::probe_containing_service(spaths);
-    if (service.size() > world.size()) {
-        service = service.substr(world.size());
-    } else {
-        service = "";
-    }
-    if (const char *go_root = ::getenv("W9F_GO_CGROUP_ROOT"); go_root != nullptr) {
-        go_paths0.cgroup_root = go_root;
-    }
-    inputs.service_cgroup = service + "/daemon";
-    inputs.delegation_error = ws::commands::cgroup_delegation_check_fixture(go_paths0, service, own);
+    sampler.paths.proc_meminfo = data + "/proc/meminfo";
+    sampler.paths.proc_pressure_dir = data + "/proc/pressure";
+    sampler.paths.cgroup_root = "/sys/fs/cgroup";
+    sampler.paths.proc_self_cgroup = real_proc + "/self/cgroup";
+    sampler.paths.proc_self_fd = real_proc + "/self/fd";
+    sampler.paths.proc_self_mountinfo = data + "/proc/self/mountinfo";
+    sampler.paths.fuse_conf = data + "/etc/fuse.conf";
     SpaceLoopState state = ws::space_loop_start(inputs, sampler);
-    // space_loop_once with the fixture's sampler (the probe's own).
-    ws::SpaceLoopOnce probe_once;
-    probe_once.sample = ws::take_space_sample_with(inputs, sampler);
-    probe_once.short_now = state.ledger.short_now(probe_once.sample);
-    state.ledger.sample = probe_once.sample;
-    probe_once.view = ws::space_view_bytes(state.ledger, probe_once.sample.at, state.delegation, state.running,
-                                           state.episodes);
-    state.ledger.sample = probe_once.sample;
-    write_text(cfg->state + "/space.json", probe_once.view);
-    auto once = std::optional<ws::SpaceLoopOnce>(std::move(probe_once));
-    (void)once;
-    auto oncev = *once;
+    auto once = ws::space_loop_once(state, inputs, sampler, dir + "/state/space.json");
+    ASSERT_TRUE(once.has_value());
     std::vector<std::pair<std::string, ws::json::Value>> rec = {
         {"delegation", ws::json::Value::string(state.delegation)},
         {"service_cgroup", ws::json::Value::string(inputs.service_cgroup)},
         {"delegation_error", ws::json::Value::string(inputs.delegation_error)},
-        {"view", ws::json::Value::string(oncev.view)},
-        {"published", ws::json::Value::string(read_text(cfg->state + "/space.json"))},
+        {"view", ws::json::Value::string(once->view)},
+        {"published", ws::json::Value::string(read_text(dir + "/state/space.json"))},
         {"live", ws::json::Value::integer(static_cast<int64_t>(state.ledger.live.size()))},
     };
     write_text(out + "/cpp.json", ws::json::Value::object(std::move(rec)).dump() + "\n");

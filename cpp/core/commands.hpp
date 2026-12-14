@@ -78,6 +78,13 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 /// document with a zero sample, which is enough for the keys status copies.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
+/// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the
+/// store and its quota, the folder records' directory, the delegated service,
+/// setupJobCgroups' refusal (read under inputs.cgroup_paths, the cgroup root a
+/// caller may stand in for /sys/fs/cgroup) and the document's
+/// service_memory_max_bytes.
+ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg);
+
 /// The running space loop: the ledger between iterations, its inputs and the
 /// ticker thread. Held by whatever serves the daemon for as long as it serves;
 /// destroying it stops the thread (SpaceLoopRunner's destructor).
