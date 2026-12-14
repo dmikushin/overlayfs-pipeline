@@ -239,6 +239,10 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         // Members written after the baseline's last one, no '}' closed
         // (a key twice, judged as encoding/json decodes it): nullptr when none.
         const char *appended;
+        // The command's stdout as Go prints it: "" for every loader refusal
+        // (Go refuses before any result line), and the result line for a
+        // config the loader takes.
+        const char *out = "";
     };
     static const Case kCases[] = {
         {"unknown-field", "{\"no_such_key\":1}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"no_such_key\\\"\" component=workspaced exit=1", nullptr},
@@ -276,11 +280,27 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         {"two-problems", "{\"control\":\"control.sock\",\"log_keep\":0}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"control.sock\\\"; log_keep must be at least 1\" component=workspaced exit=1", nullptr},
         {"all-zero", "{}", {}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; control must be an absolute canonical path other than /, got \\\"\\\"; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got \\\"\\\"; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
         {"all-missing", "{}", {"root", "socket", "state", "view", "log_file", "projects", "project_paths", "lock_timeout_seconds", "sweep_timeout_seconds"}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; lock_timeout_seconds must be at least 1; sweep_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        // The unknown key first, then the badly typed member: Go reports the
+        // member it meets first, so APPENDED carries the second one and the
+        // SET member is the first.
         {"unknown-before-badtype", "{\"zzz\":1}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"zzz\\\"\" component=workspaced exit=1", ",\"log_keep\":\"x\""},
         {"badtype-before-unknown", "{\"log_keep\":\"x\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.log_keep of type int\" component=workspaced exit=1", ",\"zzz\":1"},
         {"dup-two-unknown", "{}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"bbb\\\"\" component=workspaced exit=1", ",\"bbb\":1,\"aaa\":2"},
         {"dup-key-bad", "{}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string\" component=workspaced exit=1", ",\"protect\":1"},
         {"dup-unknown-key", "{}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"zzz\\\"\" component=workspaced exit=1", ",\"zzz\":1"},
+        // A key twice: Go keeps the LAST value (encoding/json decodes member by
+        // member), so a good second one outranks a bad first and the config is
+        // taken; a bad one last is the refusal. Measured with Go on this host
+        // (the pre-built workspaced-goprobe's `sweep`, and a program decoding a
+        // key twice with encoding/json's Decoder, which reported the later
+        // value): good-last over a listening plugin socket printed the result
+        // line below and refused for having no roots, bad-last printed no
+        // result line and "checkpoint_depth must be at least 2".
+        {"dup-key-last-wins", "{}", {}, 1,
+         "msg=\"sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything\" component=workspaced exit=1",
+         ",\"checkpoint_depth\":1,\"checkpoint_depth\":2",
+         "kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=false\n"},
+        {"dup-key-last-bad", "{}", {}, 1, "msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1", ",\"checkpoint_depth\":2,\"checkpoint_depth\":1"},
     };
     // The end of the JSON value that starts at FROM: a string to its closing
     // quote, an array or an object to its balancing bracket, a literal or a
@@ -381,15 +401,16 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
             "\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}";
         // The shapes the cases need: no keys at all, SET's members put over
         // the baseline (a null member is Go's null: it sets nothing, so a
-        // baseline value it names stays), or APPENDED members inserted after
+        // baseline value it names stays), or APPENDED members written after
         // the baseline's last one.
+        //
+        // With both, SET's members are written first and APPENDED's after
+        // them, each after the baseline's last member: the case's name says
+        // which comes first in the file, and Go reports the member it meets
+        // first ("unknown-before-badtype" writes the unknown key first).
         std::vector<std::pair<std::string, std::string>> members;
         const std::string set = c.set;
-        if (c.appended != nullptr) {
-            text.erase(text.size() - 1).append(c.appended).append("}");
-        } else if (set == "{}") {
-            text = c.keys.empty() ? std::string("{}") : text;
-        } else {
+        if (set != "{}") {
             for (std::size_t at = 1; at < set.size();) {
                 const std::size_t colon = set.find(':', at);
                 if (colon == std::string::npos) {
@@ -409,12 +430,27 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
                 }
                 ++at;
             }
+        } else if (c.appended == nullptr && c.keys.empty()) {
+            text = "{}";
         }
         for (const char *key : c.keys) {
             text = erase_field(text, key);
         }
-        for (const auto &[key, value] : members) {
-            text = set_field(text, key, value);
+        if (c.appended != nullptr) {
+            // The order cases: every member lands after the baseline's last
+            // one, so the file has no copy of the key before the case's own.
+            for (const auto &[key, value] : members) {
+                text = erase_field(text, key);
+            }
+            text.erase(text.size() - 1);
+            for (const auto &[key, value] : members) {
+                text += ",\"" + key + "\":" + value;
+            }
+            text.append(c.appended).append("}");
+        } else {
+            for (const auto &[key, value] : members) {
+                text = set_field(text, key, value);
+            }
         }
         for (std::size_t at = text.find("<D>"); at != std::string::npos; at = text.find("<D>", at)) {
             text.replace(at, 3, d);
@@ -433,6 +469,6 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         // hide the next.
         EXPECT_EQ(run.code, c.code) << c.name << ": " << run.err;
         EXPECT_EQ(error_line(run.err), want) << c.name << " config " << text;
-        EXPECT_TRUE(run.out.empty()) << c.name << ": " << run.out;
+        EXPECT_EQ(run.out, std::string(c.out)) << c.name << " config " << text;
     }
 }

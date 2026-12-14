@@ -448,9 +448,16 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     // The decode walks the file: the first member Go cannot take is the one
     // reported, whether it is a key the struct does not have or a value its
     // field refuses (measured: an unknown key before a badly typed one is the
-    // unknown key, and after it the bad type).
-    for (const std::string &key : members) {
-        const json::Value *value = parsed->field(key);
+    // unknown key, and after it the bad type). The walk reads the ordered
+    // object by position, not by name: Value::field answers only the FIRST
+    // occurrence of a key, so a member reached by name is the wrong one when
+    // a key appears twice (measured: a valid log_keep after a bad one is
+    // still refused, and an unknown key after a bad value still is that
+    // unknown key).
+    const auto &object = parsed->object();
+    for (std::size_t index = 0; index < object.size(); ++index) {
+        const std::string &key = object[index].first;
+        const json::Value *value = &object[index].second;
         if (!known_key(key)) {
             return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(key));
         }
@@ -490,10 +497,9 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     // value: Go leaves the field's zero and moves on.
     auto last = [&](std::string_view key) -> const json::Value * {
         const json::Value *found = nullptr;
-        for (const std::string &member : members) {
-            const json::Value *value = parsed->field(member);
-            if (member == key && value != nullptr && !value->is_null()) {
-                found = value; // the later a key appears, the later it wins
+        for (const auto &[member, value] : object) {
+            if (member == key && !value.is_null()) {
+                found = &value; // the later a key appears, the later it wins
             }
         }
         return found;
