@@ -132,10 +132,21 @@ std::vector<std::string> git_purge_paths(const ProjectConfig &cfg, std::string_v
 /// after the first path is removed.
 std::expected<void, IoError> run_purge(const Layout &layout, std::string_view name);
 
+/// lockMaintenance (ops.go:252-259): maintenance.gate exclusive, then
+/// maintenance.lock exclusive, both with LOCK_TIMEOUT through lock_verified
+/// (lockFile); the gate is released once the lock is held, so no new shared
+/// holder passes while this one waits. The returned file holds the lock
+/// until it is closed. Every Go taker goes through this pair, so down -purge
+/// contends with a sweep on the same gate and lock.
+std::expected<ovl::sys::UniqueFd, IoError> lock_maintenance(const Layout &layout,
+                                                            std::chrono::milliseconds lock_timeout);
+
 /// releaseProjectSnapshots. Opens the snapshot store at layout.root. The kill
 /// point down-released-one fires after each snapshot this call removes.
 /// LOCK_TIMEOUT is Go's lockTimeout, applied to the maintenance gate and the
-/// maintenance lock (ops.go lockMaintenance), not a zero wait.
+/// maintenance lock (lock_maintenance above), not a zero wait: a holder of
+/// either makes this wait up to LOCK_TIMEOUT and then refuse with the
+/// holder's pids, having removed nothing and holding no lock.
 std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name,
                                                       std::chrono::milliseconds lock_timeout);
 

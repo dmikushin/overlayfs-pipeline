@@ -47,6 +47,10 @@ std::string folder_record_file(const Layout &layout, std::string_view id);
 std::string folder_lock_path(const Layout &layout, std::string_view id);
 std::string folder_job_lock_path(const Layout &layout, std::string_view id);
 
+/// Go's "project-<name>.up.lock" (upLockWithin, project.go:1091): the lock an
+/// up, a down -purge and an overlay folder's version pin contend on.
+std::string folder_up_lock_path(const Layout &layout, std::string_view project);
+
 /// state/folders/<id>.json, MarshalIndent("", " "), trailing newline.
 /// A null git part is JSON null, not an omitted key (journal_folder).
 std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecord &record);
@@ -71,10 +75,14 @@ std::expected<FolderLock, IoError> lock_folder(const Layout &layout, std::string
 std::expected<FolderLock, IoError> lock_folder_job(const Layout &layout, std::string_view id,
                                                    std::chrono::milliseconds timeout);
 
-/// What folderCreate reads after it has loaded the project. generation is the
-/// overlay base's current version key (already committed in the store). For a
-/// git folder, base and gen_commit are the resolved commits; an empty base
-/// with a canonical repository is `git rev-parse refs/heads/published`.
+/// What folderCreate reads after it has loaded the project. For a git folder,
+/// base and gen_commit are the resolved commits; an empty base with a
+/// canonical repository is `git rev-parse refs/heads/published`.
+/// generation is not read for an overlay folder: folder_create resolves the
+/// base's CURRENT version itself, in one read under the base's up lock
+/// (pin_overlay_folder, folder.go:831-862), so a caller's view of the version,
+/// taken before a concurrent up advanced it, cannot be pinned stale. It is
+/// still what a git folder's create reads.
 struct FolderCreateSpec {
     std::string project;
     std::string id;
@@ -87,6 +95,8 @@ struct FolderCreateSpec {
     std::vector<std::string> build_dirs;
     std::vector<std::string> ignored_work;
     std::string created; ///< empty: UTC now, RFC3339
+    /// Read by a git folder's create only; an overlay folder pins the base's
+    /// current version under its up lock (see above).
     std::string generation;
     std::string base;
     std::string gen_commit;
@@ -107,6 +117,13 @@ struct LifecycleWorld {
     std::string fuse_bin;
     SnapshotStore *snaps = nullptr;
     std::chrono::milliseconds lock_timeout{0};
+    /// config project_paths: where a project file's path may be for
+    /// load_project (project.go pathProblems). Empty accepts any path.
+    std::vector<std::string> project_paths;
+    /// The up lock's wait (Go's cfg.lockTimeout() in upLockWithin): the
+    /// pin_overlay_folder lock. Unset (zero), it is lock_timeout, which is
+    /// lockTimeout itself; a daemon that sets its two constants passes both.
+    std::optional<std::chrono::milliseconds> lock_wait;
     /// lease_idle_seconds. Default 300 (folder_lease.go). 0: never expires by time.
     double lease_idle_seconds = 300;
     bool check_linger = true;
