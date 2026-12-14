@@ -12,7 +12,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <utility>
 #include <cstdlib>
@@ -29,22 +31,55 @@
 
 namespace ws::test {
 
-/// The directory of the running test, created under the parent of the test
-/// binary's own temporary root; it is removed with everything in it when the
-/// fixture goes away, except files the test may leave behind on purpose.
+/// The variable naming the one root every test temp dir lives under. It is
+/// TMPDIR rather than a name of our own, because TMPDIR is also what
+/// temp_directory_path, mkstemp and every child program read.
+///
+/// The owner's rule: nothing is written to /tmp, which is RAM-backed tmpfs
+/// swept hourly. So this class never falls back to it. Before, TempDir used
+/// temp_directory_path, which is $TMPDIR or /tmp, so a bare `ctest` wrote
+/// there and each failed run left its dir behind (122 of them, 2026-12-14).
+/// Now the temp dirs are $TMPDIR with the name of the build root and the
+/// branch in them, cpp/CMakeLists.txt gives every ctest test the one value
+/// <scratch>/t/<config>-<8 hex of the build root> and cpp/run-tests.sh creates
+/// and removes it, and a process without TMPDIR fails the test that asks for a
+/// TempDir instead of quietly using /tmp.
+inline constexpr const char *kTempDirEnv = "TMPDIR";
+
+/// The directory of the running test, created under $TMPDIR; it is removed
+/// with everything in it when the fixture goes away, however the test ends: an
+/// ASSERT_* return unwinds the test body, so the destructor runs and the dir
+/// does not outlive a failed test.
+///
+/// A forked child of the test unwinds copies of the fixtures its parent held
+/// before the fork (a child that exits through testing::AssertionFailure, or
+/// returns from the test body after a fork). Those copies are not its own dirs:
+/// the parent created them and the parent still needs them, so a child neither
+/// takes the path nor removes anything, and release() lets such a child unwind
+/// them (TempDir.UnwindsInAForkedChildWithoutTouchingTheParentsDir).
 class TempDir {
 public:
-    TempDir() {
-        auto base = std::filesystem::temp_directory_path(); // $TMPDIR or /tmp
-        std::string pattern = (base / "wscore-test-XXXXXX").string();
-        char *made = ::mkdtemp(pattern.data());
-        EXPECT_NE(made, nullptr) << "mkdtemp " << pattern;
-        if (made != nullptr) {
-            path_ = made;
+    TempDir() : parent_(::getpid()) {
+        const char *root = ::getenv(kTempDirEnv);
+        if (root == nullptr || root[0] == '\0') {
+            EXPECT_TRUE(false) << "TempDir: " << kTempDirEnv
+                               << " is unset or empty, and a test dir under /tmp is refused; run the tests through "
+                                  "cpp/run-tests.sh or ctest of the build dir, which set it";
+            return;
         }
+        const std::string base(root);
+        std::error_code ec;
+        std::filesystem::create_directories(base, ec);
+        std::string pattern = (std::filesystem::path(base) / "wscore-test-XXXXXX").string();
+        char *made = ::mkdtemp(pattern.data());
+        EXPECT_NE(made, nullptr) << "mkdtemp " << pattern << ": " << std::strerror(errno);
+        if (made == nullptr || ::getpid() != parent_) {
+            return;
+        }
+        path_ = made;
     }
     ~TempDir() {
-        if (!path_.empty()) {
+        if (!path_.empty() && ::getpid() == parent_) {
             std::error_code ec;
             std::filesystem::remove_all(path_, ec);
         }
@@ -55,8 +90,36 @@ public:
     std::string path() const { return path_; }
     std::string operator()(std::string_view name) const { return path_ + "/" + std::string(name); }
 
+    /// Does not remove the directory when this fixture goes away: the caller
+    /// owns it. A forked child uses it on the copy of the fixtures its parent
+    /// held, before letting an ASSERT_* return unwind through them, because a
+    /// TempDir made in the child would be its own but no copy can be. The
+    /// existing fork sites end their children with _exit or exec and never
+    /// call it.
+    void release() { parent_ = -1; }
+
+    /// The directory NAME under the test's own dir, created if missing: the
+    /// short root a test gives every program that builds a unix socket under
+    /// it, because a socket path is limited to 107 bytes. A socket at
+    /// <dir>/run/control.sock was too long once, and Handover.ZeroCutAndRecord
+    /// and Handover.BadReleaseKeepsServing failed to bind (2026-12-14); the
+    /// one-name suffix these callers use stays under the limit
+    /// (temp_dir_test.cpp, TempDir.LongestSocketPathStaysUnderTheLimit).
+    std::string walk(const std::string &name) const {
+        if (path_.empty()) {
+            return {};
+        }
+        const std::string abs = path_ + "/" + name;
+        std::error_code ec;
+        std::filesystem::create_directories(abs, ec);
+        return ec ? std::string() : abs;
+    }
+
 private:
     std::string path_;
+    // The process that created the dir, set in the constructor body so that a
+    // forked copy keeps the parent's pid; -1 after release().
+    pid_t parent_;
 };
 
 /// Death sig of children of this process, set on the main thread before any

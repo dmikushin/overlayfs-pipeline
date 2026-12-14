@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 
 namespace {
@@ -214,6 +215,17 @@ public:
     ~Server() { stop(); }
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;
+
+    /// Starts the server in DIR, the test's own directory, under the shorter
+    /// <TMPDIR>/wscore-test-XXXXXX/s that the goldens' error lines name as
+    /// <tmpdir>/s/control.sock (tests/protocol/refuse-timeout.golden). The temp
+    /// root names the build root and the branch, so <dir>/server/s/control.sock
+    /// is longer than sockaddr_un.sun_path and the server refuses to bind.
+    static std::unique_ptr<Server> start_in(ws::test::TempDir &dir, bool hold = false, int cleanup = 1,
+                                            int request_timeout = 1) {
+        auto server = std::make_unique<Server>(dir.path(), hold, cleanup, request_timeout);
+        return server->start() ? std::move(server) : nullptr;
+    }
 
     bool start() {
         if (::mkdir((dir_ + "/s").c_str(), 0700) != 0 && errno != EEXIST) {
@@ -594,8 +606,9 @@ TEST(ControlProtocol, RefusesLiveSocketWithoutBinding) {
 TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    Server server(dir.path());
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    const Server &server = *server_holder;
     struct stat st {};
     ASSERT_EQ(::stat(server.sock().c_str(), &st), 0);
     EXPECT_EQ(st.st_mode & 0777, 0660u);
@@ -666,8 +679,9 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
 TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    Server server(dir.path(), false, 1, 1);
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir, false, 1, 1);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    const Server &server = *server_holder;
     const int fd = connect_sock(server.sock());
     ASSERT_GE(fd, 0);
     // The clock starts here and stops at the refusal; the bound below is 2 s
@@ -711,8 +725,9 @@ TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
 TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    Server server(dir.path(), true, 0);
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir, true, 0);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    const Server &server = *server_holder;
     const int fd = connect_sock(server.sock());
     ASSERT_GE(fd, 0);
     const std::string in_path = dir.path() + "/in";
@@ -760,8 +775,9 @@ TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
 TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    Server server(dir.path());
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    Server &server = *server_holder;
     struct stat before {};
     ASSERT_EQ(::stat(server.sock().c_str(), &before), 0);
 
@@ -810,40 +826,44 @@ TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
 TEST(ControlCorpus, ServerDiesWithTheTestProcessThatStartedIt) {
     // R12 class, the C++ side: a test server outlived its test process for
     // 4-12 minutes (17 servers, reparented to the user's systemd at 17:44).
-    // The child here is a test process that starts a Server the same way
-    // every ControlCorpus case does and is then SIGKILLed, which no destructor
-    // can run for; the server must still be gone within a second.
+    // The child here starts a Server the way start_in does and is then
+    // SIGKILLed, which no destructor can run for; the server must still be
+    // gone within a second.
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string report = dir.path() + "/report";
-    const int out = ::open(report.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
-    ASSERT_GE(out, 0);
     std::fflush(nullptr);
     const pid_t child = ::fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
+        const int out = ::open(report.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+        ASSERT_GE(out, 0);
         ::dup2(out, STDOUT_FILENO);
-        const std::string server_dir = dir.path() + "/server";
-        std::error_code ec;
-        std::filesystem::create_directories(server_dir, ec);
-        Server server(server_dir);
-        const pid_t server_pid = server.start() ? server.pid() : -1;
-        std::printf("%d\n", static_cast<int>(server_pid));
+        // The server's parent must be this child, exactly as in a test: the
+        // death signal was set on the main thread before this test began, and
+        // fork carries it into the child, so the server here must die with the
+        // child. The server is forked from this process, the test's, as well:
+        // a server started in the test's parent has the parent as its parent and
+        // outlives the child by design.
+        auto server = Server::start_in(dir);
+        std::printf("%d\n", server ? static_cast<int>(server->pid()) : -1);
         std::fflush(nullptr);
         // An assertion failure aborts from the destructor's frame with
         // SIGABRT; the test needs the harsher exit, so it signals itself.
         ::kill(::getpid(), SIGKILL);
         ::_exit(70);
     }
-    ::close(out);
     int status = 0;
     ASSERT_EQ(::waitpid(child, &status, 0), child);
     ASSERT_TRUE(WIFSIGNALED(status)) << "child status " << status;
     ASSERT_EQ(WTERMSIG(status), SIGKILL);
     const std::string line = ws::test::read_file(report);
     ASSERT_FALSE(line.empty()) << "child reported no server pid";
-    const int server_pid = std::stoi(line);
-    ASSERT_GT(server_pid, 0) << "child's server did not start";
-    EXPECT_TRUE(ws::test::gone_within(server_pid, std::chrono::milliseconds(1000)))
-        << "server " << server_pid << " is still alive 1s after its test process was killed";
+    int server_pid = std::stoi(line);
+    const bool died = ws::test::gone_within(server_pid, std::chrono::milliseconds(1000));
+    if (!died) {
+        ::kill(server_pid, SIGKILL); // this test's server, named by the child
+        ::waitpid(server_pid, nullptr, 0);
+    }
+    EXPECT_TRUE(died) << "server " << server_pid << " is still alive 1s after its test process was killed";
 }
