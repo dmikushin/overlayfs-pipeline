@@ -234,6 +234,16 @@ build's git id or the host at that moment, not the socket: `release`,
   no-source refusal (`git_source.go:128-130`) is not in the corpus.
 - `sweep -apply` as an operator (with `-config`, not through the socket). The
   socket refusal is recorded; the operator command is not a socket request.
+  The C++ request child runs the same command for both, so its `sweep` cases
+  (`cpp/tests/control_sweep_test.cpp`) drive it with `-apply` directly.
+- `sweep` over a store with removable snapshots. The corpus case's store has
+  none (its dry run has no roots and no names), and the socket cannot carry
+  `-apply` (`daemon.go:122-123`), so no recording shows names or a removal.
+  Both are covered by the C++ tests against Go measured on this host: the
+  Go probe `sweep rootname` over a populated store prints `alpha` and `beta`
+  before the result line (socket shape, `main.go:540-544`), and the
+  operator's `sweep -apply -config FILE rootname` prints the same two names
+  and removes them (`cpp/tests/control_sweep_test.cpp`).
 - In-process `daemon()` inside `go test` is not a usable harness. `engineBin`
   is the test binary (`main.go:151-156`); a request that passes `checkRequest`
   is exec'd as `request-supervisor` of that binary (`daemon.go:1227-1232`).

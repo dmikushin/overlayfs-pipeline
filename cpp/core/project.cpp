@@ -779,33 +779,37 @@ std::expected<void, IoError> run_purge(const Layout &layout, std::string_view na
     return remove_purge_journal(layout, name);
 }
 
+std::expected<ovl::sys::UniqueFd, IoError> lock_maintenance(const Layout &layout,
+                                                            std::chrono::milliseconds lock_timeout) {
+    const std::string locks = join_path(layout.state, "locks");
+    if (auto made = mkdir_all_0700(locks); !made) {
+        return std::unexpected(made.error());
+    }
+    // lockMaintenance (ops.go:252-259): the gate in the same mode, then the
+    // maintenance lock; the gate is released once the lock is held, so no new
+    // shared holder passes while this one waits. Both waits are LOCK_TIMEOUT,
+    // not zero, and both are lock_verified (the inode re-check, lockFile).
+    auto gate = lock_verified(join_path(locks, "maintenance.gate"), LockMode::Exclusive, lock_timeout,
+                              "maintenance gate");
+    if (!gate) {
+        return std::unexpected(gate.error());
+    }
+    return lock_verified(join_path(locks, "maintenance.lock"), LockMode::Exclusive, lock_timeout, "maintenance");
+}
+
 std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name,
                                                       std::chrono::milliseconds lock_timeout) {
     auto store = SnapshotStore::open_meta(layout.root);
     if (!store) {
         return fail(EIO, "down: open the snapshot store " + layout.root + ": " + store.error().text);
     }
-    const std::string locks = join_path(layout.state, "locks");
-    if (auto made = mkdir_all_0700(locks); !made) {
-        return std::unexpected(made.error());
+    // lockMaintenance: Go's snapshotter is dialled first, then the two locks
+    // are taken (releaseProjectSnapshots, git_source.go:575-588). The gate is
+    // held only while the maintenance lock is taken, then released.
+    auto maint = lock_maintenance(layout, lock_timeout);
+    if (!maint) {
+        return std::unexpected(maint.error());
     }
-    // lockMaintenance: the gate is held only while the maintenance lock is
-    // taken, then released. Both waits are lockTimeout, not zero.
-    ovl::sys::UniqueFd maint;
-    {
-        auto gate = lock_verified(join_path(locks, "maintenance.gate"), LockMode::Exclusive, lock_timeout,
-                                  "maintenance gate");
-        if (!gate) {
-            return std::unexpected(gate.error());
-        }
-        auto locked = lock_verified(join_path(locks, "maintenance.lock"), LockMode::Exclusive, lock_timeout,
-                                    "maintenance");
-        if (!locked) {
-            return std::unexpected(locked.error());
-        }
-        maint = std::move(*locked);
-    }
-    (void)maint;
     int removed = 0;
     const std::string prefix = std::string(name) + ".";
     const std::string flat = "flat-" + std::string(name) + ".";

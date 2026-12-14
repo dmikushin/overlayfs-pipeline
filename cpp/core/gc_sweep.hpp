@@ -31,13 +31,14 @@
 //      ends the sweep.
 //
 // Not this file, by the slice's scope: reclaimOverlayArchives (gc.go:344-346,
-// after the lock is released) and the logger lines (gc.go:266, 300, 308, 313,
-// 323, 333, 347): the caller logs, as gc_plan.hpp's caller logs the Warn of
-// gc.go:170.
+// after the lock is released) and the writing of the logger lines (gc.go:266,
+// 300, 308, 313, 323, 333, 347): the sweep RECORDS each one in the result's
+// `logs` at the point Go logs it, and the caller writes them in that order
+// (control_sweep.cpp), as gc_plan.hpp's caller logs the Warn of gc.go:170.
 //
 // Kill points, the ones journalpoints.go exports for this path, in the order
 // journalPoints() lists them (daemon-store family):
-//   sweep-removed       gc.go:321, after each removal the store did not refuse
+//   sweep-removed       gc.go:321, after each removal that succeeded or was not found
 //   prune-lease-removed gc.go:379, after each free lease file unlinked
 // They are the same channel as Go's killPoint (WS_KILL_POINT), and this file
 // adds no other point: a removal that fails, a skipped name, a blocked
@@ -71,8 +72,17 @@ inline constexpr std::chrono::milliseconds kSweepBatch{200};
 /// poll of a waiting lock.
 inline constexpr std::chrono::milliseconds kSweepYield{60};
 
+
 /// gc.go:209-212 as fields. The counters are int like Go's.
 struct GcSweepResult {
+    /// The INFO and ERROR records the sweep wrote, in the order Go writes
+    /// them: the first batch's "sweep planned" and then, per removal and per
+    /// batch, the records above. Recorded whether the sweep failed or not.
+    std::vector<GcSweepLog> logs;
+    /// The roots rootNames collected for the first batch (gc.go:266's
+    /// `roots` attribute, strings.Join(roots, ",")).
+    std::vector<std::string> roots;
+    std::vector<std::string> first_order; ///< the first batch's order, the names Go's sweep shows (main.go:537-544)
     int kept = 0;            ///< Kept: the first batch's plan
     int eligible = 0;        ///< Eligible: the first batch's order
     int removed = 0;         ///< Removed: every completed removal
@@ -91,8 +101,10 @@ struct GcSweepConfig {
     std::vector<std::string> protect;
 };
 
-/// gc_sweep is sweep (gc.go:233-349) without reclaimOverlayArchives and
-/// without log lines.
+/// gc_sweep is sweep (gc.go:233-349) without reclaimOverlayArchives. The log
+/// lines Go writes from inside are recorded in GcSweepResult::logs and the
+/// caller writes them; the last one, "sweep finished" (gc.go:347), the sweep
+/// records too, so a caller writes the whole sequence in Go's order.
 ///
 /// EXTRAROOTS is the caller's roots (Go's extraRoots). APPLY=false plans one
 /// batch and removes nothing. EVERYTHING is planSweep's escape from the
