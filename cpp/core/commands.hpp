@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Read-only domain commands the request child runs (one child per request,
-// ruling R8): status, ps, list, head. The Go sources are status.go,
-// git_source.go ps, gc.go list, publication.go readHead, the reserve pool of
-// reserve.go, the space breakdown of breakdown.go, the project-kind
-// generation of git_base.go, the quota sentence of durable.go, and the
-// request banner and the failure record of ops.go setupLogging / main.go.
-// Other commands stay the stub child.
+// ruling R8): status, ps, list, head, config, logs. The Go sources are
+// status.go, git_source.go ps, gc.go list, publication.go readHead,
+// daemon.go's dispatch of config and logs (main.go:475-484), explain.go
+// logsOfRequest and readAudit, and the request banner plus the failure record
+// in ops.go setupLogging / main.go's deferred logger.Error. Other commands
+// stay the stub child.
 
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -36,8 +37,10 @@ struct EngineConfig {
     std::string user_quota;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
-    /// log_max_bytes truncates the audit log's positioning header (Go's LogMaxBytes); log_keep is how many rotated
-    /// logs the engine.logs sentence names (Go's LogKeep).
+    /// log_max_bytes truncates the audit log and one request transcript (Go's
+    /// LogMaxBytes); log_keep is how many rotated logs (and, multiplied by
+    /// log_max_bytes, the budget of the request transcripts) the reader walks
+    /// (Go's LogKeep).
     uint64_t log_max_bytes = 0;
     uint64_t log_keep = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
@@ -55,8 +58,8 @@ struct EngineConfig {
     std::string error_record;
 };
 
-/// status, ps, list, head. The request child runs these; every other command
-/// stays the stub.
+/// status, ps, list, head, config, logs. The request child runs these; every
+/// other command stays the stub.
 bool domain_command(std::string_view name);
 
 /// Parse a config file. PATH is recorded so status can print it.

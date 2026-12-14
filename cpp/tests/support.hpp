@@ -137,12 +137,15 @@ bool set_parent_death_signal(int signal);
 /// helper cannot see a variable the test process happens to hold.
 enum class ExecEnv { Inherit, Explicit };
 
-/// exec of a program started from a test.
+/// exec of a program started from a test. STDOUT_PATH, when not empty, is the
+/// file the program's stdout AND stderr are written to, opened in the child:
+/// ctest reads the test binary's stdout as a pipe to EOF, and a child that
+/// held that pipe kept a whole `ctest -j16` waiting 19 minutes on 2026-12-14.
 class Exec {
 public:
     Exec(const char *program, const std::vector<std::string> &args,
          const std::vector<std::pair<std::string, std::string>> &add = {},
-         ExecEnv env = ExecEnv::Inherit) {
+         ExecEnv env = ExecEnv::Inherit, const std::string &stdout_path = {}) {
         const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ == 0) {
@@ -152,6 +155,18 @@ public:
             // never come, so the getppid check after it closes that window.
             if (!set_parent_death_signal(kChildDeathSignal) || ::getppid() != parent) {
                 ::_exit(127);
+            }
+            if (!stdout_path.empty()) {
+                // O_APPEND: two children of one test may share the log.
+                const int out = ::open(stdout_path.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
+                if (out < 0) {
+                    ::_exit(127);
+                }
+                ::dup2(out, STDOUT_FILENO);
+                ::dup2(out, STDERR_FILENO);
+                if (out > STDERR_FILENO) {
+                    ::close(out);
+                }
             }
             std::vector<char *> argv;
             argv.push_back(const_cast<char *>(program));
@@ -190,6 +205,9 @@ public:
     Exec(const Exec &) = delete;
     Exec &operator=(const Exec &) = delete;
 
+    /// The PID of the exec'd program, before wait() ends it.
+    pid_t pid() const { return pid_; }
+
     int wait() {
         if (pid_ <= 0) {
             return 127;
@@ -216,6 +234,10 @@ inline bool alive(pid_t pid) {
     }
     return errno == EPERM;
 }
+
+/// /proc/<pid>/stat field 3, the state letter, or '?' when PID is gone: a
+/// zombie ('Z') is not alive, and alive() cannot tell the two apart.
+char process_state(pid_t pid);
 
 /// Waits up to timeout for alive(pid) to turn false.
 inline bool gone_within(pid_t pid, std::chrono::milliseconds timeout) {
@@ -260,5 +282,51 @@ long proc_stat_field(pid_t pid, int number);
 
 /// The session id of PID: /proc/<pid>/stat field 6, or -1 when unreadable.
 long proc_sid(pid_t pid);
+
+/// The PIDs a test started, each recorded before the test does anything else
+/// with it, so that no exit path can leave one unowned: the destructor
+/// SIGKILLs and reaps every recorded PID however the test ends (a return, a
+/// failed ASSERT_* or EXPECT_* assertion, an exception), waitpid for a child of
+/// this process and kill(pid, 0) until ESRCH for one it did not fork (a
+/// successor its predecessor made).
+///
+/// This is R12. On 2026-12-14 a handover test left its successor daemon
+/// serving: the daemon held ctest's output pipe and `ctest -j16` waited 19
+/// minutes for EOF after every test had finished. A destructor cannot fail the
+/// test it unwinds (gtest may already have reported), so leftover() is the
+/// check a test makes on itself before it ends, and
+/// Handover.NoProcessOutlivesItsTest holds that check to both answers.
+class TestStarted {
+public:
+    TestStarted() = default;
+    /// For a process no guard owns: records nothing, stops nothing.
+    explicit TestStarted(std::nullptr_t) {}
+    ~TestStarted();
+    TestStarted(const TestStarted &) = delete;
+    TestStarted &operator=(const TestStarted &) = delete;
+
+    /// Records PID, with the start clock it has now: a recycled PID is a
+    /// different process. A PID that is this process, or is not running, is
+    /// not recorded, and add() says so in its answer.
+    bool add(pid_t pid);
+
+    /// The recorded PIDs that are still running: the leak, as the check names
+    /// it. Signals nothing.
+    std::vector<pid_t> leftover() const;
+
+    /// SIGKILLs and reaps every recorded PID and returns the PIDs that were
+    /// still running when it looked (what a test reports before it stops
+    /// them). The destructor calls it; a test may call it earlier.
+    std::vector<pid_t> stop_all();
+
+private:
+    pid_t parent_ = ::getpid();
+    std::vector<std::pair<pid_t, long>> pids_; ///< PID and its /proc/<pid>/stat start clock when added
+};
+
+/// A guard for a process that is stopped by hand instead of at the end of a
+/// case: it records nothing, so a test can start a process no guard owns,
+/// which is how the leak check is shown to catch one.
+TestStarted &nowhere();
 
 } // namespace ws::test

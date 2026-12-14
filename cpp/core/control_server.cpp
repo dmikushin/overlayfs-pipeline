@@ -671,6 +671,13 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (!options.config_path.empty()) {
         set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
     }
+    // The child is the request's first process, so setupLogging's topOfRequest
+    // (ops.go) holds and it appears in its environment. It clears the mark a
+    // descendant carries; a mark inherited from whatever started the common
+    // parent (a test's own run) must not hide the child's banner.
+    env.erase(std::find_if(env.begin(), env.end(), [](const std::string &item) {
+        return item.starts_with(std::string(control::kRequestNestedEnv) + "=");
+    }), env.end());
     std::vector<char *> argv_p;
     argv_p.reserve(argv.size() + 1);
     for (std::string &arg : argv) {
