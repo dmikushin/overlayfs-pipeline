@@ -328,13 +328,48 @@ std::string stored_alpha(const std::string &dir) {
     return "{\"file\": \"version: 1\\nproject: alpha\\npath: " + dir + "/src/alpha\\n\", \"epoch\": 3, \"down\": false}\n";
 }
 
+// One environment variable held by THIS process: set to VALUE, or unset when
+// VALUE is nullptr, and put back as it was when the holder goes away. A test
+// process is shared by every test in the binary, and the server forks its
+// request children from it, so a variable a test leaves behind reaches the
+// children of every test after it (W7-A7: a stale BUILD_SNAPSHOTTER_CONFIG
+// here made every later request child read this test's gone temp dir).
+class SetEnv {
+public:
+    SetEnv(const char *name, const char *value) : name_(name) {
+        if (const char *was = ::getenv(name)) {
+            was_ = was;
+            had_ = true;
+        }
+        if (value == nullptr) {
+            ::unsetenv(name);
+        } else {
+            ::setenv(name, value, 1);
+        }
+    }
+    ~SetEnv() {
+        if (had_) {
+            ::setenv(name_.c_str(), was_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+    SetEnv(const SetEnv &) = delete;
+    SetEnv &operator=(const SetEnv &) = delete;
+
+private:
+    std::string name_;
+    std::string was_;
+    bool had_ = false;
+};
+
 // The Go daemon's quota sentence (durable.go quotaState) on this mount, whose
 // state the probe does not mask under user_quota=off. Called with the config.
 std::string quota_header(const std::string &config) {
     char *const argv[] = {const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"),
                           const_cast<char *>("status"), nullptr};
-    ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
-    ::setenv("BUILD_SNAPSHOTTER_REQUEST_QUIET", "1", 1);
+    const SetEnv config_env("BUILD_SNAPSHOTTER_CONFIG", config.c_str());
+    const SetEnv quiet_env("BUILD_SNAPSHOTTER_REQUEST_QUIET", "1");
     int pipe_fds[2] = {-1, -1};
     if (::pipe2(pipe_fds, O_CLOEXEC) != 0) {
         return {};
