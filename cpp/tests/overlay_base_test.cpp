@@ -19,6 +19,7 @@
 
 #include "core/journal.hpp"
 #include "core/overlay_base.hpp"
+#include "core/project.hpp"
 #include "support.hpp"
 
 #ifndef WS_FORMATS_DIR
@@ -47,6 +48,9 @@ ws::OverlayConfig config_of(const std::string &root) {
     cfg.layout.root = root + "/root";
     cfg.layout.state = root + "/state";
     cfg.layout.projects = root + "/projects";
+    // Go's overlayBaseTestConfig allows every path under dir: overlay_up now
+    // parses through the landed parser, which enforces project_paths.
+    cfg.project_paths = {root};
     cfg.request_timeout = std::chrono::seconds{5};
     cfg.lock_timeout = std::chrono::seconds{5};
     for (const std::string &dir : {cfg.layout.root, cfg.layout.state, cfg.layout.projects, root + "/paths"}) {
@@ -993,6 +997,47 @@ TEST(OverlayBase, ReservedPrefixVersionAndRestartAreRefused) {
         << bad_restart.error().to_string();
 }
 
+// R14: overlay_up parses through ws::parse_project_file, the one project-file
+// parser. Its old private line parser refused a nested folder block outright;
+// Go's parseProjectFile (yaml.v3, KnownFields) fills folder and brings the
+// base up. The case fails while that parser is back.
+TEST(OverlayBase, UpLoadsANestedFolderBlock) {
+    ws::test::TempDir dir;
+    ws::OverlayConfig cfg = config_of(dir.path());
+    const std::string tar = ustar({{"a.txt", '0', "a.txt"}});
+    const std::string path = dir.path() + "/paths/ov";
+    const std::string spec = "version: 1\nproject: ov\npath: " + path +
+                             "\nfolder:\n  max_upper_bytes: 1G\n  build_dirs:\n    - build\n    - out/lib\n";
+    int fds[2];
+    ASSERT_EQ(::pipe(fds), 0);
+    ASSERT_EQ(::write(fds[1], tar.data(), tar.size()), static_cast<ssize_t>(tar.size()));
+    ::close(fds[1]);
+    const int sink = ::open(dir("sink").c_str(), O_CREAT | O_RDWR, 0600);
+    auto probe = ws::receive_overlay_tar(cfg, fds[0], static_cast<int64_t>(tar.size()), std::string(64, '0'), sink);
+    ::close(fds[0]);
+    ::close(sink);
+    ASSERT_FALSE(probe.has_value());
+    const std::string prefix = "overlay create: the tar's sha256 is ";
+    const std::string sha = probe.error().to_string().substr(probe.error().to_string().find(prefix) + prefix.size(), 64);
+    auto up = ws::overlay_up(cfg, pipe_of(spec), pipe_of(tar), static_cast<int64_t>(tar.size()), sha,
+                             [](const ws::OverlayProject &, std::string_view, int64_t, std::string_view) {
+                                 return std::expected<void, ws::IoError>{};
+                             });
+    ASSERT_TRUE(up.has_value()) << up.error().to_string();
+    EXPECT_EQ(up->version, 1);
+    ASSERT_TRUE(std::filesystem::exists(cfg.layout.projects + "/ov.json"));
+    // The landed parser reads the same bytes back with the nested block filled,
+    // not dropped.
+    ws::ProjectConfig parsed_cfg;
+    parsed_cfg.layout = cfg.layout;
+    parsed_cfg.project_paths = cfg.project_paths;
+    auto file = ws::parse_project_file(parsed_cfg, spec);
+    ASSERT_TRUE(file.has_value()) << file.error().to_string();
+    ASSERT_TRUE(file->has_folder);
+    EXPECT_EQ(file->folder.max_upper_bytes, "1G");
+    EXPECT_EQ(file->folder.build_dirs, (std::vector<std::string>{"build", "out/lib"}));
+}
+
 TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
     ws::test::TempDir dir;
     ws::OverlayConfig cfg = config_of(dir.path());
@@ -1054,6 +1099,7 @@ TEST(OverlayBase, KillPointsDieInAForkedChild) {
             cfg.layout.root = one.path() + "/root";
             cfg.layout.state = one.path() + "/state";
             cfg.layout.projects = one.path() + "/projects";
+            cfg.project_paths = {one.path()};
             cfg.request_timeout = std::chrono::seconds{5};
             for (const std::string &d : {cfg.layout.root, cfg.layout.state, cfg.layout.projects, one.path() + "/paths"}) {
                 ::mkdir(d.c_str(), 0700);

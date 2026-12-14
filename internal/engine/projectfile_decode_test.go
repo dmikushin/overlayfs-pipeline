@@ -45,3 +45,31 @@ func TestProjectFileDecodeErrorsBounded(t *testing.T) {
 		t.Logf("%s: refusal is %d bytes", name, len(err.Error()))
 	}
 }
+
+// TestProjectFileDecodeErrorsBytesBounded: the byte bound applies to a decode
+// error too. Ten unknown keys of about 1000 bytes each are ten lines of the
+// decoder's own making; their length is the client's, so the refusal must
+// stop listing them once its lines reach problemsBudget, as a schema refusal
+// does, not only after maxProblems lines.
+func TestProjectFileDecodeErrorsBytesBounded(t *testing.T) {
+	cfg := &Config{ProjectPaths: []string{"/srv"}}
+	var yml strings.Builder
+	yml.WriteString("version: 1\nproject: p\n")
+	for i := range 10 {
+		fmt.Fprintf(&yml, "unknown_%d_%s: x\n", i, strings.Repeat("k", 990))
+	}
+	_, err := parseProjectFile(cfg, []byte(yml.String()))
+	if err == nil {
+		t.Fatal("the file must be refused: its keys are unknown")
+	}
+	msg := err.Error()
+	if got := len(msg); got >= 1024 {
+		t.Fatalf("refusal is %d bytes, want under 1 KiB", got)
+	}
+	// One line of ~1000 bytes fills the budget on its own: the first is
+	// listed, the other nine are counted.
+	if !strings.HasSuffix(msg, "\n  and 9 more") {
+		t.Fatalf("refusal does not count the lines it did not list: %.200q", msg[max(0, len(msg)-200):])
+	}
+	assertUnder1KiB(t, "10 unknown keys of 1000 bytes", "up", "project file: "+msg)
+}

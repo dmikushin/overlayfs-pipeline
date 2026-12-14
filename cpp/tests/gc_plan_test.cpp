@@ -260,6 +260,10 @@ TEST(GcPlan, HeldLeaseKeepsASnapshotAndItsAncestors) {
 // gc.go:144-157: a checkpoint (flat-<base>) is the same generation as <base>,
 // so a pin on <base> keeps it, "lease held", though its own lease is free.
 TEST(GcPlan, APinOnTheNameKeepsItsFlatCheckpoint) {
+    // A pin on the name a committed flat-<name> flattens keeps the
+    // checkpoint (gc.go:146-157). A WORLD answers every probe with one fact
+    // per lease key, which is what a kernel probeLease answers for a lease
+    // whose file holds a flock.
     GcWorld world = world_of({{kA, rec(kA, SnapKind::Committed)},
                               {kF, rec(kF, SnapKind::Committed)},
                               {"flat-" + kF, rec("flat-" + kF, SnapKind::Committed)}},
