@@ -232,8 +232,9 @@ std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string
         if (name == "help" || name == "h") {
             // flag.ErrHelp: flag.Parse writes the usage and returns ErrHelp,
             // and dispatch returns nil on it (main.go:350-353), so the
-            // command succeeds. Parse already printed it: failf writes the
-            // usage on its path only, and ErrHelp is not that path.
+            // command succeeds. Parse printed the usage; the command does
+            // not print it again.
+            flag_stderr = flag_usage();
             return std::unexpected(Fault{ErrorKind::Help, ""});
         }
         flag_stderr = "flag provided but not defined: -" + name + "\n";

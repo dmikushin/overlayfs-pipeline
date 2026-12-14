@@ -158,9 +158,9 @@ TEST(ControlSweepGoValues, NoRootsIsExitOneWithTheResultLine) {
 // the first batch's plan names before the result line, as Go's daemon does
 // for the same request (the w8a Go probe s1_names.sh, socket shape:
 // stdout "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0
-// leases_removed=0 apply=false\n", exit 0), and removes nothing. The
-// operator's own `sweep -config FILE` dry run over the same store is
-// ControlSweepGoValues.DryRunPrintsThePlanNames.
+// leases_removed=0 apply=false\n", exit 0), and removes nothing. Go prints
+// the same two names, in that order, for the same store and root run as an
+// operator's own `sweep -config FILE rootname` (probe w8a3/sweep-go).
 TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
@@ -192,13 +192,13 @@ TEST(ControlSweepGoValues, QuietRequestHasNoIdLine) {
     EXPECT_TRUE(contains(run.err, "sweep has no roots")) << run.err;
 }
 
-// -apply as the operator's own command line: the plan's names are printed
-// first, one per line, then the result line that counts them (main.go:540-545),
-// the names are removed leaf-first, and the maintenance stamp is written.
+// -apply: the plan's names are printed first, one per line, then the result
+// line that counts them (main.go:540-545), the names are removed
+// leaf-first, and the maintenance stamp is written.
 //
-// What Go prints for this command line on this store, recorded by the w8a
-// Go probe s1_names.sh (direct shape, the same layout, root `rootname` over
-// alpha and beta): "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0
+// What Go prints for the same command line on the same store, recorded by
+// the w8a Go probe s1_names.sh (the same layout, root `rootname` over alpha
+// and beta): "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0
 // leases_removed=0 apply=true\n", exit 0.
 TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     ws::test::TempDir dir;
