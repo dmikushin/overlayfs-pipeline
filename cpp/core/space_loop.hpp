@@ -39,6 +39,8 @@
 
 namespace ws {
 
+class SpaceLoopSession;
+
 /// spaceSampleInterval (spaceloop.go:46): S.
 inline constexpr std::chrono::seconds kSpaceSampleInterval{5};
 
@@ -68,6 +70,13 @@ struct SpaceLoopInputs {
     /// cfg.ServiceMemoryMaxBytes: the daemon's own memory.max the sample reads
     /// (0: Go's default).
     uint64_t service_memory_max_bytes = 0;
+    /// The cgroup root and /proc paths the delegation check and the sample
+    /// read. Go names them as constants (/sys/fs/cgroup, /proc/self/cgroup,
+    /// /proc/self/cgroup's own cgroup.procs); the daemon leaves the defaults,
+    /// and the probe points them at a fixture.
+    std::string cgroup_root = "/sys/fs/cgroup";
+    std::string proc_self_cgroup = "/proc/self/cgroup";
+    std::string proc_self_oom_score_adj; // "" : the live /proc/self/oom_score_adj
 };
 
 /// What one iteration did with the ledger.
@@ -98,6 +107,11 @@ struct SpaceLoopState {
 /// and the reads run in that order; neither changes the view this port
 /// publishes (see space_loop_start).
 SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sampler);
+
+/// setupJobCgroups' refusal (jobcgroup.go:35-88, the check only): Go's
+/// theCgroups.err as its %v prints it, "" when it is nil (the leaf is capped).
+/// "ok" reaches here as an empty error; anything else is used as it stands.
+std::string setup_job_cgroups_error(const SpaceLoopInputs &inputs);
 
 /// One iteration: sample the engine paths and the host (SAMPLER), observe,
 /// and publish to STATE_PATH (nothing when it is empty, as Go's statePath).

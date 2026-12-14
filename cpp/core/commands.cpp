@@ -2094,8 +2094,10 @@ bool has_fields_word(const std::string &text, std::string_view want) {
 /// <service>/cgroup.subtree_control must carry memory. A daemon anywhere else
 /// (a session's scope, a cgroup that holds other processes) is not a leaf this
 /// port can cap, and its refusal says so with the path it was given.
-std::string cgroup_delegation_error() {
-    const EnginePaths paths;
+std::string setup_job_cgroups_error(const SpaceLoopInputs &inputs) {
+    EnginePaths paths;
+    paths.cgroup_root = inputs.cgroup_root;
+    paths.proc_self_cgroup = inputs.proc_self_cgroup;
     const std::string own = self_cgroup(paths);
     if (own.empty()) {
         return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
@@ -2219,7 +2221,7 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
     inputs.quota.user_quota = cfg.user_quota;
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = service_cgroup();
-    inputs.delegation_error = cgroup_delegation_error();
+    inputs.delegation_error = setup_job_cgroups_error(inputs);
     // The daemon's own memory cap, from the document it was started with
     // (service_memory_max_bytes, 0 for the default), so the view's
     // daemon_memory_max is Go's and status copies memory_limit_bytes.
