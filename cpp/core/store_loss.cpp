@@ -18,6 +18,7 @@
 #include <string>
 
 #include "core/json_go.hpp"
+#include "core/project.hpp"
 #include "core/killpoint.hpp"
 #include "core/path_util.hpp"
 #include "core/sysx.hpp"
@@ -59,22 +60,6 @@ std::string new_id() {
     return out;
 }
 
-bool project_name_ok(std::string_view name) {
-    if (name.empty() || name.size() > 64) {
-        return false;
-    }
-    const auto head = static_cast<unsigned char>(name[0]);
-    if (!((head >= 'a' && head <= 'z') || (head >= '0' && head <= '9'))) {
-        return false;
-    }
-    for (char c : name) {
-        const auto u = static_cast<unsigned char>(c);
-        if (!((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || c == '-')) {
-            return false;
-        }
-    }
-    return true;
-}
 
 // os.Remove: unlink a file, or rmdir an empty directory. Anything else is an error.
 std::expected<void, int> remove_path(std::string_view path) {
