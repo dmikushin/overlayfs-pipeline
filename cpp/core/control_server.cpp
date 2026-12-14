@@ -631,14 +631,23 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     std::vector<std::string> argv;
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
                         commands::domain_command(request.argv[0]);
+    // The sweep runs in the request child whether or not this server was
+    // started with --config: the child reads its config from
+    // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
+    // in its own environment (write_corpus_config), and main.go's dispatch
+    // gates only status/ps/list/head/config/logs on the server's config.
+    // Before this, a sweep through a --config-less server fell to the stub's
+    // stateless report and the corpus golden (ControlCorpus.Refusals...) could
+    // never match.
+    const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
     argv.push_back(options.stub_path);
-    argv.push_back(options.stub_hold ? "--request-stub-hold" : (domain ? "--request" : "--request-stub"));
+    argv.push_back(options.stub_hold ? "--request-stub-hold" : ((domain || sweep) ? "--request" : "--request-stub"));
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
     // it, and it would land between "--request" and the command name, which
     // request_main takes as the command ("--stub-exit=0 is not a domain
     // command of this slice").
-    if (!domain && !options.stub_hold) {
+    if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
     argv.insert(argv.end(), request.argv.begin(), request.argv.end());
