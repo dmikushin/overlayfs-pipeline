@@ -178,6 +178,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_config.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_sweep.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/commands_ops.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/handover.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})

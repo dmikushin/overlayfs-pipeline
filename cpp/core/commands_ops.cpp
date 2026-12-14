@@ -18,7 +18,9 @@
 //                   directories it makes and its one JSON document.
 //
 // The flag words are read with Go's flag package statements (parseOne, failf,
-// defaultUsage/PrintDefaults, strconv.Unquote for the value it quotes).
+// defaultUsage/PrintDefaults, strconv.Unquote for the value it quotes), and a
+// failure with main.go's exitCode: a usage error is 2, a refusal (an
+// unsupported state format) 75, anything else 1.
 
 #include "core/commands.hpp"
 
@@ -48,8 +50,10 @@
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
+#include "core/snapstore.hpp"
 #include "core/store_loss.hpp"
 #include "core/sysx.hpp"
+#include "sys/io.hpp"
 #include "sys/stdfs.hpp"
 
 namespace ws::commands {
@@ -57,6 +61,7 @@ namespace {
 
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
+constexpr int kExitRefused = 75;
 constexpr std::string_view kConfigEnv = "BUILD_SNAPSHOTTER_CONFIG";
 constexpr std::string_view kDefaultControl = "/run/overlayfs-pipeline/control.sock";
 
@@ -70,15 +75,10 @@ void write_fd(int fd, std::string_view bytes) {
     }
 }
 
-// ---- Go's statements these commands keep -------------------------------------
+// ---- filepath --------------------------------------------------------------
 
-/// strings.TrimSpace (Go's ASCII fast path and the White_Space set) and, as
-/// the flag values are not trimmed, only the pause reason uses it.
-std::string trimmed(std::string_view text) { return trim_space(text); }
-
-/// filepath.IsAbs && filepath.Clean(path) == path && path != "/" (main.go
-/// absolute). filepath.Clean is evaluated textually, as Go's is.
-std::string go_clean(std::string_view path) {
+/// filepath.Clean, textually as Go's Clean does it.
+std::string clean_path(std::string_view path) {
     if (path.empty()) {
         return ".";
     }
@@ -92,7 +92,7 @@ std::string go_clean(std::string_view path) {
     }
     std::vector<std::string> parts;
     std::size_t at = 0;
-    while (at <= rest.size()) {
+    for (;;) {
         const auto slash = rest.find('/', at);
         const std::string elem = rest.substr(at, slash == std::string::npos ? std::string::npos : slash - at);
         if (elem == "..") {
@@ -110,40 +110,21 @@ std::string go_clean(std::string_view path) {
         at = slash + 1;
     }
     std::string out = rooted;
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) {
+    for (const std::string &part : parts) {
+        if (!out.empty() && out.back() != '/') {
             out.push_back('/');
         }
-        out += parts[i];
+        out += part;
     }
     return out.empty() ? "." : out;
 }
 
+/// main.go absolute: absolute, already canonical, and not "/".
 bool absolute_path(std::string_view path) {
-    return !path.empty() && path[0] == '/' && go_clean(path) == path && path != "/";
+    return !path.empty() && path[0] == '/' && clean_path(path) == path && path != "/";
 }
 
-/// filepath.Join(DIR, ELEM) for one element (path.Join's clean, as Go's
-/// filepath.Join cleans).
-std::string go_join(std::string_view dir, std::string_view elem) { return join_path(dir, elem); }
-
-/// filepath.Base.
-std::string base_of(std::string_view path) {
-    if (path.empty()) {
-        return ".";
-    }
-    std::string trimmed_path(path);
-    while (trimmed_path.size() > 1 && trimmed_path.back() == '/') {
-        trimmed_path.pop_back();
-    }
-    if (trimmed_path == "/") {
-        return "/";
-    }
-    const auto slash = trimmed_path.rfind('/');
-    return slash == std::string::npos ? trimmed_path : trimmed_path.substr(slash + 1);
-}
-
-/// filepath.Dir.
+/// filepath.Dir: everything before the last '/', Clean'd.
 std::string dir_of(std::string_view path) {
     if (path.empty()) {
         return ".";
@@ -156,16 +137,82 @@ std::string dir_of(std::string_view path) {
     if (slash == std::string::npos) {
         return ".";
     }
-    const std::string dir = trimmed_path.substr(0, slash + 1);
-    return go_clean(dir);
+    return clean_path(trimmed_path.substr(0, slash + 1));
 }
+
+namespace {
 
 // ---- Go's flag package -------------------------------------------------------
 
-/// formatFlagUsage's " (default ...)": a non-zero default is named, a string
-/// one quoted as %q, a number bare (flag.PrintDefaults).
 enum class FlagType { String, Int, Int64, Uint64, List };
 
+/// strconv.ParseInt(base 10, 64); Go's flag package reports any failure as
+/// errParse ("parse error").
+bool parse_go_int(std::string_view text, int64_t &out) {
+    std::size_t at = 0;
+    bool negative = false;
+    if (!text.empty() && (text[0] == '+' || text[0] == '-')) {
+        negative = text[0] == '-';
+        at = 1;
+    }
+    if (at >= text.size()) {
+        return false;
+    }
+    uint64_t acc = 0;
+    for (; at < text.size(); ++at) {
+        if (text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(text[at] - '0');
+        if (acc > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        acc = acc * 10 + digit;
+    }
+    if (negative) {
+        if (acc > static_cast<uint64_t>(INT64_MAX) + 1) {
+            return false;
+        }
+        out = static_cast<int64_t>(0 - acc);
+    } else {
+        if (acc > static_cast<uint64_t>(INT64_MAX)) {
+            return false;
+        }
+        out = static_cast<int64_t>(acc);
+    }
+    return true;
+}
+
+/// strconv.ParseUint(base 10, 64): '-' is a syntax error, '+' allowed.
+bool parse_go_uint(std::string_view text, uint64_t &out) {
+    std::size_t at = 0;
+    if (!text.empty() && text[0] == '-') {
+        return false;
+    }
+    if (!text.empty() && text[0] == '+') {
+        at = 1;
+    }
+    if (at >= text.size()) {
+        return false;
+    }
+    uint64_t acc = 0;
+    for (; at < text.size(); ++at) {
+        if (text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(text[at] - '0');
+        if (acc > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        acc = acc * 10 + digit;
+    }
+    out = acc;
+    return true;
+}
+
+class FlagSet;
+
+/// One flag: its name, type word, usage, default, and where its value lives.
 struct FlagSpec {
     std::string name;
     FlagType type = FlagType::String;
@@ -176,19 +223,74 @@ struct FlagSpec {
     int64_t *dest_int = nullptr;
     uint64_t *dest_uint = nullptr;
     std::vector<std::string> *dest_list = nullptr;
+    /// A parsed int/uint flag's value lives here (the Go variable behind it).
+    std::optional<int64_t> int_value;
+    std::optional<uint64_t> uint_value;
 };
 
-struct FlagSet {
+/// Go's flag.FlagSet with this slice's flags, its parsing statements and its
+/// usage text (defaultUsage/PrintDefaults/UnquoteUsage, flag.go:568-691).
+class FlagSet {
+public:
     std::string name;
     std::vector<FlagSpec> flags;
     std::vector<std::string> positional;
+    /// The failure line of the last failed parse (Go's parseOne message, the
+    /// usage not included): what main.go:134 logs when dispatch returns it.
+    std::string failure_text;
 
-    FlagSpec &define(std::string flag_name, FlagType type, std::string usage) {
-        flags.push_back(FlagSpec{std::move(flag_name), type, std::move(usage), {}, false, nullptr, nullptr, nullptr,
-                                 nullptr});
+    FlagSpec &string_flag(std::string flag_name, std::string usage, std::string *dest) {
+        FlagSpec spec;
+        spec.name = std::move(flag_name);
+        spec.type = FlagType::String;
+        spec.usage = std::move(usage);
+        spec.dest_string = dest;
+        // isZeroValue of a stringValue: the empty string; anything else prints
+        // quoted (%q).
+        spec.has_default = !dest->empty();
+        spec.default_text = go_rune_quote(*dest);
+        flags.push_back(std::move(spec));
+        return flags.back();
+    }
+    FlagSpec &int_flag(std::string flag_name, std::string usage, int64_t dest) {
+        FlagSpec spec;
+        spec.name = std::move(flag_name);
+        spec.type = FlagType::Int;
+        spec.usage = std::move(usage);
+        spec.has_default = dest != 0;
+        spec.default_text = std::to_string(dest);
+        spec.int_value = dest;
+        flags.push_back(std::move(spec));
+        return flags.back();
+    }
+    FlagSpec &int64_flag(std::string flag_name, std::string usage, int64_t dest) {
+        FlagSpec &spec = int_flag(std::move(flag_name), std::move(usage), dest);
+        spec.type = FlagType::Int64;
+        return spec;
+    }
+    FlagSpec &uint_flag(std::string flag_name, std::string usage, uint64_t dest) {
+        FlagSpec spec;
+        spec.name = std::move(flag_name);
+        spec.type = FlagType::Uint64;
+        spec.usage = std::move(usage);
+        spec.has_default = dest != 0;
+        spec.default_text = std::to_string(dest);
+        spec.uint_value = dest;
+        flags.push_back(std::move(spec));
+        return flags.back();
+    }
+    FlagSpec &list_flag(std::string flag_name, std::string usage, std::vector<std::string> *dest) {
+        FlagSpec spec;
+        spec.name = std::move(flag_name);
+        spec.type = FlagType::List;
+        spec.usage = std::move(usage);
+        spec.dest_list = dest;
+        flags.push_back(std::move(spec));
         return flags.back();
     }
 
+    /// The usage text PrintDefaults writes for this set: "Usage of NAME:" and
+    /// one row per flag, sorted by name.
     std::string usage_text() const {
         std::vector<const FlagSpec *> sorted;
         for (const FlagSpec &f : flags) {
@@ -211,16 +313,14 @@ struct FlagSet {
                 row += " ";
                 row += type;
             }
-            if (row.size() <= 4) {
+            if (row.size() <= 4) { // "  -x": the usage shares the line
                 row.push_back('\t');
             } else {
                 row += "\n    \t";
             }
             std::string usage = f->usage;
-            std::size_t at = 0;
-            while ((at = usage.find('\n', at)) != std::string::npos) {
+            for (std::size_t at = 0; (at = usage.find('\n', at)) != std::string::npos; at += 6) {
                 usage.replace(at, 1, "\n    \t");
-                at += 6;
             }
             row += usage;
             if (f->has_default) {
@@ -231,87 +331,29 @@ struct FlagSet {
         return out;
     }
 
-    std::string failf(const std::string &message) {
-        write_fd(STDERR_FILENO, usage_text());
-        return message;
-    }
-
-    /// strconv.ParseInt(base 10, 64): Go's flag package reports every failure
-    /// as errParse ("parse error").
-    static bool parse_int(std::string_view text, int64_t &out) {
-        std::size_t at = 0;
-        bool negative = false;
-        if (!text.empty() && (text[0] == '+' || text[0] == '-')) {
-            negative = text[0] == '-';
-            at = 1;
-        }
-        if (at >= text.size()) {
-            return false;
-        }
-        uint64_t acc = 0;
-        for (; at < text.size(); ++at) {
-            if (text[at] < '0' || text[at] > '9') {
-                return false;
-            }
-            const uint64_t digit = static_cast<uint64_t>(text[at] - '0');
-            if (acc > (UINT64_MAX - digit) / 10) {
-                return false;
-            }
-            acc = acc * 10 + digit;
-        }
-        if (negative) {
-            if (acc > static_cast<uint64_t>(INT64_MAX) + 1) {
-                return false;
-            }
-            out = static_cast<int64_t>(0 - acc);
-        } else {
-            if (acc > static_cast<uint64_t>(INT64_MAX)) {
-                return false;
-            }
-            out = static_cast<int64_t>(acc);
-        }
-        return true;
-    }
-
-    /// strconv.ParseUint(base 10, 64): a leading '-' is a syntax error, a
-    /// leading '+' allowed.
-    static bool parse_uint(std::string_view text, uint64_t &out) {
-        std::size_t at = 0;
-        if (!text.empty() && text[0] == '-') {
-            return false;
-        }
-        if (!text.empty() && text[0] == '+') {
-            at = 1;
-        }
-        if (at >= text.size()) {
-            return false;
-        }
-        uint64_t acc = 0;
-        for (; at < text.size(); ++at) {
-            if (text[at] < '0' || text[at] > '9') {
-                return false;
-            }
-            const uint64_t digit = static_cast<uint64_t>(text[at] - '0');
-            if (acc > (UINT64_MAX - digit) / 10) {
-                return false;
-            }
-            acc = acc * 10 + digit;
-        }
-        out = acc;
-        return true;
-    }
-
-    /// Go's Value.Set on this flag: the failure text, "" on success.
-    static std::string set_value(const FlagSpec &spec, const std::string &value) {
+    /// Go's Value.Set on SPEC: the failure text, "" on success.
+    static std::string set_value(FlagSpec &spec, const std::string &value) {
         switch (spec.type) {
         case FlagType::String:
             *spec.dest_string = value;
             return {};
         case FlagType::Int:
-        case FlagType::Int64:
-            return parse_int(value, *spec.dest_int) ? "" : "parse error";
-        case FlagType::Uint64:
-            return parse_uint(value, *spec.dest_uint) ? "" : "parse error";
+        case FlagType::Int64: {
+            int64_t parsed = 0;
+            if (!parse_go_int(value, parsed)) {
+                return "parse error";
+            }
+            spec.int_value = parsed;
+            return {};
+        }
+        case FlagType::Uint64: {
+            uint64_t parsed = 0;
+            if (!parse_go_uint(value, parsed)) {
+                return "parse error";
+            }
+            spec.uint_value = parsed;
+            return {};
+        }
         case FlagType::List:
             spec.dest_list->push_back(value);
             return {};
@@ -319,10 +361,11 @@ struct FlagSet {
         return {};
     }
 
-    /// flag.FlagSet.Parse: the flags up to the first word that is not one; the
-    /// rest are the positional arguments. A failure prints the failure line and
-    /// the usage on stderr (failf) and returns its exit: a command states a
-    /// usageError (2).
+    /// flag.FlagSet.Parse with ContinueOnError (flag.go:1075-1177). Returns the
+    /// exit code a failure of the flags takes (2 through dispatch's
+    /// usageError; 0 for -h/-help, flag.ErrHelp, which dispatch returns nil on):
+    /// the failure line and the usage are already on stderr. Nothing when the
+    /// words parsed; positional holds what is left.
     std::optional<int> parse(const std::vector<std::string> &args) {
         std::size_t at = 0;
         while (at < args.size()) {
@@ -340,8 +383,7 @@ struct FlagSet {
             }
             std::string flag_name = s.substr(minuses);
             if (flag_name.empty() || flag_name[0] == '-' || flag_name[0] == '=') {
-                write_fd(STDERR_FILENO, failf("bad flag syntax: " + s) + "\n");
-                return kExitUsage;
+                return fail("bad flag syntax: " + s);
             }
             ++at;
             bool has_value = false;
@@ -354,16 +396,23 @@ struct FlagSet {
                     break;
                 }
             }
-            const FlagSpec *spec = nullptr;
-            for (const FlagSpec &f : flags) {
+            FlagSpec *spec = nullptr;
+            for (FlagSpec &f : flags) {
                 if (f.name == flag_name) {
                     spec = &f;
                     break;
                 }
             }
             if (spec == nullptr) {
-                write_fd(STDERR_FILENO, failf("flag provided but not defined: -" + flag_name) + "\n");
-                return kExitUsage;
+                // "help"/"h": f.usage() and flag.ErrHelp; dispatch returns nil
+                // on it (main.go:350-353), so the usage is printed and the
+                // command succeeds. No set here has a bool flag, so the help
+                // special case does not depend on the value.
+                if (flag_name == "help" || flag_name == "h") {
+                    write_fd(STDERR_FILENO, usage_text());
+                    return 0;
+                }
+                return fail("flag provided but not defined: -" + flag_name);
             }
             if (!has_value && at < args.size()) {
                 has_value = true;
@@ -371,59 +420,58 @@ struct FlagSet {
                 ++at;
             }
             if (!has_value) {
-                write_fd(STDERR_FILENO, failf("flag needs an argument: -" + flag_name) + "\n");
-                return kExitUsage;
+                return fail("flag needs an argument: -" + flag_name);
             }
             if (const std::string err = set_value(*spec, value); !err.empty()) {
-                write_fd(STDERR_FILENO,
-                         failf("invalid value " + go_rune_quote(value) + " for flag -" + flag_name + ": " + err) +
-                             "\n");
-                return kExitUsage;
+                return fail("invalid value " + go_rune_quote(value) + " for flag -" + flag_name + ": " + err);
             }
         }
         positional.assign(args.begin() + static_cast<std::ptrdiff_t>(at), args.end());
         return std::nullopt;
     }
+
+    int64_t int_of(const std::string &flag_name) const {
+        for (const FlagSpec &f : flags) {
+            if (f.name == flag_name) {
+                return f.int_value.value_or(0);
+            }
+        }
+        return 0;
+    }
+    uint64_t uint_of(const std::string &flag_name) const {
+        for (const FlagSpec &f : flags) {
+            if (f.name == flag_name) {
+                return f.uint_value.value_or(0);
+            }
+        }
+        return 0;
+    }
+
+private:
+    /// failf: the message, after the usage on stderr; the exit is 2 (a
+    /// usageError in dispatch).
+    std::optional<int> fail(const std::string &message) {
+        write_fd(STDERR_FILENO, usage_text());
+        write_fd(STDERR_FILENO, message + "\n");
+        failure_text = message;
+        return kExitUsage;
+    }
 };
 
-/// configFlag (config.go:234): the -config flag every command but init and
+/// configFlag (config.go:234): the -config every command but init and
 /// journal-points defines.
 void config_flag(FlagSet &flags, std::string &value) {
-    FlagSpec &spec = flags.define("config", FlagType::String, "pipeline config file (default $" + std::string(kConfigEnv) + ")");
-    spec.dest_string = &value;
+    flags.string_flag("config", "pipeline config file (default $" + std::string(kConfigEnv) + ")", &value);
 }
 
-/// The configuration path main.go resolves (config.go loadConfig): -config, or
-/// $BUILD_SNAPSHOTTER_CONFIG.
-std::string config_path_of(const std::string &flag_value) {
-    if (!flag_value.empty()) {
-        return flag_value;
-    }
-    return sysx::get_env(kConfigEnv);
-}
-
-// ---- slog records main.go:134 writes -----------------------------------------
-
-enum class ErrorKind { Usage, Refusal, Failure };
-
-int exit_code_of(ErrorKind kind) {
-    switch (kind) {
-    case ErrorKind::Usage:
-        return kExitUsage;
-    case ErrorKind::Refusal:
-        return 75;
-    case ErrorKind::Failure:
-        break;
-    }
-    return kExitFailure;
-}
+// ---- main.go:134's records ---------------------------------------------------
 
 /// time.Now() as slog's TextHandler writes it: RFC 3339 with milliseconds in
-/// the host's zone. The shape control_sweep.cpp's records use.
+/// the host's zone (the shape control_sweep.cpp's records use).
 std::string slog_time_now() {
     const auto now = sysx::realtime_clock();
-    std::tm local {};
     const time_t seconds = static_cast<time_t>(now.sec);
+    std::tm local {};
     ::localtime_r(&seconds, &local);
     char date[64];
     std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &local);
@@ -431,14 +479,14 @@ std::string slog_time_now() {
     std::strftime(zone, sizeof zone, "%z", &local);
     std::string offset(zone);
     if (offset.size() == 5) {
-        offset.insert(3, ":");
+        offset.insert(3, ":"); // Go prints -07:00; strftime's %z is -0700
     }
     char out[128];
     std::snprintf(out, sizeof out, "%s.%03lld%s", date, static_cast<long long>(now.nsec / 1000000), offset.c_str());
     return out;
 }
 
-/// needsQuoting (slog TextHandler): bare, or strconv.Quote's text.
+/// needsQuoting (slog TextHandler): the bare token, or strconv.Quote's text.
 std::string slog_value(std::string_view value) {
     bool bare = !value.empty();
     for (const char ch : value) {
@@ -452,173 +500,117 @@ std::string slog_value(std::string_view value) {
 }
 
 /// newID()[:12] (ops.go setupLogging invocationID): 12 lowercase hex.
-std::string new_invocation_id() { return new_id().substr(0, 12); }
+std::string new_invocation_id() { return new_id12(); }
 
-/// One slog text record of a dispatched command after setupLogging (ops.go:137):
-/// time, level, msg, component, op, request, invocation, pid, exit.
-std::string command_record(std::string_view op, std::string_view message, const std::string &request,
-                           const std::string &invocation) {
-    std::string out = "time=" + slog_time_now() + " level=ERROR msg=" + slog_value(message);
-    out += " component=" + slog_value(kProgramName);
-    out += " op=" + slog_value(op);
-    out += " request=" + slog_value(request.empty() ? invocation : request);
-    out += " invocation=" + slog_value(invocation);
-    out += " pid=" + std::to_string(static_cast<long>(::getpid()));
-    return out;
-}
-
-/// The last sentence of a state path's error: Go's *PathError "%v" is "OP PATH:
-/// ERR", and a sentence that names one is flung in as it is.
-std::string stat_error_text(std::string_view op, std::string_view path, int err) {
-    return std::string(op) + " " + std::string(path) + ": " + ovl::sys::stdfs::io_error_text(err);
-}
-
-/// The setupLogging the commands share (ops.go:82-148) after the config loaded:
-/// the audit log (cfg.log_file) when one is named, the request line on stderr,
-/// and the process's identity. Returns the failure a command writes, or an
-/// empty optional on success. The audit log is not opened by this slice's
-/// commands: Go's setupLogging opens it from the config, but the record of a
-/// command that fails is the stderr line main.go:134 writes (measured with the
-/// Go binary: `pause -reason ""` records the one line, no audit file).
-struct CommandSession {
+/// What setupLogging gives a process: the op and the invocation id. The
+/// request id is $BUILD_SNAPSHOTTER_REQUEST, or the invocation itself when the
+/// process is its own request (ops.go:88-92).
+struct Session {
     std::string op;
     std::string invocation = new_invocation_id();
     std::string request = sysx::get_env(kRequestEnv);
 
-    CommandSession() = default;
-    explicit CommandSession(std::string name) : op(std::move(name)) {}
+    explicit Session(std::string name) : op(std::move(name)) {}
 
-    void write_failure(std::string_view message, ErrorKind kind) {
-        std::string line = command_record(op, message, request, invocation);
-        line += " exit=" + std::to_string(exit_code_of(kind));
+    std::string request_id() const { return request.empty() ? invocation : request; }
+
+    /// main.go:134's logger.Error(err.Error(), "exit", code), with the
+    /// attributes setupLogging's .With chain attaches (ops.go:140).
+    void failure(std::string_view message, int code) {
+        std::string line = "time=" + slog_time_now() + " level=ERROR msg=" + slog_value(message);
+        line += " component=" + slog_value(kProgramName);
+        line += " op=" + slog_value(op);
+        line += " request=" + slog_value(request_id());
+        line += " invocation=" + slog_value(invocation);
+        line += " pid=" + std::to_string(static_cast<long>(::getpid()));
+        line += " exit=" + std::to_string(code);
+        line.push_back('\n');
+        write_fd(STDERR_FILENO, line);
+    }
+
+    /// A record at LEVEL with ATTRS after the identity (the INFO records
+    /// pause and resume make).
+    void record(std::string_view level, std::string_view message,
+                const std::vector<std::pair<std::string, std::string>> &attrs) {
+        std::string line = "time=" + slog_time_now() + " level=" + std::string(level) + " msg=" + slog_value(message);
+        line += " component=" + slog_value(kProgramName);
+        line += " op=" + slog_value(op);
+        line += " request=" + slog_value(request_id());
+        line += " invocation=" + slog_value(invocation);
+        line += " pid=" + std::to_string(static_cast<long>(::getpid()));
+        for (const auto &[key, value] : attrs) {
+            line += " " + key + "=" + slog_value(value);
+        }
         line.push_back('\n');
         write_fd(STDERR_FILENO, line);
     }
 };
 
-/// The flag refusal Go writes before setupLogging runs: the package logger of
-/// ops.go newLogger, a text handler with component= only, then main.go:134's
-/// logger.Error("flag: ...", "exit", 2). Measured with `init -bogus`: the
-/// usage block, then "level=ERROR msg=\"flag provided but not defined: -bogus\"
-/// component=workspaced exit=2".
-void write_flag_failure(std::string_view message) {
+/// The package logger before setupLogging (ops.go newLogger: component only),
+/// which is what a flag failure (main.go:350) and a config-loader failure
+/// (main.go:370) are logged by; both run before main.go:386's setupLogging.
+/// Measured with the Go binary: `project -x` and `project` without a config
+/// print one record with component= and exit= only, no op, request, invocation
+/// or pid.
+void early_failure(std::string_view message, int code) {
     std::string line = "time=" + slog_time_now() + " level=ERROR msg=" + slog_value(message);
     line += " component=" + slog_value(kProgramName);
-    line += " exit=" + std::to_string(kExitUsage);
+    line += " exit=" + std::to_string(code);
     line.push_back('\n');
     write_fd(STDERR_FILENO, line);
 }
 
-/// The config loader's refusal main.go:370 returns, as control_sweep.cpp
-/// states it for every command: with a log file the record is the audit
-/// session's, without one the early package logger names component only and
-/// exit 1.
-void write_load_failure(const std::string &error) {
-    write_fd(STDERR_FILENO, config_refusal_text(error));
-}
+// ---- state format (identity.go readStateFormat, statefmt.go checkState) ---------
 
-// ---- state format (identity.go readStateFormat, statefmt.go checkState) -----
-
-struct StateFormat {
+struct FormatRecord {
     int version = 1;
     bool recorded = false;
+    /// The trimmed text when the record is not a positive number
+    /// (fine-grained: an int32 the record cannot hold is this too).
+    bool unsupported = false;
+    std::string shown;
+    /// The read failure, when the record could not be read at all.
+    std::string error;
+    bool ok() const { return error.empty() && !unsupported; }
 };
 
-/// readStateFormat: the record's decimal, 1 when no record exists; a record
-/// that is not a positive number is "@UNSUPPORTED" with its trimmed text, and
-/// an unreadable record is an error sentence.
-std::expected<StateFormat, std::string> read_state_format(const std::string &state) {
-    const std::string path = go_join(state, "format_version");
+FormatRecord read_state_format(const std::string &state) {
+    FormatRecord out;
+    const std::string path = join_path(state, "format_version");
     auto read = ovl::sys::stdfs::read(path);
     if (!read) {
         if (read.error() == ENOENT) {
-            return StateFormat{1, false};
+            return out; // format 1, no record
         }
-        return std::unexpected("state format: read " + path + ": " + ovl::sys::stdfs::io_error_text(read.error()));
+        out.error = "state format: read " + path + ": " + ovl::sys::stdfs::io_error_text(read.error());
+        return out;
     }
-    const std::string text = trim_space(std::string_view(reinterpret_cast<const char *>(read->data()), read->size()));
+    const std::string text =
+        trim_space(std::string_view(reinterpret_cast<const char *>(read->data()), read->size()));
     int64_t value = 0;
     if (!atoi_go(text, value) || value < 1) {
-        return std::unexpected("@UNSUPPORTED" + go_rune_quote(text));
+        out.unsupported = true;
+        out.shown = text;
+        return out;
     }
     if (value > INT32_MAX) {
-        return std::unexpected("@UNSUPPORTED" + go_rune_quote(text));
+        out.unsupported = true;
+        out.shown = text;
+        return out;
     }
-    return StateFormat{static_cast<int>(value), true};
+    out.recorded = true;
+    out.version = static_cast<int>(value);
+    return out;
 }
 
-/// unsupportedFormat (identity.go:74): a refusal, exit 75.
+/// unsupportedFormat (identity.go:74): a refusal (exit 75).
 std::string unsupported_format(const std::string &found) {
     return "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
            " reads format " + std::to_string(kStateFormatVersion) +
            " and migrates older ones at the daemon's start): activate a release that supports format " + found;
 }
 
-/// checkStateFormat (identity.go:92): the state must be in this release's
-/// format; an older one is a refusal the daemon migrates at its start.
-struct FormatCheck {
-    int version = 0;
-    ErrorKind kind = ErrorKind::Failure;
-    std::string error;
-    bool ok() const { return error.empty(); }
-};
-
-FormatCheck check_state_format(std::string_view state) {
-    FormatCheck out;
-    auto format = read_state_format(std::string(state));
-    if (!format) {
-        if (format.error().starts_with("@UNSUPPORTED")) {
-            out.kind = ErrorKind::Refusal;
-            out.error = unsupported_format(format.error().substr(std::string_view("@UNSUPPORTED").size()));
-            return out;
-        }
-        out.error = format.error();
-        return out;
-    }
-    out.version = format->version;
-    if (format->version > kStateFormatVersion) {
-        out.kind = ErrorKind::Refusal;
-        out.error = unsupported_format(std::to_string(format->version));
-        return out;
-    }
-    if (format->version < kStateFormatVersion) {
-        out.kind = ErrorKind::Refusal;
-        out.error = "state format " + std::to_string(format->version) + " predates this release's format " +
-                    std::to_string(kStateFormatVersion) + ": the daemon migrates it at its start";
-        return out;
-    }
-    return out;
-}
-
-// ---- project names and records -----------------------------------------------
-
-/// projectNames (project.go:945): every <projects>/*.json by name, Go's Glob
-/// order (sorted).
-std::expected<std::vector<std::string>, std::string> project_names(const EngineConfig &cfg) {
-    std::vector<std::string> names;
-    if (cfg.projects.empty()) {
-        return names;
-    }
-    auto entries = ovl::sys::stdfs::read_dir(cfg.projects);
-    if (!entries) {
-        if (entries.error() == ENOENT) {
-            return names;
-        }
-        return std::unexpected("lstat " + cfg.projects + ": " + ovl::sys::stdfs::io_error_text(entries.error()));
-    }
-    const std::string suffix = ".json";
-    for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
-        if (!entry.ok()) {
-            continue;
-        }
-        if (entry.name.size() > suffix.size() &&
-            entry.name.compare(entry.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            names.push_back(entry.name.substr(0, entry.name.size() - suffix.size()));
-        }
-    }
-    std::sort(names.begin(), names.end());
-    return names;
-}
+// ---- project records -----------------------------------------------------------
 
 ProjectConfig project_config_of(const EngineConfig &cfg) {
     ProjectConfig out;
@@ -638,13 +630,46 @@ std::string project_load_error_text(const IoError &err) {
     return err.text.empty() ? err.to_string() : err.text;
 }
 
-// ---- generation (git_base.go generationOf) -----------------------------------
+/// exitCode (main.go:185) of loadProject's failure: its only usageError is the
+/// name pattern (project.go:424-426).
+int project_error_exit(const IoError &err) { return err.errno_value == EINVAL ? kExitUsage : kExitFailure; }
+
+/// projectNames (project.go:945): every <projects>/*.json by name; a projects
+/// directory that is not there reads as none (Go's Glob), one that cannot be
+/// read is its error.
+std::expected<std::vector<std::string>, std::string> project_names(const EngineConfig &cfg) {
+    std::vector<std::string> names;
+    if (cfg.projects.empty()) {
+        return names;
+    }
+    auto entries = ovl::sys::stdfs::read_dir(cfg.projects);
+    if (!entries) {
+        if (entries.error() == ENOENT) {
+            return names;
+        }
+        return std::unexpected(ovl::sys::stdfs::io_error_text(entries.error()));
+    }
+    const std::string suffix = ".json";
+    for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
+        if (!entry.ok()) {
+            continue;
+        }
+        if (entry.name.size() > suffix.size() &&
+            entry.name.compare(entry.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            names.push_back(entry.name.substr(0, entry.name.size() - suffix.size()));
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// ---- generation (git_base.go generationOf) ---------------------------------------
 
 /// The snapshot of the nearest first-parent ancestor of the published line that
 /// the store holds as committed, in EPOCH; "" when nothing is published.
-std::expected<std::string, std::string> generation_of(const std::string &repo, const std::string &name,
-                                                      int64_t epoch,
-                                                      const std::vector<std::pair<std::string, SnapKind>> &records) {
+std::expected<std::string, std::string>
+generation_of(const std::string &repo, const std::string &name, int64_t epoch,
+              const std::vector<std::pair<std::string, SnapKind>> &records) {
     auto verify = git_in_dir(repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)});
     if (!verify) {
         return std::string{}; // nothing published
@@ -656,7 +681,6 @@ std::expected<std::string, std::string> generation_of(const std::string &repo, c
                                verify.error().to_string());
     }
     const std::string prefix = name + "." + std::to_string(epoch) + ".git-";
-    std::vector<std::string> oids;
     std::size_t at = 0;
     while (at < history->size()) {
         while (at < history->size() && (history->at(at) == ' ' || history->at(at) == '\t' || history->at(at) == '\n')) {
@@ -669,10 +693,7 @@ std::expected<std::string, std::string> generation_of(const std::string &repo, c
         if (at == start) {
             break;
         }
-        oids.push_back(history->substr(start, at - start));
-    }
-    for (const std::string &oid : oids) {
-        const std::string snapshot = prefix + oid;
+        const std::string snapshot = prefix + history->substr(start, at - start);
         for (const std::string &candidate : {snapshot, "flat-" + snapshot}) {
             for (const auto &[record_name, kind] : records) {
                 if (record_name == candidate && kind == SnapKind::Committed) {
@@ -684,14 +705,15 @@ std::expected<std::string, std::string> generation_of(const std::string &repo, c
     return std::string{};
 }
 
-// ---- the commands ------------------------------------------------------------
+// ---- the shared dispatch tail ----------------------------------------------------
 
-/// The config every command but init and journal-points loads (main.go:364):
-/// -config or $BUILD_SNAPSHOTTER_CONFIG, the loader's own refusal when the
-/// file does not read, and validate's sentence when the document does not
-/// validate.
+/// -config, or $BUILD_SNAPSHOTTER_CONFIG; an empty one is the loader's usage
+/// sentence "no config: ...".
 std::string load_command_config(const std::string &flag_value, EngineConfig &cfg) {
-    const std::string path = config_path_of(flag_value);
+    std::string path = flag_value;
+    if (path.empty()) {
+        path = sysx::get_env(kConfigEnv);
+    }
     if (path.empty()) {
         return "no config: pass -config or set $" + std::string(kConfigEnv) + " (create one with `init`)";
     }
@@ -708,7 +730,7 @@ std::string load_command_config(const std::string &flag_value, EngineConfig &cfg
 
 } // namespace
 
-// ---- pause / resume ----------------------------------------------------------
+// ---- pause / resume --------------------------------------------------------------
 
 namespace {
 
@@ -719,51 +741,55 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
     config_flag(flags, config_flag_value);
     std::string reason;
     if (pause) {
-        FlagSpec &spec = flags.define("reason", FlagType::String, "why builds are paused (required)");
-        spec.dest_string = &reason;
-    }
-    if (auto usage = flags.parse(args); usage) {
-        return *usage;
+        flags.string_flag("reason", "why builds are paused (required)", &reason);
     }
     const std::string op = pause ? "pause" : "resume";
-    CommandSession session(op);
+    if (auto code = flags.parse(args); code) {
+        // The flag package's messages are out; main.go:134 logs the parse
+        // error through the logger setupLogging has not built yet
+        // (main.go:350 runs before main.go:386), so the record carries
+        // component and exit only: measured with `project -x`, one record,
+        // component=workspaced exit=2, no op.
+        if (*code != 0) {
+            early_failure(flags.failure_text, *code);
+        }
+        return *code;
+    }
+    Session session(op);
     EngineConfig cfg;
     if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        write_load_failure(error);
+        early_failure(error, kExitFailure);
         return kExitFailure;
     }
     if (!flags.positional.empty()) {
-        session.write_failure(op + " takes no positional arguments", ErrorKind::Usage);
+        session.failure(op + " takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
     if (pause) {
-        if (trimmed(reason).empty()) {
-            session.write_failure("pause requires -reason", ErrorKind::Usage);
+        if (trim_space(reason).empty()) {
+            session.failure("pause requires -reason", kExitUsage);
             return kExitUsage;
         }
-        const std::string path = go_join(cfg.state, "paused");
+        const std::string path = join_path(cfg.state, "paused");
         if (auto wrote = atomic_write(path, reason + "\n"); !wrote) {
-            session.write_failure("pause: " + wrote.error().to_string(), ErrorKind::Failure);
+            session.failure("pause: " + wrote.error().to_string(), kExitFailure);
             return kExitFailure;
         }
-        // logger.Info("admission paused", "reason", reason) -- recorded, and
-        // written to the audit log when the config names one (see the note on
-        // CommandSession: this slice's commands open none). The message is the
-        // whole statement, so a failure after it says nothing more.
+        session.record("INFO", "admission paused", {{"reason", reason}});
         return 0;
     }
-    const std::string path = go_join(cfg.state, "paused");
+    const std::string path = join_path(cfg.state, "paused");
     if (auto removed = ovl::sys::stdfs::remove_file(path); !removed && removed.error() != ENOENT) {
-        session.write_failure("resume: " + ovl::sys::stdfs::io_error_text(removed.error()), ErrorKind::Failure);
+        session.failure("resume: " + ovl::sys::stdfs::io_error_text(removed.error()), kExitFailure);
         return kExitFailure;
     }
+    session.record("INFO", "admission resumed", {});
     return 0;
 }
 
 } // namespace
 
 int run_pause(const std::vector<std::string> &args) { return run_pause_resume(true, args); }
-
 int run_resume(const std::vector<std::string> &args) { return run_pause_resume(false, args); }
 
 int run_check_state(const std::vector<std::string> &args) {
@@ -771,42 +797,44 @@ int run_check_state(const std::vector<std::string> &args) {
     flags.name = "check-state";
     std::string config_flag_value;
     config_flag(flags, config_flag_value);
-    if (auto usage = flags.parse(args); usage) {
-        return *usage;
+    if (auto code = flags.parse(args); code) {
+        if (*code != 0) {
+            early_failure(flags.failure_text, *code);
+        }
+        return *code;
     }
-    CommandSession session("check-state");
+    Session session("check-state");
     EngineConfig cfg;
     if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        write_load_failure(error);
+        early_failure(error, kExitFailure);
         return kExitFailure;
     }
     if (!flags.positional.empty()) {
-        session.write_failure("check-state takes no positional arguments", ErrorKind::Usage);
+        session.failure("check-state takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
-    // checkState (statefmt.go:14): a state directory that is not there is an
-    // error naming both paths, never a format.
+    // checkState (statefmt.go:14): the state directory that is not there is an
+    // error naming the config, never a format.
     auto st = ovl::sys::stdfs::metadata(cfg.state);
     if (!st || !S_ISDIR(st->st_mode)) {
-        std::string error = "check-state: no state found at " + cfg.state + " (config " + cfg.path +
-                            "): nothing to check";
-        session.write_failure(error, ErrorKind::Failure);
+        session.failure("check-state: no state found at " + cfg.state + " (config " + cfg.path + "): nothing to check",
+                        kExitFailure);
         return kExitFailure;
     }
-    auto format = read_state_format(cfg.state);
-    if (!format) {
-        const std::string error =
-            format.error().starts_with("@UNSUPPORTED")
-                ? unsupported_format(format.error().substr(std::string_view("@UNSUPPORTED").size()))
-                : format.error();
-        session.write_failure(error, ErrorKind::Failure);
+    const FormatRecord format = read_state_format(cfg.state);
+    if (!format.error.empty()) {
+        session.failure(format.error, kExitFailure);
         return kExitFailure;
     }
-    if (format->version > kStateFormatVersion) {
-        session.write_failure(unsupported_format(std::to_string(format->version)), ErrorKind::Refusal);
-        return 75;
+    if (format.unsupported) {
+        session.failure(unsupported_format(go_rune_quote(format.shown)), kExitRefused);
+        return kExitRefused;
     }
-    write_fd(STDOUT_FILENO, "state " + cfg.state + " format " + std::to_string(format->version) +
+    if (format.version > kStateFormatVersion) {
+        session.failure(unsupported_format(std::to_string(format.version)), kExitRefused);
+        return kExitRefused;
+    }
+    write_fd(STDOUT_FILENO, "state " + cfg.state + " format " + std::to_string(format.version) +
                                 " accepted (this release reads format " + std::to_string(kStateFormatVersion) +
                                 " and migrates older ones)\n");
     return 0;
@@ -818,29 +846,28 @@ int run_project(const std::vector<std::string> &args) {
     std::string config_flag_value;
     config_flag(flags, config_flag_value);
     std::string project_flag;
-    FlagSpec &project_spec = flags.define("project", FlagType::String, "project name");
-    project_spec.dest_string = &project_flag;
-    if (auto usage = flags.parse(args); usage) {
-        return *usage;
+    flags.string_flag("project", "project name", &project_flag);
+    if (auto code = flags.parse(args); code) {
+        if (*code != 0) {
+            early_failure(flags.failure_text, *code);
+        }
+        return *code;
     }
-    CommandSession session("project");
+    Session session("project");
     EngineConfig cfg;
     if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        write_load_failure(error);
+        early_failure(error, kExitFailure);
         return kExitFailure;
     }
     if (!flags.positional.empty()) {
-        session.write_failure("project takes no positional arguments", ErrorKind::Usage);
+        session.failure("project takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
     // projectCommand (project.go:564): no name lists every stored project.
     if (project_flag.empty()) {
         auto names = project_names(cfg);
         if (!names) {
-            // The name error carries no "lstat ...": projectNames' Glob error
-            // is the filepath.Match or ReadDir error, which reads "lstat DIR:
-            // ERR".
-            session.write_failure(names.error(), ErrorKind::Failure);
+            session.failure(names.error(), kExitFailure);
             return kExitFailure;
         }
         std::string text;
@@ -852,9 +879,9 @@ int run_project(const std::vector<std::string> &args) {
     }
     auto loaded = load_project(project_config_of(cfg), project_flag);
     if (!loaded) {
-        const std::string error = project_load_error_text(loaded.error());
-        session.write_failure(error, loaded.error().errno_value == EINVAL ? ErrorKind::Usage : ErrorKind::Failure);
-        return loaded.error().errno_value == EINVAL ? kExitUsage : kExitFailure;
+        const int code = project_error_exit(loaded.error());
+        session.failure(project_load_error_text(loaded.error()), code);
+        return code;
     }
     const ProjectRecord &record = *loaded;
     std::string text = "repo=" + record.repo + "\n";
@@ -872,41 +899,43 @@ int run_generation(const std::vector<std::string> &args) {
     std::string config_flag_value;
     config_flag(flags, config_flag_value);
     std::string project_flag;
-    FlagSpec &project_spec = flags.define("project", FlagType::String, "project name");
-    project_spec.dest_string = &project_flag;
-    if (auto usage = flags.parse(args); usage) {
-        return *usage;
+    flags.string_flag("project", "project name", &project_flag);
+    if (auto code = flags.parse(args); code) {
+        if (*code != 0) {
+            early_failure(flags.failure_text, *code);
+        }
+        return *code;
     }
-    CommandSession session("generation");
+    Session session("generation");
     EngineConfig cfg;
     if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        write_load_failure(error);
+        early_failure(error, kExitFailure);
         return kExitFailure;
     }
     if (!flags.positional.empty()) {
-        session.write_failure("generation takes no positional arguments", ErrorKind::Usage);
+        session.failure("generation takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
     auto loaded = load_project(project_config_of(cfg), project_flag);
     if (!loaded) {
-        const std::string error = project_load_error_text(loaded.error());
-        const ErrorKind kind = loaded.error().errno_value == EINVAL ? ErrorKind::Usage : ErrorKind::Failure;
-        session.write_failure(error, kind);
-        return exit_code_of(kind);
+        const int code = project_error_exit(loaded.error());
+        session.failure(project_load_error_text(loaded.error()), code);
+        return code;
     }
     const ProjectRecord &record = *loaded;
     // kindOf (base_kind.go:41): a record without a kind is a git base.
     if (!record.kind.empty() && record.kind != "git" && record.kind != "overlay") {
-        session.write_failure("project " + record.name + ": its record names kind " + go_rune_quote(clip_client(record.kind)) +
-                                  ", and this release knows \"git\" and \"overlay\"",
-                              ErrorKind::Failure);
+        session.failure("project " + record.name + ": its record names kind " + go_rune_quote(clip_client(record.kind)) +
+                            ", and this release knows \"git\" and \"overlay\"",
+                        kExitFailure);
         return kExitFailure;
     }
-    // dial and walkRecords: the store must be readable even when the base has
-    // nothing published.
+    // dial and walkRecords: the store must read even when the base has
+    // nothing published (main.go's dial checks the plugin socket first; the
+    // store open is the part of that check this reader can make).
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        session.write_failure(store.error().text, ErrorKind::Failure);
+        session.failure(store.error().text, kExitFailure);
         return kExitFailure;
     }
     std::vector<std::pair<std::string, SnapKind>> records;
@@ -915,25 +944,582 @@ int run_generation(const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        session.write_failure(walked.error().text, ErrorKind::Failure);
+        session.failure(walked.error().text, kExitFailure);
         return kExitFailure;
     }
     std::string generation;
+    // The overlay kind's Generation is not this slice (base_kind.h): its line
+    // is "" and the refusal below says so.
     if (record.kind != "overlay") {
         auto computed = generation_of(record.repo, record.name, record.epoch, records);
         if (!computed) {
-            session.write_failure(computed.error(), ErrorKind::Failure);
+            session.failure(computed.error(), kExitFailure);
             return kExitFailure;
         }
         generation = std::move(*computed);
     }
     if (generation.empty()) {
-        session.write_failure("project " + record.name + ": no snapshot of its published line in epoch " +
-                                  std::to_string(record.epoch) + "; the service recorded it",
-                              ErrorKind::Failure);
+        session.failure("project " + record.name + ": no snapshot of its published line in epoch " +
+                            std::to_string(record.epoch) + "; the service recorded it",
+                        kExitFailure);
         return kExitFailure;
     }
     write_fd(STDOUT_FILENO, generation + "\n");
+    return 0;
+}
+
+
+// ---- init (config.go initPipeline) ---------------------------------------------
+
+namespace {
+
+/// The command's config as initPipeline builds it: every field of Go's Config
+/// in declaration order, with the default its flag names.
+struct InitConfig {
+    std::string root;
+    std::string socket;
+    std::string state;
+    std::string view;
+    std::string log_file;
+    int64_t log_max_bytes = 16LL << 20;
+    int64_t log_keep = 4;
+    int64_t migrations_log_max_bytes = 0;
+    int64_t line_max_bytes = 0;
+    int64_t checkpoint_depth = 24;
+    uint64_t min_free_bytes = 1ULL << 30;
+    uint64_t default_reservation_bytes = 1ULL << 30;
+    uint64_t default_worktree_reservation_bytes = 256ULL << 20;
+    uint64_t max_backend_bytes = 0;
+    std::string user_quota = "auto";
+    int64_t maintenance_every = 8;
+    int64_t maintenance_min_interval_seconds = 60;
+    int64_t maintenance_interval_seconds = 300;
+    int64_t lock_timeout_seconds = 600;
+    int64_t lock_wait_seconds = 3600;
+    int64_t cleanup_timeout_seconds = 30;
+    std::vector<std::string> protect;
+    std::string projects;
+    std::string control = std::string(kDefaultControl);
+    std::vector<std::string> project_paths;
+    int64_t max_clients = 256;
+    int64_t max_clients_per_uid = 0;
+    int64_t read_only_clients = 0;
+    int64_t request_timeout_seconds = 10;
+    int64_t reap_interval_seconds = 60;
+    int64_t sweep_timeout_seconds = 60;
+    int64_t readonly_plugin_timeout_seconds = 10;
+    int64_t restore_timeout_seconds = 1800;
+    uint64_t quota_bytes = 0;
+};
+
+/// Config.validate (config.go:275-417): every problem in Go's order, joined by
+/// "; ". "" when the document is acceptable.
+std::string validate(const InitConfig &c) {
+    std::vector<std::string> problems;
+    const auto add = [&problems](const std::string &text) { problems.push_back(text); };
+    struct Named {
+        const char *key;
+        const std::string *value;
+    };
+    const Named paths[] = {{"root", &c.root}, {"socket", &c.socket}, {"state", &c.state}, {"view", &c.view}};
+    for (const Named &p : paths) {
+        if (!absolute_path(*p.value)) {
+            add(std::string(p.key) + " must be an absolute canonical path other than /, got " + go_rune_quote(*p.value));
+        }
+    }
+    if (!absolute_path(c.control)) {
+        add("control must be an absolute canonical path other than /, got " + go_rune_quote(c.control));
+    }
+    for (const std::string &prefix : c.project_paths) {
+        if (!absolute_path(prefix)) {
+            add("project_paths entry " + go_rune_quote(prefix) + " must be an absolute canonical path other than /");
+        }
+    }
+    if (!c.projects.empty() && !absolute_path(c.projects)) {
+        add("projects must be absolute or empty, got " + go_rune_quote(c.projects));
+    }
+    if (!c.log_file.empty() && !absolute_path(c.log_file)) {
+        add("log_file must be absolute or empty, got " + go_rune_quote(c.log_file));
+    }
+    // No configured path may lie inside (or equal) another configured
+    // directory (config.go:330-350).
+    struct Key {
+        const char *name;
+        const std::string *path;
+    };
+    const Key all[] = {{"root", &c.root},         {"state", &c.state},   {"view", &c.view},
+                       {"projects", &c.projects}, {"log_file", &c.log_file}, {"socket", &c.socket},
+                       {"control", &c.control}};
+    const char *const dirs[] = {"root", "state", "view", "projects"};
+    const char *const inners[] = {"root", "state", "view", "socket", "log_file", "projects", "control"};
+    for (const char *inner : inners) {
+        for (const char *outer : dirs) {
+            if (std::string_view(inner) == outer) {
+                continue;
+            }
+            const std::string *a = nullptr;
+            const std::string *b = nullptr;
+            for (const Key &k : all) {
+                if (std::string_view(k.name) == inner) {
+                    a = k.path;
+                }
+                if (std::string_view(k.name) == outer) {
+                    b = k.path;
+                }
+            }
+            if (a == nullptr || b == nullptr || a->empty() || b->empty()) {
+                continue;
+            }
+            if (*a == *b || a->starts_with(*b + "/")) {
+                add(std::string(inner) + " " + go_rune_quote(*a) + " must not be inside or equal to " + outer + " " +
+                    go_rune_quote(*b));
+            }
+        }
+    }
+    if (c.log_max_bytes < 4096) {
+        add("log_max_bytes must be at least 4096");
+    }
+    if (c.line_max_bytes < 0) {
+        add("line_max_bytes must not be negative (0: default, 1 MiB)");
+    }
+    if (c.log_keep < 1) {
+        add("log_keep must be at least 1");
+    }
+    if (c.migrations_log_max_bytes < 0) {
+        add("migrations_log_max_bytes must not be negative (0: default)");
+    }
+    if (c.checkpoint_depth < 2) {
+        add("checkpoint_depth must be at least 2");
+    }
+    if (c.user_quota != "auto" && c.user_quota != "required" && c.user_quota != "off") {
+        add("user_quota must be auto, required or off, got " + go_rune_quote(c.user_quota));
+    }
+    if (c.maintenance_every < 1) {
+        add("maintenance_every must be at least 1");
+    }
+    if (c.maintenance_interval_seconds < 0) {
+        add("maintenance_interval_seconds must not be negative (0: the default, 300)");
+    }
+    if (c.maintenance_min_interval_seconds < 0) {
+        add("maintenance_min_interval_seconds must not be negative");
+    }
+    if (c.lock_timeout_seconds < 1) {
+        add("lock_timeout_seconds must be at least 1");
+    }
+    if (c.lock_wait_seconds < 1) {
+        add("publication_wait_seconds must be at least 1");
+    }
+    if (c.max_clients < 1) {
+        add("max_clients must be at least 1");
+    }
+    if (c.max_clients_per_uid < 0 || c.read_only_clients < 0) {
+        add("max_clients_per_uid and read_only_clients must not be negative");
+    }
+    if (c.readonly_plugin_timeout_seconds < 0) {
+        add("readonly_plugin_timeout_seconds must not be negative (0 means 10)");
+    }
+    if (c.sweep_timeout_seconds < 1) {
+        add("sweep_timeout_seconds must be at least 1");
+    }
+    if (c.restore_timeout_seconds < 0) {
+        add("restore_timeout_seconds must not be negative (0 means 1800)");
+    }
+    if (c.reap_interval_seconds < 1) {
+        add("reap_interval_seconds must be at least 1");
+    }
+    if (c.request_timeout_seconds < 1) {
+        add("request_timeout_seconds must be at least 1");
+    }
+    if (c.cleanup_timeout_seconds < 1) {
+        add("cleanup_timeout_seconds must be at least 1");
+    }
+    for (const std::string &name : c.protect) {
+        if (name.empty()) {
+            add("protect must not contain empty names");
+        }
+    }
+    std::string joined;
+    for (std::size_t i = 0; i < problems.size(); ++i) {
+        if (i > 0) {
+            joined += "; ";
+        }
+        joined += problems[i];
+    }
+    return joined;
+}
+
+/// The JSON json.MarshalIndent(cfg, "", "  ") writes: Go's struct order, the
+/// omitempty fields left out while zero, and null for an empty slice (Go's
+/// nil slice: "protect": null, not []). encoding/json's escaping of a string.
+std::string config_json(const InitConfig &c) {
+    std::vector<std::pair<std::string, json::Value>> fields;
+    const auto str = [&fields](const char *key, const std::string &value) {
+        fields.emplace_back(key, json::Value::string(value));
+    };
+    const auto num = [&fields](const char *key, uint64_t value) {
+        if (value > static_cast<uint64_t>(INT64_MAX)) {
+            fields.emplace_back(key, json::Value::number(std::to_string(value)));
+        } else {
+            fields.emplace_back(key, json::Value::integer(static_cast<int64_t>(value)));
+        }
+    };
+    const auto omit_zero = [](auto value) { return value != 0; };
+    str("root", c.root);
+    str("socket", c.socket);
+    str("state", c.state);
+    str("view", c.view);
+    str("log_file", c.log_file);
+    num("log_max_bytes", static_cast<uint64_t>(c.log_max_bytes));
+    num("log_keep", static_cast<uint64_t>(c.log_keep));
+    if (omit_zero(c.migrations_log_max_bytes)) {
+        num("migrations_log_max_bytes", static_cast<uint64_t>(c.migrations_log_max_bytes));
+    }
+    if (omit_zero(c.line_max_bytes)) {
+        num("line_max_bytes", static_cast<uint64_t>(c.line_max_bytes));
+    }
+    num("checkpoint_depth", static_cast<uint64_t>(c.checkpoint_depth));
+    num("min_free_bytes", c.min_free_bytes);
+    if (omit_zero(c.default_reservation_bytes)) {
+        num("default_reservation_bytes", c.default_reservation_bytes);
+    }
+    if (omit_zero(c.default_worktree_reservation_bytes)) {
+        num("default_worktree_reservation_bytes", c.default_worktree_reservation_bytes);
+    }
+    num("max_backend_bytes", c.max_backend_bytes);
+    str("user_quota", c.user_quota);
+    num("maintenance_every", static_cast<uint64_t>(c.maintenance_every));
+    num("maintenance_min_interval_seconds", static_cast<uint64_t>(c.maintenance_min_interval_seconds));
+    if (omit_zero(c.maintenance_interval_seconds)) {
+        num("maintenance_interval_seconds", static_cast<uint64_t>(c.maintenance_interval_seconds));
+    }
+    num("lock_timeout_seconds", static_cast<uint64_t>(c.lock_timeout_seconds));
+    num("publication_wait_seconds", static_cast<uint64_t>(c.lock_wait_seconds));
+    num("cleanup_timeout_seconds", static_cast<uint64_t>(c.cleanup_timeout_seconds));
+    if (c.protect.empty()) {
+        fields.emplace_back("protect", json::Value::null());
+    } else {
+        fields.emplace_back("protect", json::Value::strings(c.protect));
+    }
+    if (!c.projects.empty()) {
+        str("projects", c.projects);
+    }
+    str("control", c.control);
+    if (!c.project_paths.empty()) {
+        fields.emplace_back("project_paths", json::Value::strings(c.project_paths));
+    }
+    num("max_clients", static_cast<uint64_t>(c.max_clients));
+    if (omit_zero(c.max_clients_per_uid)) {
+        num("max_clients_per_uid", static_cast<uint64_t>(c.max_clients_per_uid));
+    }
+    if (omit_zero(c.read_only_clients)) {
+        num("read_only_clients", static_cast<uint64_t>(c.read_only_clients));
+    }
+    num("request_timeout_seconds", static_cast<uint64_t>(c.request_timeout_seconds));
+    num("reap_interval_seconds", static_cast<uint64_t>(c.reap_interval_seconds));
+    num("sweep_timeout_seconds", static_cast<uint64_t>(c.sweep_timeout_seconds));
+    num("readonly_plugin_timeout_seconds", static_cast<uint64_t>(c.readonly_plugin_timeout_seconds));
+    num("restore_timeout_seconds", static_cast<uint64_t>(c.restore_timeout_seconds));
+    if (omit_zero(c.quota_bytes)) {
+        num("quota_bytes", c.quota_bytes);
+    }
+    return json::Value::object(std::move(fields)).dump_indent("", "  ");
+}
+
+/// os.MkdirAll(PATH, MODE) with any umask (the init command sets 0027, the
+/// modes do not depend on the caller's), and the mode set on what it makes.
+std::expected<void, std::string> mkdir_all_mode(const std::string &path, mode_t mode) {
+    if (path.empty()) {
+        return std::unexpected(ovl::sys::stdfs::io_error_text(ENOENT));
+    }
+    std::string partial;
+    struct stat st {};
+    std::size_t at = 0;
+    while (at <= path.size()) {
+        const auto slash = path.find('/', at);
+        const std::string part = path.substr(at, slash == std::string::npos ? std::string::npos : slash - at);
+        if (!part.empty()) {
+            partial += (partial.empty() || partial.back() == '/' ? "" : "/") + part;
+            if (::mkdir(partial.c_str(), mode) != 0) {
+                const int err = errno;
+                // stat, as Go's os.MkdirAll does on EEXIST: an existing
+                // directory is success, anything else there is its own error.
+                const bool exists = err == EEXIST && ::stat(partial.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+                if (!exists) {
+                    return std::unexpected("mkdir " + partial + ": " + ovl::sys::stdfs::io_error_text(err));
+                }
+            }
+        } else if (at == 0) {
+            partial = "/";
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        at = slash + 1;
+    }
+    return {};
+}
+
+} // namespace
+
+int run_init(const std::vector<std::string> &args) {
+    // The unit's UMask=0027 (main.go:249-255): init makes the service's
+    // directories, so their modes do not depend on the caller's umask.
+    const mode_t was = ::umask(0027);
+    FlagSet flags;
+    flags.name = "init";
+    InitConfig cfg;
+    std::string out;
+    flags.string_flag("config", "path of the config file to create (required)", &out);
+    FlagSpec &root = flags.string_flag("root", "backend directory (required)", &cfg.root);
+    FlagSpec &socket = flags.string_flag("socket", "plugin socket path inside a private directory (required)", &cfg.socket);
+    FlagSpec &state = flags.string_flag("state", "publication/lease state directory (required)", &cfg.state);
+    FlagSpec &view = flags.string_flag("view", "stable build mount path (required)", &cfg.view);
+    FlagSpec &projects =
+        flags.string_flag("projects", "directory of canonical project repositories and settings (empty: none)", &cfg.projects);
+    flags.string_flag("log-file", "JSON audit log path (empty: stderr only)", &cfg.log_file);
+    FlagSpec &log_max = flags.int64_flag("log-max-bytes", "rotate the audit log at this size", cfg.log_max_bytes);
+    FlagSpec &log_keep = flags.int_flag("log-keep", "rotated audit logs to keep", cfg.log_keep);
+    FlagSpec &migrations = flags.int64_flag("migrations-log-max-bytes",
+                                            "bound of <state>/format_migrations.log (0: 1 MiB)", cfg.migrations_log_max_bytes);
+    FlagSpec &line_max = flags.int64_flag(
+        "line-max-bytes", "bound of one pending output line held in memory while a child prints without newlines (0: 1 MiB)",
+        cfg.line_max_bytes);
+    FlagSpec &checkpoint = flags.int_flag("checkpoint-depth", "flatten a parent chain of this many layers", cfg.checkpoint_depth);
+    FlagSpec &min_free = flags.uint_flag("min-free-bytes", "free bytes required to admit a build", cfg.min_free_bytes);
+    FlagSpec &default_reservation = flags.uint_flag(
+        "default-reservation-bytes",
+        "reservation floor of a ledger job kind other than worktree and folder (B3; none is admitted now)",
+        cfg.default_reservation_bytes);
+    FlagSpec &default_worktree = flags.uint_flag(
+        "default-worktree-reservation-bytes", "reservation of a worktree never measured for its project (B3)",
+        cfg.default_worktree_reservation_bytes);
+    FlagSpec &max_backend = flags.uint_flag("max-backend-bytes", "cap on total snapshot usage; 0 disables", cfg.max_backend_bytes);
+    FlagSpec &user_quota = flags.string_flag("user-quota", "auto, required or off", &cfg.user_quota);
+    FlagSpec &maintenance_every = flags.int_flag("maintenance-every", "sweep on every Nth admission", cfg.maintenance_every);
+    FlagSpec &maintenance_min = flags.int_flag("maintenance-min-interval", "seconds between sweeps forced by low space",
+                                               cfg.maintenance_min_interval_seconds);
+    FlagSpec &maintenance = flags.int_flag("maintenance-interval",
+                                           "seconds between background sweeps of the serving process",
+                                           cfg.maintenance_interval_seconds);
+    FlagSpec &lock_timeout = flags.int_flag("lock-timeout", "seconds to wait for the maintenance lock", cfg.lock_timeout_seconds);
+    FlagSpec &lock_wait =
+        flags.int_flag("publication-wait", "seconds the long lock waits are bounded by", cfg.lock_wait_seconds);
+    FlagSpec &cleanup = flags.int_flag("cleanup-timeout", "seconds allowed for failure-path RPCs", cfg.cleanup_timeout_seconds);
+    FlagSpec &max_clients = flags.int_flag("max-clients", "client connections the daemon serves at once", cfg.max_clients);
+    FlagSpec &max_clients_per_uid = flags.int_flag(
+        "max-clients-per-uid", "of max_clients, connections one peer uid holds at once (0: min(64, max_clients))",
+        cfg.max_clients_per_uid);
+    FlagSpec &read_only_clients =
+        flags.int_flag("read-only-clients", "connections kept beside max_clients for read-only commands (0: 16)",
+                       cfg.read_only_clients);
+    FlagSpec &request_timeout =
+        flags.int_flag("request-timeout", "seconds a client may take to send its request", cfg.request_timeout_seconds);
+    FlagSpec &readonly_plugin = flags.int_flag(
+        "readonly-plugin-timeout",
+        "seconds each plugin call of status, list and ps may take before it fails naming the operation",
+        cfg.readonly_plugin_timeout_seconds);
+    FlagSpec &sweep_timeout = flags.int_flag(
+        "sweep-timeout", "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)",
+        cfg.sweep_timeout_seconds);
+    FlagSpec &quota = flags.uint_flag("quota-bytes", "the service's configured user quota (0: none configured)", cfg.quota_bytes);
+    FlagSpec &restore = flags.int_flag(
+        "restore-timeout",
+        "seconds one project's restore (its seed) may run after a store loss before it is killed and retried later",
+        cfg.restore_timeout_seconds);
+    FlagSpec &reap = flags.int_flag("reap-interval",
+                                    "seconds between the daemon's removals of abandoned transient snapshots",
+                                    cfg.reap_interval_seconds);
+    std::vector<std::string> protect;
+    flags.list_flag("protect", "snapshot name every sweep keeps (repeatable)", &protect);
+    std::vector<std::string> project_paths;
+    flags.list_flag("project-path", "directory under which project paths may lie (repeatable)", &project_paths);
+    flags.string_flag("control", "the daemon's control socket for clients", &cfg.control);
+    if (auto code = flags.parse(args); code) {
+        // init's dispatch prints the usage of the program on an unknown command
+        // only; a flag error is flag.ExitOnError's os.Exit(2) after the flag
+        // package wrote its own messages, and the record is main's (main.go:134
+        // is not reached: initPipeline exits). Measured: `init -bogus` prints
+        // the usage block and "flag provided but not defined: -bogus" on stderr
+        // and exits 2, with no slog record.
+        return *code;
+    }
+    // The flag values land in cfg through the spec's parsed int/uint values.
+    cfg.log_max_bytes = log_max.int_value.value_or(cfg.log_max_bytes);
+    cfg.log_keep = log_keep.int_value.value_or(cfg.log_keep);
+    cfg.migrations_log_max_bytes = migrations.int_value.value_or(cfg.migrations_log_max_bytes);
+    cfg.line_max_bytes = line_max.int_value.value_or(cfg.line_max_bytes);
+    cfg.checkpoint_depth = checkpoint.int_value.value_or(cfg.checkpoint_depth);
+    cfg.min_free_bytes = min_free.uint_value.value_or(cfg.min_free_bytes);
+    cfg.default_reservation_bytes = default_reservation.uint_value.value_or(cfg.default_reservation_bytes);
+    cfg.default_worktree_reservation_bytes =
+        default_worktree.uint_value.value_or(cfg.default_worktree_reservation_bytes);
+    cfg.max_backend_bytes = max_backend.uint_value.value_or(cfg.max_backend_bytes);
+    cfg.maintenance_every = maintenance_every.int_value.value_or(cfg.maintenance_every);
+    cfg.maintenance_min_interval_seconds =
+        maintenance_min.int_value.value_or(cfg.maintenance_min_interval_seconds);
+    cfg.maintenance_interval_seconds = maintenance.int_value.value_or(cfg.maintenance_interval_seconds);
+    cfg.lock_timeout_seconds = lock_timeout.int_value.value_or(cfg.lock_timeout_seconds);
+    cfg.lock_wait_seconds = lock_wait.int_value.value_or(cfg.lock_wait_seconds);
+    cfg.cleanup_timeout_seconds = cleanup.int_value.value_or(cfg.cleanup_timeout_seconds);
+    cfg.max_clients = max_clients.int_value.value_or(cfg.max_clients);
+    cfg.max_clients_per_uid = max_clients_per_uid.int_value.value_or(cfg.max_clients_per_uid);
+    cfg.read_only_clients = read_only_clients.int_value.value_or(cfg.read_only_clients);
+    cfg.request_timeout_seconds = request_timeout.int_value.value_or(cfg.request_timeout_seconds);
+    cfg.readonly_plugin_timeout_seconds = readonly_plugin.int_value.value_or(cfg.readonly_plugin_timeout_seconds);
+    cfg.sweep_timeout_seconds = sweep_timeout.int_value.value_or(cfg.sweep_timeout_seconds);
+    cfg.quota_bytes = quota.uint_value.value_or(cfg.quota_bytes);
+    cfg.restore_timeout_seconds = restore.int_value.value_or(cfg.restore_timeout_seconds);
+    cfg.reap_interval_seconds = reap.int_value.value_or(cfg.reap_interval_seconds);
+    cfg.protect = protect;
+    cfg.project_paths = project_paths;
+    (void)root;
+    (void)socket;
+    (void)state;
+    (void)view;
+    (void)projects;
+    (void)user_quota;
+    ::umask(was);
+
+    const auto usage_error = [](const std::string &message) {
+        // initPipeline returns a usageError before setupLogging runs: the early
+        // package logger's record, component=workspaced exit=2 (measured:
+        // `init` with a relative -config prints exactly that line).
+        early_failure(message, kExitUsage);
+        return kExitUsage;
+    };
+    if (!flags.positional.empty() || !absolute_path(out)) {
+        return usage_error("init requires an absolute -config path and no positional arguments");
+    }
+    if (const std::string problems = validate(cfg); !problems.empty()) {
+        return usage_error(problems);
+    }
+    // The directories initPipeline makes, each with its own mode
+    // (config.go:471-492).
+    const auto state_dir = [&](const char *name) { return join_path(cfg.state, name); };
+    const std::vector<std::pair<std::string, mode_t>> dirs = {
+        {cfg.root, 0700},
+        {dir_of(cfg.socket), 0700},
+        {cfg.state, 0700},
+        {state_dir("leases"), 0700},
+        {state_dir("locks"), 0700},
+        {state_dir("mnt"), 0700},
+    };
+    // The modes above are the final ones: Go's main.go set UMask=0027 for init
+    // (main.go:249-255) and every directory it makes carries the mode its call
+    // passes, so mkdir_all_mode applies the mode itself.
+    for (const auto &[dir, mode] : dirs) {
+        if (auto made = mkdir_all_mode(dir, mode); !made) {
+            early_failure("init: create " + dir + ": " + made.error(), kExitFailure);
+            return kExitFailure;
+        }
+    }
+    if (!cfg.projects.empty()) {
+        if (auto made = mkdir_all_mode(cfg.projects, 0750); !made) {
+            early_failure("init: create projects " + made.error(), kExitFailure);
+            return kExitFailure;
+        }
+    }
+    if (auto made = mkdir_all_mode(cfg.view, 0755); !made) {
+        early_failure("init: create view " + cfg.view + ": " + made.error(), kExitFailure);
+        return kExitFailure;
+    }
+    {
+        auto entries = ovl::sys::stdfs::read_dir(cfg.view);
+        const std::string err_text = entries ? "<nil>" : ovl::sys::stdfs::io_error_text(entries.error());
+        if (!entries || !entries->empty()) {
+            early_failure("init: view " + cfg.view + " must be an empty directory (err=" + err_text + ")", kExitFailure);
+            return kExitFailure;
+        }
+    }
+    if (!cfg.log_file.empty()) {
+        if (auto made = mkdir_all_mode(dir_of(cfg.log_file), 0750); !made) {
+            early_failure("init: create log directory: " + made.error(), kExitFailure);
+            return kExitFailure;
+        }
+    }
+    // migrateState: a new state records this release's format. The migration
+    // ladder is empty (the port reads one format), and a recorded format it
+    // does not read is the refusal identity.go's unsupportedFormat states.
+    Layout layout;
+    layout.root = cfg.root;
+    layout.state = cfg.state;
+    layout.projects = cfg.projects;
+    layout.control = cfg.control;
+    {
+        const FormatRecord format = read_state_format(cfg.state);
+        std::string error;
+        int code = kExitFailure;
+        if (!format.error.empty()) {
+            error = format.error;
+        } else if (format.unsupported) {
+            error = unsupported_format(go_rune_quote(format.shown));
+            code = kExitRefused;
+        } else if (format.version > kStateFormatVersion) {
+            error = unsupported_format(std::to_string(format.version));
+            code = kExitRefused;
+        } else if (format.version < kStateFormatVersion) {
+            error = unsupported_format(std::to_string(format.version));
+            code = kExitRefused;
+        }
+        if (!error.empty()) {
+            early_failure("init: " + error, code);
+            return code;
+        }
+        if (!format.recorded || format.version != kStateFormatVersion) {
+            if (auto wrote = write_format_version(layout, kStateFormatVersion); !wrote) {
+                early_failure("init: state format migration: record format " + std::to_string(kStateFormatVersion) +
+                                  ": " + wrote.error().to_string(),
+                              kExitFailure);
+                return kExitFailure;
+            }
+        }
+    }
+    // writeStoreID: the store's identity, compared by the daemon at every
+    // start.
+    if (auto wrote = write_store_id(layout); !wrote) {
+        early_failure("init: " + wrote.error().to_string(), kExitFailure);
+        return kExitFailure;
+    }
+    const std::string data = config_json(cfg);
+    const int fd = ::open(out.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        const int err = errno;
+        early_failure("init: create config " + out + " (refusing to overwrite): open " + out + ": " +
+                          ovl::sys::stdfs::io_error_text(err),
+                      kExitFailure);
+        return kExitFailure;
+    }
+    const std::string body = data + "\n";
+    bool wrote_ok = true;
+    std::string write_error;
+    {
+        std::string_view bytes(body);
+        while (!bytes.empty()) {
+            auto n = ovl::sys::write(fd, bytes);
+            if (!n || *n == 0) {
+                wrote_ok = false;
+                write_error = ovl::sys::stdfs::io_error_text(n.error().err);
+                break;
+            }
+            bytes.remove_prefix(*n);
+        }
+    }
+    if (wrote_ok) {
+        if (auto synced = ovl::sys::fsync(fd); !synced) {
+            wrote_ok = false;
+            write_error = ovl::sys::stdfs::io_error_text(synced.error().err);
+        }
+    }
+    if (::close(fd) != 0 && wrote_ok) {
+        wrote_ok = false;
+        write_error = ovl::sys::stdfs::io_error_text(errno);
+    }
+    // (Go joins the write, sync and close errors; the first is the sentence.)
+    if (!wrote_ok) {
+        early_failure("init: write config " + out + ": " + write_error, kExitFailure);
+        return kExitFailure;
+    }
+    write_fd(STDOUT_FILENO, out + "\n");
     return 0;
 }
 

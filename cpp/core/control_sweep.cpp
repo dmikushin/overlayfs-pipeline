@@ -421,7 +421,7 @@ bool strconv_printable(char32_t rune) {
 // as \x, \u or \U, and \a \b \f \n \r \t \v have their short forms
 // (quote.go appendEscapedRune, measured with probe S7). Public: the commands
 // of commands_ops.cpp quote their %q with it (control_sweep.hpp).
-std::string go_rune_quote(std::string_view text) {
+std::string go_rune_quote_impl(std::string_view text) {
     std::string out = "\"";
     for (std::size_t at = 0; at < text.size();) {
         const auto lead = static_cast<unsigned char>(text[at]);
@@ -526,9 +526,9 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
 }
 
 // The two helpers commands_ops.cpp shares (control_sweep.hpp).
-std::string go_rune_quote(std::string_view text) { return go_rune_quote_impl(text); }
+std::string go_rune_quote(std::string_view text) { return ::ws::go_rune_quote_impl(text); }
 
-bool atoi_go(std::string_view text, int64_t &out) { return atoi_go_impl(text, out); }
+bool atoi_go(std::string_view text, int64_t &out) { return ::ws::atoi_go_impl(text, out); }
 
 } // namespace
 
