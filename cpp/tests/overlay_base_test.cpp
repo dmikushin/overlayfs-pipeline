@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstring>
 #include <expected>
+#include <future>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1045,7 +1046,10 @@ TEST(OverlayBase, UpLoadsANestedFolderBlock) {
 TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
     ws::test::TempDir dir;
     ws::OverlayConfig cfg = config_of(dir.path());
-    cfg.lock_timeout = std::chrono::seconds{2};
+    // An hour: a reclaim that waits on the busy base's up lock cannot return
+    // before this expires, so only a reclaim that skips can return inside the
+    // 60 s fail-safe below.
+    cfg.lock_timeout = std::chrono::hours{1};
     auto write_base = [&](const std::string &name) {
         write_file(cfg.layout.projects + "/" + name + ".json",
                    "{\"file\":\"x\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n");
@@ -1061,115 +1065,37 @@ TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
     write_base("free");
     MissingStore store;
     // "Does not wait" is an event, not a duration. A wall clock said otherwise
-    // under load: 409 ms and 2870 ms against a 400 ms bound, correct code both
-    // times (2026-12-16).
+    // under load: 409 ms and 2870 ms against a 400 ms bound on 2026-12-16,
+    // correct code both times; strace -T showed the call's time going to fsync
+    // (up to 227 ms per fsync over two bases), so that bound measured the disk.
     //
-    // The call through the release: this test lets the lock go first, and then
-    // the caller makes a reclaim call sized to fit in the 60 s deadline. A call
-    // that returned while the lock was still held did not wait on it; a call
-    // still running after the release may have waited and cannot pass. Calling
-    // through the release, rather than letting go the instant a call returns,
-    // keeps this test's own steps out of the window the call is checked in.
+    // Here waiting is unbounded on the code's own terms. This thread holds the
+    // busy base's up lock for the whole call. acquire_up_lock waits 0 and
+    // refuses at once; a wait would be acquire_up_lock_within(cfg.lock_timeout)
+    // and that timeout is one hour, so a reclaim that waits cannot return
+    // within the 60 s fail-safe, whatever the disk does. The 60 s is a guard
+    // against hanging, not the property: no passing run depends on its value.
     //
-    // A waiting call and a skipping one return the same thing - the wait runs
-    // out at lock_timeout and reclaim_overlay_archives continues - so neither
-    // result nor the busy base tells them apart; the lock still being held when
-    // the call returned is the property.
-    //
-    // Two answers to "was the lock still held" failed before this one. A flag
-    // both the caller and this test wrote and read could be read across the
-    // holder's release, and a flag the holder read just after a release cannot
-    // tell a skip's return from that release. Now each fact has one writer and
-    // one reader, all ordered by atomics: this test writes released, the holder
-    // reads it; the call's thread writes returned, this test reads it; the
-    // holder writes held_at_release, read after the join.
-    //
-    // A flag once set stays set, so a waiting call that did return in those
-    // few microseconds would be indistinguishable from a call that returned
-    // after the release, and so would pass. It did not pass against the
-    // waiter mutant when measured; a strict proof would have to order the
-    // return before the release, which no flock API gives a skip.
-    //
-    // The 60 s deadline below fails instead of hanging when the call never
-    // returns; it is not the property, and no passing run depends on its value.
-    int release[2] = {-1, -1};
-    int let_go[2] = {-1, -1};
-    ASSERT_EQ(::pipe(release), 0);
-    ASSERT_EQ(::pipe(let_go), 0);
-    std::atomic<bool> acquired{false};
-    std::atomic<bool> caller_ran{false};
-    std::atomic<bool> returned{false};
-    // This test writes; the holder alone reads.
-    std::atomic<bool> released{false};
-    // The holder writes; this test alone reads, after the join.
-    std::atomic<bool> held_at_release{false};
-    std::atomic<bool> holder_done{false};
-    // The holder closes its own read ends, after the lock is gone: a closed read
-    // end under a live writer is SIGPIPE, and a reader that hit EOF at once
-    // would drop the lock the test means to keep.
-    std::thread holder([&] {
-        auto lock = ws::acquire_up_lock(cfg, "busy", "holding the base");
-        EXPECT_TRUE(lock.has_value()) << lock.error().to_string();
-        acquired = true;
-        char go = 0;
-        while (::read(release[0], &go, 1) < 0 && errno == EINTR) {
-        }
-        ::close(release[0]);
-        if (!returned) {
-            held_at_release = true;
-        } else {
-            // Let the call that did return finish before the lock moves on.
-            while (!caller_ran) {
-                std::this_thread::yield();
-            }
-        }
-        while (::read(let_go[0], &go, 1) < 0 && errno == EINTR) {
-        }
-        ::close(let_go[0]);
-        holder_done = true;
-    });
-    while (!acquired && !holder_done) {
-        std::this_thread::yield();
+    // On a fail this thread releases the lock and the future's thread then
+    // finishes against a free lock (one 20 ms poll), so the fixture unwinds and
+    // the 1 h is never paid.
+    auto held = ws::acquire_up_lock(cfg, "busy", "holding the base");
+    ASSERT_TRUE(held.has_value()) << held.error().to_string();
+    auto fut = std::async(std::launch::async, [&] { return ws::reclaim_overlay_archives(cfg, store); });
+    const auto status = fut.wait_for(std::chrono::seconds{60});
+    const bool skipped = status == std::future_status::ready;
+    if (skipped) {
+        // Still held while the call is back: the busy base's archive stays, and
+        // nothing else was skipped.
+        EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "busy", 1)));
+        EXPECT_FALSE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 1)));
+        EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 2)));
     }
-    EXPECT_TRUE(acquired) << "the holder did not take the busy base's lock";
-    // A call that fits in the deadline whatever it does: a skip takes
-    // microseconds, a wait one lock_timeout of 2 s, and 60 s leaves room for
-    // both to be wrong slowly.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
-    std::expected<void, ws::IoError> reclaimed;
-    std::thread caller([&] {
-        while (!released) {
-            std::this_thread::yield();
-        }
-        reclaimed = ws::reclaim_overlay_archives(cfg, store);
-        returned = true;
-        caller_ran = true;
-    });
-    released = true;
-    const char go = 'x';
-    EXPECT_EQ(::write(release[1], &go, 1), 1);
-    ::close(release[1]);
-    while (!returned && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{2});
-    }
-    const bool stuck = !returned;
-    EXPECT_FALSE(stuck) << "reclaim_overlay_archives did not return within 60 s";
-    EXPECT_FALSE(held_at_release) << "the lock was released before the reclaim call returned";
-    EXPECT_EQ(::write(let_go[1], &go, 1), 1);
-    ::close(let_go[1]);
-    if (stuck) {
-        holder.detach();
-        caller.detach();
-        return;
-    }
-    caller.join();
-    holder.join();
+    held = ws::UpLock{};
+    EXPECT_TRUE(skipped) << "reclaim waited on a held up lock instead of skipping the busy base";
+    auto reclaimed = fut.get();
     ASSERT_TRUE(reclaimed.has_value()) << reclaimed.error().to_string();
-    EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "busy", 1)));
-    EXPECT_FALSE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 1)));
-    EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 2)));
 }
-
 #if defined(WS_TESTHOOKS)
 
 TEST(OverlayBase, KillPointsDieInAForkedChild) {
