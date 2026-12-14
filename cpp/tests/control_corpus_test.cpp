@@ -7,6 +7,7 @@
 
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -236,36 +237,13 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
     return b;
 }
 
-// The config a request child reads (BUILD_SNAPSHOTTER_CONFIG): a fresh
-// pipeline laid out as protocol_corpus_test.go's initPipeline lays it out,
-// none of its directories created. The sweep request only needs the file:
-// its commands create what they open (openStoreShared makes the store, the
-// lock helpers make state/locks). The Go corpus is driven with the same
-// layout, so both engines run `sweep` against a store and a state that do
-// not exist yet -- that is the store an empty pipeline has.
-std::string write_corpus_config(const std::string &root) {
-    const std::string path = root + "/config.json";
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out << "{\n"
-           "  \"root\": \"" + root + "/root\",\n"
-           "  \"socket\": \"" + root + "/s/plugin.sock\",\n"
-           "  \"state\": \"" + root + "/state\",\n"
-           "  \"view\": \"" + root + "/view\",\n"
-           "  \"log_file\": \"" + root + "/audit.jsonl\",\n"
-           "  \"projects\": \"" + root + "/projects\",\n"
-           "  \"project_paths\": [\"" + root + "/src\"],\n"
-           "  \"lock_timeout_seconds\": 600,\n"
-           "  \"sweep_timeout_seconds\": 60\n"
-           "}\n";
-    return path;
-}
 
 class Server {
 public:
     explicit Server(std::string dir, bool hold = false, int cleanup = 1, int request_timeout = 1)
         : dir_(std::move(dir)), sock_(dir_ + "/s/control.sock"), ready_(dir_ + "/ready"), log_(dir_ + "/server.log"),
           hold_(hold), cleanup_(cleanup), request_timeout_(request_timeout),
-          config_(write_corpus_config(dir_)) {}
+          config_(ws::test::write_corpus_config(dir_)) {}
     ~Server() { stop(); }
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;

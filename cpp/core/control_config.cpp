@@ -438,53 +438,39 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         // engine.Config" (the type's package name, not main.Config).
         return std::unexpected("config loader: parse " + at + ": " + type_error(*parsed, "engine.Config", "engine.Config", false));
     }
-    // The decoded fields: the document's members in file order, LAST wins
-    // (encoding/json decodes an object into a struct member by member), so a
-    // key twice is its later value.
-    std::vector<std::pair<std::string, const json::Value *>> members;
+    // The document's members in file order: the keys, whose values are taken
+    // by name (Value::field) at each use.
+    std::vector<std::string> members;
     for (const auto &[key, value] : parsed->object()) {
-        members.emplace_back(key, &value);
-    }
-    // Unknown fields sort into the decoder's map first and are reported in
-    // that order, nearest the struct's fields (encoding/json stores them in
-    // a map and ranges over it): the first unknown field Go's decoder tries
-    // is the smallest name.
-    std::string unknown;
-    for (const auto &[key, value] : members) {
         (void)value;
-        if (!known_key(key) && (unknown.empty() || key < unknown)) {
-            unknown = key;
-        }
+        members.push_back(key);
     }
-    if (!unknown.empty()) {
-        return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(unknown));
-    }
-    // The struct's values with the types their Go fields take: a document
-    // member's value decoded into the field, in file order, and the refused
-    // one is the FIRST the decoder meets (a null is no value: Go leaves the
-    // zero and moves on).
-    auto last = [&](std::string_view key) -> const json::Value * {
-        for (auto rs = members.rbegin(); rs != members.rend(); ++rs) {
-            if (rs->first == key) {
-                return rs->second;
-            }
+    // The decode walks the file: the first member Go cannot take is the one
+    // reported, whether it is a key the struct does not have or a value its
+    // field refuses (measured: an unknown key before a badly typed one is the
+    // unknown key, and after it the bad type).
+    for (const std::string &key : members) {
+        const json::Value *value = parsed->field(key);
+        if (!known_key(key)) {
+            return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(key));
         }
-        return nullptr;
-    };
-    for (const auto &[key, value] : members) {
         std::string_view go_type;
-        if (!go_type_of(key, go_type) || value->kind() == json::Value::Kind::Null) {
+        const bool typed = go_type_of(key, go_type);
+        if (!typed || value->kind() == json::Value::Kind::Null) {
             continue;
         }
-        if (go_type == kString && value->kind() != json::Value::Kind::String) {
-            return std::unexpected("config loader: parse " + at + ": " + type_error(*value, "Config." + std::string(key), go_type, true));
-        }
-        if (go_type == kInt && value->kind() != json::Value::Kind::Int) {
-            return std::unexpected("config loader: parse " + at + ": " + type_error(*value, "Config." + std::string(key), go_type, true));
+        // A value the field's Go type does not take: a string field refuses
+        // every kind but string, an int field every kind but a number.
+        const bool refused = (go_type == kString && value->kind() != json::Value::Kind::String) ||
+                             (go_type == kInt && value->kind() != json::Value::Kind::Int);
+        if (refused) {
+            return std::unexpected("config loader: parse " + at + ": " +
+                                   type_error(*value, "Config." + std::string(key), go_type, true));
         }
         if (go_type == kStrings) {
             if (value->kind() != json::Value::Kind::Array) {
-                return std::unexpected("config loader: parse " + at + ": " + type_error(*value, "Config." + std::string(key), go_type, true));
+                return std::unexpected("config loader: parse " + at + ": " +
+                                       type_error(*value, "Config." + std::string(key), go_type, true));
             }
             // An element's refusal names the index and the element's Go type,
             // and not the struct: "json: cannot unmarshal number into
@@ -498,6 +484,20 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
             }
         }
     }
+    // The struct's values: the document's members decoded into their fields,
+    // in file order, LAST wins (encoding/json decodes an object member by
+    // member, so a key twice is its later value; measured). A null is no
+    // value: Go leaves the field's zero and moves on.
+    auto last = [&](std::string_view key) -> const json::Value * {
+        const json::Value *found = nullptr;
+        for (const std::string &member : members) {
+            const json::Value *value = parsed->field(member);
+            if (member == key && value != nullptr && !value->is_null()) {
+                found = value; // the later a key appears, the later it wins
+            }
+        }
+        return found;
+    };
     ControlConfig cfg;
     cfg.path = at;
     auto text_of = [&](std::string_view key) {

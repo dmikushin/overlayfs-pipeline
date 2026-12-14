@@ -7,6 +7,7 @@
 #include "core/control_client.hpp"
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -734,23 +735,10 @@ TEST(ControlClient, CorpusAgainstCppServer) {
     ASSERT_EQ(corpus_cases().size(), 29u);
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    ::mkdir((dir.path() + "/src").c_str(), 0700);
+    // The corpus config is Go's init output (corpus_config.hpp); /src comes
+    // with it.
+    ws::test::write_corpus_config(dir.path());
     ::mkdir((dir.path() + "/src/alpha").c_str(), 0700);
-    {
-        const std::string root = dir.path();
-        std::ofstream out(root + "/config.json", std::ios::binary | std::ios::trunc);
-        out << "{\n"
-               "  \"root\": \"" + root + "/root\",\n"
-               "  \"socket\": \"" + root + "/s/plugin.sock\",\n"
-               "  \"state\": \"" + root + "/state\",\n"
-               "  \"view\": \"" + root + "/view\",\n"
-               "  \"log_file\": \"" + root + "/audit.jsonl\",\n"
-               "  \"projects\": \"" + root + "/projects\",\n"
-               "  \"project_paths\": [\"" + root + "/src\"],\n"
-               "  \"lock_timeout_seconds\": 600,\n"
-               "  \"sweep_timeout_seconds\": 60\n"
-               "}\n";
-    }
     CppServer server(dir.path());
     ASSERT_TRUE(server.start());
     EnvGuard guard(std::string(ws::control::kControlEnv), server.sock());

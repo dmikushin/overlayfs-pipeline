@@ -177,12 +177,12 @@ void RunCases(const FormatCase *cases, std::size_t count) {
 TEST(ControlSweepGoValues, StateFormatRefusalsAreGoS) {
     static const FormatCase kCases[] = {
         {{50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
-        {{103, 97, 114, 98, 97, 103, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 7, 75, "msg=\"state format \\\"garbage\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"garbage\\\"\" component=workspaced exit=75"},
-        {{48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 75, "msg=\"state format \\\"0\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"0\\\"\" component=workspaced exit=75"},
-        {{45, 49, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 2, 75, "msg=\"state format \\\"-1\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"-1\\\"\" component=workspaced exit=75"},
+        {{103, 97, 114, 98, 97, 103, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 7, 75, "msg=\"state format \"garbage\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"garbage\"\" component=workspaced exit=75"},
+        {{48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 75, "msg=\"state format \"0\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"0\"\" component=workspaced exit=75"},
+        {{45, 49, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 2, 75, "msg=\"state format \"-1\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"-1\"\" component=workspaced exit=75"},
         {{43, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 2, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
         {{48, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 2, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
-        {{32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 75, "msg=\"state format \\\"\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"\\\"\" component=workspaced exit=75"},
+        {{32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 75, "msg=\"state format \"\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"\"\" component=workspaced exit=75"},
         {{50, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 2, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
         {{9, 50, 13, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 4, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
         {{10, 32, 50, 32, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 5, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
@@ -192,11 +192,11 @@ TEST(ControlSweepGoValues, StateFormatRefusalsAreGoS) {
         {{226, 128, 168, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 4, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
         {{50, 227, 128, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 4, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
         {{11, 50, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 3, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
-        {{57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57}, 20, 75, "msg=\"state format \\\"99999999999999999999\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"99999999999999999999\\\"\" component=workspaced exit=75"},
-        {{50, 32, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 3, 75, "msg=\"state format \\\"2 2\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"2 2\\\"\" component=workspaced exit=75"},
-        {{49, 101, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 3, 75, "msg=\"state format \\\"1e2\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"1e2\\\"\" component=workspaced exit=75"},
-        {{48, 120, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 3, 75, "msg=\"state format \\\"0x2\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"0x2\\\"\" component=workspaced exit=75"},
-        {{194, 133, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 2, 75, "msg=\"state format \\\"\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"\\\"\" component=workspaced exit=75"},
+        {{57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57}, 20, 75, "msg=\"state format \"99999999999999999999\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"99999999999999999999\"\" component=workspaced exit=75"},
+        {{50, 32, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 3, 75, "msg=\"state format \"2 2\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"2 2\"\" component=workspaced exit=75"},
+        {{49, 101, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 3, 75, "msg=\"state format \"1e2\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"1e2\"\" component=workspaced exit=75"},
+        {{48, 120, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 3, 75, "msg=\"state format \"0x2\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"0x2\"\" component=workspaced exit=75"},
+        {{194, 133, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 2, 75, "msg=\"state format \"\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \"\"\" component=workspaced exit=75"},
     };
     RunCases(kCases, sizeof kCases / sizeof kCases[0]);
 }
@@ -215,58 +215,78 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         std::vector<const char *> keys;
         int code;
         const char *message;
+        // Members written after the baseline's last one, no '}' closed
+        // (a key twice, judged as encoding/json decodes it): nullptr when none.
+        const char *appended;
     };
     static const Case kCases[] = {
-        {"unknown-field", "{\"no_such_key\":1}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \\\"no_such_key\\\"\" component=workspaced exit=1"},
-        {"string-for-number", "{\"lock_timeout_seconds\":\"600\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.lock_timeout_seconds of type int\" component=workspaced exit=1"},
-        {"bool-for-number", "{\"log_keep\":true}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal bool into Go struct field Config.log_keep of type int\" component=workspaced exit=1"},
-        {"number-for-string", "{\"root\":7}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.root of type string\" component=workspaced exit=1"},
-        {"list-for-string", "{\"root\":[\"x\"]}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal array into Go struct field Config.root of type string\" component=workspaced exit=1"},
-        {"object-for-string", "{\"view\":{\"x\":1}}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal object into Go struct field Config.view of type string\" component=workspaced exit=1"},
-        {"null-for-string", "{\"socket\":null}", {}, 1, "msg=\"config loader: <D>/config.json: socket must be an absolute canonical path other than /, got \\\"\\\"\" component=workspaced exit=1"},
-        {"string-for-list", "{\"project_paths\":\"src\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.project_paths of type []string\" component=workspaced exit=1"},
-        {"number-for-list", "{\"protect\":5}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string\" component=workspaced exit=1"},
-        {"number-in-list", "{\"protect\":[5]}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Config.protect.0 of type string\" component=workspaced exit=1"},
-        {"control-relative", "{\"control\":\"control.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"control.sock\\\"\" component=workspaced exit=1"},
-        {"control-root", "{\"control\":\"/\"}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"/\\\"\" component=workspaced exit=1"},
-        {"projects-relative", "{\"projects\":\"relative-projects\"}", {}, 1, "msg=\"config loader: <D>/config.json: projects must be absolute or empty, got \\\"relative-projects\\\"\" component=workspaced exit=1"},
-        {"projects-inside-root", "{\"projects\":\"<D>/root/projects\"}", {}, 1, "msg=\"config loader: <D>/config.json: projects \\\"<D>/root/projects\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1"},
-        {"state-inside-root", "{\"state\":\"<D>/root/state\"}", {}, 1, "msg=\"config loader: <D>/config.json: state \\\"<D>/root/state\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1"},
-        {"view-equals-root", "{\"view\":\"<D>/root\"}", {}, 1, "msg=\"config loader: <D>/config.json: root \\\"<D>/root\\\" must not be inside or equal to view \\\"<D>/root\\\"; view \\\"<D>/root\\\" must not be inside or equal to root \\\"<D>/root\\\"\" component=workspaced exit=1"},
-        {"socket-inside-state", "{\"socket\":\"<D>/state/plugin.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: socket \\\"<D>/state/plugin.sock\\\" must not be inside or equal to state \\\"<D>/state\\\"\" component=workspaced exit=1"},
-        {"log-file-inside-view", "{\"log_file\":\"<D>/view/audit.jsonl\"}", {}, 1, "msg=\"config loader: <D>/config.json: log_file \\\"<D>/view/audit.jsonl\\\" must not be inside or equal to view \\\"<D>/view\\\"\" component=workspaced exit=1"},
-        {"control-inside-projects", "{\"control\":\"<D>/projects/control.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: control \\\"<D>/projects/control.sock\\\" must not be inside or equal to projects \\\"<D>/projects\\\"\" component=workspaced exit=1"},
-        {"log-max-low", "{\"log_max_bytes\":4095}", {}, 1, "msg=\"config loader: <D>/config.json: log_max_bytes must be at least 4096\" component=workspaced exit=1"},
-        {"log-keep-zero", "{\"log_keep\":0}", {}, 1, "msg=\"config loader: <D>/config.json: log_keep must be at least 1\" component=workspaced exit=1"},
-        {"checkpoint-depth-one", "{\"checkpoint_depth\":1}", {}, 1, "msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1"},
-        {"user-quota-maybe", "{\"user_quota\":\"maybe\"}", {}, 1, "msg=\"config loader: <D>/config.json: user_quota must be auto, required or off, got \\\"maybe\\\"\" component=workspaced exit=1"},
-        {"maintenance-every-zero", "{\"maintenance_every\":0}", {}, 1, "msg=\"config loader: <D>/config.json: maintenance_every must be at least 1\" component=workspaced exit=1"},
-        {"publication-wait-zero", "{\"publication_wait_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: publication_wait_seconds must be at least 1\" component=workspaced exit=1"},
-        {"max-clients-zero", "{\"max_clients\":0}", {}, 1, "msg=\"config loader: <D>/config.json: max_clients must be at least 1\" component=workspaced exit=1"},
-        {"reap-zero", "{\"reap_interval_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: reap_interval_seconds must be at least 1\" component=workspaced exit=1"},
-        {"request-timeout-zero", "{\"request_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: request_timeout_seconds must be at least 1\" component=workspaced exit=1"},
-        {"cleanup-timeout-zero", "{\"cleanup_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1"},
-        {"sweep-timeout-zero", "{\"sweep_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: sweep_timeout_seconds must be at least 1\" component=workspaced exit=1"},
-        {"lock-timeout-zero", "{\"lock_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: lock_timeout_seconds must be at least 1\" component=workspaced exit=1"},
-        {"protect-empty-name", "{\"protect\":[\"\"]}", {}, 1, "msg=\"config loader: <D>/config.json: protect must not contain empty names\" component=workspaced exit=1"},
-        {"two-problems", "{\"control\":\"control.sock\",\"log_keep\":0}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \\\"control.sock\\\"; log_keep must be at least 1\" component=workspaced exit=1"},
-        {"all-zero", "{}", {}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; control must be an absolute canonical path other than /, got \\\"\\\"; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got \\\"\\\"; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1"},
-        {"all-missing", "{}", {"root", "socket", "state", "view", "log_file", "projects", "project_paths", "lock_timeout_seconds", "sweep_timeout_seconds"}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \\\"\\\"; socket must be an absolute canonical path other than /, got \\\"\\\"; state must be an absolute canonical path other than /, got \\\"\\\"; view must be an absolute canonical path other than /, got \\\"\\\"; lock_timeout_seconds must be at least 1; sweep_timeout_seconds must be at least 1\" component=workspaced exit=1"},
+        {"unknown-field", "{\"no_such_key\":1}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: unknown field \"no_such_key\"\" component=workspaced exit=1", nullptr},
+        {"string-for-number", "{\"lock_timeout_seconds\":\"600\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.lock_timeout_seconds of type int\" component=workspaced exit=1", nullptr},
+        {"bool-for-number", "{\"log_keep\":true}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal bool into Go struct field Config.log_keep of type int\" component=workspaced exit=1", nullptr},
+        {"number-for-string", "{\"root\":7}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.root of type string\" component=workspaced exit=1", nullptr},
+        {"list-for-string", "{\"root\":[\"x\"]}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal array into Go struct field Config.root of type string\" component=workspaced exit=1", nullptr},
+        {"object-for-string", "{\"view\":{\"x\":1}}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal object into Go struct field Config.view of type string\" component=workspaced exit=1", nullptr},
+        {"null-for-string", "{\"socket\":null}", {}, 1, "msg=\"config loader: <D>/config.json: socket must be an absolute canonical path other than /, got \"\"\" component=workspaced exit=1", nullptr},
+        {"string-for-list", "{\"project_paths\":\"src\"}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.project_paths of type []string\" component=workspaced exit=1", nullptr},
+        {"number-for-list", "{\"protect\":5}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string\" component=workspaced exit=1", nullptr},
+        {"number-in-list", "{\"protect\":[5]}", {}, 1, "msg=\"config loader: parse <D>/config.json: json: cannot unmarshal number into Config.protect.0 of type string\" component=workspaced exit=1", nullptr},
+        {"control-relative", "{\"control\":\"control.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \"control.sock\"\" component=workspaced exit=1", nullptr},
+        {"control-root", "{\"control\":\"/\"}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \"/\"\" component=workspaced exit=1", nullptr},
+        {"projects-relative", "{\"projects\":\"relative-projects\"}", {}, 1, "msg=\"config loader: <D>/config.json: projects must be absolute or empty, got \"relative-projects\"\" component=workspaced exit=1", nullptr},
+        {"projects-inside-root", "{\"projects\":\"<D>/root/projects\"}", {}, 1, "msg=\"config loader: <D>/config.json: projects \"<D>/root/projects\" must not be inside or equal to root \"<D>/root\"\" component=workspaced exit=1", nullptr},
+        {"state-inside-root", "{\"state\":\"<D>/root/state\"}", {}, 1, "msg=\"config loader: <D>/config.json: state \"<D>/root/state\" must not be inside or equal to root \"<D>/root\"\" component=workspaced exit=1", nullptr},
+        {"view-equals-root", "{\"view\":\"<D>/root\"}", {}, 1, "msg=\"config loader: <D>/config.json: root \"<D>/root\" must not be inside or equal to view \"<D>/root\"; view \"<D>/root\" must not be inside or equal to root \"<D>/root\"\" component=workspaced exit=1", nullptr},
+        {"socket-inside-state", "{\"socket\":\"<D>/state/plugin.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: socket \"<D>/state/plugin.sock\" must not be inside or equal to state \"<D>/state\"\" component=workspaced exit=1", nullptr},
+        {"log-file-inside-view", "{\"log_file\":\"<D>/view/audit.jsonl\"}", {}, 1, "msg=\"config loader: <D>/config.json: log_file \"<D>/view/audit.jsonl\" must not be inside or equal to view \"<D>/view\"\" component=workspaced exit=1", nullptr},
+        {"control-inside-projects", "{\"control\":\"<D>/projects/control.sock\"}", {}, 1, "msg=\"config loader: <D>/config.json: control \"<D>/projects/control.sock\" must not be inside or equal to projects \"<D>/projects\"\" component=workspaced exit=1", nullptr},
+        {"log-max-low", "{\"log_max_bytes\":4095}", {}, 1, "msg=\"config loader: <D>/config.json: log_max_bytes must be at least 4096\" component=workspaced exit=1", nullptr},
+        {"log-keep-zero", "{\"log_keep\":0}", {}, 1, "msg=\"config loader: <D>/config.json: log_keep must be at least 1\" component=workspaced exit=1", nullptr},
+        {"checkpoint-depth-one", "{\"checkpoint_depth\":1}", {}, 1, "msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1", nullptr},
+        {"user-quota-maybe", "{\"user_quota\":\"maybe\"}", {}, 1, "msg=\"config loader: <D>/config.json: user_quota must be auto, required or off, got \"maybe\"\" component=workspaced exit=1", nullptr},
+        {"maintenance-every-zero", "{\"maintenance_every\":0}", {}, 1, "msg=\"config loader: <D>/config.json: maintenance_every must be at least 1\" component=workspaced exit=1", nullptr},
+        {"publication-wait-zero", "{\"publication_wait_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: publication_wait_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"max-clients-zero", "{\"max_clients\":0}", {}, 1, "msg=\"config loader: <D>/config.json: max_clients must be at least 1\" component=workspaced exit=1", nullptr},
+        {"reap-zero", "{\"reap_interval_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: reap_interval_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"request-timeout-zero", "{\"request_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: request_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"cleanup-timeout-zero", "{\"cleanup_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"sweep-timeout-zero", "{\"sweep_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: sweep_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"lock-timeout-zero", "{\"lock_timeout_seconds\":0}", {}, 1, "msg=\"config loader: <D>/config.json: lock_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"protect-empty-name", "{\"protect\":[\"\"]}", {}, 1, "msg=\"config loader: <D>/config.json: protect must not contain empty names\" component=workspaced exit=1", nullptr},
+        {"two-problems", "{\"control\":\"control.sock\",\"log_keep\":0}", {}, 1, "msg=\"config loader: <D>/config.json: control must be an absolute canonical path other than /, got \"control.sock\"; log_keep must be at least 1\" component=workspaced exit=1", nullptr},
+        {"all-zero", "{}", {}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \"\"; socket must be an absolute canonical path other than /, got \"\"; state must be an absolute canonical path other than /, got \"\"; view must be an absolute canonical path other than /, got \"\"; control must be an absolute canonical path other than /, got \"\"; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got \"\"; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"all-missing", "{}", {"root", "socket", "state", "view", "log_file", "projects", "project_paths", "lock_timeout_seconds", "sweep_timeout_seconds"}, 1, "msg=\"config loader: <D>/config.json: root must be an absolute canonical path other than /, got \"\"; socket must be an absolute canonical path other than /, got \"\"; state must be an absolute canonical path other than /, got \"\"; view must be an absolute canonical path other than /, got \"\"; lock_timeout_seconds must be at least 1; sweep_timeout_seconds must be at least 1\" component=workspaced exit=1", nullptr},
+        {"unknown-before-badtype", "{}", {}, 1, R"(msg="config loader: parse <D>/config.json: json: unknown field \"zzz\"" component=workspaced exit=1)", nullptr, R"(,"log_keep":"x")"},
+        {"badtype-before-unknown", "{}", {}, 1, R"(msg="config loader: parse <D>/config.json: json: cannot unmarshal string into Go struct field Config.log_keep of type int" component=workspaced exit=1)", nullptr, R"(,"log_keep":"x","zzz":1)"},
+        {"dup-two-unknown", "{}", {}, 1, R"(msg="config loader: parse <D>/config.json: json: unknown field \"bbb\"" component=workspaced exit=1)", nullptr, R"(,"bbb":1,"aaa":2)"},
+        {"dup-key-bad", "{}", {"protect"}, 1, R"(msg="config loader: parse <D>/config.json: json: cannot unmarshal number into Go struct field Config.protect of type []string" component=workspaced exit=1)", nullptr, R"(,"protect":1)"},
+        {"dup-unknown-key", "{}", {}, 1, R"(msg="config loader: parse <D>/config.json: json: unknown field \"zzz\"" component=workspaced exit=1)", nullptr, R"(,"zzz":1)"},
     };
-    // The whole value of KEY as the text has it, replaced by VALUE; a key the
-    // text does not have is appended. Whole values only (an array, an object,
-    // a string, a number, a null), which is all the cases set.
-    const auto set_field = [](std::string text, const std::string &key, const std::string &value) {
-        const std::string at = "\"" + key + "\":";
-        const std::size_t k = text.find(at);
-        auto value_end = [](const std::string &s, std::size_t from) {
-            std::size_t stop = from;
+    // The end of the JSON value that starts at FROM: a string to its closing
+    // quote, an array or an object to its balancing bracket, a literal or a
+    // number to the next ',' or '}'.
+    const auto value_end = [](const std::string &t, std::size_t from) {
+        std::size_t i = from;
+        if (i < t.size() && t[i] == '"') {
+            for (++i; i < t.size(); ++i) {
+                if (t[i] == '\\') {
+                    ++i;
+                } else if (t[i] == '"') {
+                    return i + 1;
+                }
+            }
+            return i;
+        }
+        if (i < t.size() && (t[i] == '[' || t[i] == '{')) {
             int depth = 0;
             bool in_string = false;
-            for (; stop < s.size(); ++stop) {
-                const char ch = s[stop];
+            for (; i < t.size(); ++i) {
+                const char ch = t[i];
                 if (in_string) {
-                    in_string = ch != '"';
+                    if (ch == '\\') {
+                        ++i;
+                    } else if (ch == '"') {
+                        in_string = false;
+                    }
                     continue;
                 }
                 if (ch == '"') {
@@ -274,54 +294,58 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
                 } else if (ch == '[' || ch == '{') {
                     ++depth;
                 } else if (ch == ']' || ch == '}') {
-                    if (depth == 0) {
-                        break;
+                    if (--depth == 0) {
+                        return i + 1;
                     }
-                    --depth;
-                } else if (ch == ',' && depth == 0) {
-                    break;
                 }
             }
-            return stop;
-        };
+            return i;
+        }
+        while (i < t.size() && t[i] != ',' && t[i] != '}') {
+            ++i;
+        }
+        return i;
+    };
+    // The position of KEY as a whole member of the object in TEXT (its quote
+    // right after '{' or ','), or npos: never a word inside a string value.
+    const auto member_at = [](const std::string &text, const std::string &key) -> std::size_t {
+        const std::string at = "\"" + key + "\":";
+        for (std::size_t pos = text.find(at); pos != std::string::npos; pos = text.find(at, pos + 1)) {
+            const std::size_t begin = text.find_last_of("{,", pos);
+            if (begin != std::string::npos && text.find_first_not_of(" \n", begin + 1) == pos) {
+                return pos;
+            }
+        }
+        return std::string::npos;
+    };
+    // The whole value of KEY as the text has it, replaced by VALUE; a key the
+    // text does not have is appended. Whole values only (an array, an object,
+    // a string, a number, a null), which is all the cases set.
+    const auto set_field = [&value_end, &member_at](std::string text, const std::string &key, const std::string &value) {
+        const std::size_t k = member_at(text, key);
         if (k == std::string::npos) {
             return text.substr(0, text.size() - 1) + ",\"" + key + "\":" + value + "}";
         }
-        const std::size_t stop = value_end(text, k + at.size());
-        return text.substr(0, k + at.size()) + value + text.substr(stop);
+        const std::size_t stop = value_end(text, k + key.size() + 3);
+        return text.substr(0, k + key.size() + 3) + value + text.substr(stop);
     };
-    // KEY and its value removed with the comma that joins it to the next
-    // member.
-    const auto erase_field = [](std::string text, const std::string &key) {
-        const std::string at = "\"" + key + "\":";
-        const std::size_t k = text.find(at);
+    // KEY's whole member removed with the comma that joins it to the next one.
+    const auto erase_field = [&value_end, &member_at](std::string text, const std::string &key) {
+        const std::size_t k = member_at(text, key);
         if (k == std::string::npos) {
             return text;
         }
-        // Its end: after the whole value (an array or an object included).
-        std::size_t stop = k + at.size();
-        if (text[stop] == '[') {
-            stop = text.find(']', stop) + 1;
-        } else if (text[stop] == '{') {
-            stop = text.find('}', stop) + 1;
-        } else if (text[stop] == '"') {
-            stop = text.find('"', stop + 1) + 1;
-        } else {
-            while (stop < text.size() && text[stop] != ',' && text[stop] != '}') {
-                ++stop;
-            }
-        }
-        // Its start is the key's quote; one comma goes with it -- the one
-        // before it, or the one after it when it is the first member.
+        const std::size_t stop = value_end(text, k + key.size() + 3);
         std::size_t begin = k;
+        std::size_t end = stop;
         if (k > 0 && text[k - 1] == ',') {
-            --begin;
+            --begin; // the member's leading comma
         } else {
-            while (stop < text.size() && text[stop] == ',') {
-                ++stop;
+            while (end < text.size() && text[end] == ',') {
+                ++end; // the first member: its trailing comma
             }
         }
-        return text.erase(begin, stop - begin);
+        return text.erase(begin, end - begin);
     };
     for (const Case &c : kCases) {
         ws::test::TempDir dir;
@@ -334,12 +358,15 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
             "\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\","
             "\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,"
             "\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}";
-        // The two shapes the cases need: no keys at all, or SET's keys taken
-        // from its own literal and put over the baseline (a null member is
-        // Go's null: it sets nothing, so a baseline value it names stays).
+        // The shapes the cases need: no keys at all, SET's members put over
+        // the baseline (a null member is Go's null: it sets nothing, so a
+        // baseline value it names stays), or APPENDED members inserted after
+        // the baseline's last one.
         std::vector<std::pair<std::string, std::string>> members;
         const std::string set = c.set;
-        if (set == "{}") {
+        if (c.appended != nullptr) {
+            text.erase(text.size() - 1).append(c.appended).append("}");
+        } else if (set == "{}") {
             text = c.keys.empty() ? std::string("{}") : text;
         } else {
             for (std::size_t at = 1; at < set.size();) {
@@ -348,26 +375,11 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
                     break;
                 }
                 const std::string key = set.substr(at + 1, colon - at - 2);
-                std::size_t stop = colon + 1;
-                if (set.compare(stop, 4, std::string("null")) == 0) {
-                    stop += 4;
-                } else if (set[stop] == '[') {
-                    stop = set.find(']', stop) + 1;
-                } else if (set[stop] == '{') {
-                    int depth = 1;
-                    for (++stop; stop < set.size() && depth > 0; ++stop) {
-                        depth += set[stop] == '{' ? 1 : (set[stop] == '}' ? -1 : 0);
-                    }
-                } else if (set[stop] == '"') {
-                    stop = set.find('"', stop + 1) + 1;
-                } else {
-                    while (stop < set.size() && set[stop] != ',' && set[stop] != '}') {
-                        ++stop;
-                    }
-                }
-                if (set.compare(colon + 1, 4, std::string("null")) != 0) {
-                    members.emplace_back(key, set.substr(colon + 1, stop - colon - 1));
-                } else if (text.find("\"" + key + "\":") != std::string::npos) {
+                const std::size_t stop = value_end(set, colon + 1);
+                const std::string value = set.substr(colon + 1, stop - colon - 1);
+                if (value != "null") {
+                    members.emplace_back(key, value);
+                } else if (member_at(text, key) != std::string::npos) {
                     members.emplace_back(key, "null");
                 }
                 at = set.find(',', stop);
@@ -397,7 +409,7 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
             want.replace(at, 3, d);
         }
         // Every case runs whatever the others found: one mismatch must not
-        // hide the next (a case is ~one process, and the suite pins all 35).
+        // hide the next.
         EXPECT_EQ(run.code, c.code) << c.name << ": " << run.err;
         EXPECT_EQ(error_line(run.err), want) << c.name << " config " << text;
         EXPECT_TRUE(run.out.empty()) << c.name << ": " << run.out;
