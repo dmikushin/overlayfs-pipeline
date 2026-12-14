@@ -119,6 +119,19 @@ LocalTime local_time(int64_t sec) noexcept {
     return out;
 }
 
+int quotactl_fd_getquota(int fd, uint32_t uid, Dqblk &q) noexcept {
+    // QCMD(Q_GETQUOTA, USRQUOTA) of <linux/quota.h>.
+    constexpr unsigned long kCmd = static_cast<unsigned long>(0x800007u << 8);
+    q = Dqblk{};
+    // Go's unix.Syscall6(SYS_QUOTACTL_FD, fd, cmd, uid, &dqblk, 0, 0).
+    const long rc = ::syscall(SYS_quotactl_fd, fd, kCmd, static_cast<unsigned long>(uid),
+                              reinterpret_cast<unsigned long>(&q), 0UL, 0UL);
+    if (rc == -1) {
+        return errno;
+    }
+    return 0;
+}
+
 std::expected<ovl::sys::Spawned, int>
 spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
                     const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd) {

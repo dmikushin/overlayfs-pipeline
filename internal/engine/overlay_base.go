@@ -495,6 +495,13 @@ func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[strin
 // project's path inside the same run -commit sandbox a git seed uses. Modes are
 // kept as the tar holds them; the owner is squashed to the build user
 // (--no-same-owner), which is what the design asks of a base's members.
+//
+// "Kept as the tar holds them" is one flag, --preserve-permissions: a non-root
+// extraction under the service's umask 0027 masks a member's group/other bits
+// into 0777 & ~umask unless it is asked to restore the header modes - measured
+// on this host: with the flag a 0755 directory and a 0644 file stay 0755 and
+// 0644, without it they land 0750 and 0640 (ruling R15 and its addendum,
+// coordinator measurement 2026-12-14).
 const overlayExtract = `
 mkdir -p -- "$2"
 # The build's working directory is the view, and run -commit captures the view;
@@ -504,11 +511,20 @@ mkdir -p -- "$2"
 # an empty tree - measured on the pair, the review's blocker. With it, what the
 # tar extracts is the snapshot.
 mount --bind "$PWD" "$2"
+` + seedExtractTree
+
+// seedExtractTree is overlayExtract's work once the path TAR is extracted into
+// is in place: clear it, then extract TAR there with its header modes.
+// TestOverlaySeedKeepsHeaderModesUnderServiceUmask runs it alone with `sh -c`:
+// without the sandbox's user namespace the bind above is refused, and when $PWD
+// is already the extraction's directory - which the test makes it - the bind
+// adds nothing.
+const seedExtractTree = `
 # A seed over a view that already holds something (a re-seed of a version whose
 # snapshot went) starts from the tar alone: a member the new tar dropped must not
 # survive, and a file that replaced a directory cannot be extracted over it.
 find "$2" -mindepth 1 -delete
-tar --extract --file "$1" --directory "$2" --no-same-owner
+tar --extract --file "$1" --directory "$2" --no-same-owner --preserve-permissions
 `
 
 // validateOverlayTar refuses a tar whose members are not what an overlay base
@@ -596,6 +612,16 @@ func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int
 	if p.file.Path == "" {
 		return usageError{fmt.Errorf("project %s declares no path", p.name)}
 	}
+	if err := overlayExtractRun(ctx, self, cfg, p, key, tar); err != nil {
+		return fmt.Errorf("seed version %s of project %s from %s: %w", key, p.name, tar, err)
+	}
+	return writeAtomic(overlaySeededPath(cfg, p.name, n), []byte(strings.ToLower(sha256Hex)+"\n"))
+}
+
+// overlayExtractRun is the extraction overlaySeed runs: the engine binary itself
+// as `run -commit KEY` over overlayExtract, the script given the tar and the
+// project path. SELF is the binary overlaySeed resolved (engineBin).
+func overlayExtractRun(ctx context.Context, self string, cfg *Config, p *project, key, tar string) error {
 	argv := []string{"run", "-config", cfg.path, "-commit", key, "--",
 		"bash", "-euc", overlayExtract, "seed", tar, p.file.Path}
 	cmd := sessionCommandContext(ctx, self, argv...)
@@ -604,10 +630,7 @@ func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int
 	cmd.Env = append(scrubEnv(os.Environ()), configEnv+"="+cfg.path,
 		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_PATH="+p.file.Path, "OVERLAY_LAND_TAR="+tar)
 	cmd.Stdout, cmd.Stderr = buildOutput, buildOutput
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("seed version %s of project %s from %s: %w", key, p.name, tar, err)
-	}
-	return writeAtomic(overlaySeededPath(cfg, p.name, n), []byte(strings.ToLower(sha256Hex)+"\n"))
+	return cmd.Run()
 }
 
 // overlaySeededFrom reports whether version N's snapshot is proven to be

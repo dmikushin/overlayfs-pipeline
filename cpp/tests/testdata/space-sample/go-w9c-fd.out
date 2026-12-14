@@ -1,0 +1,6 @@
+=== RUN   TestW9CFdProbe
+w9c fdprobe ReadDir=7 ReadDir(-1)=7 err=<nil> nerr=<nil> names=[0 1 2 3 4 5 6]
+w9c fdprobe again ReadDir=7
+--- PASS: TestW9CFdProbe (0.00s)
+PASS
+ok  	build-snapshotter/internal/engine	0.082s
