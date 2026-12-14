@@ -7,6 +7,7 @@
 #include "core/folder_lifecycle.hpp"
 #include "core/folder_rechain.hpp"
 #include "core/journal_points.hpp"
+#include "core/overlay_base.hpp"
 #include "core/reaper.hpp"
 #include "core/folder_repo.hpp"
 
@@ -129,9 +130,11 @@ struct Fixture {
     explicit Fixture(const std::string &name) : dir() {
         layout.root = dir(name + "/root");
         layout.state = dir(name + "/state");
+        layout.projects = dir(name + "/projects");
         folders = dir(name + "/folders");
         std::filesystem::create_directories(layout.root);
         std::filesystem::create_directories(layout.state);
+        std::filesystem::create_directories(layout.projects);
         std::filesystem::create_directories(folders);
         auto opened = ws::SnapshotStore::open_meta(dir(name + "/snaps"));
         EXPECT_TRUE(opened) << (opened ? "" : opened.error().text);
@@ -142,6 +145,32 @@ struct Fixture {
         EXPECT_TRUE(prepared) << (prepared ? "" : prepared.error().text);
         auto committed = store.commit(generation, "v1");
         EXPECT_TRUE(committed) << (committed ? "" : committed.error().text);
+        record_version(generation, 1);
+    }
+
+    /// An up's durable effect, in overlayUp's order: the record, then the tar
+    /// (not this test's concern), then the seed's commit, then the version.
+    void record_version(const std::string &key, int n) {
+        ws::OverlayConfig cfg = overlay_cfg();
+        ws::OverlayVersions versions;
+        versions.versions_null = false;
+        versions.versions.push_back({n, key, "", 0});
+        auto saved = ws::save_overlay_versions(cfg, "ov", versions);
+        EXPECT_TRUE(saved) << (saved ? "" : saved.error().to_string());
+    }
+
+    void commit_version(const std::string &key, int n) {
+        auto prepared = store.prepare("v" + std::to_string(n), "");
+        EXPECT_TRUE(prepared) << (prepared ? "" : prepared.error().text);
+        auto committed = store.commit(key, "v" + std::to_string(n));
+        EXPECT_TRUE(committed) << (committed ? "" : committed.error().text);
+        record_version(key, n);
+    }
+
+    ws::OverlayConfig overlay_cfg() {
+        ws::OverlayConfig cfg;
+        cfg.layout = layout;
+        return cfg;
     }
 
     ~Fixture() {
@@ -189,7 +218,10 @@ ws::FolderCreateSpec overlay_spec() {
     spec.max_upper_bytes = 1 << 20;
     spec.trash_max_bytes = 1 << 20;
     spec.created = "2026-12-08T10:00:00Z";
-    spec.generation = "ov.1.dir-1";
+    // Deliberately not the base's current version: folder_create must not read
+    // it for an overlay base. It pins the base's current version under the
+    // base's up lock (pinOverlayFolder), so a stale one here would show up.
+    spec.generation = "ov.1.dir-0-stale";
     return spec;
 }
 
