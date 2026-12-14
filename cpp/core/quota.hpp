@@ -43,8 +43,17 @@ struct QuotaSettings {
 
 /// measure's quota branch (space.go:66-90): whether the quota is checked,
 /// the limit and the usage in bytes, and the remaining available bytes
-/// (headroom.available, with FsAvail 0 so the quota's remainder decides).
-/// ERR is the Go text of a configured check that could not be read.
+/// (quota_available).
+///
+/// OPEN DIFFERENCE FROM GO, not settled here: Go's headroom.available()
+/// combines the filesystem's f_bavail with the quota's remainder and reads
+/// FsAvail 0 when the quota was not checked, so Go's sampleSpace sets
+/// v.Free = 0 for user_quota=auto on a mount without usrquota. This struct
+/// carries no filesystem byte count, and the sampler keeps f_bavail unless
+/// the quota was checked (the decision space_ledger.hpp documents). Whether
+/// that or Go is right is the Go author's call.
+///
+/// ERROR is the Go text of a configured check that could not be read.
 ///
 /// CHECKED is false only when the branch did not run (user_quota is neither
 /// "required" nor an "auto" whose mount carries a quota option); the fields
