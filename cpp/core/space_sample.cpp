@@ -413,10 +413,12 @@ Sampler Sampler::on_this_host() {
         return v;
     };
     s.clock = [] { return sysx::realtime_clock().sec; };
+    s.quota = QuotaReads::on_this_host();
     return s;
 }
 
-SpaceSample take_space_sample(const std::vector<std::string> &paths, const std::string &service_cgroup,
+SpaceSample take_space_sample(const std::vector<std::string> &paths, const std::string &root,
+                              const QuotaSettings &quota, const std::string &service_cgroup,
                               const Sampler &sampler) {
     SpaceSample s;
     s.at = utc_rfc3339(sampler.clock());
@@ -434,6 +436,18 @@ SpaceSample take_space_sample(const std::vector<std::string> &paths, const std::
         FsView v = sampler.statfs(path);
         v.dev = *dev;
         v.paths = {path};
+        if (path == root) {
+            // The service's user quota on the store (measure: B9 fails closed).
+            const QuotaObservation h = measure_quota(quota, root, sampler.quota);
+            if (!h.error.empty()) {
+                v.error = h.error;
+            } else if (h.checked) {
+                v.quota = true;
+                v.quota_limit = h.limit;
+                v.quota_used = h.used;
+                v.free = h.available;
+            }
+        }
         s.filesystems.push_back(std::move(v));
     }
     std::string cg = service_cgroup;

@@ -22,9 +22,15 @@
 // cgroup are arguments of take_space_sample, as they are of Go's enginePaths
 // and the loop's serviceCgroup variable.
 //
-// Not this slice: measure's user-quota quotactl branch (Go calls measure(ctx,
-// cfg, nil) for the store's filesystem, so v.Quota is false and v.Free stays
-// statfs's f_bavail; the port keeps that) and the loop that uses the sample.
+// The store's filesystem carries measure's user-quota branch (core/quota.hpp):
+// for path == root, measure_quota decides FsView::quota/error and, when it
+// checks the quota, sets PATH's FsView free to the quota's remaining bytes, as
+// Go's sampleSpace does (`v.Free = h.available()`, space.go's headroom.available
+// with FsAvail 0) -- which drops the statfs reading for that filesystem.
+// Go's sampleSpace calls measure with cfg, so the sample takes the store's
+// quota settings and the quota reads as arguments; root is Go's cfg.Root.
+//
+// Not this slice: the loop that uses the sample.
 
 #pragma once
 
@@ -36,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/quota.hpp"
 #include "core/space_ledger.hpp"
 
 namespace ws {
@@ -75,6 +82,9 @@ struct Sampler {
     std::function<FsView(std::string_view path)> statfs;
     /// The client-fixed clock, Unix seconds, formatted with utc_rfc3339.
     std::function<int64_t()> clock;
+    /// measure's quota branch for ROOT (core/quota.hpp); on_this_host() is
+    /// Go's reads on this host.
+    QuotaReads quota;
 
     /// stat/statfs of the path, the real clock: Go's calls on this host.
     static Sampler on_this_host();
@@ -101,10 +111,13 @@ std::string self_cgroup(const EnginePaths &paths);
 std::pair<int, int> fuse_mounts(const EnginePaths &paths);
 
 /// take_space_sample: sampleSpace. PATHS is enginePaths' result in its order;
-/// SERVICE_CGROUP is Go's package variable, which the loop sets to the
-/// daemon's delegated cgroup before the first sample (empty: selfCgroup, as
-/// in Go).
-SpaceSample take_space_sample(const std::vector<std::string> &paths, const std::string &service_cgroup,
+/// ROOT is Go's cfg.Root (the one path that is measured for a user quota; not
+/// in PATHS, no filesystem is measured); QUOTA is cfg's user_quota and
+/// quota_bytes; SERVICE_CGROUP is Go's package variable, which the loop sets
+/// to the daemon's delegated cgroup before the first sample (empty:
+/// selfCgroup, as in Go).
+SpaceSample take_space_sample(const std::vector<std::string> &paths, const std::string &root,
+                              const QuotaSettings &quota, const std::string &service_cgroup,
                               const Sampler &sampler);
 
 } // namespace ws

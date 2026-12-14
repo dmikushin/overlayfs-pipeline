@@ -29,8 +29,12 @@ namespace {
 
 using ws::EnginePaths;
 using ws::FsView;
+using ws::QuotaSettings;
 using ws::Sampler;
 using ws::SpaceSample;
+
+/// config.go's user_quota default is "auto"; these cases measure no quota.
+const QuotaSettings kNoQuota{"off", 0};
 
 const std::string kBase = std::string(WS_CPP_DIR) + "/tests/testdata/space-sample";
 
@@ -212,7 +216,7 @@ TEST(SpaceSample, EnginePathsAndSharedFilesystems) {
         v.free_inodes = path == "/a" ? 990 : 290;
         return v;
     };
-    const SpaceSample sample = ws::take_space_sample({"/a", "/gone", "/b", "/c", "/d"}, "", s);
+    const SpaceSample sample = ws::take_space_sample({"/a", "/gone", "/b", "/c", "/d"}, "", kNoQuota, "", s);
     ASSERT_EQ(sample.filesystems.size(), 2u);
     EXPECT_EQ(sample.filesystems[0].dev, 10u);
     EXPECT_EQ(sample.filesystems[0].paths, (std::vector<std::string>{"/a", "/c", "/d"}));
@@ -237,7 +241,7 @@ TEST(SpaceSample, TakeSpaceSampleFromFixtures) {
     const ws::test::TempDir dir;
     Sampler s = fixture_sampler(dir);
     s.paths.proc_meminfo = reading("readings/meminfo-partial");
-    const SpaceSample sample = ws::take_space_sample({}, "", s);
+    const SpaceSample sample = ws::take_space_sample({}, "", kNoQuota, "", s);
     EXPECT_EQ(sample.at, "2025-12-14T05:20:00Z"); // Go: time.RFC3339, no fraction
     EXPECT_EQ(sample.at.find('.'), std::string::npos) << "a fraction (audit.cpp's now_rfc3339) reached the sample";
     EXPECT_EQ(sample.mem_headroom, 0u);
@@ -262,7 +266,7 @@ TEST(SpaceSample, TakeSpaceSampleFromFixtures) {
     std::filesystem::create_directories(dir("svc"));
     std::ofstream(dir("svc/memory.pressure")) << "some avg10=44.00\n";
     std::ofstream(dir("svc/pids.current")) << "12\n";
-    const SpaceSample full = ws::take_space_sample({}, dir("svc"), s);
+    const SpaceSample full = ws::take_space_sample({}, "", kNoQuota, dir("svc"), s);
     EXPECT_EQ(full.mem_headroom, 10113580032u);
     EXPECT_EQ(full.mem_source, "MemAvailable");
     EXPECT_EQ(full.mem_size, 16702791680u);
@@ -277,7 +281,7 @@ TEST(SpaceSample, MeminfoMissing) {
     const ws::test::TempDir dir;
     Sampler s = fixture_sampler(dir);
     s.paths.proc_meminfo = reading("readings/no-such-file");
-    const SpaceSample sample = ws::take_space_sample({}, "", s);
+    const SpaceSample sample = ws::take_space_sample({}, "", kNoQuota, "", s);
     EXPECT_EQ(sample.mem_source, "");
     EXPECT_EQ(sample.mem_size, 0u);
     EXPECT_EQ(sample.memory().low, 0u);
@@ -292,12 +296,12 @@ TEST(SpaceSample, DaemonCgroupFromSelfCgroup) {
     s.paths.proc_self_cgroup = dir("cgroup");
     s.paths.cgroup_root = reading("readings");
     std::ofstream(s.paths.proc_self_cgroup) << "0::/cgroup-full\n";
-    SpaceSample sample = ws::take_space_sample({}, "", s);
+    SpaceSample sample = ws::take_space_sample({}, "", kNoQuota, "", s);
     EXPECT_EQ(sample.daemon_mem_max, 17179869184u);
     EXPECT_EQ(sample.daemon_mem_current, 524288000u);
     EXPECT_EQ(sample.procs, 0); // service cgroup empty: selfCgroup's pids.current is absent
     std::ofstream(s.paths.proc_self_cgroup) << "0::/cgroup-max\n";
-    sample = ws::take_space_sample({}, "", s);
+    sample = ws::take_space_sample({}, "", kNoQuota, "", s);
     EXPECT_EQ(sample.daemon_mem_max, 0u);
     EXPECT_EQ(sample.daemon_mem_current, 1048576u);
     // An empty service cgroup and a selfCgroup that names one with pids: Go
@@ -306,7 +310,7 @@ TEST(SpaceSample, DaemonCgroupFromSelfCgroup) {
     std::filesystem::create_directories(dir("cg/leaf"));
     std::ofstream(dir("cg/leaf/pids.current")) << "7\n";
     std::ofstream(s.paths.proc_self_cgroup) << "0::/leaf\n";
-    sample = ws::take_space_sample({}, "", s);
+    sample = ws::take_space_sample({}, "", kNoQuota, "", s);
     EXPECT_EQ(sample.procs, 7);
 }
 
@@ -316,7 +320,7 @@ TEST(SpaceSample, ThisHostFilesystems) {
     const Sampler s = Sampler::on_this_host();
     const ws::test::TempDir dir;
     ASSERT_TRUE(std::filesystem::create_directories(dir("sub")));
-    const SpaceSample sample = ws::take_space_sample({dir.path(), dir.path(), dir("sub")}, "", s);
+    const SpaceSample sample = ws::take_space_sample({dir.path(), dir.path(), dir("sub")}, "", kNoQuota, "", s);
     ASSERT_EQ(sample.filesystems.size(), 1u) << "one temporary directory is one filesystem";
     const FsView &v = sample.filesystems[0];
     EXPECT_GT(v.size, 0u);
@@ -330,7 +334,7 @@ TEST(SpaceSample, ThisHostFilesystems) {
 // On this host: the readings are this host's, At is now in RFC3339 seconds.
 TEST(SpaceSample, ThisHost) {
     const Sampler s = Sampler::on_this_host();
-    const SpaceSample sample = ws::take_space_sample({}, "", s);
+    const SpaceSample sample = ws::take_space_sample({}, "", kNoQuota, "", s);
     EXPECT_EQ(sample.at.size(), 20u);
     EXPECT_EQ(sample.at.back(), 'Z');
     EXPECT_EQ(sample.at.find('.'), std::string::npos);
@@ -347,5 +351,72 @@ TEST(SpaceSample, ThisHost) {
     // memory.current at the sample is not visible afterwards on a "max"; the
     // sample's value here is either 0 (unreadable) or a change from now.
     (void)current;
+}
+
+// The store's filesystem carries measure's quota branch: with user_quota=off
+// the sample is the statfs reading, and the sampler never asks the quota
+// reads; with a required quota that answers, the filesystem shows the limit
+// and the usage and its free becomes the quota's remainder, not f_bavail.
+TEST(SpaceSample, StoreQuotaOnTheStoresFilesystem) {
+    const ws::test::TempDir dir;
+    Sampler s = fixture_sampler(dir);
+    s.stat_device = [](std::string_view path) {
+        return std::optional<uint64_t>(path == "/s" ? 10 : 20);
+    };
+    s.statfs = [](std::string_view path) {
+        FsView v;
+        v.size = 4096;
+        v.free = 3000;
+        v.inodes = 100;
+        v.free_inodes = 50;
+        (void)path;
+        return v;
+    };
+    int quota_reads = 0;
+    s.quota.mount_has_quota = [&quota_reads](std::string_view) -> std::expected<bool, std::string> {
+        ++quota_reads;
+        return true;
+    };
+    s.quota.user_quota = [&quota_reads](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
+        ++quota_reads;
+        return std::make_pair(uint64_t{2048}, uint64_t{512});
+    };
+    s.quota.uid = [] { return 1000u; };
+
+    SpaceSample off = ws::take_space_sample({"/s", "/t"}, "/s", kNoQuota, "", s);
+    ASSERT_EQ(off.filesystems.size(), 2u);
+    EXPECT_FALSE(off.filesystems[0].quota);
+    EXPECT_EQ(off.filesystems[0].free, 3000u);
+    EXPECT_EQ(quota_reads, 0) << "user_quota=off read the quota";
+
+    const SpaceSample required =
+        ws::take_space_sample({"/s", "/t"}, "/s", QuotaSettings{"required", 0}, "", s);
+    const FsView &store = required.filesystems[0];
+    EXPECT_TRUE(store.quota);
+    EXPECT_EQ(store.quota_limit, 2048u);
+    EXPECT_EQ(store.quota_used, 512u);
+    EXPECT_EQ(store.free, 1536u) << "Go's sampleSpace sets Free to the quota's remainder";
+    EXPECT_TRUE(store.error.empty());
+    // Only the store's filesystem is measured (Go: path == cfg.Root).
+    EXPECT_FALSE(required.filesystems[1].quota);
+    EXPECT_EQ(required.filesystems[1].free, 3000u);
+
+    // A required quota that cannot be read fails the store's FsView closed.
+    s.quota.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
+        return std::unexpected(std::string("quotactl_fd: quota not enabled (ESRCH)"));
+    };
+    const SpaceSample failed =
+        ws::take_space_sample({"/s"}, "/s", QuotaSettings{"required", 0}, "", s);
+    ASSERT_EQ(failed.filesystems.size(), 1u);
+    EXPECT_FALSE(failed.filesystems[0].quota);
+    EXPECT_EQ(failed.filesystems[0].error,
+              "space check: read user quota of uid 1000 on /s (user_quota=required): quotactl_fd: quota not "
+              "enabled (ESRCH)");
+
+    // A root that is not among the paths measures nothing, as Go's loop does.
+    const SpaceSample elsewhere =
+        ws::take_space_sample({"/t"}, "/s", QuotaSettings{"required", 0}, "", s);
+    ASSERT_EQ(elsewhere.filesystems.size(), 1u);
+    EXPECT_TRUE(elsewhere.filesystems[0].error.empty());
 }
 

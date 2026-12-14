@@ -154,6 +154,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project_yaml.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/space_ledger.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/space_sample.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/quota.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_plan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
