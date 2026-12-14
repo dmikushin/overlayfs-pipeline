@@ -510,7 +510,13 @@ TEST(FolderLifecycle, OverlayCreateAndReleaseLeaveNothing) {
     // The pin wait only: the create also takes its folder and job locks for
     // lock_timeout, and those are the create's own, not a base's.
     world.lock_wait = std::chrono::hours{1};
-    auto fut = std::async(std::launch::async, [&] { return ws::folder_create(world, overlay_spec()); });
+    // MUTANT FLAKE2 (not for landing): a packaged_task has an fd, and the
+    // create's own folder lock (an ofd lock) reports that fd as its holder.
+    std::packaged_task<std::expected<ws::FolderCreateResult, ws::IoError>()> task(
+        [&] { return ws::folder_create(world, overlay_spec()); });
+    auto fut = task.get_future();
+    std::thread mutant_thread(std::move(task));
+    mutant_thread.detach();
     const auto status = fut.wait_for(std::chrono::seconds{60});
     const bool returned = status == std::future_status::ready;
     EXPECT_TRUE(returned) << "create of a free base did not return within 60 s: it waited a lock_timeout";
