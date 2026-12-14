@@ -78,18 +78,35 @@ std::string type_error(int line, std::string_view tag, std::string_view value, s
 }
 
 // unmarshal_errors joins the decoder's errors the way join_problems joins a
-// schema refusal (project.go decodeError): the first kMaxProblems, each line
-// as yaml.v3 wrote it, then "; and N more". Every unknown or repeated key is
-// an error, so the client's file must not set the size of the refusal.
+// schema refusal (project.go decodeError): under the same kMaxProblems and
+// kProblemsBudget, the header written first, each line as yaml.v3 wrote it,
+// then "and N more". Every unknown or repeated key is an error, so the
+// client's file must not set the size of the refusal: a line that would take
+// the refusal past the budget ends the list, and a first line over the
+// budget on its own is listed cut.
 std::string unmarshal_errors(const std::vector<std::string> &errors) {
-    std::string text = "project file: yaml: unmarshal errors:";
-    const std::size_t listed = std::min(errors.size(), kMaxProblems);
-    for (std::size_t i = 0; i < listed; ++i) {
-        text += "\n  ";
-        text += errors[i];
+    constexpr std::string_view kHeader = "yaml: unmarshal errors:";
+    constexpr std::string_view kSep = "\n  ";
+    constexpr std::string_view kCut = "...(cut)";
+    std::string text = "project file: ";
+    text += kHeader;
+    std::size_t listed = 0;
+    if (!errors.empty() && json_size(errors[0]) + kSep.size() + json_size(kHeader) > kProblemsBudget) {
+        text += kSep;
+        text += cut_json(errors[0], kProblemsBudget - kSep.size() - json_size(kHeader) - kCut.size());
+        text += kCut;
+        listed = 1;
+    }
+    for (; listed < errors.size() && listed < kMaxProblems; ++listed) {
+        if (json_size(text) + json_size(errors[listed]) + kSep.size() > kProblemsBudget) {
+            break;
+        }
+        text += kSep;
+        text += errors[listed];
     }
     if (errors.size() > listed) {
-        text += "\n  and " + std::to_string(errors.size() - listed) + " more";
+        text += kSep;
+        text += "and " + std::to_string(errors.size() - listed) + " more";
     }
     return text;
 }

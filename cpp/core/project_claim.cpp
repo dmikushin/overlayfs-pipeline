@@ -152,30 +152,6 @@ std::string to_valid_utf8(std::string_view s) {
     return out;
 }
 
-// jsonSize (project.go:205): the bytes S takes inside a JSON string
-// (encoding/json escapes quotes, backslashes, controls, '<', '>' and '&').
-std::size_t json_size(std::string_view s) {
-    const std::string quoted = json::Value::string(std::string(s)).dump();
-    return quoted.size() - 2;
-}
-
-// cutJSON (project.go:191): the longest prefix whose JSON size is <= N, cut
-// on a rune boundary after invalid sequences became U+FFFD.
-std::string cut_json(std::string_view s, std::size_t n) {
-    const std::string valid = to_valid_utf8(s);
-    std::size_t size = 0;
-    std::size_t i = 0;
-    while (i < valid.size()) {
-        const std::size_t rune = utf8_len(valid, i);
-        size += json_size(std::string_view(valid).substr(i, rune));
-        if (size > n) {
-            return valid.substr(0, i);
-        }
-        i += rune;
-    }
-    return valid;
-}
-
 // cutUTF8 (argv.go:291-302): the valid form of S, or its longest prefix of at
 // most N bytes ending on a rune start. A valid form shorter than N is returned
 // whole, which is why the caller must not index it at N.
@@ -751,6 +727,31 @@ private:
 };
 
 } // namespace
+
+// jsonSize (project.go:205): the bytes S takes inside a JSON string
+// (encoding/json escapes quotes, backslashes, controls, '<', '>' and '&').
+std::size_t json_size(std::string_view s) {
+    const std::string quoted = json::Value::string(std::string(s)).dump();
+    return quoted.size() - 2;
+}
+
+// cutJSON (project.go:191): the longest prefix whose JSON size is <= N, cut
+// on a rune boundary after invalid sequences became U+FFFD.
+std::string cut_json(std::string_view s, std::size_t n) {
+    const std::string valid = to_valid_utf8(s);
+    std::size_t size = 0;
+    std::size_t i = 0;
+    while (i < valid.size()) {
+        const std::size_t rune = utf8_len(valid, i);
+        size += json_size(std::string_view(valid).substr(i, rune));
+        if (size > n) {
+            return valid.substr(0, i);
+        }
+        i += rune;
+    }
+    return valid;
+}
+
 
 std::string clean_path(std::string_view path) {
     if (path.empty()) {

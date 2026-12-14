@@ -163,7 +163,7 @@ const (
 // joinProblems returns PROBLEMS joined by "; " under the bounds above.
 func joinProblems(problems []string) string {
 	var b strings.Builder
-	listed, cut := cappedProblems(&b, "", "; ", "", problems, 0)
+	listed, cut := cappedProblems(&b, "", "; ", "", problems)
 	if cut {
 		b.Reset()
 		b.WriteString(cutProblem(problems[0], problemsBudget-len("; and N more")))
@@ -175,63 +175,44 @@ func joinProblems(problems []string) string {
 	return b.String()
 }
 
+// sizeOf: the bytes B holds, as JSON.
+func sizeOf(b *strings.Builder) int { return jsonSize(b.String()) }
+
 // cappedProblems applies the bounds above to PROBLEMS and writes the listed
 // ones into B: HEAD first when it is not empty (it counts as one of the
-// maxProblems entries), then each further entry after SEP, INDENT standing for
-// the indentation the caller adds to every entry. Nothing is written when the
-// first entry alone is over the budget: then cut is true and the caller lists
-// that entry cut. The entries are one per error the client must fix: lines
-// that name the same key are written once and count as that key's copies, so
-// the restatement after the listed entries stays the file's number of errors.
-func cappedProblems(b *strings.Builder, indent, sep, head string, problems []string, used int) (listed int, cut bool) {
-	entries, copies := collapseRepeats(problems)
-	listed = used
+// maxProblems lines), then each further line after SEP, INDENT standing for
+// the indentation the caller adds to every line. A line that would take the
+// text past the budget ends the list; the first line is never left out, so
+// when it alone is over the budget nothing is written, cut is true and the
+// caller lists that line cut. The number returned is the number of lines
+// written.
+func cappedProblems(b *strings.Builder, indent, sep, head string, problems []string) (listed int, cut bool) {
 	if head != "" {
 		b.WriteString(head)
-		listed++
+		listed = 1
 	}
-	written := head != ""
-	for _, p := range entries {
+	for _, p := range problems {
 		if listed >= maxProblems {
 			break
 		}
+		first := listed == 0
 		cost := jsonSize(p) + len(indent)
-		if written {
+		if !first {
 			cost += jsonSize(sep)
 		}
-		if cost+sizeOf(b) > problemsBudget && written {
+		if cost+sizeOf(b) > problemsBudget {
+			if first {
+				return 0, true
+			}
 			break
 		}
-		if cost > problemsBudget {
-			return 0, true
-		}
-		if written {
+		if !first {
 			b.WriteString(sep)
 		}
 		b.WriteString(p)
-		listed += copies[repeatedKey(p)]
-		written = true
+		listed++
 	}
 	return listed, false
-}
-
-// sizeOf is the JSON size of what B holds, the amount a refusal carrying B
-// spends.
-func sizeOf(b *strings.Builder) int { return jsonSize(b.String()) }
-
-// collapseRepeats returns the distinct entries of PROBLEMS in the order of
-// their first appearance, and how many lines each one stands for.
-func collapseRepeats(problems []string) ([]string, map[string]int) {
-	var order []string
-	copies := make(map[string]int, len(problems))
-	for _, p := range problems {
-		key := repeatedKey(p)
-		if _, seen := copies[key]; !seen {
-			order = append(order, p)
-		}
-		copies[key]++
-	}
-	return order, copies
 }
 
 // cutProblem returns P as cutJSON to N, then "...(cut)": a problem that may
@@ -245,24 +226,6 @@ func cutProblem(p string, n int) string {
 // and decodeError are measured (a separator counts as its bytes).
 func fullSize(s string) int { return jsonSize(s) }
 
-// repeatedKey is the part of a decoder line that is not the occurrence: a
-// "mapping key ... already defined at line ..." line is the one key it names,
-// whatever its two line numbers (yaml.v3 reports N copies of a key as N-1
-// errors, each against the copy before it), and any other line is itself. The
-// reader made one mistake, so the lines naming one key are written once and
-// counted as the copies of that key.
-func repeatedKey(line string) string {
-	rest := line
-	if after, ok := strings.CutPrefix(rest, "line "); ok {
-		if i := strings.IndexByte(after, ' '); i >= 0 {
-			rest = after[i+1:]
-		}
-	}
-	if i := strings.Index(rest, " at line "); i >= 0 {
-		rest = rest[:i]
-	}
-	return rest
-}
 
 // cutJSON returns the longest prefix of s, cut on a rune boundary, whose
 // jsonSize is at most n.
@@ -358,18 +321,19 @@ func decodeError(err error) string {
 	if len(lines) == 0 {
 		return header
 	}
-	// The bounds are on the lines the client reads: the header is one of them,
-	// written here, and the restatement "and N more" is budgeted for as one
-	// more line so that adding it cannot take the refusal past the budget.
+	// The header is written here and counts against the budget with the lines:
+	// each line under it costs SEP and INDENT as well.
 	const indent = "  "
 	sep := "\n" + indent
 	var b strings.Builder
-	listed, cut := cappedProblems(&b, indent, sep, header, lines, 0)
+	b.WriteString(header)
+	listed, cut := cappedProblems(&b, indent, sep, "", lines)
 	if cut {
 		b.Reset()
 		b.WriteString(header)
 		b.WriteString(sep)
 		b.WriteString(cutProblem(lines[0], problemsBudget-len(header)-len(sep)-len(indent)))
+		listed = 1
 	}
 	if omitted := len(lines) - listed; omitted > 0 {
 		b.WriteString(fmt.Sprintf(sep+"and %d more", omitted))

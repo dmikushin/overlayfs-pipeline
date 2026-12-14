@@ -73,34 +73,3 @@ func TestProjectFileDecodeErrorsBytesBounded(t *testing.T) {
 	}
 	assertUnder1KiB(t, "10 unknown keys of 1000 bytes", "up", "project file: "+msg)
 }
-
-// TestProjectFileDuplicateKeyCount: yaml.v3 reports one repeated key N times
-// as N-1 errors that differ only in their lines; the reader made one mistake,
-// and the refusal counts it once. The count restated after the listed line is
-// then of the keys, not of the lines.
-func TestProjectFileDuplicateKeyCount(t *testing.T) {
-	cfg := &Config{ProjectPaths: []string{"/srv"}}
-	for _, n := range []int{2, 20, 70, 7000} {
-		var yml strings.Builder
-		yml.WriteString("version: 1\n")
-		for range n {
-			yml.WriteString("project: p\n")
-		}
-		_, err := parseProjectFile(cfg, []byte(yml.String()))
-		if err == nil {
-			t.Fatalf("n=%d: the file must be refused", n)
-		}
-		msg := err.Error()
-		if lines := strings.Count(msg, "already defined at line"); lines != 1 {
-			t.Fatalf("n=%d: %d lines name one key, want 1: %.200q", n, lines, msg)
-		}
-		want := fmt.Sprintf("\n  and %d more", n-2)
-		if n == 2 {
-			want = ""
-		}
-		if !strings.HasSuffix(msg, want) {
-			t.Errorf("n=%d: %d lines, want %d and the count %q: %.200q", n, 1, n-2, want, msg[max(0, len(msg)-200):])
-		}
-		assertUnder1KiB(t, fmt.Sprintf("%d copies of a key", n), "up", "project file: "+msg)
-	}
-}
