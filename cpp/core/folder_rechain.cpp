@@ -1025,32 +1025,6 @@ std::expected<RechainReport, IoError> rechain_apply(const Runner &runner, const 
                           std::move(dropped), std::move(*touched), bytes);
 }
 
-json::Value git_json(const FolderGit &git) {
-    std::vector<std::pair<std::string, json::Value>> fields = {
-        {"base", json::Value::string(git.base)},
-        {"gen_commit", json::Value::string(git.gen_commit)},
-        {"head", json::Value::string(git.head)},
-        {"repo", json::Value::string(git.repo)},
-        {"empty_hooks", json::Value::string(git.empty_hooks)},
-        {"canonical", json::Value::string(git.canonical)},
-        {"rechains", json::Value::integer(git.rechains)},
-    };
-    if (!git.conflicts.empty()) {
-        fields.emplace_back("conflicts", json::Value::strings(git.conflicts));
-    }
-    if (git.cleaned) {
-        fields.emplace_back("cleaned", json::Value::object({{"base", json::Value::string(git.cleaned->base)},
-                                                            {"files", json::Value::integer(git.cleaned->files)},
-                                                            {"bytes", json::Value::integer(git.cleaned->bytes)}}));
-    }
-    if (git.waiting_rechain) {
-        fields.emplace_back("waiting_rechain", json::Value::object({{"at", json::Value::string(git.waiting_rechain->at)},
-                                                                    {"reason", json::Value::string(git.waiting_rechain->reason)},
-                                                                    {"base", json::Value::string(git.waiting_rechain->base)}}));
-    }
-    return json::Value::object(std::move(fields));
-}
-
 FolderGit git_from(const json::Value &value) {
     FolderGit git;
     auto str = [&](const char *key) {
@@ -1429,25 +1403,14 @@ std::string folder_record_path(const Layout &layout, std::string_view id) {
 }
 
 std::expected<void, IoError> save_folder_record(const Layout &layout, const FolderRecord &record) {
-    std::vector<std::pair<std::string, json::Value>> fields = {
-        {"id", json::Value::string(record.id)},
-        {"project", json::Value::string(record.project)},
-        {"owner_uid", json::Value::integer(record.owner_uid)},
-        {"owner_gid", json::Value::integer(record.owner_gid)},
-        {"kind", json::Value::string(record.kind)},
-        {"generation", json::Value::string(record.generation)},
-        {"lowers", json::Value::strings(record.lowers)},
-        {"view", json::Value::string(record.view)},
-        {"views", json::Value::integer(record.views)},
-        {"mount", json::Value::string(record.mount)},
-        {"store", json::Value::string(record.store)},
-        {"build_dirs", json::Value::strings(record.build_dirs)},
-        {"ignored_work", json::Value::strings(record.ignored_work)},
-    };
-    if (record.git) {
-        fields.emplace_back("git", git_json(*record.git));
-    }
-    return atomic_write(folder_record_path(layout, record.id), json::Value::object(fields).dump() + "\n");
+    // saveFolder writes json.Marshal(r), the whole struct: pending (a job unit
+    // reads it), lost, restored, lease and git. This writer used to spell fewer
+    // fields out by hand and dropped those five, so a record it saved and
+    // load_folder_record read back had no pending: a restore after a store loss
+    // (whose recovery rereads its pending) saw none. folder_record_compact_json
+    // already is json.Marshal of the struct, and parse_folder_record_json
+    // reads it back.
+    return atomic_write(folder_record_path(layout, record.id), folder_record_compact_json(record));
 }
 
 std::expected<FolderRecord, IoError> load_folder_record(const Layout &layout, std::string_view id) {

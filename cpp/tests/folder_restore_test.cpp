@@ -247,7 +247,10 @@ struct ShadowSeed {
     std::string taken;
 };
 
-// restoreOutcome: the Go struct's fields, the report as Go holds it.
+// restoreOutcome: the Go struct's fields, the report as Go holds it. UPPER is
+// the upper's snapshot when the fixture names no expected one (a run's upper
+// is a property of the run, not of the fixture: the Go struct has no upper
+// field, and here the recording run's snapshot fills the same slot).
 struct RestoreOutcome {
     int exit = 0;
     std::string stderr_text;
@@ -600,37 +603,9 @@ RestoreOutcome run_fixture(const ws::test::TempDir &dir, const Fixture &f) {
         return {};
     }
     seed.record.pending = ws::FolderPending{"restore", {}, seed.base, seed.old_base, {}};
-    // PROBE (temporary): find how the folder repo resolves HEAD on a rerun.
-    auto probe_git = [&](const std::string &gd, const std::vector<std::string> &args) {
-        auto ran = ovl::sys::spawn_piped("git", [&] {
-            std::vector<std::string> a = {"--git-dir=" + gd};
-            a.insert(a.end(), args.begin(), args.end());
-            return a;
-        }(), {{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_SYSTEM", "/dev/null"}}, "/");
-        if (!ran) {
-            return std::string("spawn-failed");
-        }
-        std::string out;
-        char chunk[4096];
-        ssize_t n = 0;
-        while ((n = ::read(ran->stdout_read.as_raw_fd(), chunk, sizeof chunk)) > 0) {
-            out.append(chunk, static_cast<std::size_t>(n));
-        }
-        while ((n = ::read(ran->stderr_read.as_raw_fd(), chunk, sizeof chunk)) > 0) {
-            out.append(chunk, static_cast<std::size_t>(n));
-        }
-        auto waited = ovl::sys::wait(ran->pid);
-        return std::to_string(waited ? *waited : -1) + " " + rtrim(out);
-    };
     auto run = [&](int &code, std::string &out, std::string &err) {
         out.clear();
         err.clear();
-        if (f.rerun) {
-            const std::string repo = seed.record.git->repo;
-            fprintf(stderr, "PROBE before repo cat-file HEAD: %s\n", probe_git(repo, {"cat-file", "-t", "HEAD"}).c_str());
-            fprintf(stderr, "PROBE before repo rev-parse HEAD: %s\n", probe_git(repo, {"rev-parse", "HEAD"}).c_str());
-            fprintf(stderr, "PROBE canonical cat-file HEAD: %s\n", probe_git(seed.record.git->canonical, {"cat-file", "-t", "HEAD"}).c_str());
-        }
         auto ran = ws::run_restore_job(seed.record, seed.old_base);
         if (!ran) {
             code = ran.error().status;
@@ -641,6 +616,8 @@ RestoreOutcome run_fixture(const ws::test::TempDir &dir, const Fixture &f) {
         out = *ran;
     };
     if (f.rerun) {
+        // runRestoreGoFixture runs the job twice and keeps the second run's
+        // outcome: the first writes the plan, the second resumes it.
         int code = 0;
         std::string out;
         std::string err;
@@ -674,21 +651,6 @@ RestoreOutcome run_fixture(const ws::test::TempDir &dir, const Fixture &f) {
     }
     result.upper = upper_snapshot(seed.upper);
     result.plan = fs::is_regular_file(fs::path(seed.record.store) / "rechain-plan/plan.json");
-    if (f.rerun) {
-        // PROBE (temporary): the view's and the folder repo's state after the run.
-        const std::string view = seed.d + "/p/gitviews/f.git";
-        for (const char *dir : {"/p/gitviews/f.git", "/p/folders/f.git"}) {
-            const std::string base = seed.d + dir;
-            fprintf(stderr, "PROBE dir=%s\n", base.c_str());
-            for (const std::string &line : walk_upper(base)) {
-                fprintf(stderr, "PROBE   %s\n", line.c_str());
-            }
-            fprintf(stderr, "PROBE refs: [%s]\n", slurp(base + "/refs/overlayfs-pipeline/shadow/f").c_str());
-            fprintf(stderr, "PROBE HEAD: [%s]\n", slurp(base + "/HEAD").c_str());
-            fprintf(stderr, "PROBE alternates: [%s]\n", slurp(base + "/objects/info/alternates").c_str());
-        }
-        (void)view;
-    }
     return result;
 }
 
@@ -823,7 +785,10 @@ std::map<std::string, Fixture> fixtures() {
         out["deleted-from-shadow"] = f;
     }
     {
-        // A second run reads the plan the first wrote and resumes it.
+        // A second run reads the plan the first wrote and resumes it: every
+        // entry repeats and resumed = true. The first run planned against the
+        // empty upper, so its plan holds the three files the second writes
+        // (measured: Go on main, written and touched 3).
         Fixture f;
         f.base = b;
         f.rerun = true;
@@ -883,30 +848,51 @@ std::map<std::string, Fixture> fixtures() {
 
 } // namespace
 
+// ---- the differential (TestFolderRestoreDifferential) ---------------------
+
+// goDiverges: the fixtures whose Go outcome is expected to differ from the
+// Python's, and why (folder_restore_diff_test.go's map). A port writes no
+// plan and exits 3 with a reason; the Python crashed in apply after planning.
+const std::set<std::string> kGoDiverges = {"record-without-modes"};
+
 TEST(FolderRestore, Differential) {
     const auto all = fixtures();
     ASSERT_EQ(all.size(), 9u);
+    int replayed = 0;
     for (const auto &kv : all) {
         SCOPED_TRACE(kv.first);
         ws::test::TempDir dir;
         const RestoreOutcome got = run_fixture(dir, kv.second);
-        // PROBE (temporary): the upper and the report, line by line.
-        fprintf(stderr, "PROBE case=%s exit=%d stderr=%s\n", kv.first.c_str(), got.exit, got.stderr_text.c_str());
-        for (const std::string &line : got.upper) {
-            fprintf(stderr, "PROBE got-upper=[%s]\n", line.c_str());
-        }
-        for (const std::string &line : kv.second.want.upper) {
-            fprintf(stderr, "PROBE want-upper=[%s]\n", line.c_str());
-        }
-        if (kv.first == "record-without-modes") {
-            // goDiverges: the port refuses the record (exit 3, a reason, no plan).
+        if (kGoDiverges.count(kv.first) != 0) {
+            // goDiverges: exit 3, a reason, no plan.
             EXPECT_EQ(got.exit, 3);
             EXPECT_FALSE(got.plan);
             EXPECT_EQ(got.stderr_text.rfind("folder_rechain: ", 0), 0u) << got.stderr_text;
+            ++replayed;
             continue;
         }
+        // The two ways the C++ harness is stricter than Go's, stated as the
+        // Go comparison does not run them on this side:
+        //  - the upper: Go's want struct has no upper field and compares
+        //    strings.Join(got.Upper, "\n") with strings.Join(nil, "\n") = "";
+        //    here UPPER is the recording run's snapshot, so an empty upper
+        //    (clean-working-tree) and a non-empty one (upper-symlink-on-the-way,
+        //    refused before any write) still compare exactly;
+        //  - report[deleted]: expected_report({}, {}, ..., deleted) puts it
+        //    inside restoreReport's field list, while Go's fixture code sets
+        //    r["deleted"] after the call, so Go's own comparison re-marshals
+        //    got's ["a.txt"] and want's [] as the same value and cannot see it
+        //    (measured: the Go test passes on main). Here the fixture's deleted
+        //    is compared, spelled out after the recipe where Go's fixture
+        //    would set it.
         compare_outcome("cpp", got, kv.second.want);
+        if (!kGoDiverges.count(kv.first)) {
+            ++replayed;
+        }
     }
+    // A floor against a silent skip: every fixture that compares equal, and
+    // the one divergence the Go test names.
+    EXPECT_EQ(replayed, 9);
 }
 
 namespace {
@@ -925,32 +911,58 @@ std::vector<std::string> restore_points() {
     return out;
 }
 
-// The fixture the kill points are measured on: writes two entries and deletes
-// none, at a base and an old base that differ so the plan's steps all run.
-Fixture kill_fixture() {
-    const Files b = {{"a.txt", {"100644", "A\n"}}, {"sub/s.txt", {"100644", "S\n"}}};
+// restore_kill_fixture: a base and an old base that differ (the published line
+// moved past the folder's old base), an agent commit on HEAD, and a working
+// tree that edits, adds and deletes. The plan's entries are a write, a
+// delete and an untouched path at once, so a kill at every point of the apply
+// leaves a different upper depending on where it struck.
+Fixture restore_kill_fixture() {
+    const Files b = {{"a.txt", {"100644", "A\n"}}, {"gone.txt", {"100644", "G\n"}}, {"same.txt", {"100644", "S\n"}}};
     Fixture f;
     f.base = b;
-    f.upper = {{"keep", "100644", std::string("K")}};
-    f.shadow.w = {{"a.txt", {"100644", "A2\n"}},
-                  {"sub/s.txt", {"100644", "S2\n"}},
-                  {"t.txt", {"100644", "T\n"}},
-                  {"u.txt", {"100644", "U\n"}}};
+    f.advance["p.txt"] = {"100644", "P\n"};
+    f.agent["n.txt"] = {"100644", "N-agent\n"};
+    f.record_base = "advance";
+    f.shadow.w = {{"a.txt", {"100644", "A2\n"}}, {"same.txt", {"100644", "S\n"}}, {"n.txt", {"100644", "N-agent\n"}}};
     f.shadow.index = b;
     f.shadow.modes = {{"a.txt", "0600"}};
     f.shadow.taken = "2026-01-01T00:00:00Z";
+    // The record's head and index tree come from the agent's HEAD: with no
+    // agent commit, seed_fixture reads base^{tree} of the canonical repository,
+    // whose HEAD names no commit (bare, never pushed to) and prints "".
     return f;
 }
 
-int exec_restore_child(const ws::test::TempDir &dir, const Seed &seed, const std::string &point) {
-    write_file(fs::path(dir.path()) / "world.txt",
-               "state=" + seed.d + "/state\nid=" + seed.record.id + "\nold_base=" + seed.old_base + "\n");
+// seed_kill_fixture: the fixture seeded, its record saved under STATE and
+// pending a restore -- what folderRestoreJob leaves before the job runs. The
+// pending names the advance as the new base and the folder's own base as
+// old_base, and the shadow record's base is the advance: both values a
+// restore keeps apart.
+Seed seed_kill_fixture(const ws::test::TempDir &dir) {
+    Seed seed;
+    if (!seed_fixture(dir, restore_kill_fixture(), seed)) {
+        return seed;
+    }
+    seed.record.pending = ws::FolderPending{"restore", {}, seed.base, seed.old_base, {}};
+    ws::Layout layout;
+    layout.state = seed.d + "/state";
+    fs::create_directories(seed.d + "/state/folders");
+    if (!ws::save_folder_record(layout, seed.record)) {
+        ADD_FAILURE() << "save_folder_record under " << seed.d << "/state";
+        return Seed{};
+    }
+    return seed;
+}
+
+// exec_child: the restore job (or its recovery) in a fresh process, so the
+// kill hook reads THAT process's environment. Empty POINT runs without a kill.
+int exec_child(const Seed &seed, const std::string &command, const std::string &point) {
     const pid_t pid = ::fork();
     if (pid == 0) {
         if (!point.empty()) {
             ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point.c_str(), 1);
         }
-        const char *argv[] = {WS_RESTORE_CHILD, "run", seed.d.c_str(), nullptr};
+        const char *argv[] = {WS_RESTORE_CHILD, command.c_str(), seed.d.c_str(), nullptr};
         ::execv(WS_RESTORE_CHILD, const_cast<char **>(argv));
         ::_exit(127);
     }
@@ -962,54 +974,129 @@ int exec_restore_child(const ws::test::TempDir &dir, const Seed &seed, const std
     return WEXITSTATUS(status);
 }
 
-} // namespace
+// capture_child: exec_child's status and its stdout (the job's report).
+std::pair<int, std::string> capture_child(const Seed &seed, const std::string &command, const std::string &point) {
+    int fds[2];
+    if (::pipe2(fds, O_CLOEXEC) != 0) {
+        ADD_FAILURE() << "pipe2: " << std::strerror(errno);
+        return {-1, {}};
+    }
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::close(fds[0]);
+        if (::dup2(fds[1], STDOUT_FILENO) < 0) {
+            ::_exit(126);
+        }
+        ::close(fds[1]);
+        if (!point.empty()) {
+            ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point.c_str(), 1);
+        }
+        const char *argv[] = {WS_RESTORE_CHILD, command.c_str(), seed.d.c_str(), nullptr};
+        ::execv(WS_RESTORE_CHILD, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    ::close(fds[1]);
+    std::string out;
+    char chunk[4096];
+    ssize_t n = 0;
+    while ((n = ::read(fds[0], chunk, sizeof chunk)) > 0) {
+        out.append(chunk, static_cast<std::size_t>(n));
+    }
+    ::close(fds[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    const int code = WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
+    return {code, out};
+}
 
+std::string plan_path(const Seed &seed) {
+    return seed.record.store + "/rechain-plan/plan.json";
+}
+
+std::optional<ws::json::Value> read_report(const std::string &out) {
+    auto parsed = ws::json::parse(out);
+    return parsed ? std::optional<ws::json::Value>(*parsed) : std::nullopt;
+}
+
+} // namespace
+// A TEST must sit in the global namespace, so the helpers stay above and the
+// two cases below it.
+
+// The restore's four kill points, each held by a literal at one call site:
+// folder-planned in run_restore (the restore's runRestoreGoWith,
+// journalpoints.go:76), and folder-applying, folder-written, folder-applied
+// in apply_restore (applyRestore, journalpoints.go:79). A job SIGKILLed at
+// each is finished by the next daemon start, which runs the folder pass's
+// recoverRestore (core/folder_tick.cpp folder_tick_one -> recover_restore ->
+// restore_lost); its rerun reads the plan and reaches the clean run's result.
+// The clean run is the forward oracle, and the finished run's report is
+// compared with it field for field.
 TEST(FolderRestore, KillPointsConverge) {
     const auto points = restore_points();
     // The four the restore's two sites hold (journalpoints.go:76, :79).
     for (const char *wanted : {"folder-planned", "folder-applying", "folder-written", "folder-applied"}) {
-        EXPECT_NE(std::find(points.begin(), points.end(), wanted), points.end()) << wanted;
+        ASSERT_NE(std::find(points.begin(), points.end(), wanted), points.end()) << wanted;
     }
 #if !defined(WS_TESTHOOKS)
     GTEST_SKIP() << "the release hook does not die; the testhooks build kills the child";
 #endif
-    // The clean run: the forward oracle.
-    RestoreOutcome forward;
+    // The clean run: the forward oracle. Its report is what a finished restore
+    // reports, and its upper is what the folder must hold.
+    ws::json::Value forward_report;
+    std::vector<std::string> forward_upper;
     {
         ws::test::TempDir dir;
-        Seed seed;
-        ASSERT_TRUE(seed_fixture(dir, kill_fixture(), seed));
-        seed.record.pending = ws::FolderPending{"restore", {}, seed.base, seed.old_base, {}};
-        ws::Layout layout;
-        layout.state = seed.d + "/state";
-        ASSERT_TRUE(ws::save_folder_record(layout, seed.record));
-        ASSERT_EQ(exec_restore_child(dir, seed, ""), 0);
-        forward.upper = upper_snapshot(seed.upper);
+        const Seed seed = seed_kill_fixture(dir);
+        ASSERT_FALSE(seed.d.empty()) << "the fixture seeded";
+        const auto [status, out] = capture_child(seed, "run", "");
+        ASSERT_EQ(status, 0) << out;
+        auto report = read_report(out);
+        ASSERT_TRUE(report) << out;
+        forward_report = *report;
+        forward_upper = upper_snapshot(seed.upper);
+        ASSERT_NE(forward_report.field("written"), nullptr);
+        ASSERT_NE(forward_report.field("deleted"), nullptr);
+        EXPECT_EQ(forward_report.field("written")->array().size(), 3u) << "a.txt, n.txt and the delete";
+        EXPECT_EQ(forward_report.field("deleted")->array().size(), 1u) << "gone.txt";
     }
     for (const char *point_text : {"folder-planned", "folder-applying", "folder-written", "folder-applied"}) {
         const std::string point = point_text;
         SCOPED_TRACE(point);
         ws::test::TempDir dir;
-        Seed seed;
-        ASSERT_TRUE(seed_fixture(dir, kill_fixture(), seed));
-        ws::FolderRecord record = seed.record;
-        record.pending = ws::FolderPending{"restore", {}, seed.base, seed.old_base, {}};
-        ws::Layout layout;
-        layout.state = seed.d + "/state";
-        ASSERT_TRUE(ws::save_folder_record(layout, record));
-        const int status = exec_restore_child(dir, seed, point);
-        EXPECT_EQ(status, -SIGKILL) << point;
-        // The next run reads the plan a kill after the rename left, and
-        // finishes (idempotent).
-        (void)ws::unmount_quiet(seed.record.store + "/scratch/view");
-        (void)ws::unmount_quiet(seed.record.store + "/scratch/mnt");
-        auto again = ws::run_restore_job(record, seed.old_base);
-        ASSERT_TRUE(again) << (again ? "" : again.error().text);
-        auto parsed = ws::json::parse(*again);
-        ASSERT_TRUE(parsed) << *again;
-        EXPECT_EQ(parsed->field("resumed")->dump(), point == "folder-planned" ? "false" : "true");
-        EXPECT_EQ(upper_snapshot(seed.upper), forward.upper) << "the upper is the clean run's";
-        EXPECT_FALSE(fs::exists(fs::path(seed.record.store) / "scratch/view"));
-        EXPECT_FALSE(fs::exists(fs::path(seed.record.store) / "scratch/mnt"));
+        const Seed seed = seed_kill_fixture(dir);
+        ASSERT_FALSE(seed.d.empty()) << "the fixture seeded";
+        EXPECT_EQ(exec_child(seed, "run", point), -SIGKILL) << point;
+        // What the kill left: the plan is renamed into place before any write,
+        // so it exists at every point; the upper carries the entries written
+        // before the kill and nothing at folder-planned.
+        EXPECT_TRUE(fs::is_regular_file(plan_path(seed))) << point << ": the plan precedes the write";
+        if (point == "folder-planned") {
+            EXPECT_TRUE(upper_snapshot(seed.upper).empty()) << point << ": nothing written before the plan";
+        } else {
+            EXPECT_FALSE(upper_snapshot(seed.upper).empty()) << point << ": the plan was applied before the kill";
+        }
+        // The next daemon start finishes the restore from the plan.
+        const auto [status, out] = capture_child(seed, "recover", "");
+        ASSERT_EQ(status, 0) << out;
+        auto report = read_report(out);
+        ASSERT_TRUE(report) << out;
+        // The upper converges on the clean run's, file for file.
+        EXPECT_TRUE(upper_snapshot(seed.upper) == forward_upper) << point << ": the upper is the clean run's";
+        // The report does too. The rerun reads the plan the killed run left,
+        // so the plan's own ids are the same ones; resumed is the one field a
+        // second run sets differently.
+        const ws::json::Value *resumed = report->field("resumed");
+        ASSERT_NE(resumed, nullptr) << point;
+        EXPECT_EQ(resumed->dump(), "true") << point << ": the recovery resumed the plan";
+        for (const char *key : {"written", "deleted", "touched", "modes", "head", "M_tree"}) {
+            const ws::json::Value *got = report->field(key);
+            const ws::json::Value *want = forward_report.field(key);
+            ASSERT_NE(got, nullptr) << point << ": the report has " << key;
+            ASSERT_NE(want, nullptr) << point << ": the clean report has " << key;
+            EXPECT_TRUE(got->dump() == want->dump()) << point << ": " << key << " is the clean run's";
+        }
+        // The recovery takes the journal and the plan away with it.
+        EXPECT_FALSE(fs::exists(seed.d + "/state/folders/f.restore")) << point << ": the journal is removed";
+        EXPECT_FALSE(fs::is_regular_file(plan_path(seed))) << point << ": the plan is removed";
     }
 }

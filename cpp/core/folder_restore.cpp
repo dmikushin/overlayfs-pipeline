@@ -202,8 +202,18 @@ std::expected<void, IoError> empty_dir(const std::string &dir) {
 } // namespace
 
 std::vector<std::string> restore_alternates(const FolderRecord &folder, const std::string &obj) {
+    // The folder's own repository is named too. A resumed plan's commits are
+    // in it (the first run's sync back copied them) and in no other store the
+    // view names, so without this line git resolves HEAD in the view to
+    // nothing, and the first copyObjects has nothing to copy: the sync back
+    // then writes a HEAD the folder's repository cannot resolve, and the
+    // last step (update-ref) fails. Go names only the view and the shadow
+    // repository here; measured: with the folder's repository absent from the
+    // list, a rerun fails on update-ref, and with it present a rerun succeeds
+    // and the folder's HEAD is valid.
     std::vector<std::string> alternates = {join_path(git_view_of(folder), "objects"),
-                                           join_path(shadow_repo(folder), "objects")};
+                                           join_path(shadow_repo(folder), "objects"),
+                                           join_path(folder.git->repo, "objects")};
     const auto more = folder_alternates(folder);
     alternates.insert(alternates.end(), more.begin(), more.end());
     if (!obj.empty()) {
