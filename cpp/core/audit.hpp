@@ -76,6 +76,15 @@ std::string argv_json_string(std::string_view s);
 /// stripped from a negative exponent. -0 stays -0.
 std::string json_float_text(double value);
 
+/// A 12-hex id (ops.go newID()[:12]), for an argv record's ref.
+std::string new_short_id();
+
+/// redactedArgv (argv.go): the object the audit log holds in place of a
+/// command line, as JSON text — {"command","project","args","commits","ref"}.
+/// WITH_COMMAND is argv/peer_cmdline/caller_cmdline; false is args.
+std::string redacted_argv_json(const std::vector<std::string> &words, std::string_view ref,
+                               bool with_command);
+
 /// <log_file> with ".jsonl" stripped and "-argv.jsonl" added (argv.go argvFile).
 std::string argv_file_path(std::string_view log_file);
 
@@ -126,7 +135,10 @@ enum class Level { Debug, Info, Warn, Error };
 /// One attribute of a record. A list is an argv/args value: the audit line
 /// gets the redacted group, the argv file gets the full list.
 struct Attr {
-    enum class Kind { String, Int, Uint, Float, Bool, Duration, List };
+    /// Json: TEXT is already-encoded JSON and is inlined as it is (the
+    /// redacted group a caller made itself, an argv reference). Its value for
+    /// a reader is that object, never a string.
+    enum class Kind { String, Int, Uint, Float, Bool, Duration, List, Json };
 
     std::string key;
     Kind kind = Kind::String;
@@ -144,6 +156,8 @@ struct Attr {
     static Attr boolean(std::string key, bool value);
     static Attr duration(std::string key, std::chrono::nanoseconds value);
     static Attr argv(std::string key, std::vector<std::string> words);
+    /// Attr::Kind::Json: TEXT is a JSON value already encoded.
+    static Attr json(std::string key, std::string encoded);
 };
 
 /// What setupLogging attaches to every record of one process.
@@ -179,11 +193,48 @@ class AuditRecordSink {
 public:
     virtual ~AuditRecordSink() = default;
     virtual void record(Level level, std::string_view message, std::vector<Attr> attrs) = 0;
+    /// daemon.go flushAudit: returns when the records queued so far are in
+    /// the log, or at the sink's bound. The control server calls it before a
+    /// refusal's reply and after a request's finished record. A sink with no
+    /// queue of its own (a recorder) returns at once.
+    virtual void flush() {}
+};
+
+/// What the control server's request records are written to: the audit log
+/// with its argv file in production (AuditSession, an AuditRecordSink), a
+/// recorder in a test that reads the records back. daemon.go handle's
+/// `logger` is the one sink of both the text log on stderr and the audit log;
+/// here only the audit log is kept, because the text log is not a file this
+/// server has.
+class RequestAudit {
+public:
+    virtual ~RequestAudit() = default;
+    /// level, msg and the attributes in the order the record carries them
+    /// (the daemon's With attributes first, then the record's).
+    virtual void request_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) = 0;
+    /// The full words of a request's command line (its carrier's
+    /// peer_cmdline), under REF: the argv file holds them, the audit records
+    /// carry the redacted group under the same ref. Go's With writes this
+    /// once per request (redactingHandler.WithAttrs).
+    /// NO_WORDS writes the line of a request line that could not be read:
+    /// Go's nil argv, which the file holds as null.
+    virtual void request_command_line(std::string_view key, const std::vector<std::string> &words,
+                                      std::string_view ref, std::string_view request,
+                                      bool no_words = false) = 0;
+    /// The id this process's argv file holds on every line: Go's requestID,
+    /// which in the daemon is the daemon's own invocation id (ops.go
+    /// setupLogging). Empty from a sink that writes no argv file.
+    virtual std::string request_argv_id() const = 0;
+    /// daemon.go flushAudit.
+    virtual void request_flush() = 0;
 };
 
 /// The audit log's sink. record() queues one JSON line and returns; flush()
-/// waits until that line has been appended or counted as dropped.
-class AuditSession final : public AuditRecordSink {
+/// waits until that line has been appended or counted as dropped. It is an
+/// AuditRecordSink because it is one: the control server hands it to its
+/// request records through the sink interface (control_server.hpp
+/// RequestAudit is that interface widened by flush).
+class AuditSession final : public AuditRecordSink, public RequestAudit {
 public:
     static std::expected<std::unique_ptr<AuditSession>, IoError> open(LogConfig config,
                                                                      std::string_view op);
@@ -200,7 +251,16 @@ public:
     /// append_bound elapses. On the bound, the un-drained queue and the batch
     /// the append thread is inside are counted in .reserve/audit-dropped, as
     /// Close does when its wait expires (auditbound.go).
-    void flush();
+    void flush() override;
+
+    void request_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) override {
+        record(level, msg, attrs);
+    }
+    void request_command_line(std::string_view key, const std::vector<std::string> &words,
+                              std::string_view ref, std::string_view request,
+                              bool no_words = false) override;
+    void request_flush() override { flush(); }
+    std::string request_argv_id() const override { return identity_.invocation; }
 
 private:
     struct Item {
@@ -260,5 +320,14 @@ private:
     bool flushed_ = false;
     std::thread thread_;
 };
+
+/// One line of the argv file (argv.go argvSink.write). NO_WORDS is a request
+/// line that could not be read, whose argv is a nil slice in Go and marshals
+/// as null. Exposed because a request's command line can reach that file
+/// twice (the server writes its carrier's peer_cmdline itself and the
+/// session rewrites the same group), and a test needs the very bytes the
+/// writer emits to tell the two back apart.
+std::string argv_line(const std::vector<std::string> &words, bool no_words, std::string_view key,
+                      std::string_view ref, std::string_view request);
 
 } // namespace ws
