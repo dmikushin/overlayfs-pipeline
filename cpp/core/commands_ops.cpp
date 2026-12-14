@@ -58,6 +58,7 @@
 
 namespace ws::commands {
 namespace {
+namespace commands_detail {
 
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
@@ -500,7 +501,7 @@ std::string slog_value(std::string_view value) {
 }
 
 /// newID()[:12] (ops.go setupLogging invocationID): 12 lowercase hex.
-std::string new_invocation_id() { return new_id12(); }
+std::string new_invocation_id() { return new_short_id(); }
 
 /// What setupLogging gives a process: the op and the invocation id. The
 /// request id is $BUILD_SNAPSHOTTER_REQUEST, or the invocation itself when the
@@ -728,11 +729,32 @@ std::string load_command_config(const std::string &flag_value, EngineConfig &cfg
     return {};
 }
 
+} // namespace commands_detail
 } // namespace
 
-// ---- pause / resume --------------------------------------------------------------
+// The shared helpers and types of commands_detail (above).
+using commands_detail::FlagSet;
+using commands_detail::Session;
+using commands_detail::kExitUsage;
+using commands_detail::kExitFailure;
+using commands_detail::kExitRefused;
+using commands_detail::write_fd;
+using commands_detail::kDefaultControl;
+using commands_detail::absolute_path;
+using commands_detail::dir_of;
+using commands_detail::config_flag;
+using commands_detail::early_failure;
+using commands_detail::load_command_config;
+using commands_detail::project_config_of;
+using commands_detail::project_error_exit;
+using commands_detail::project_load_error_text;
+using commands_detail::project_names;
+using commands_detail::FormatRecord;
+using commands_detail::read_state_format;
+using commands_detail::unsupported_format;
+using commands_detail::generation_of;
 
-namespace {
+// ---- pause / resume --------------------------------------------------------------
 
 int run_pause_resume(bool pause, const std::vector<std::string> &args) {
     FlagSet flags;
@@ -971,7 +993,10 @@ int run_generation(const std::vector<std::string> &args) {
 
 // ---- init (config.go initPipeline) ---------------------------------------------
 
-namespace {
+namespace init_detail {
+
+using commands_detail::FlagSet;
+using commands_detail::FlagSpec;
 
 /// The command's config as initPipeline builds it: every field of Go's Config
 /// in declaration order, with the default its flag names.
@@ -1259,8 +1284,6 @@ std::expected<void, std::string> mkdir_all_mode(const std::string &path, mode_t 
     return {};
 }
 
-} // namespace
-
 int run_init(const std::vector<std::string> &args) {
     // The unit's UMask=0027 (main.go:249-255): init makes the service's
     // directories, so their modes do not depend on the caller's umask.
@@ -1522,6 +1545,8 @@ int run_init(const std::vector<std::string> &args) {
     write_fd(STDOUT_FILENO, out + "\n");
     return 0;
 }
+
+} // namespace init_detail
 
 int run_journal_points(const std::vector<std::string> &args) {
     (void)args;

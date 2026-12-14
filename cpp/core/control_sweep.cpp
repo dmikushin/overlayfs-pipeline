@@ -525,12 +525,13 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
     return {};
 }
 
-// The two helpers commands_ops.cpp shares (control_sweep.hpp).
+} // namespace
+
+// The two helpers commands_ops.cpp shares (control_sweep.hpp): at namespace ws,
+// outside the anonymous namespace above, because the ported commands call them.
 std::string go_rune_quote(std::string_view text) { return ::ws::go_rune_quote_impl(text); }
 
 bool atoi_go(std::string_view text, int64_t &out) { return ::ws::atoi_go_impl(text, out); }
-
-} // namespace
 
 ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long peer_uid) {
     ControlSweepRun run;
