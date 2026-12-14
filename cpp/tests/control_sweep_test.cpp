@@ -260,6 +260,31 @@ TEST(ControlSweepGoValues, UnknownFlagIsExitTwo) {
         << logged;
 }
 
+// -h and -help are flag.ErrHelp: the usage alone, once, and exit 0 (the
+// dispatch returns nil on ErrHelp, main.go:350-353). Go's own output on this
+// host for `sweep -h -config /nonexistent/config.json` (probe binary beside
+// it) is "Usage of sweep:" and its three flags on stderr, nothing on stdout,
+// exit 0: the config is never read.
+TEST(ControlSweepGoValues, HelpPrintsTheUsageOnceAndExitsZero) {
+    for (const char *flag : {"-h", "-help"}) {
+        ws::test::TempDir dir;
+        const std::string config = write_config(dir);
+        const ChildRun run = request_child({"sweep", flag, "-config", config}, daemon_env());
+        EXPECT_EQ(run.code, 0) << flag << ": " << run.err;
+        EXPECT_EQ(run.out, "") << flag << run.out;
+        EXPECT_EQ(run.err,
+                  "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n"
+                  "Usage of sweep:\n"
+                  "  -apply\n"
+                  "    \tperform removals; without it only the plan is printed\n"
+                  "  -config string\n"
+                  "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+                  "  -everything\n"
+                  "    \tallow a sweep with no roots at all\n")
+            << flag;
+    }
+}
+
 // No -config and no $BUILD_SNAPSHOTTER_CONFIG is Go's loadConfig usage
 // refusal (config.go:243), exit 2.
 TEST(ControlSweepGoValues, MissingConfigIsExitTwo) {
