@@ -134,19 +134,15 @@ bool atoi_file(std::string_view path, int &count, bool &valid) {
     return true;
 }
 
-// readHead. Missing file: empty, no error. Empty after trim: the Go sentence.
+// readHead (publication.go): the head file's trimmed text. A missing file is
+// empty without error; an empty (or whitespace-only) one is the Go sentence;
+// any other text is returned as it is, whatever it holds.
 std::expected<std::string, std::string> read_head(const EngineConfig &cfg) {
     bool missing = false;
     const std::string path = join_path(cfg.state, "head");
     const std::string data = read_file(path, &missing);
     if (missing) {
         return std::string{};
-    }
-    if (data.empty()) {
-        auto st = ovl::sys::stdfs::symlink_metadata(path);
-        if (!st) {
-            return std::unexpected("read generation head: " + ovl::sys::stdfs::io_error_text(st.error()));
-        }
     }
     const std::string head = trim_space(data);
     if (head.empty()) {
@@ -1568,10 +1564,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         if (stamp) {
             stamp_time = stamp->st_mtim;
             have_stamp = true;
-            last_sweep = utc_rfc3339(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::nanoseconds(stamp_time.tv_sec) + std::chrono::nanoseconds(stamp_time.tv_nsec))
-                                         .count() /
-                                     1000000000);
+            last_sweep = utc_rfc3339(stamp_time.tv_sec);
         }
         auto deferred = ovl::sys::stdfs::symlink_metadata(join_path(cfg.state, "maintenance.deferred"));
         // info.ModTime().After(stamp.ModTime()): nanoseconds decide.
@@ -1879,6 +1872,20 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     return {};
 }
 
+std::string config_refusal_text(const std::string &error) {
+    // The configuration is read before main.go's dispatch, in its config
+    // loader, so no request id is set and the package logger carries no
+    // op/request/invocation/pid: slog's TextHandler prints the message
+    // clipped by clipClient (as log_failure does not) and the program as
+    // "component", and the loader's error wraps validate's sentence, which
+    // is not a usageError, so exitCode answers exitFailure.
+    if (error.starts_with("commands:")) {
+        return error + "\n";
+    }
+    return slog_text(clip_client(error),
+                     {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+}
+
 int request_main(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[1]) != "--request") {
         write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
@@ -1898,19 +1905,7 @@ int request_main(int argc, char **argv) {
     // had counted none.
     auto cfg = load_config(config_path);
     if (!cfg) {
-        // The configuration is read before main.go's dispatch, in its config
-        // loader, so no request id is set and the package logger carries no
-        // op/request/invocation/pid: slog's TextHandler prints the message
-        // clipped by clipClient (as log_failure does not) and the program as
-        // "component", and the loader's error is not a usageError, so
-        // exitCode answers exitFailure.
-        const std::string upstream = cfg.error();
-        if (upstream.starts_with("commands:")) {
-            write_fd(STDERR_FILENO, upstream + "\n");
-            return kExitFailure;
-        }
-        write_fd(STDERR_FILENO, slog_text(clip_client(upstream), {{"component", std::string(kProgramName)},
-                                                                 {"exit", std::to_string(kExitFailure)}}));
+        write_fd(STDERR_FILENO, config_refusal_text(cfg.error()));
         return kExitFailure;
     }
     if (sysx::get_env(control::kRequestQuietEnv) != "1") {

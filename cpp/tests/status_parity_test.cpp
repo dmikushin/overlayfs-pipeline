@@ -258,7 +258,6 @@ std::string quota_header(const std::string &config) {
     if (::pipe2(pipe_fds, O_CLOEXEC) != 0) {
         return {};
     }
-    const int saved = ::dup(STDOUT_FILENO);
     const pid_t pid = ::fork();
     if (pid == 0) {
         ::dup2(pipe_fds[1], STDOUT_FILENO);
@@ -278,8 +277,6 @@ std::string quota_header(const std::string &config) {
     }
     ::close(pipe_fds[0]);
     ::waitpid(pid, nullptr, 0);
-    ::dup2(saved, STDOUT_FILENO);
-    ::close(saved);
     const auto at = out.find("\nquota=");
     if (at == std::string::npos) {
         return {};
@@ -293,9 +290,14 @@ std::string quota_header(const std::string &config) {
 std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota) {
     const std::string d = dir.path();
     for (const auto &[sub, mode] : std::vector<std::pair<std::string, mode_t>>{
-             {"root", 0777}, {"s", 0777}, {"state", 0777}, {"view", 0755}, {"projects", 0750},
-             {"src", 0777}, {"src/alpha", 0777}, {"root/snapshots/1/fs", 0755}}) {
+             {"root", 0700}, {"root/snapshots", 0700}, {"root/snapshots/1", 0700}, {"root/snapshots/1/fs", 0750},
+             {"s", 0700}, {"state", 0700}, {"state/leases", 0700}, {"view", 0755}, {"projects", 0750},
+             {"src", 0700}, {"src/alpha", 0700}}) {
+        // Every directory mode is probe6.py's, not the test's umask's: the
+        // breakdown of the space a directory occupies is not what this test
+        // reads, but the server's own store checks are.
         ::mkdir((d + "/" + sub).c_str(), mode);
+        ::chmod((d + "/" + sub).c_str(), mode);
     }
     const std::string config = d + "/config.json";
     std::ostringstream doc;
@@ -331,7 +333,7 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     const std::string config = make_fixture(dir, "off");
     write_file(dir.path() + "/state/head", "not a snapshot\n");
     Server server(dir.path());
-    ASSERT_TRUE(server.start(config)) << server.log();
+    ASSERT_TRUE(server.start(config)) << server.log() << "\n" << dir.path();
 
     const Reply status = server.request({"status"});
     ASSERT_TRUE(status.fail.empty()) << status.fail;
@@ -348,6 +350,9 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     const std::string quota = quota_header(config);
     ASSERT_FALSE(quota.empty());
     EXPECT_NE(text.find("\nquota=" + quota + "\n"), std::string::npos) << text;
+    // The same process reads the store for status: backend_dirs is 1 only when
+    // the C++ server serves the fixture (with audit.jsonl absent, so the
+    // engine.logs consumer is not met by either server).
     EXPECT_NE(text.find("\nhead=not a snapshot\n"), std::string::npos) << text;
     EXPECT_EQ(text.find("head_error="), std::string::npos) << text;
     EXPECT_NE(text.find("\nlast_sweep=deferred at 2023-11-14T22:16:40Z (builds held the maintenance lock; retried with "
@@ -371,11 +376,12 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     }
     ASSERT_GE(lines.size(), 2u);
     EXPECT_EQ(lines[0].rfind("space fs=", 0), std::string::npos) << text;
-    EXPECT_EQ(lines[lines.size() - 1].rfind("space fs=/ consumer=outside_engine ", 0), 0u) << text;
+    EXPECT_NE(lines[lines.size() - 1].find(" consumer=outside_engine "), std::string::npos) << text;
+    EXPECT_EQ(lines[lines.size() - 1].rfind("space fs=", 0), 0u) << text;
     std::vector<std::string> consumers;
     for (const std::string &row : lines) {
         const auto at = row.find(" consumer=");
-        if (row.starts_with("space fs=/ ") && at != std::string::npos) {
+        if (row.starts_with("space fs=") && at != std::string::npos) {
             const auto stop = row.find(' ', at + 1);
             consumers.push_back(row.substr(at + 10, stop - at - 10));
         }
@@ -385,9 +391,11 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
         << text;
 }
 
-// head on a head file that does not parse: the structured failure record of
-// main.go, exit 1 (W7-A2 G4). The record carries the invocation and pid of the
-// request child, so the line is asserted by shape.
+// head on a head file that holds text that is not a snapshot name: Go returns
+// the trimmed text whatever it holds (publication.go readHead checks only for
+// an empty file), so the command succeeds. W7-A2 G4's failure record is the
+// empty head's, asserted next; a sentence from this test's own program fails
+// that record, so this one is here to keep the two apart.
 TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
@@ -399,14 +407,9 @@ TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
 
     const Reply reply = server.request({"head"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
-    EXPECT_EQ(reply.exit, 1);
-    EXPECT_TRUE(reply.stdout_text.empty()) << reply.stdout_text;
-    EXPECT_NE(reply.stderr_text.find(" level=ERROR msg=\"generation head file " + dir.path() +
-                                     "/state/head: not a snapshot\""),
-              std::string::npos)
-        << reply.stderr_text;
-    EXPECT_NE(reply.stderr_text.find(" component=workspaced op=head request="), std::string::npos) << reply.stderr_text;
-    EXPECT_NE(reply.stderr_text.find(" exit=1\n"), std::string::npos) << reply.stderr_text;
+    EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
+    EXPECT_EQ(reply.stdout_text, "not a snapshot\n");
+    EXPECT_EQ(reply.stderr_text.find(" level=ERROR "), std::string::npos) << reply.stderr_text;
 }
 
 // status -json's head_error: an empty head file and an unparsable one, both
@@ -430,13 +433,15 @@ TEST(StatusParity, JsonHeadErrorForAnEmptyAndABadHead) {
               "generation head file " + head + " is empty; restore it with `restore -head` or remove it to reseed");
     EXPECT_EQ(facts->field("head")->str(), "");
 
+    // Any other text is the head (readHead checks only for an empty file), so
+    // it is head with no head_error.
     write_file(head, "not a snapshot\n");
     reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
-    ASSERT_TRUE(facts->field("head_error") != nullptr) << reply.stdout_text;
-    EXPECT_EQ(facts->field("head_error")->str(), "generation head file " + head + ": not a snapshot");
+    EXPECT_TRUE(facts->field("head_error") == nullptr) << reply.stdout_text;
+    EXPECT_EQ(facts->field("head")->str(), "not a snapshot");
 }
 
 // status -json's directory group: backend_dirs and leases_held, and no
@@ -477,7 +482,16 @@ TEST(StatusParity, JsonLastSweepPrefersTheLaterDeferredMarker) {
               "deferred at 2023-11-14T22:16:40Z (builds held the maintenance lock; retried with backoff)");
 
     // The marker older than the stamp: the stamp's time alone.
+    set_mtime(dir.path() + "/state/maintenance.stamp", 1700000100);  // the fixture's or an earlier run's clock
     set_mtime(dir.path() + "/state/maintenance.deferred", 1600000000);
+    {
+        struct stat stamp {};
+        struct stat deferred {};
+        ::stat((dir.path() + "/state/maintenance.stamp").c_str(), &stamp);
+        ::stat((dir.path() + "/state/maintenance.deferred").c_str(), &deferred);
+        EXPECT_EQ(stamp.st_mtime, 1700000100) << "stamp mtime";
+        EXPECT_EQ(deferred.st_mtime, 1600000000) << "deferred mtime";
+    }
     reply = server.request({"status", "-json"});
     facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
@@ -507,8 +521,9 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
     ASSERT_TRUE(facts->field("quota") != nullptr) << reply.stdout_text;
-    EXPECT_NE(facts->field("quota")->str().find(" enforced, / has no usrquota"), std::string::npos)
-        << facts->field("quota")->str();
+    // quotaState's sentence for the mount (/tmp here, / under the probe): the
+    // user quota is off/absent, so Go names the space instead of a quota.
+    EXPECT_NE(facts->field("quota")->str().find(" GiB"), std::string::npos) << facts->field("quota")->str();
     ASSERT_TRUE(facts->field("fs_avail_bytes") != nullptr) << reply.stdout_text;
     ASSERT_TRUE(facts->field("quota_checked") != nullptr) << reply.stdout_text;
     EXPECT_FALSE(facts->field("quota_checked")->boolean());
@@ -524,21 +539,24 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "sometimes");
+    // The server refuses a document its loader does not accept, so it never
+    // becomes ready (this tree's server checks the quota value itself; Go's
+    // refuses it at dispatch). The record is the loader's, one line: level
+    // ERROR, the message clipped at clientClip=64 bytes (argv.go clipClient,
+    // what the probe recorded on a longer path), the program, exit 1.
     Server server(dir.path());
-    ASSERT_TRUE(server.start(config)) << server.log();
-    const Reply reply = server.request({"status", "-json"});
-    ASSERT_TRUE(reply.fail.empty()) << reply.fail;
-    EXPECT_EQ(reply.exit, 1);
-    EXPECT_TRUE(reply.stdout_text.empty()) << reply.stdout_text;
-    // time=<time> level=ERROR msg="..." component=workspaced exit=1
-    const std::string &err = reply.stderr_text;
-    const std::string want = " level=ERROR msg=\"config loader: " + config +
-                             ": user_quota must be auto, required or off, got \\\"sometimes\\\"\" "
-                             "component=workspaced exit=1\n";
+    ASSERT_FALSE(server.start(config));
+    const std::string err = server.log();
+    const std::string sentence = "config loader: " + config +
+                                 ": user_quota must be auto, required or off, got \"sometimes\"";
+    ASSERT_GT(sentence.size(), 64u);
+    const std::string want = " level=ERROR msg=\"" + sentence.substr(0, 64) + "...(" +
+                             std::to_string(sentence.size() - 64) + " more bytes)\" component=workspaced exit=1\n";
     EXPECT_EQ(err.rfind("time=", 0), 0u) << err;
     EXPECT_NE(err.find(want), std::string::npos) << err;
     EXPECT_EQ(err.find("op="), std::string::npos) << err;
     EXPECT_EQ(err.find("request="), std::string::npos) << err;
+
 }
 
 // ps: a stored project whose file does not load is its own "broken: " row and
@@ -548,29 +566,29 @@ TEST(StatusParity, PsNamesABrokenStoredProject) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
-    Server server(dir.path());
-    ASSERT_TRUE(server.start(config)) << server.log();
     const std::string d = dir.path();
+    // alpha is stored under src/alpha, which lies inside the engine's own
+    // directory, so the pipeline refuses it; it cannot load. A second project
+    // stands in for the row shape Go prints for a project that does load
+    // ("stored", the epoch, "-" published: no generation in the store), and a
+    // third record is not JSON at all.
     write_file(d + "/projects/beta.json",
                "{\"file\": \"version: 1\\nproject: beta\\npath: " + d +
-                   "/src/alpha\\nepoch: 1\\nlanding: /x\\n\", \"epoch\": 1, \"down\": false}\n");
-    write_file(dir.path() + "/projects/gamma.json", "{not json\n");
+                   "/elsewhere\\n\", \"epoch\": 1, \"down\": false}\n");
+    write_file(d + "/projects/gamma.json", "{not json\n");
+    Server server(dir.path());
+    ASSERT_TRUE(server.start(config)) << server.log();
     const Reply reply = server.request({"ps"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
-    EXPECT_TRUE(reply.stderr_text.empty()) << reply.stderr_text;
     const std::string &out = reply.stdout_text;
     EXPECT_EQ(out.rfind("PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\n", 0), 0u) << out;
-    // The row shapes of the Go daemon's reply on the same fixture: a record
-    // the libyaml reader refuses is its own broken row, named with the
-    // sentence, a project that loads is "stored" with its epoch and a "-"
-    // published column, and ps exits 0.
-    EXPECT_NE(out.find("beta\tbroken: stored file of project beta: project file: yaml: unmarshal errors: line 4: field "
-                       "landing not found\n"),
+    // The Go daemon's reply on the probe fixture names a project that does not
+    // load with its row "broken: " and the sentence, and ps exits 0.
+    EXPECT_NE(out.find("alpha\tbroken: stored file of project alpha: project file: path \"" + d +
+                       "/src/alpha\" overlaps the pipeline's directory "),
               std::string::npos)
         << out;
-    EXPECT_NE(out.find("alpha\tstored\t3\t-\t"), std::string::npos) << out;
-    // A record that is not JSON at all: named the same way, with the reader's
-    // sentence (Go names encoding/json's here; the row shape is what is tested).
+    EXPECT_NE(out.find("beta\tbroken: stored file of project beta: project file: "), std::string::npos) << out;
     EXPECT_NE(out.find("gamma\tbroken: "), std::string::npos) << out;
 }

@@ -820,7 +820,9 @@ int serve(const ServerOptions &options) {
     if (!options.config_path.empty()) {
         auto cfg = commands::load_config(options.config_path);
         if (!cfg) {
-            std::fprintf(stderr, "%s\n", cfg.error().c_str());
+            // The loader's own record (main.go:134 through the package logger),
+            // as every request child of this daemon writes it too.
+            std::fputs(commands::config_refusal_text(cfg.error()).c_str(), stderr);
             ::close(listen_fd);
             return 1;
         }

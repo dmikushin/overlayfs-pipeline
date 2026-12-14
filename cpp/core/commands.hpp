@@ -59,4 +59,11 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 /// Returns the process exit code.
 int request_main(int argc, char **argv);
 
+/// The config loader's refusal as this program states it: one slog text record
+/// at level=ERROR with the sentence (clipped), the program as "component" and
+/// exit=1, since Go's loader logs through the package logger before dispatch
+/// runs; a sentence this program wrote itself (prefix "commands:") keeps its
+/// plain line. Called by the request child and by the server's own start.
+std::string config_refusal_text(const std::string &error);
+
 } // namespace ws::commands
