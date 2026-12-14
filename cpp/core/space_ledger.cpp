@@ -262,7 +262,7 @@ json::Value u64_value(uint64_t v) {
     return json::Value::number(std::to_string(v));
 }
 
-json::Value int_value(int v) { return json::Value::integer(v); }
+json::Value int_value(int64_t v) { return json::Value::integer(v); }
 
 json::Value fs_value(const FsView &v, uint64_t booked) {
     const Thresholds tb = v.bytes();

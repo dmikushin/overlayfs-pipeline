@@ -1,0 +1,27 @@
+package engine
+
+// W9C os.ReadDir probe (2026-12-16), recorded to go-w9c-fd.out.
+
+package engine
+
+import (
+	"fmt"
+	"os"
+	"testing"
+)
+
+func TestW9CFdProbe(t *testing.T) {
+	a, _ := os.ReadDir("/proc/self/fd")
+	b, err := os.Open("/proc/self/fd")
+	names, nerr := b.ReadDir(-1)
+	b.Close()
+	fmt.Printf("w9c fdprobe ReadDir=%d ReadDir(-1)=%d err=%v nerr=%v names=%v\n", len(a), len(names), err, nerr, func() []string {
+		var out []string
+		for _, x := range a {
+			out = append(out, x.Name())
+		}
+		return out
+	}())
+	c, _ := os.ReadDir("/proc/self/fd")
+	fmt.Printf("w9c fdprobe again ReadDir=%d\n", len(c))
+}

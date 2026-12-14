@@ -1,0 +1,24 @@
+w9a meminfo MemAvailable=10113580032
+w9a meminfo SwapTotal=8589930496
+w9a meminfo SwapFree=7516192768
+w9a meminfo NoSuchKey=0
+w9a psi memory=3.25
+w9a psi cpu=25.5
+w9a cgroup-full limit=17179869184 current=524288000
+w9a cgroup-max limit=0 current=1048576
+w9a cgroup-partial limit=2147483648 current=0
+w9a cgroup-none limit=0 current=0
+w9a meminfo-partial MemTotal=2048000000
+w9a meminfo-partial MemAvailable=0
+w9a meminfo-partial SwapTotal=0
+w9a meminfo-partial SwapFree=0
+w9a fuse.conf count=10 limit=2500
+w9a fuse-default count=2 limit=1000
+w9a fuse-comment count=2 limit=750
+w9a fuse-bad count=2 limit=1000
+w9a fuse-zero count=2 limit=0
+w9a fuse-key-padded count=2 limit=42
+w9a fuse-equals-later count=2 limit=8
+w9a fuse-no-mountinfo count=0 limit=2500
+--- PASS: TestW9AProbe (0.00s)
+PASS
