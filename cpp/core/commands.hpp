@@ -10,11 +10,20 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+namespace ws {
+class AuditRecordSink;
+}
 
 namespace ws::commands {
 
@@ -36,6 +45,12 @@ struct EngineConfig {
     /// logs the engine.logs sentence names (Go's LogKeep).
     uint64_t log_max_bytes = 0;
     uint64_t log_keep = 0;
+    /// reap_interval_seconds and lock_timeout_seconds (config.go): how often
+    /// the recovery pass runs after the start, and the up lock and state lock
+    /// its steps wait. 0 is a key the file does not name, which validate
+    /// refuses (a document the loader refuses does not run the pass).
+    int reap_interval_seconds = 0;
+    int lock_timeout_seconds = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;
@@ -70,6 +85,60 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 /// The sampler loop is not this slice; the view is the ledger's published
 /// document with a zero sample, which is enough for the keys status copies.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
+
+// --- the recovery pass (journal.go recoveryPass) -----------------------------
+//
+// Go runs recoveryPass at the daemon's start and every reap interval
+// (daemon.go startMaintenance). The ten steps are journal.go:51-62:
+// finishPurges finishArchives finishUps finishReleases sweepMountPoints
+// sweepAtomicTemps sweepGitLocks sweepIncoming sweepQuarantines
+// recoverFolders.
+//
+// Registered here: finish_purges, finish_archives, finish_ups,
+// finish_releases, sweep_atomic_temps, sweep_incoming, sweep_quarantines --
+// this port has those (project.cpp, overlay_base.cpp, journal.cpp,
+// git_source.cpp) and they run in Go's positions. NOT registered, so they
+// stay no-ops: sweepMountPoints, sweepGitLocks and recoverFolders have no
+// C++ counterpart yet.
+
+/// One pass over the config's layout. AUDIT is Go's auditLogger's sink (the
+/// daemon's AuditSession); NEEDS_AUDIT is whether the start set this pass's
+/// recovery config (set_project_recovery_config from the same document).
+///
+/// Without NEEDS_AUDIT, finish_ups does not roll a project forward: Go's
+/// restoreProject is not registered in this port, so finish_existing_up
+/// (project.cpp) would refuse and every pass would re-warn and leave the
+/// journal. Go's step order keeps finish_ups before finishArchives; skipping
+/// one step moves nothing else. Every other step runs exactly as Go's does.
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit);
+
+/// The pass the daemon runs: at the start attempt and every reap interval,
+/// until PANIC returns (the server's stop pipe). It runs one pass at once,
+/// before start() returns, as Go's startMaintenance calls recoveryPass before
+/// it starts the ticker. Join it before the AuditSession it writes to closes.
+class RecoveryRunner {
+public:
+    RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit);
+    ~RecoveryRunner();
+    RecoveryRunner(const RecoveryRunner &) = delete;
+    RecoveryRunner &operator=(const RecoveryRunner &) = delete;
+
+    void start(std::function<bool()> panic, std::chrono::seconds interval);
+    /// The first pass has ended and the thread is joined; a second call is a
+    /// no-op. A stop (SIGTERM) does not wait out a pass in progress.
+    void stop();
+
+private:
+    EngineConfig cfg_;
+    AuditRecordSink *audit_ = nullptr;
+    bool needs_audit_ = false;
+    std::function<bool()> panic_;
+    std::chrono::seconds interval_{0};
+    std::mutex mu_;
+    std::condition_variable wake_;
+    bool stop_ = false;
+    std::thread thread_;
+};
 
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.

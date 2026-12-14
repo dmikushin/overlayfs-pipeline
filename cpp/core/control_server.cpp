@@ -10,10 +10,14 @@
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/folder_restore_state.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
+#include "core/store_loss.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
+#include "sys/stdfs.hpp"
 
 #include <cstddef>
 #include <fcntl.h>
@@ -1117,6 +1121,28 @@ int serve(const ServerOptions &options) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
+    // Store recovery and the recovery pass write Go's logger lines (slog
+    // text: journal.go, storeloss.go) to the daemon's stderr, which Go's
+    // service unit discards. This server's stderr is the stream a test reads
+    // as the server's own log, and nothing of a start belongs there
+    // (StatusParity: "the request child wrote it, and it ended when the reply
+    // did"). So note() writes to its own stream while the start runs; with no
+    // --lines it is discarded, as Go's unit does with its stderr.
+    auto lines = ovl::sys::stdfs::open(options.lines_path.empty() ? "/dev/null" : options.lines_path,
+                                       O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0644);
+    if (!lines) {
+        std::fprintf(stderr, "control: --lines %s: %s\n", options.lines_path.c_str(),
+                     ovl::sys::stdfs::io_error_text(lines.error()).c_str());
+        ::close(listen_fd);
+        return 1;
+    }
+    ws::set_note_fd(lines->as_raw_fd());
+    struct NotesRestore {
+        ~NotesRestore() { ws::set_note_fd(-1); }
+    } notes_restore;
+    // The serving document, kept for the start-time store recovery and the
+    // recovery pass (daemon.go startAttempt / startMaintenance).
+    std::optional<ws::commands::EngineConfig> serving_config;
     if (!options.config_path.empty()) {
         // daemon.go start: a document the loader REFUSES (validate's sentence)
         // does not stop the daemon; Go reads it again in every request and
@@ -1130,7 +1156,36 @@ int serve(const ServerOptions &options) {
             ::close(listen_fd);
             return 1;
         }
-        if (auto prepared = commands::prepare_serving(*cfg); !prepared) {
+        // Store recovery before the daemon serves (daemon.go startAttempt,
+        // R7). Go's order inside one start: loadRestores follows
+        // recoverStore (daemon.go:704, 707). A failed recovery is Go's
+        // startAttempt error, which the start gate answers every request
+        // with; this server has one start and no gate or retry loop, so it
+        // refuses the start and names the cause.
+        {
+            ws::Layout store_layout;
+            store_layout.root = cfg->root;
+            store_layout.state = cfg->state;
+            store_layout.projects = cfg->projects;
+            store_layout.control = cfg->socket;
+            if (auto recovered = ws::recover_store(store_layout); !recovered) {
+                std::fprintf(stderr, "daemon: store recovery: %s\n", recovered.error().to_string().c_str());
+                ::close(listen_fd);
+                return 1;
+            }
+        }
+        // loadRestores (daemon.go startAttempt): the restore series a killed
+        // daemon left, read before the first runtime check. Its result is
+        // what checkRuntimes would resume from; that loop is not this
+        // server's, so the series is read, and an entry it cannot parse is
+        // logged, exactly as Go logs it.
+        {
+            ws::Layout restore_layout;
+            restore_layout.state = cfg->state;
+            (void)ws::load_restores(restore_layout);
+        }
+        serving_config = std::move(*cfg);
+        if (auto prepared = commands::prepare_serving(*serving_config); !prepared) {
             std::fprintf(stderr, "%s\n", prepared.error().c_str());
             ::close(listen_fd);
             return 1;
@@ -1163,6 +1218,16 @@ int serve(const ServerOptions &options) {
         }
         session = std::move(*opened);
     }
+    // The recovery pass writes its lines (finishUps' roll-back and roll-
+    // forward, journal.go:230, 266) to the same audit log. Go's daemon has
+    // no audit session without a log file and its auditLogger is then the
+    // discard handler (ops.go setupLogging): the pass gets null and writes
+    // its stderr warnings only.
+    AuditRecordSink *const recovery_audit = session.get();
+    // The pass needs the document it recovers for: a refused one is not the
+    // one Go would recover against, so the start without a loadable config
+    // (no --config, or one validate refuses) keeps finish_ups' journals.
+    const bool recovery_has_config = serving_config && serving_config->error.empty();
     std::unique_ptr<RecordingAudit> recorder;
     if (!options.request_audit_record.empty()) {
         recorder = std::make_unique<RecordingAudit>(session.get(), options.request_audit_record);
@@ -1250,6 +1315,22 @@ int serve(const ServerOptions &options) {
             }
         }
     } on_exit{stop, &threads_mu, &threads};
+    // startMaintenance's recoveryPass: one pass now (this server's start,
+    // after the audit session opened, before the first request) and one per
+    // reap interval while the server serves (daemon.go 850-866). The pass
+    // reads the serving_config duplicate, so it outlives this function's
+    // view of it; it is stopped and joined before the session closes.
+    // The ticker is reap_interval_seconds, the config's value: one second in
+    // a test's document, a minute in the service's. The guard stops and joins
+    // the runner before this function's scopes end, which is before stop()
+    // closes the pipes the panic callback writes to and before the session
+    // the pass records into is destroyed.
+    std::unique_ptr<commands::RecoveryRunner> recovery;
+    if (serving_config) {
+        recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
+        recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
+                        std::chrono::seconds{serving_config->reap_interval_seconds});
+    }
     int rc = 0;
     for (;;) {
         pollfd pfds[2] {};
@@ -1348,6 +1429,10 @@ int serve(const ServerOptions &options) {
     // g_stop_pipe is cleared before on_exit joins, so a signal during the join
     // does not write a pipe this return is about to close. on_exit itself runs
     // as this function returns and covers every break above.
+    // The recovery pass stops with the server, before the pipes it watches
+    // and the audit session it writes to are gone (Go's background context
+    // ends with the daemon's).
+    recovery.reset();
     g_stop_pipe = -1;
     ::close(pipes[0]);
     ::close(pipes[1]);
