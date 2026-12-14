@@ -1653,12 +1653,13 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     add(fields, "records_transient", json::Value::integer(records.managed));
 
     // statusDirFacts (status.go readStatusDirs), each group on its own:
-    // backend_dirs when the snapshot store reads, leases_held and
-    // lease_files when the lease directory reads. They are independent in Go,
-    // and a fresh store has no <state>/leases at all (the start does not make
-    // it), so the lease keys are then absent while backend_dirs stays
-    // (probe6-review.log status-project: the Go reply has backend_dirs=1 and
-    // no lease_files).
+    // backend_dirs when the snapshot store reads, lease_files when the lease
+    // directory reads, leases_held below. A fresh store has no <state>/leases
+    // at all (the start does not make it), so the lease keys are then
+    // absent -- except for the empty leases_held the Go daemon answers
+    // (probe6-after.log status-project and status-json-project) -- while
+    // backend_dirs stays (probe6-review.log status-project: the Go reply has
+    // backend_dirs=1 and no lease_files).
     {
         bool snaps_ok = false;
         const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
