@@ -54,6 +54,12 @@ bool domain_command(std::string_view name);
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
 
+/// load_config without the raised floor, for a caller that must not lose the
+/// document: a file that does not parse, and a document validate refuses,
+/// become EngineConfig::error with the other fields still read; only a file
+/// that cannot be read is an error.
+std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path);
+
 /// What the Go daemon writes before it serves: daemon.json, the reserve pool
 /// (fillReserve: counter and four spares), an empty snapshot store, the lease
 /// directory, and a space view so status can copy daemon_memory_max out.
@@ -66,11 +72,11 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 int request_main(int argc, char **argv);
 
 /// The config loader's refusal as this program states it: one slog text record
-/// at level=ERROR with the sentence (clipped), the program as "component" and
-/// exit=1, since Go's loader logs through the package logger before dispatch
-/// runs; a sentence this program wrote itself (prefix "commands:") keeps its
-/// plain line. Called by the request child, and by the server's own start for
-/// a document this program cannot read at all.
+/// at level=ERROR with the sentence (clipped by clip_client as Go's
+/// clipClient clips it), the program as "component" and exit=1, since Go's
+/// loader logs through the package logger before dispatch runs; a sentence
+/// this program wrote itself (prefix "commands:") keeps its plain line. Called
+/// by the request child and by the server's own start.
 std::string config_refusal_text(const std::string &error);
 
 /// load_serving_config reads the daemon's document at PATH the way the Go
@@ -78,7 +84,7 @@ std::string config_refusal_text(const std::string &error);
 /// refuses, does not stop the daemon (Go reads the file again in every
 /// request and refuses the request instead). Only a file that cannot be read
 /// at all is returned as an error; otherwise the config carries the loader's
-/// refusal in `error` and the request child answers exit 75 with it.
+/// refusal in `error` and every request answers exit 1 with the record.
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path);
 
 } // namespace ws::commands

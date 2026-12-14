@@ -1782,6 +1782,36 @@ bool domain_command(std::string_view name) {
     return name == "status" || name == "ps" || name == "list" || name == "head";
 }
 
+// fill_config reads the fields of PARSED into a config at PATH. The flow below
+// is one sequence: load_config raises the floor on top of it, and
+// load_config_or_refusal returns it with the loader's own refusal inside.
+EngineConfig fill_config(const json::Value &parsed, std::string path) {
+    EngineConfig cfg;
+    cfg.path = std::move(path);
+    cfg.root = json_string(parsed.field("root"));
+    cfg.socket = json_string(parsed.field("socket"));
+    cfg.state = json_string(parsed.field("state"));
+    cfg.view = json_string(parsed.field("view"));
+    cfg.projects = json_string(parsed.field("projects"));
+    cfg.log_file = json_string(parsed.field("log_file"));
+    cfg.user_quota = json_string(parsed.field("user_quota"));
+    const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
+    const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
+    cfg.min_free_bytes = min_free < 0 ? 0 : static_cast<uint64_t>(min_free);
+    cfg.max_backend_bytes = max_backend < 0 ? 0 : static_cast<uint64_t>(max_backend);
+    if (const json::Value *paths = parsed.field("project_paths");
+        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
+        for (const json::Value &item : paths->array()) {
+            if (item.kind() == json::Value::Kind::String) {
+                cfg.project_paths.push_back(item.str());
+            }
+        }
+    }
+    cfg.log_max_bytes = static_cast<uint64_t>(json_int(parsed.field("log_max_bytes"), 0));
+    cfg.log_keep = static_cast<uint64_t>(json_int(parsed.field("log_keep"), 0));
+    return cfg;
+}
+
 std::expected<EngineConfig, std::string> load_config(std::string path) {
     bool missing = false;
     const std::string body = read_file(path, &missing);
@@ -1794,34 +1824,12 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
         return std::unexpected("commands: parse config " + path + ": " +
                                (parsed ? std::string("not an object") : parsed.error()));
     }
-    EngineConfig cfg;
-    cfg.path = std::move(path);
-    cfg.root = json_string(parsed->field("root"));
-    cfg.socket = json_string(parsed->field("socket"));
-    cfg.state = json_string(parsed->field("state"));
-    cfg.view = json_string(parsed->field("view"));
-    cfg.projects = json_string(parsed->field("projects"));
-    cfg.log_file = json_string(parsed->field("log_file"));
-    cfg.user_quota = json_string(parsed->field("user_quota"));
-    const int64_t min_free = json_int(parsed->field("min_free_bytes"), 0);
-    const int64_t max_backend = json_int(parsed->field("max_backend_bytes"), 0);
-    if (min_free < 0 || max_backend < 0) {
+    EngineConfig cfg = fill_config(*parsed, std::move(path));
+    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
         return std::unexpected("commands: config " + cfg.path + ": min_free_bytes and max_backend_bytes must be >= 0");
     }
-    if (const json::Value *paths = parsed->field("project_paths");
-        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
-        for (const json::Value &item : paths->array()) {
-            if (item.kind() == json::Value::Kind::String) {
-                cfg.project_paths.push_back(item.str());
-            }
-        }
-    }
-    cfg.log_max_bytes = static_cast<uint64_t>(json_int(parsed->field("log_max_bytes"), 0));
-    cfg.log_keep = static_cast<uint64_t>(json_int(parsed->field("log_keep"), 0));
-    cfg.min_free_bytes = static_cast<uint64_t>(min_free);
-    cfg.max_backend_bytes = static_cast<uint64_t>(max_backend);
     // Config.validate (config.go): user_quota is one of the three values.
-    // Refused before serving, as Go's config loader does.
+    // Refused here, as Go's config loader refuses it.
     if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
         // The sentence is not clipped here: config_refusal_text clips the whole
         // loader error once, as clipClient does around the logger's message.
@@ -1834,24 +1842,37 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
     return cfg;
 }
 
+std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path) {
+    // load_config without the raised floor: a document validate refuses still
+    // carries every path the request needs, so the loader's error goes into
+    // EngineConfig::error instead of replacing the document.
+    auto loaded = load_config(std::move(path));
+    if (loaded) {
+        return loaded;
+    }
+    const std::string error = loaded.error();
+    if (error.starts_with("commands: ")) {
+        return std::unexpected(error);
+    }
+    bool missing = false;
+    const std::string body = read_file(path, &missing);
+    auto parsed = json::parse(body);
+    if (!parsed || !parsed->is_object()) {
+        return std::unexpected(error);
+    }
+    EngineConfig cfg = fill_config(*parsed, std::move(path));
+    cfg.error = error;
+    return cfg;
+}
+
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
     // daemon.go start: the file is read to place the record and the directories
     // the daemon writes, but a document validate refuses does not stop it (Go
-    // reads the file again in each request child and answers that child exit
-    // 75). Measured: a running Go daemon whose config was rewritten to
-    // user_quota=sometimes answers status with exit 75 and the loader's record.
+    // reads the file again in each request child and refuses that request).
+    // Measured: a running Go daemon whose config was rewritten to
+    // user_quota=sometimes answers status with exit 1 and the loader's record.
     // Only a file the loader cannot read at all keeps Go from starting.
-    auto loaded = load_config(path);
-    if (!loaded) {
-        if (loaded.error().starts_with(std::string_view("commands: read config "))) {
-            return std::unexpected(loaded.error());
-        }
-        EngineConfig cfg;
-        cfg.path = path;
-        cfg.error = loaded.error();
-        return cfg;
-    }
-    return loaded;
+    return load_config_or_refusal(path);
 }
 
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
@@ -1929,8 +1950,11 @@ int request_main(int argc, char **argv) {
     // process for every request, so it opens neither: the log file is a
     // consumer status would otherwise count (engine.logs) after the parent
     // had counted none.
-    auto cfg = load_config(config_path);
-    if (!cfg) {
+    // A file or document that does not load at all is the loader's failure;
+    // a document validate refuses is the loader's record too, and the request
+    // stops there (Go's runtime gate refuses it with the same sentence).
+    auto cfg = load_config_or_refusal(config_path);
+    if (!cfg || !cfg->error.empty()) {
         write_fd(STDERR_FILENO, config_refusal_text(cfg.error()));
         return kExitFailure;
     }

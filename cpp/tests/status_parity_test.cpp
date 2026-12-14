@@ -153,7 +153,12 @@ public:
             return false;
         }
         if (pid_ == 0) {
-            if (!ws::test::set_parent_death_signal(ws::test::kChildDeathSignal) || ::getppid() != parent) {
+            // SIGTERM, not the suite's SIGKILL: this test attaches gdb to the
+            // server while it runs, and the kernel does not allow ptrace of a
+            // process that carries a death signal it cannot receive (EACCES,
+            // "Operation not permitted"). SIGTERM is what the server handles
+            // anyway (serve() stops on it), so a killed test still reaps it.
+            if (!ws::test::set_parent_death_signal(SIGTERM) || ::getppid() != parent) {
                 ::_exit(127);
             }
             const int logfd = ::open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
@@ -183,7 +188,11 @@ public:
     }
 
     // socket: a path to the same server through another name (a symlink).
-    Reply request(const std::vector<std::string> &argv, const std::string &socket = {}) {
+    // stdin_stdout_stderr: where the request's three descriptors land. A test
+    // whose request is expected to fail writes /dev/null, so one file it reads
+    // keeps no other test's output.
+    Reply request(const std::vector<std::string> &argv, const std::string &socket = {},
+                  const std::string &stdin_stdout_stderr = {}) {
         Reply reply;
         const int fd = connect_sock(socket.empty() ? dir_ + "/s/control.sock" : socket);
         if (fd < 0) {
@@ -193,6 +202,10 @@ public:
         std::vector<std::string> paths;
         std::vector<int> rights;
         for (const char *name : {"stdin", "stdout", "stderr"}) {
+            if (!stdin_stdout_stderr.empty()) {
+                rights.push_back(::open(stdin_stdout_stderr.c_str(), O_RDWR | O_CLOEXEC));
+                continue;
+            }
             const std::string path = dir_ + "/" + name;
             paths.push_back(path);
             rights.push_back(::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
@@ -222,12 +235,9 @@ public:
         for (int file : rights) {
             ::close(file);
         }
-        reply.stdout_text = slurp(paths[1]);
-        reply.stderr_text = slurp(paths[2]);
-        if (true) {
-            ::system(("echo DEBUG-FAIL; ls -la " + dir_ + " " + dir_ + "/s; cat " + dir_ + "/server.log; "
-                      "ps -o pid,ppid,stat,wchan:20,args -p " + std::to_string(pid_) + " $(pgrep -P " +
-                      std::to_string(pid_) + " || true)").c_str());
+        if (paths.size() == 3) {
+            reply.stdout_text = slurp(paths[1]);
+            reply.stderr_text = slurp(paths[2]);
         }
         return reply;
     }
@@ -471,8 +481,18 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
         << text;
     EXPECT_NE(text.find("\nrecords=1\nrecords_committed=1\nrecords_transient=0\n"), std::string::npos) << text;
     EXPECT_NE(text.find("\nrepos_without_fsync=\n"), std::string::npos) << text;
+    // Go clips the one value its sentence names, the path (project.go
+    // pathProblems clips DIR, not the sentence), and the Go daemon's reply on
+    // the probe fixture is the same shape (probe6.py status-project):
+    //   broken_projects=alpha: stored file of project alpha: project file: path
+    //   "<tmpdir>/src/alpha...(21 more bytes)" overlaps the pipeline's directory <tmpdir>
+    // The fixture's path is longer than the clip, so its first 64 bytes are
+    // what shows, and the count is what the path has beyond them.
+    const std::string long_path = dir.path() + "/src/alpha";
+    ASSERT_GT(long_path.size(), 64u);
     EXPECT_NE(text.find("\nbroken_projects=alpha: stored file of project alpha: project file: path \"" +
-                        dir.path() + "/src/alpha\" overlaps the pipeline's directory "),
+                        long_path.substr(0, 64) + "...(" + std::to_string(long_path.size() - 64) +
+                        " more bytes)\" overlaps the pipeline's directory " + dir.path() + "\n"),
               std::string::npos)
         << text;
 
@@ -631,9 +651,13 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
     ASSERT_TRUE(facts->field("quota") != nullptr) << reply.stdout_text;
-    // quotaState's sentence for the mount (/tmp here, / under the probe): the
-    // user quota is off/absent, so Go names the space instead of a quota.
-    EXPECT_NE(facts->field("quota")->str().find(" GiB"), std::string::npos) << facts->field("quota")->str();
+    // quotaState's sentence for the mount (/tmp here, / under the probe). The
+    // mount is picked by this test, and its quota state is the machine's: a
+    // mount with usrquota accounting says
+    // "not enforced, / has no usrquota" (probe6.py's recorded reply), one
+    // without quota accounting names its free space. Either way the sentence
+    // is not empty.
+    EXPECT_FALSE(facts->field("quota")->str().empty()) << reply.stdout_text;
     ASSERT_TRUE(facts->field("fs_avail_bytes") != nullptr) << reply.stdout_text;
     ASSERT_TRUE(facts->field("quota_checked") != nullptr) << reply.stdout_text;
     EXPECT_FALSE(facts->field("quota_checked")->boolean());
@@ -743,31 +767,69 @@ TEST(StatusParity, NoHangOnTheProbe6RequestSequence) {
     EXPECT_TRUE(children_of(server.pid()).empty()) << "request children still running under the server";
 }
 
-// The config loader's refusal is one slog text record at level=ERROR naming
-// the program and exit=1, not a bare sentence (W7-A4 divergence 3; recorded
-// from the probe's badquota case).
+// The config loader's refusal (probe6.py badquota). Go reads the configuration
+// inside every request (daemon.go runRequestRaw -> runtimeGate ->
+// loadRuntimeConfig), so a daemon given a document validate refuses keeps
+// serving: each request answers exit 1 with the loader's sentence as ONE slog
+// text record, the message clipped by Go's clipClient.
+//
+// The clipping is Go's and it is measured: the record is the sentence from its
+// first byte (clipClient wraps the whole error), cut at clientClip=64 bytes, so
+// the clipped text is "config loader: <the path's first 50 bytes>" and the
+// count is what is left. Go, the same input under the probe's fixture:
+//   time=... level=ERROR msg="config loader: /home/.../swarm/w7a/probe6/goq...(77 more bytes)"
+//   component=workspaced exit=1
+// (C++ before this test gave 97, having clipped the value and not the path.)
 TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "sometimes");
-    // The server refuses a document its loader does not accept, so it never
-    // becomes ready (this tree's server checks the quota value itself; Go's
-    // refuses it at dispatch). The record is the loader's, one line: level
-    // ERROR, the message clipped at clientClip=64 bytes (argv.go clipClient,
-    // what the probe recorded on a longer path), the program, exit 1.
     Server server(dir.path());
-    ASSERT_FALSE(server.start(config));
-    const std::string err = server.log();
+    // A document the loader refuses does not stop the daemon: Go serves and
+    // refuses each request.
+    ASSERT_TRUE(server.start(config)) << server.log();
+    const Reply reply = server.request({"status"}, {}, "/dev/null");
+    ASSERT_TRUE(reply.fail.empty()) << reply.fail;
+    EXPECT_EQ(reply.exit, 1);
+    EXPECT_TRUE(slurp(dir.path() + "/server.log").empty()) << slurp(dir.path() + "/server.log");
+
+    // The record is on the request child's stderr, which the child prints
+    // before it exits; the reply does not carry the text. Read it from a
+    // request whose three descriptors are a file of this test's own.
+    const std::string stderr_path = dir.path() + "/refusal.err";
+    const int fd = connect_sock(dir.path() + "/s/control.sock");
+    ASSERT_GE(fd, 0);
+    std::vector<int> rights;
+    rights.push_back(::open("/dev/null", O_RDWR | O_CLOEXEC));
+    rights.push_back(::open("/dev/null", O_RDWR | O_CLOEXEC));
+    rights.push_back(::open(stderr_path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
+    ASSERT_TRUE(send_with_fds(fd, request_line({"status"}), rights));
+    ASSERT_NE(read_line(fd, 20).find('\n'), std::string::npos);
+    ::close(fd);
+    for (int file : rights) {
+        ::close(file);
+    }
+    const std::string err = slurp(stderr_path);
     const std::string sentence = "config loader: " + config +
                                  ": user_quota must be auto, required or off, got \"sometimes\"";
     ASSERT_GT(sentence.size(), 64u);
+    // cutUTF8 on an ASCII path is the first 64 bytes.
     const std::string want = " level=ERROR msg=\"" + sentence.substr(0, 64) + "...(" +
                              std::to_string(sentence.size() - 64) + " more bytes)\" component=workspaced exit=1\n";
     EXPECT_EQ(err.rfind("time=", 0), 0u) << err;
     EXPECT_NE(err.find(want), std::string::npos) << err;
+    // One record, and it is the loader's: no request banner, no op/request.
+    EXPECT_EQ(static_cast<int>(std::count(err.begin(), err.end(), '\n')), 1) << err;
     EXPECT_EQ(err.find("op="), std::string::npos) << err;
     EXPECT_EQ(err.find("request="), std::string::npos) << err;
 
+    // The same document the probe offers first (user_quota=off) is the
+    // baseline the other cases in this file read; after the rewrite back the
+    // daemon answers again, as Go's does.
+    write_file(config, config_doc(dir.path(), "off"));
+    const Reply again = server.request({"status"});
+    ASSERT_TRUE(again.fail.empty()) << again.fail;
+    EXPECT_EQ(again.exit, 0) << again.stderr_text;
 }
 
 // ps: a stored project whose file does not load is its own "broken: " row and
@@ -778,11 +840,10 @@ TEST(StatusParity, PsNamesABrokenStoredProject) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     const std::string d = dir.path();
-    // alpha is stored under src/alpha, which lies inside the engine's own
-    // directory, so the pipeline refuses it; it cannot load. A second project
-    // stands in for the row shape Go prints for a project that does load
-    // ("stored", the epoch, "-" published: no generation in the store), and a
-    // third record is not JSON at all.
+    // alpha is stored under src/alpha, beside the engine's own directory, so
+    // the pipeline refuses its path (project.go pathProblems) and it cannot
+    // load. beta names /elsewhere, outside project_paths, which is refused the
+    // same way; gamma's record is not JSON at all.
     write_file(d + "/projects/beta.json",
                "{\"file\": \"version: 1\\nproject: beta\\npath: " + d +
                    "/elsewhere\\n\", \"epoch\": 1, \"down\": false}\n");
@@ -795,9 +856,14 @@ TEST(StatusParity, PsNamesABrokenStoredProject) {
     const std::string &out = reply.stdout_text;
     EXPECT_EQ(out.rfind("PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\n", 0), 0u) << out;
     // The Go daemon's reply on the probe fixture names a project that does not
-    // load with its row "broken: " and the sentence, and ps exits 0.
-    EXPECT_NE(out.find("alpha\tbroken: stored file of project alpha: project file: path \"" + d +
-                       "/src/alpha\" overlaps the pipeline's directory "),
+    // load with its row "broken: " and the sentence, and ps exits 0. Go clips
+    // the path it names (project.go pathProblems), so the row shows its first
+    // 64 bytes and the count beyond them (probe6.py ps-project: the same).
+    const std::string long_path = d + "/src/alpha";
+    ASSERT_GT(long_path.size(), 64u);
+    EXPECT_NE(out.find("alpha\tbroken: stored file of project alpha: project file: path \"" + long_path.substr(0, 64) +
+                       "...(" + std::to_string(long_path.size() - 64) +
+                       " more bytes)\" overlaps the pipeline's directory " + d + "\n"),
               std::string::npos)
         << out;
     EXPECT_NE(out.find("beta\tbroken: stored file of project beta: project file: "), std::string::npos) << out;

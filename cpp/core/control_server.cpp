@@ -577,7 +577,8 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
     signal_group(pid, SIGKILL);
 }
 
-void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
+void handle_connection(const ServerOptions &options, const std::string &config_error, int fd, Peer peer,
+                       Admission &admission, Admission::Hold unread) {
     const std::string request_id = new_request_id();
     ReadResult read = read_request(fd, options.socket_path, options.request_timeout_seconds);
     // The watcher below reads this fd with no deadline. Clear the read timer
@@ -603,6 +604,14 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     }
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
         reply(Reply{kExitUsage, why, {}});
+        return;
+    }
+    // The document this daemon was given does not load (Go's config loader
+    // refuses it in every request): nothing of it can run, and the request is
+    // answered there instead of being dispatched. Go's runtime gate refuses
+    // with the loader's sentence, exit 1.
+    if (!config_error.empty()) {
+        reply(Reply{kExitFailure, config_error, {}});
         return;
     }
     const bool read_only = !read.request.argv.empty() && read_only_command(read.request.argv[0]);
@@ -811,6 +820,8 @@ int serve(const ServerOptions &options) {
         return 1;
     }
 
+    // The loader's refusal of the document, answered to every request below.
+    std::string config_error;
     std::string error;
     const int listen_fd = listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
@@ -818,14 +829,19 @@ int serve(const ServerOptions &options) {
         return 1;
     }
     if (!options.config_path.empty()) {
-        auto cfg = commands::load_config(options.config_path);
+        // daemon.go start: a document the loader REFUSES (validate's sentence)
+        // does not stop the daemon; Go reads it again in every request and
+        // answers that request with the refusal. Measured the same way here: a
+        // C++ server told user_quota=required, then rewritten to sometimes,
+        // keeps serving and answers exit 1.
+        auto cfg = commands::load_serving_config(options.config_path);
         if (!cfg) {
-            // The loader's own record (main.go:134 through the package logger),
-            // as every request child of this daemon writes it too.
+            // The file cannot be read at all, which stops Go's start too.
             std::fputs(commands::config_refusal_text(cfg.error()).c_str(), stderr);
             ::close(listen_fd);
             return 1;
         }
+        config_error = cfg->error;
         if (auto prepared = commands::prepare_serving(*cfg); !prepared) {
             std::fprintf(stderr, "%s\n", prepared.error().c_str());
             ::close(listen_fd);
@@ -973,8 +989,8 @@ int serve(const ServerOptions &options) {
         // exit path kills this connection's child with the rest.
         try {
             std::lock_guard lock(threads_mu);
-            threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold));
+            threads.emplace_back([&, fd, cred, hold = std::move(unread), refusal = config_error]() mutable {
+                handle_connection(options, refusal, fd, *cred, admission, std::move(hold));
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {
