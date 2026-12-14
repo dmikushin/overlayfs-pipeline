@@ -640,16 +640,24 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     }
     argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
-    env.push_back(std::string(kPeerUidEnv) + "=" + std::to_string(peer.uid));
-    env.push_back(std::string(kPeerPidEnv) + "=" + std::to_string(peer.pid));
-    env.push_back(std::string(kPeerCmdlineEnv) + "=" + peer_cmdline(peer.pid));
-    env.push_back(std::string(kDaemonPidEnv) + "=" + std::to_string(sysx::get_pid()));
-    env.push_back(std::string(kRequestEnv) + "=" + request_id);
+    // The server's values replace any inherited entry of the same name: an
+    // appended duplicate is shadowed by the first one getenv finds (W7A review:
+    // a stale BUILD_SNAPSHOTTER_CONFIG made the child read a deleted config).
+    const auto set = [&env](std::string_view name, const std::string &value) {
+        const std::string prefix = std::string(name) + "=";
+        std::erase_if(env, [&prefix](const std::string &item) { return item.starts_with(prefix); });
+        env.push_back(prefix + value);
+    };
+    set(kPeerUidEnv, std::to_string(peer.uid));
+    set(kPeerPidEnv, std::to_string(peer.pid));
+    set(kPeerCmdlineEnv, peer_cmdline(peer.pid));
+    set(kDaemonPidEnv, std::to_string(sysx::get_pid()));
+    set(kRequestEnv, request_id);
     if (request.quiet) {
-        env.push_back(std::string(kRequestQuietEnv) + "=1");
+        set(kRequestQuietEnv, "1");
     }
     if (!options.config_path.empty()) {
-        env.push_back("BUILD_SNAPSHOTTER_CONFIG=" + options.config_path);
+        set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
     }
     std::vector<char *> argv_p;
     argv_p.reserve(argv.size() + 1);
