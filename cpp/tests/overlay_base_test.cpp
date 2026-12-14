@@ -11,7 +11,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <expected>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1055,14 +1059,62 @@ TEST(OverlayBase, ReclaimSkipsABusyBaseWithoutWaiting) {
     };
     write_base("busy");
     write_base("free");
-    auto held = ws::acquire_up_lock(cfg, "busy", "holding the base");
-    ASSERT_TRUE(held.has_value()) << held.error().to_string();
     MissingStore store;
-    const auto started = std::chrono::steady_clock::now();
-    auto reclaimed = ws::reclaim_overlay_archives(cfg, store);
-    const auto elapsed = std::chrono::steady_clock::now() - started;
+    // "Does not wait" is an event, not a duration. A wall clock said otherwise
+    // under load: 409 ms and 2870 ms against a 400 ms bound, correct code both
+    // times (2026-12-16). A thread holds the lock and only lets go when this
+    // test says so, and it does not say so until the call has returned. A call
+    // that returned while the lock was still held cannot have waited on it. A
+    // bounded wait against a lock released on a signal is none: the flock is
+    // there until release, so a waiting reclaim burns its whole timeout and
+    // returns ETIMEDOUT, or hangs here if it waits without one.
+    // The deadline below fails instead of hanging when reclaim never returns;
+    // it is not the property and no passing run depends on its value.
+    int release[2] = {-1, -1};
+    ASSERT_EQ(::pipe(release), 0);
+    std::atomic<bool> holding{false};
+    std::atomic<bool> holder_done{false};
+    // Close the read end on the thread's exit, never before: the flock is held by
+    // the open file, and a closed read end turns a late write into SIGPIPE. The
+    // holder's own close, after the lock is gone, cannot race with the write.
+    std::thread holder([&] {
+        auto lock = ws::acquire_up_lock(cfg, "busy", "holding the base");
+        EXPECT_TRUE(lock.has_value()) << lock.error().to_string();
+        holding = true;
+        char go = 0;
+        while (::read(release[0], &go, 1) < 0 && errno == EINTR) {
+        }
+        ::close(release[0]);
+        holder_done = true;
+    });
+    std::atomic<bool> returned{false};
+    std::expected<void, ws::IoError> reclaimed;
+    while (!holding && !holder_done) {
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(holding) << "the holder did not take the busy base's lock";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    std::thread caller([&] {
+        reclaimed = ws::reclaim_overlay_archives(cfg, store);
+        returned = true;
+    });
+    while (!returned && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    const bool stuck = !returned;
+    EXPECT_FALSE(stuck) << "reclaim_overlay_archives did not return within 60 s while a base was busy";
+    EXPECT_FALSE(holder_done) << "the lock was released before the reclaim call returned";
+    const char go = 'x';
+    EXPECT_EQ(::write(release[1], &go, 1), 1);
+    ::close(release[1]);
+    if (stuck) {
+        holder.detach();
+        caller.detach();
+        return;
+    }
+    caller.join();
+    holder.join();
     ASSERT_TRUE(reclaimed.has_value()) << reclaimed.error().to_string();
-    EXPECT_LT(elapsed, std::chrono::milliseconds{400}) << "reclaim waited on a busy up lock";
     EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "busy", 1)));
     EXPECT_FALSE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 1)));
     EXPECT_TRUE(std::filesystem::exists(ws::overlay_tar_path(cfg, "free", 2)));
