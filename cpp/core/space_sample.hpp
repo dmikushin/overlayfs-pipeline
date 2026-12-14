@@ -12,8 +12,10 @@
 // order (a filesystem of several paths is one FsView); memory headroom from
 // MemAvailable (MemSource "" when it is unreadable or zero), MemTotal for
 // memory thresholds; the daemon's own leaf cgroup's memory.max/memory.current;
-// PSI memory and CPU some avg10; swap in use; open fds; the cgroup's
-// pids.current; FUSE mounts and /etc/fuse.conf's mount_max. At is Go's
+// PSI memory and CPU some avg10; swap in use; open fds (Go's
+// len(os.ReadDir("/proc/self/fd")), the directory's own descriptor included and
+// "." and ".." not); the cgroup's pids.current; FUSE mounts and
+// /etc/fuse.conf's mount_max. At is Go's
 // time.RFC3339 of the sample clock, seconds, no fraction (store_loss's
 // utc_rfc3339, NOT audit.cpp's now_rfc3339).
 //
@@ -27,6 +29,10 @@
 // checks the quota, sets PATH's FsView free to the quota's remaining bytes, as
 // Go's sampleSpace does (`v.Free = h.available()`, space.go's headroom.available
 // with FsAvail 0) -- which drops the statfs reading for that filesystem.
+// When the quota is NOT checked, Go takes a separate branch and leaves v.Free
+// as statfs's f_bavail; the sampler does the same. Measured on this host
+// 2026-12-16 for user_quota=auto on a tmpfs without usrquota: Go Free =
+// f_bavail = 86867546112, and the sampler reported the same number.
 // Go's sampleSpace calls measure with cfg, so the sample takes the store's
 // quota settings and the quota reads as arguments; root is Go's cfg.Root.
 //
@@ -108,7 +114,7 @@ std::string self_cgroup(const EnginePaths &paths);
 
 /// fuseMounts: the FUSE mounts of the mount table, and mount_max (1000 when
 /// unset or unreadable).
-std::pair<int, int> fuse_mounts(const EnginePaths &paths);
+std::pair<int64_t, int64_t> fuse_mounts(const EnginePaths &paths);
 
 /// take_space_sample: sampleSpace. PATHS is enginePaths' result in its order;
 /// ROOT is Go's cfg.Root (the one path that is measured for a user quota; not

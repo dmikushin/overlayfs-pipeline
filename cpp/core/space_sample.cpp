@@ -10,10 +10,15 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <tuple>
@@ -27,6 +32,15 @@
 
 namespace ws {
 namespace {
+
+/// <linux/dirent.h>'s linux_dirent64 as getdents64 writes it into a buffer.
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[1]; // the name follows NUL-terminated and padded to d_reclen
+};
 
 // ------------------------------------------------------------ Go's strings
 
@@ -166,7 +180,11 @@ std::optional<uint64_t> parse_uint(std::string_view s) {
 
 /// strconv.Atoi(S) on a 64-bit platform: an optional sign and decimal digits,
 /// within int's range; nullopt on error.
-std::optional<int> parse_int(std::string_view s) {
+/// strconv.Atoi(S) on a 64-bit platform: an optional sign and decimal digits,
+/// within int's (int64's) range; nullopt on error. Measured on this host
+/// 2026-12-16: "3000000000" is 3000000000 and "9223372036854775808" is out of
+/// range -- a 32-bit reader would refuse the first.
+std::optional<int64_t> parse_int(std::string_view s) {
     if (s.empty()) {
         return std::nullopt;
     }
@@ -176,43 +194,146 @@ std::optional<int> parse_int(std::string_view s) {
     if (!mag) {
         return std::nullopt;
     }
+    constexpr uint64_t kMax = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
     if (neg) {
-        if (*mag > static_cast<uint64_t>(std::numeric_limits<int>::max()) + 1) {
+        if (*mag > kMax + 1) {
             return std::nullopt;
         }
-        return *mag == static_cast<uint64_t>(std::numeric_limits<int>::max()) + 1
-                   ? std::numeric_limits<int>::min()
-                   : -static_cast<int>(*mag);
+        return *mag == kMax + 1 ? std::numeric_limits<int64_t>::min()
+                                : -static_cast<int64_t>(*mag);
     }
-    if (*mag > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    if (*mag > kMax) {
         return std::nullopt;
     }
-    return static_cast<int>(*mag);
+    return static_cast<int64_t>(*mag);
 }
 
-/// strconv.ParseFloat(S, 64) as Go 1.27 reads it, measured 2026-12-14 with
-/// `go run` on this host (recorded in tests/testdata/space-sample/go-numbers.out):
-/// "0x1p-2" is 0.25, "infinity" is +Inf, "1_000.5" is 1000.5, and "1,5", "1e"
-/// and "0.00avg60" are errors. nullopt on error. C's strtod accepts what Go
-/// accepts here (decimal and hexadecimal floats, inf/infinity/nan in any case)
-/// and refuses what Go refuses; Go's '_' separators between digits are removed
-/// first, and any other underscore is an error, as in Go.
-std::optional<double> parse_float(std::string_view s) {
-    if (s.empty()) {
-        return std::nullopt;
-    }
-    std::string text;
-    text.reserve(s.size());
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '_' && i > 0 && i + 1 < s.size() && is_decimal(s[i - 1]) &&
-            (is_decimal(s[i + 1]) || (s.size() > 3 && ((s[i + 1] >= 'a' && s[i + 1] <= 'f') ||
-                                                       (s[i + 1] >= 'A' && s[i + 1] <= 'F'))))) {
+bool is_hex_digit(char c) {
+    return is_decimal(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/// One run of digits as Go's ParseFloat reads it: DIGIT ("_" DIGIT)*, an
+/// underscore only between two digits, or, when AFTER_DIGIT (the run begins a
+/// hexadecimal mantissa), before the first. TEXT receives the digits without
+/// the separators. A run that ends in "_" leaves I on that underscore and
+/// reports false, so the caller's syntax check sees it.
+bool take_digits(std::string_view s, std::size_t &i, bool (*is_digit)(char), std::string &text,
+                 bool after_digit) {
+    std::size_t n = 0;
+    while (i < s.size()) {
+        // An underscore is allowed only after a digit (HAS_DIGIT: one of
+        // this run, or AFTER_DIGIT for a run Go lets start with "_"), and
+        // only in front of a digit that is not at the run's end. Measured
+        // 2026-12-16: "0x_1p0" is 1, "0x__1p0", "1e_3", "1_.5" and ".5_" are
+        // errors.
+        if (s[i] == '_' && (n > 0 || after_digit) && i + 1 < s.size() && is_digit(s[i + 1])) {
+            ++i;
             continue;
         }
-        if (s[i] == '_') {
-            return std::nullopt; // Go: an underscore not between digits
+        if (!is_digit(s[i])) {
+            break;
         }
-        text.push_back(s[i]);
+        text.push_back(s[i++]);
+        ++n;
+    }
+    return n > 0;
+}
+
+/// strconv.ParseFloat(S, 64) as Go 1.27 reads it, measured on this host
+/// 2026-12-14 and 2026-12-16 (tests/testdata/space-sample/go-numbers.out and
+/// go-w9c.out): "0x1p-2" is 0.25, "0x10" and "1_e3" are errors, "0x_1p0" is 1,
+/// "1_000.5" is 1000.5, "infinity" is +Inf, and "1,5", "1e" and "0.00avg60"
+/// are errors. Go's syntax, which strtod only partly shares: '_' separates
+/// two digits of the mantissa, or, in a hexadecimal number, two hexadecimal
+/// digits -- not an exponent's. A hexadecimal number is "0x" digits [. digits]
+/// with a REQUIRED p exponent ("0x10" is a hexadecimal integer to Go, and
+/// ParseFloat refuses it); a decimal one is [digits] [. digits] [e [sign]
+/// digits]. The text handed to strtod has the separators removed.
+std::optional<double> parse_float(std::string_view s) {
+    std::string text;
+    text.reserve(s.size());
+    std::size_t i = 0;
+    if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+        text.push_back(s[i++]);
+    }
+    const bool hex_prefix = s.substr(i, 2) == "0x" || s.substr(i, 2) == "0X";
+    // "0x" starts a hexadecimal number in front of a hexadecimal digit, a
+    // '_' or a '.'; Go then decides the rest (0x_1p0 is 1, 0x.p1 an error).
+    if (hex_prefix && i + 2 < s.size() && (is_hex_digit(s[i + 2]) || s[i + 2] == '_' || s[i + 2] == '.')) {
+        text.append(s.substr(i, 2));
+        i += 2;
+        const std::size_t start = i;
+        take_digits(s, i, &is_hex_digit, text, true);
+        if (i < s.size() && s[i] == '.') {
+            text.push_back(s[i++]);
+            take_digits(s, i, &is_hex_digit, text, false);
+        }
+        if (i == start || (i < s.size() && s[i] == '_')) {
+            return std::nullopt; // no digit, or a run ending in '_'
+        }
+        if (i >= s.size() || (s[i] != 'p' && s[i] != 'P')) {
+            return std::nullopt; // Go: a hexadecimal mantissa needs its p
+        }
+        text.push_back(s[i++]);
+        if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+            text.push_back(s[i++]);
+        }
+        const std::size_t exp_start = i;
+        take_digits(s, i, &is_decimal, text, false);
+        if (i == exp_start) {
+            return std::nullopt;
+        }
+    } else {
+        const std::size_t start = i;
+        take_digits(s, i, &is_decimal, text, false);
+        const bool whole = i > start;
+        bool frac = false;
+        if (i < s.size() && s[i] == '.') {
+            text.push_back(s[i++]);
+            const std::size_t frac_start = i;
+            take_digits(s, i, &is_decimal, text, false);
+            frac = i > frac_start;
+        }
+        if (i < s.size() && s[i] == '_') {
+            return std::nullopt; // "1_", "1._5" or "1.5_"
+        }
+        if (!whole && !frac) {
+            // No digits: Go's special() reads the rest as a letter name.
+            std::string lower;
+            for (const char c : s.substr(start)) {
+                lower.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+            }
+            // A sign before a letter name is Go's ("-inf", text keeps it); a
+            // digit run followed by a letter is not ("12x"), and neither is
+            // a lone '.'.
+            if (!lower.empty() && (lower.front() == '+' || lower.front() == '-')) {
+                lower.erase(0, 1);
+            } else if (i > start) {
+                return std::nullopt;
+            }
+            if (lower == "inf" || lower == "infinity") {
+                text += "inf";
+            } else if (lower == "nan") {
+                text += "nan";
+            } else {
+                return std::nullopt;
+            }
+            return std::strtod(text.c_str(), nullptr);
+        }
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            text.push_back(s[i++]);
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+                text.push_back(s[i++]);
+            }
+            const std::size_t exp_start = i;
+            take_digits(s, i, &is_decimal, text, false);
+            if (i == exp_start) {
+                return std::nullopt;
+            }
+        }
+    }
+    if (i != s.size()) {
+        return std::nullopt;
     }
     char *end = nullptr;
     const double v = std::strtod(text.c_str(), &end);
@@ -260,6 +381,64 @@ std::string cg_path(std::string_view cg, std::string_view name) {
     return join_path(cg, name);
 }
 
+/// A relative NAME, never an absolute one: Go's os.ReadFile of
+/// filepath.Join("", name) opens NAME against the process's working
+/// directory. A leading separator would let a caller aim the join at "/", so
+/// the name loses its separators first (the join of a resource name has none).
+std::string relative_only(std::string name) {
+    while (!name.empty() && name.front() == '/') {
+        name.erase(0, 1);
+    }
+    return name;
+}
+
+/// Go's len(os.ReadDir(FD_DIR)): the directory's entries without "." and
+/// "..". Go opens the directory, reads it with getdents64, and counts every
+/// entry it finds; the directory's own descriptor is among them (validated
+/// 2026-12-16: Go counted 7 while the same process's fd table showed fds
+/// 0..5 and the directory's fd 6). ::readdir is not used because libc reports
+/// "." and ".." and re-enters the listing on some descriptors: a raw
+/// getdents64 loop counts exactly what the kernel returned. -1 (Go's
+/// s.FDs stays 0) when the directory cannot be opened or a read fails.
+int64_t count_open_fds(std::string_view dir_path) {
+    if (dir_path.empty() || io_error_is_go_invalid(dir_path)) {
+        return -1;
+    }
+    const int fd = ::open(std::string(dir_path).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    int64_t n = 0;
+    std::vector<char> buf(16384);
+    while (true) {
+        const long got = ::syscall(SYS_getdents64, fd, buf.data(), buf.size());
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            return -1;
+        }
+        if (got == 0) {
+            break;
+        }
+        for (long off = 0; off < got;) {
+            linux_dirent64 entry;
+            std::memcpy(&entry, buf.data() + off, offsetof(linux_dirent64, d_name));
+            const char *const d_name = buf.data() + off + offsetof(linux_dirent64, d_name);
+            // The name is NUL-terminated inside the record; Go's DirEntry
+            // names are exactly the bytes before that NUL.
+            const std::string_view name(d_name, ::strnlen(d_name, entry.d_reclen - offsetof(linux_dirent64, d_name)));
+            if (name != "." && name != "..") {
+                ++n;
+            }
+            off += entry.d_reclen;
+        }
+    }
+    ::close(fd);
+    return n;
+}
+
 } // namespace
 
 bool io_error_is_go_invalid(std::string_view path) { return path.find('\0') != std::string_view::npos; }
@@ -295,8 +474,14 @@ uint64_t meminfo(std::string_view key, const EnginePaths &paths) {
 }
 
 double psi_some_avg10(std::string_view cg, std::string_view resource, const EnginePaths &paths) {
+    // filepath.Join(cg, resource+".pressure"): for an empty CG the join is the
+    // bare name (Go's Join drops the empty element), which os.ReadFile resolves
+    // against the process's working directory first -- measured 2026-12-16 with
+    // a memory.pressure in the cwd: Go read that file and returned its avg10.
     std::optional<std::string> data;
-    if (!cg.empty()) {
+    if (cg.empty()) {
+        data = read_file(relative_only(std::string(resource) + ".pressure"));
+    } else {
         data = read_file(cg_path(cg, std::string(resource) + ".pressure"));
     }
     if (!data) {
@@ -354,8 +539,8 @@ std::string self_cgroup(const EnginePaths &paths) {
     return {};
 }
 
-std::pair<int, int> fuse_mounts(const EnginePaths &paths) {
-    int limit = 1000;
+std::pair<int64_t, int64_t> fuse_mounts(const EnginePaths &paths) {
+    int64_t limit = 1000;
     if (const std::optional<std::string> data = read_file(paths.fuse_conf)) {
         for (const std::string_view raw : split_lines(*data)) {
             // Go: strings.TrimSpace(strings.SplitN(line, "#", 2)[0]).
@@ -364,7 +549,7 @@ std::pair<int, int> fuse_mounts(const EnginePaths &paths) {
             if (eq == std::string_view::npos || trim_go_space(line.substr(0, eq)) != "mount_max") {
                 continue;
             }
-            if (const std::optional<int> n = parse_int(trim_go_space(line.substr(eq + 1)))) {
+            if (const std::optional<int64_t> n = parse_int(trim_go_space(line.substr(eq + 1)))) {
                 limit = *n;
             }
         }
@@ -373,7 +558,7 @@ std::pair<int, int> fuse_mounts(const EnginePaths &paths) {
     if (!data) {
         return {0, limit};
     }
-    int count = 0;
+    int64_t count = 0;
     for (const std::string_view line : split_lines(*data)) {
         const std::size_t sep = line.find(" - ");
         if (sep != std::string_view::npos && line.substr(sep + 3).starts_with("fuse")) {
@@ -397,13 +582,22 @@ Sampler Sampler::on_this_host() {
     };
     s.statfs = [](std::string_view path) -> FsView {
         FsView v;
+        // Go's "statfs %s: %v" of unix.Statfs's errno: the bare strerror text,
+        // lowercase, with no "(os error N)" (measured on this host 2026-12-16:
+        // "statfs /no-such-path-w9c: no such file or directory"). An empty or
+        // NUL-bearing path reaches no syscall, and Go's unix.Statfs's own
+        // EINVAL text is what %v would print there.
+        const auto failure = [&](int errno_value) {
+            const char *text = std::strerror(errno_value);
+            v.error = std::string("statfs ") + std::string(path) + ": " + (text ? text : "unknown error");
+        };
         if (path.empty() || io_error_is_go_invalid(path)) {
-            v.error = std::string("statfs ") + std::string(path) + ": " + ovl::sys::stdfs::io_error_text(EINVAL);
+            failure(EINVAL);
             return v;
         }
         auto st = ovl::sys::statfs(path);
         if (!st) {
-            v.error = std::string("statfs ") + std::string(path) + ": " + st.error().to_string();
+            failure(st.error().err);
             return v;
         }
         v.size = static_cast<uint64_t>(st->f_blocks) * static_cast<uint64_t>(st->f_bsize);
@@ -461,23 +655,16 @@ SpaceSample take_space_sample(const std::vector<std::string> &paths, const std::
         s.mem_source.clear();
     }
     std::tie(s.daemon_mem_max, s.daemon_mem_current) = cgroup_memory(self_cgroup(sampler.paths), sampler.paths);
+    // An empty CG reaches psi_some_avg10 as "" (Go's filepath.Join turns it
+    // into the bare resource name, read relative to the cwd first).
     s.psi_mem = psi_some_avg10(cg, "memory", sampler.paths);
     s.psi_cpu = psi_some_avg10(cg, "cpu", sampler.paths);
     const uint64_t swap_total = meminfo("SwapTotal", sampler.paths);
     s.swap_used = swap_total - std::min(swap_total, meminfo("SwapFree", sampler.paths));
-    if (!io_error_is_go_invalid(sampler.paths.proc_self_fd)) {
-        if (DIR *fd = ::opendir(sampler.paths.proc_self_fd.c_str())) {
-            int n = 0;
-            while (::readdir(fd) != nullptr) {
-                ++n;
-            }
-            ::closedir(fd);
-            s.fds = n;
-        }
-    }
+    s.fds = std::max<int64_t>(0, count_open_fds(sampler.paths.proc_self_fd));
     if (!cg.empty()) {
         if (const std::optional<std::string> data = read_file(cg_path(cg, "pids.current"))) {
-            if (const std::optional<int> n = parse_int(trim_go_space(*data))) {
+            if (const std::optional<int64_t> n = parse_int(trim_go_space(*data))) {
                 s.procs = *n;
             }
         }
