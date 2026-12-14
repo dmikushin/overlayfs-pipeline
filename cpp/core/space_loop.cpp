@@ -7,11 +7,15 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include "core/folder_lifecycle.hpp"
 #include "core/journal.hpp"
 #include "core/path_util.hpp"
+#include "core/space_sample.hpp"
 #include "sys/stdfs.hpp"
 
 namespace ws {
@@ -48,12 +52,20 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
     }
     Layout layout;
     layout.root = inputs.root;
+    // Go's startSpaceLoop sets l.warm (warmSize: the base's snapshot usage via
+    // the control client) and l.ceiling (reservationCeiling: 25 % of MemTotal)
+    // just before it books the folders. Nothing calls either of them during
+    // the start: bookFolder computes reservation() only in admit (spaceloop.go
+    // :437), and the port has no admit. The one read that follows is devOf
+    // below (spaceloop.go:576, l.devOf over cfg.Root), and it is kept here
+    // because that function cleans the path it is given (deviceOf's
+    // filepath.Clean).
     // bookFolder (spaceloop.go:575): every folder found at start is booked at
     // its recorded cap, for its lifetime, on the store's device (devOf).
-    const uint64_t dev = sampler.stat_device(inputs.root).value_or(0);
+    const uint64_t dev = sampler.stat_device(clean_path(inputs.root)).value_or(0);
     uint64_t next_id = 0;
     for (const std::string &file : folder_record_files(inputs.folder_state_dir)) {
-            const std::string base = file.substr(file.rfind('/') + 1);
+        const std::string base = file.substr(file.rfind('/') + 1);
         auto record = load_folder(layout, base.substr(0, base.size() - 5));
         if (!record) {
             continue; // Go skips a record that does not load
@@ -70,6 +82,60 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
         state.ledger.live.push_back(job);
     }
     return state;
+}
+
+SpaceLoopRunner::SpaceLoopRunner(SpaceLoopState &state, const SpaceLoopInputs &inputs, Sampler sampler,
+                                 std::string state_path)
+    : state_(state), inputs_(inputs), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {}
+
+SpaceLoopRunner::~SpaceLoopRunner() {
+    // A destructor must not leave the thread running against a state that is
+    // about to die: stop() is idempotent and joins.
+    stop();
+}
+
+void SpaceLoopRunner::start() {
+    if (started_) {
+        return;
+    }
+    started_ = true;
+    thread_ = std::thread([this] { run(); });
+}
+
+void SpaceLoopRunner::stop() {
+    if (!started_) {
+        return;
+    }
+    {
+        std::lock_guard lock(mu_);
+        stopping_ = true;
+    }
+    wake_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+    started_ = false;
+}
+
+void SpaceLoopRunner::run() {
+    // The ticker's first tick is one interval after start, which is the
+    // FIRST wait; every later tick follows an iteration in the same order,
+    // so the iteration's own duration is added, as a ticker's is.
+    std::unique_lock lock(mu_);
+    while (!stopping_) {
+        wake_.wait_for(lock, kSpaceSampleInterval, [this] { return stopping_; });
+        if (stopping_) {
+            return;
+        }
+        lock.unlock();
+        // The sample is the loop's own reads of the host: not a member's.
+        auto once = space_loop_once(state_, inputs_, sampler_, state_path_);
+        if (!once) {
+            // publish logs its write failure and the daemon goes on (Go).
+            std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+        }
+        lock.lock();
+    }
 }
 
 std::expected<SpaceLoopOnce, IoError> space_loop_once(SpaceLoopState &state, const SpaceLoopInputs &inputs,

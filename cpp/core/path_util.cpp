@@ -8,9 +8,11 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "sys/stdfs.hpp"
 
@@ -88,6 +90,40 @@ std::string read_trim(std::string_view path) {
 void note(const char *level, std::string_view msg) {
     std::fprintf(stderr, "component=wscore level=%s msg=%.*s\n", level, static_cast<int>(msg.size()),
                  msg.data());
+}
+
+std::string clean_path(const std::string &path) {
+    if (path.empty()) {
+        return ".";
+    }
+    const bool rooted = path.front() == '/';
+    std::vector<std::string> parts;
+    std::size_t at = 0;
+    while (at <= path.size()) {
+        const std::size_t end = std::min(path.find('/', at), path.size());
+        const std::string part = path.substr(at, end - at);
+        if (part.empty() || part == ".") {
+            // dropped
+        } else if (part == "..") {
+            if (!parts.empty() && parts.back() != "..") {
+                parts.pop_back();
+            } else if (!rooted) {
+                parts.push_back(part);
+            }
+        } else {
+            parts.push_back(part);
+        }
+        at = end + 1;
+    }
+    std::string out;
+    for (const std::string &part : parts) {
+        out += '/';
+        out += part;
+    }
+    if (rooted) {
+        return out.empty() ? "/" : out;
+    }
+    return out.empty() ? "." : out.substr(1);
 }
 
 } // namespace ws

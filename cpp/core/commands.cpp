@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/git_source.hpp"
@@ -2050,6 +2051,40 @@ std::string service_cgroup_of(const std::string &own) {
 
 const char kDelegationLeafOnly[] = "the daemon is not its own leaf: CGROUP is not a \"daemon\" cgroup, and this program does not move itself into <service>/daemon";
 
+/// strings.Fields: the runs of Go's White_Space (space, tab, newline, the
+/// other Unicode spaces); the config documents in these tests use ASCII, and
+/// a cgroup.procs or cgroup.controllers line holds digits and spaces.
+std::vector<std::string> strings_fields(const std::string &text) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    const auto is_space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    while (at < text.size()) {
+        while (at < text.size() && is_space(text[at])) {
+            ++at;
+        }
+        const std::size_t start = at;
+        while (at < text.size() && !is_space(text[at])) {
+            ++at;
+        }
+        if (at > start) {
+            out.push_back(text.substr(start, at - start));
+        }
+    }
+    return out;
+}
+
+/// slices.Contains(strings.Fields(TEXT), WANT).
+bool has_fields_word(const std::string &text, std::string_view want) {
+    for (const std::string &word : strings_fields(text)) {
+        if (word == want) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// TheCgroups.err after setupJobCgroups (jobcgroup.go:32-86): why the
 /// daemon's own leaf cgroup is not capped. This program does not move into,
 /// create or reconfigure a cgroup -- that is the unit's job (Delegate=yes) --
@@ -2070,30 +2105,47 @@ std::string cgroup_delegation_error() {
                "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
     };
     const std::string service = service_cgroup_of(own);
-    if (service == own) {
-        std::string why = kDelegationLeafOnly;
-        why.replace(why.find("CGROUP"), 6, own);
-        return failing(why);
-    }
     bool missing = false;
+    // jobcgroup.go:48-54, before the leaf check: cgroup.controllers of the
+    // SERVICE (which is OWN until the daemon is moved, so the same file).
     const std::string controllers_path = join_path(service, "cgroup.controllers");
     const std::string controllers = read_file(controllers_path, &missing);
     if (missing) {
         // Go's %v of os.ReadFile's PathError: "open <path>: <err>".
         return failing("open " + controllers_path + ": no such file or directory");
     }
-    const std::string words = trim_space(controllers);
-    bool has_memory = false;
-    for (std::size_t at = 0; at <= words.size();) {
-        const std::size_t end = words.find(' ', at);
-        has_memory = has_memory || words.substr(at, end == std::string::npos ? std::string::npos : end - at) == "memory";
-        if (end == std::string::npos) {
-            break;
-        }
-        at = end + 1;
+    if (!has_fields_word(controllers, "memory")) {
+        return failing("the memory controller is not delegated (cgroup.controllers: " + go_quote(trim_space(controllers)) + ")");
     }
-    if (!has_memory) {
-        return failing("the memory controller is not delegated (cgroup.controllers: " + go_quote(words) + ")");
+    if (service == own) {
+        // jobcgroup.go:55-69: the daemon is not its own leaf yet. The cap this
+        // port applies is the leaf's memory.max, and this program never moves
+        // a process into <service>/daemon (Go's WriteFile of cgroup.procs), so
+        // the pids the cgroup holds beyond this process are the refusal that
+        // names them; a cgroup holding only this process would be one Go moves
+        // into a leaf, which is a move this port does not make.
+        const std::string procs_path = join_path(own, "cgroup.procs");
+        const std::string procs = read_file(procs_path, &missing);
+        if (missing) {
+            return failing("open " + procs_path + ": no such file or directory");
+        }
+        const std::string self = std::to_string(::getpid());
+        std::string others;
+        for (const std::string &pid : strings_fields(procs)) {
+            if (pid == self) {
+                continue;
+            }
+            if (!others.empty()) {
+                others.push_back(',');
+            }
+            others += pid;
+        }
+        if (!others.empty()) {
+            return failing("the cgroup also holds pids " + others);
+        }
+        std::string why = kDelegationLeafOnly;
+        why.replace(why.find("CGROUP"), 6, own);
+        return failing(why);
     }
     const std::string subtree_path = join_path(service, "cgroup.subtree_control");
     const std::string subtree = read_file(subtree_path, &missing);
@@ -2109,11 +2161,58 @@ std::string cgroup_delegation_error() {
 
 } // namespace
 
-std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
-    // startSpaceLoop and the first iteration of its loop: the ledger's
-    // folders, one sample of the engine's filesystems and the host, and the
-    // view written to <state>/space.json, which status reads back. Go runs
-    // the loop in a goroutine on a 5 s ticker; this program samples once.
+namespace {
+
+/// cfg.ProjectPaths, which EngineConfig does not carry: the document's
+/// project_paths, read with json::parse the way load_config reads the file
+/// (Go's []string: an element that is not a string is its "", which matches
+/// no path). A file that cannot be read, or does not parse, has none.
+std::vector<std::string> config_project_paths(const std::string &path) {
+    std::vector<std::string> paths;
+    bool missing = false;
+    const std::string data = read_file(path, &missing);
+    if (missing || data.empty()) {
+        return paths;
+    }
+    auto parsed = json::parse(data);
+    if (!parsed || !parsed->is_object()) {
+        return paths;
+    }
+    const json::Value *list = parsed->field("project_paths");
+    if (list == nullptr || list->kind() != json::Value::Kind::Array) {
+        return paths;
+    }
+    for (const json::Value &item : list->array()) {
+        paths.push_back(item.kind() == json::Value::Kind::String ? item.str() : std::string());
+    }
+    return paths;
+}
+
+/// cfg.ServiceMemoryMaxBytes, which EngineConfig does not carry: the
+/// document's service_memory_max_bytes (a number; anything else, or 0, is
+/// Go's zero, the default).
+uint64_t config_service_memory_max_bytes(const std::string &path) {
+    bool missing = false;
+    const std::string data = read_file(path, &missing);
+    if (missing || data.empty()) {
+        return 0;
+    }
+    auto parsed = json::parse(data);
+    if (!parsed || !parsed->is_object()) {
+        return 0;
+    }
+    const json::Value *value = parsed->field("service_memory_max_bytes");
+    if (value == nullptr || value->kind() != json::Value::Kind::Int || value->integer() <= 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(value->integer());
+}
+
+} // namespace
+
+/// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
+/// Config and the package variables before the ledger exists.
+SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
     SpaceLoopInputs inputs;
     inputs.engine_paths = engine_paths(cfg.root, cfg.state, cfg.projects, engine_project_paths(cfg));
     inputs.root = cfg.root;
@@ -2121,14 +2220,55 @@ std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = service_cgroup();
     inputs.delegation_error = cgroup_delegation_error();
-    const Sampler sampler = Sampler::on_this_host();
-    SpaceLoopState state = space_loop_start(inputs, sampler);
-    auto once = space_loop_once(state, inputs, sampler, join_path(cfg.state, "space.json"));
+    // The daemon's own memory cap, from the document it was started with
+    // (service_memory_max_bytes, 0 for the default), so the view's
+    // daemon_memory_max is Go's and status copies memory_limit_bytes.
+    inputs.project_paths = config_project_paths(cfg.path);
+    inputs.service_memory_max_bytes = config_service_memory_max_bytes(cfg.path);
+    return inputs;
+}
+
+std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
+    // startSpaceLoop: the ledger's folders, one sample of the engine's
+    // filesystems and the host, and the view written to <state>/space.json,
+    // which status reads back. The daemon then starts the loop goroutine, which
+    // waits one interval before its first iteration: this call is
+    // startSpaceLoop's own sample and publish, not the first tick.
+    SpaceLoopInputs inputs = space_loop_inputs(cfg);
+    SpaceLoopState state = space_loop_start(inputs, Sampler::on_this_host());
+    auto once = space_loop_once(state, inputs, Sampler::on_this_host(), join_path(cfg.state, "space.json"));
     if (!once) {
         // publish logs its write failure and the daemon goes on (Go).
         std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
     }
     return {};
+}
+
+std::optional<std::unique_ptr<SpaceLoopSession>> start_space_loop(const EngineConfig &cfg) {
+    // startSpaceLoop, the rest of it: the ledger, its first sample and publish,
+    // and `go l.loop(ctx)` on the 5 s ticker, which the control server stops at
+    // shutdown (ctx.Done). A document the loader refuses (cfg.error set) is one
+    // Go never starts the daemon's space loop on either: its start reads the
+    // file again in each request, and the loop is built from the start's own.
+    if (!cfg.error.empty()) {
+        return std::nullopt;
+    }
+    // In place: a session's ticker holds pointers to its own state, so it is
+    // neither copied nor moved once the thread runs.
+    std::optional<std::unique_ptr<SpaceLoopSession>> session;
+    session.emplace(std::make_unique<SpaceLoopSession>());
+    SpaceLoopSession &live = **session;
+    live.input_storage = space_loop_inputs(cfg);
+    const Sampler sampler = Sampler::on_this_host();
+    live.state = space_loop_start(live.input_storage, sampler);
+    auto once = space_loop_once(live.state, live.input_storage, sampler, join_path(cfg.state, "space.json"));
+    if (!once) {
+        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+    }
+    live.runner = std::make_unique<SpaceLoopRunner>(live.state, live.input_storage, sampler,
+                                                    join_path(cfg.state, "space.json"));
+    live.runner->start();
+    return session;
 }
 
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {

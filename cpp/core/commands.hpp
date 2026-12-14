@@ -12,9 +12,13 @@
 
 #include <cstdint>
 #include <expected>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "core/space_loop.hpp"
 
 namespace ws::commands {
 
@@ -70,6 +74,33 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 /// The sampler loop is not this slice; the view is the ledger's published
 /// document with a zero sample, which is enough for the keys status copies.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
+
+/// The running space loop: the ledger between iterations, its inputs and the
+/// ticker thread. Held by whatever serves the daemon for as long as it serves;
+/// destroying it stops the thread (SpaceLoopRunner's destructor).
+struct SpaceLoopSession {
+    SpaceLoopSession() = default;
+    /// Neither copy nor move: the ticker thread holds POINTERS to
+    /// input_storage and state, so another object would tie it to the wrong
+    /// ones. start_space_loop builds it in the optional's storage in place.
+    SpaceLoopSession(const SpaceLoopSession &) = delete;
+    SpaceLoopSession &operator=(const SpaceLoopSession &) = delete;
+    SpaceLoopSession(SpaceLoopSession &&) = delete;
+    SpaceLoopSession &operator=(SpaceLoopSession &&) = delete;
+    /// Declaration order matters: runner is destroyed first and joins on a
+    /// state and inputs that are still alive.
+    SpaceLoopInputs input_storage;
+    SpaceLoopState state;
+    std::unique_ptr<SpaceLoopRunner> runner;
+};
+
+/// startSpaceLoop (spaceloop.go:1039): publish_space_loop's ledger, and then
+/// Go's `go l.loop(ctx)` -- one iteration every kSpaceSampleInterval until the
+/// session is destroyed, which is the daemon's shutdown (ctx.Done). A document
+/// the loader refuses (cfg.error set) starts no loop, as the daemon is refused
+/// that document. The returned session owns the loop and is never moved or
+/// copied (SpaceLoopSession); a unique_ptr keeps it in a fixed address.
+std::optional<std::unique_ptr<SpaceLoopSession>> start_space_loop(const EngineConfig &cfg);
 
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,6 +66,12 @@ struct ControlConfig {
     uint64_t default_worktree_reservation_bytes = 0;
     std::vector<std::string> protect;
 };
+
+/// loadConfigProjectPaths: cfg.Projects must lie under one of cfg.ProjectPaths
+/// for a project file's path to load (project.go insideProjectPaths); the
+/// space loop's enginePaths loads every stored project, and Go's Config keeps
+/// the list. Empty until the loader supplies its decoding.
+extern std::function<std::vector<std::string>(const ControlConfig &)> load_config_project_paths;
 
 /// loadConfig (config.go:238): the file at PATH, else $BUILD_SNAPSHOTTER_CONFIG.
 /// The error text is Go's: a usage sentence without a config path, else

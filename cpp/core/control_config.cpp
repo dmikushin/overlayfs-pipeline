@@ -30,6 +30,8 @@
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
 
+std::function<std::vector<std::string>(const ws::ControlConfig &)> ws::load_config_project_paths;
+
 namespace ws {
 
 namespace {

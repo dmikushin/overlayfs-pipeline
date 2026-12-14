@@ -14,19 +14,24 @@
 // (its steps, the queue, the throttle) is not this slice.
 //
 // Go's startSpaceLoop starts the loop goroutine on a 5 s ticker
-// (spaceSampleInterval) and on an admission's kick. wscore_control calls
-// space_loop_once at its start and every kSpaceSampleInterval, which is the
-// ticker's schedule; a kick has no producer here because no folder is
-// admitted through this ledger.
+// (spaceSampleInterval) and on an admission's kick. The control server runs
+// the same schedule: space_loop_run starts a thread whose first wait is one
+// interval (Go's ticker fires first after S, not at once; startSpaceLoop's own
+// sample and publish run separately before it, in main.go), and stops asks
+// it to return. A kick has no producer here because no folder is admitted
+// through this ledger.
 
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "core/space_ledger.hpp"
@@ -57,6 +62,12 @@ struct SpaceLoopInputs {
     std::string delegation_error;
     /// <state>/folders: startSpaceLoop books every record there that loads.
     std::string folder_state_dir;
+    /// cfg.ProjectPaths: which project files load (a file's path must lie
+    /// under one), so which project paths engine_paths holds.
+    std::vector<std::string> project_paths;
+    /// cfg.ServiceMemoryMaxBytes: the daemon's own memory.max the sample reads
+    /// (0: Go's default).
+    uint64_t service_memory_max_bytes = 0;
 };
 
 /// What one iteration did with the ledger.
@@ -82,6 +93,10 @@ struct SpaceLoopState {
 /// and a folder job per record in inputs.folder_state_dir that loads
 /// (loadFolder), booked at max(its MaxUpperBytes, 1) on the store's device
 /// (bookFolder). A record that does not load is skipped, as Go's is.
+///
+/// startSpaceLoop also sets l.warm and l.ceiling before booking the folders,
+/// and the reads run in that order; neither changes the view this port
+/// publishes (see space_loop_start).
 SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sampler);
 
 /// One iteration: sample the engine paths and the host (SAMPLER), observe,
@@ -91,5 +106,39 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
 /// here so the caller can say so.
 std::expected<SpaceLoopOnce, IoError> space_loop_once(SpaceLoopState &state, const SpaceLoopInputs &inputs,
                                                       const Sampler &sampler, std::string_view state_path);
+
+/// The ticker loop (spaceLedger.loop's ticker arm; spaceloop.go:705-719): wait
+/// one kSpaceSampleInterval, run space_loop_once, repeat until STOP is set.
+/// Go's select also takes ctx.Done() and l.trigger; the stop here is the
+/// former (the daemon shutting down), and there is no kick. A failed publish
+/// is logged, as Go's publish logs its write failure, and the loop goes on.
+/// STATE and INPUTS are the caller's and outlive the loop; only the loop's
+/// thread touches STATE once start() returns, so the caller must not use it
+/// until stop() has joined.
+class SpaceLoopRunner {
+  public:
+    SpaceLoopRunner(SpaceLoopState &state, const SpaceLoopInputs &inputs, Sampler sampler, std::string state_path);
+    ~SpaceLoopRunner();
+    SpaceLoopRunner(const SpaceLoopRunner &) = delete;
+    SpaceLoopRunner &operator=(const SpaceLoopRunner &) = delete;
+
+    /// Starts the thread; the first iteration runs one interval later.
+    void start();
+    /// Asks the thread to return and joins it. An iteration in flight finishes.
+    void stop();
+
+  private:
+    void run();
+
+    SpaceLoopState &state_;
+    const SpaceLoopInputs &inputs_;
+    Sampler sampler_;
+    std::string state_path_;
+    std::mutex mu_;
+    std::condition_variable wake_;
+    bool stopping_ = false;
+    bool started_ = false;
+    std::thread thread_;
+};
 
 } // namespace ws
