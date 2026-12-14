@@ -195,7 +195,7 @@ std::optional<int> parse_int(std::string_view s) {
 }
 
 /// strconv.ParseFloat(S, 64) as Go 1.27 reads it, measured 2026-12-14 with
-/// `go run` on this host (recorded in tests/testdata/space-sample/go-probe.log):
+/// `go run` on this host (recorded in tests/testdata/space-sample/go-numbers.out):
 /// "0x1p-2" is 0.25, "infinity" is +Inf, "1_000.5" is 1000.5, and "1,5", "1e"
 /// and "0.00avg60" are errors. nullopt on error. C's strtod accepts what Go
 /// accepts here (decimal and hexadecimal floats, inf/infinity/nan in any case)

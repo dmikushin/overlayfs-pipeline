@@ -4,7 +4,7 @@
 // internal/engine/spaceloop.go. The expected readings are Go's, recorded on
 // this host by a temporary probe in package engine over the fixtures in
 // tests/testdata/space-sample (its output and provenance: that directory's
-// README.md, go-probe.log, go-numbers.log, go-numbers-probe.go.txt); none was
+// README.md, go-probe.out, go-numbers.out, go-numbers-probe.go.txt); none was
 // taken from the C++ port. The Go tests spaceloop_test.go runs start the loop,
 // run reclaim episodes or sample the host's real filesystems; those are the
 // ledger's cases (space_ledger_test.cpp) and this host's, and are not here.
@@ -64,7 +64,7 @@ Sampler fixture_sampler(const ws::test::TempDir &dir, int64_t clock_sec = 176568
 TEST(SpaceSample, Meminfo) {
     EnginePaths paths;
     paths.proc_meminfo = reading("readings/meminfo");
-    EXPECT_EQ(ws::meminfo("MemTotal", paths), 16702791680u);       // go-probe.log
+    EXPECT_EQ(ws::meminfo("MemTotal", paths), 16702791680u);       // go-probe.out
     EXPECT_EQ(ws::meminfo("MemAvailable", paths), 10113580032u);
     EXPECT_EQ(ws::meminfo("SwapTotal", paths), 8589930496u);
     EXPECT_EQ(ws::meminfo("SwapFree", paths), 7516192768u);
@@ -161,7 +161,7 @@ TEST(SpaceSample, FuseMounts) {
         return ws::fuse_mounts(paths);
     };
     auto [count, limit] = read("fuse.conf");
-    EXPECT_EQ(count, 10); // go-probe.log: this host's table plus two synthetic mounts
+    EXPECT_EQ(count, 10); // go-probe.out: this host's table plus two synthetic mounts
     EXPECT_EQ(limit, 2500); // "# mount_max = 3000" above it is a comment
     std::tie(count, limit) = read("fuse-default");
     EXPECT_EQ(count, 2);
