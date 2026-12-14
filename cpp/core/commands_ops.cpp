@@ -1546,12 +1546,15 @@ int run_init(const std::vector<std::string> &args) {
     return 0;
 }
 
-} // namespace init_detail
-
-int run_journal_points(const std::vector<std::string> &args) {
+int run_journal_points_in(const std::vector<std::string> &args) {
     (void)args;
     write_fd(STDOUT_FILENO, format_journal_points());
     return 0;
 }
+
+} // namespace init_detail
+
+int run_init(const std::vector<std::string> &args) { return init_detail::run_init(args); }
+int run_journal_points(const std::vector<std::string> &args) { return init_detail::run_journal_points_in(args); }
 
 } // namespace ws::commands
