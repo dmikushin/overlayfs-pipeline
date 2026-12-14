@@ -2697,7 +2697,10 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
     inputs.quota.user_quota = cfg.user_quota;
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = service_cgroup();
-    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
+    // The check reads the cgroup tree the loop's sampler measures, so both
+    // name the daemon's leaf the same way (the sampler's paths are Go's
+    // literals unless the caller stands them in a fixture).
+    inputs.delegation_error = cgroup_delegation_check_of(inputs.cgroup_paths);
     // The daemon's own memory cap, from the document it was started with
     // (service_memory_max_bytes, 0 for the default), so the view's
     // daemon_memory_max is Go's and status copies memory_limit_bytes.
@@ -2715,11 +2718,13 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
 /// <service>/cgroup.subtree_control must carry memory. A daemon anywhere else
 /// (a session's scope, a cgroup that holds other processes) is not a leaf this
 /// port can cap, and its refusal says so with the path it was given.
-std::string cgroup_delegation_check_of(const EnginePaths &paths, const std::string *forced = nullptr,
-                                      const std::string *forced_own = nullptr) {
-    // Go's selfCgroup: /proc/self/cgroup, rejoined under /sys/fs/cgroup
-    // (the literal paths Go names, unless the probe's fixture stands in).
-    const std::string own = forced_own != nullptr ? *forced_own : self_cgroup(paths);
+///
+/// PATHS is the root the daemon's cgroup joins a leaf under: the sampler of
+/// SpaceLoopInputs::cgroup_paths, which is /sys/fs/cgroup unless the caller
+/// stands Go's reads in a fixture (a test's whole host is one directory).
+std::string cgroup_delegation_check_of(const EnginePaths &paths) {
+    // Go's selfCgroup: /proc/self/cgroup, rejoined under /sys/fs/cgroup.
+    const std::string own = self_cgroup(paths);
     if (own.empty()) {
         return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
     }
@@ -2727,7 +2732,7 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths, const std::stri
         return "per-job cgroups unavailable under " + own + ": " + why +
                "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
     };
-    const std::string service = forced != nullptr ? *forced : service_cgroup_of(own);
+    const std::string service = service_cgroup_of(own);
     bool missing = false;
     // jobcgroup.go:48-54, before the leaf check: cgroup.controllers of the
     // SERVICE (which is OWN until the daemon is moved, so the same file).
@@ -2783,37 +2788,6 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths, const std::stri
 }
 
 std::string cgroup_delegation_check(const SpaceLoopInputs &) { return cgroup_delegation_check_of(EnginePaths{}); }
-
-std::string cgroup_delegation_check_fixture(const EnginePaths &paths, const std::string &service,
-                                            const std::string &own_file) {
-    return cgroup_delegation_check_of(paths, &service, &own_file);
-}
-
-std::string probe_containing_service(const EnginePaths &paths) {
-    // Go's filepath.WalkDir under the cgroup root: the deepest directory
-    // whose cgroup.controllers names memory (the units between the root and
-    // a scope name none, so the scope's service is the one that does; the
-    // root itself is no service, whatever its own file says).
-    struct Walk {
-        std::string service; // none until a directory names memory
-    } walk;
-    std::function<void(const std::string &)> visit = [&](const std::string &dir) {
-        bool missing = false;
-        const std::string controllers = read_file(join_path(dir, "cgroup.controllers"), &missing);
-        if (!missing && has_fields_word(controllers, "memory") && dir.size() > walk.service.size()) {
-            walk.service = dir;
-        }
-        if (auto listing = ovl::sys::stdfs::read_dir(dir)) {
-            for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
-                if (entry.ok() && S_ISDIR(entry.metadata->st_mode)) {
-                    visit(entry.path);
-                }
-            }
-        }
-    };
-    visit(paths.cgroup_root);
-    return walk.service;
-}
 
 std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
     // startSpaceLoop: the ledger's folders, one sample of the engine's

@@ -70,7 +70,12 @@ struct SpaceLoopInputs {
     /// cfg.ServiceMemoryMaxBytes: the daemon's own memory.max the sample reads
     /// (0: Go's default).
     uint64_t service_memory_max_bytes = 0;
-
+    /// The cgroup tree the daemon's cgroup joins a leaf under: the check of
+    /// setupJobCgroups reads /proc/self/cgroup against it, and a sampler
+    /// measuring this inputs set reads the same tree (space_loop_inputs takes
+    /// the check's answer from it). Go names /sys/fs/cgroup; a caller that
+    /// stands Go's reads in a fixture sets the fixture's root here.
+    EnginePaths cgroup_paths;
 };
 
 /// What one iteration did with the ledger.
@@ -107,30 +112,14 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
 /// "ok" reaches here as an empty error; anything else is used as it stands.
 std::string cgroup_delegation_check(const SpaceLoopInputs &inputs);
 
-/// take_space_sample as the W9F probe runs it: the sampler it is given for
-/// the filesystems and the clock, and INPUTS' engine paths, quota and root.
-SpaceSample take_space_sample_with(const SpaceLoopInputs &inputs, const Sampler &sampler);
-
 } // namespace ws
 
 namespace ws::commands {
 
-/// setupJobCgroups' refusal, from core/space_loop.cpp's implementation
-/// (Go's function lives with the loop's ledger rather than with the
-/// commands): theCgroups.err as its %v prints it, "" when it is nil.
+/// setupJobCgroups' refusal, from core/commands.cpp's implementation (Go's
+/// function lives with the daemon's start rather than with the loop's
+/// ledger): theCgroups.err as its %v prints it, "" when it is nil.
 std::string cgroup_delegation_check(const SpaceLoopInputs &inputs);
-
-/// The same refusal, reading the paths GIVEN (the probe's fixture stand-in
-/// for /proc and /sys/fs/cgroup) rather than this host's, and taking SERVICE
-/// as setupJobCgroups' service instead of deriving it from the cgroup. Go's
-/// theCgroups is package state its start sets once; this argument is the
-/// probe's way to hand it the value the cached Go side measured.
-std::string cgroup_delegation_check_fixture(const EnginePaths &paths, const std::string &service,
-                                            const std::string &own_file);
-
-/// The fixture's delegated service: the deepest directory under PATHS'
-/// cgroup root whose cgroup.controllers names memory.
-std::string probe_containing_service(const EnginePaths &paths);
 
 } // namespace ws::commands
 

@@ -141,10 +141,6 @@ void SpaceLoopRunner::run() {
     }
 }
 
-SpaceSample take_space_sample_with(const SpaceLoopInputs &inputs, const Sampler &sampler) {
-    return take_space_sample(inputs.engine_paths, inputs.root, inputs.quota, inputs.service_cgroup, sampler);
-}
-
 std::expected<SpaceLoopOnce, IoError> space_loop_once(SpaceLoopState &state, const SpaceLoopInputs &inputs,
                                                       const Sampler &sampler, std::string_view state_path) {
     // loop(): s := l.measure(); short := l.observe(s); l.publish().
