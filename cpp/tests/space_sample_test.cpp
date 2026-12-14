@@ -132,6 +132,51 @@ TEST(SpaceSample, CgroupMemory) {
     EXPECT_EQ(current, 0u);
 }
 
+// psiSomeAvg10's Go syntax rules, through the function's own read of a
+// cgroup's pressure file: the values are Go's (go-w9c.out, go-w9c-underscore.out,
+// go-nan.out, go-psi6.out, go-psi7.out; recorded in
+// tests/testdata/space-sample and printed by w9c_diff.cpp). The old reader --
+// strtod after stripping '_' -- accepted "0x10" and "1_e3" and refused
+// "0x_1p0", Go's opposite on all three.
+TEST(SpaceSample, PsiSomeAvg10GoFloatSyntax) {
+    const ws::test::TempDir dir;
+    std::filesystem::create_directories(dir("cg"));
+    EnginePaths paths;
+    paths.proc_pressure_dir = dir("no-pressure");
+    const auto value = [&](const std::string &token) {
+        std::ofstream(dir("cg/memory.pressure")) << "some avg10=" << token << " avg60=0.00 avg300=0.00 total=1\n";
+        return ws::psi_some_avg10(dir("cg"), "memory", paths);
+    };
+    // go-w9c.out: every one of these is a Go error, so the line has no value.
+    for (const char *bad : {"0x10", "1_e3", "1__0", "_1", "1_", "1_.5", "1._5", "0x1p_2", "0x1.8_p1", "0xp1",
+                            "1e+_3", "1,5", "", ".", "e3", "1e", "12x", "0x.p1", "0b101", "1.0.0", "0x1p",
+                            "1e_3", ".5_", "_5", "0x__1p0", "0x1p_3", "1.5_e3", "+nan", "-nan", "-NaN"}) {
+        EXPECT_EQ(value(bad), 0.0) << "Go refuses " << bad;
+    }
+    // The values Go reads back (go-w9c.out): a hexadecimal mantissa needs its
+    // p, an underscore may begin it, a decimal one has no base prefix.
+    EXPECT_EQ(value("0x_1p0"), 1.0);
+    EXPECT_EQ(value("0x1_0p0"), 16.0);
+    EXPECT_EQ(value("0x1_0.8p0"), 16.5);
+    EXPECT_EQ(value("0x1p0"), 1.0);
+    EXPECT_EQ(value("0X1P0"), 1.0);
+    EXPECT_EQ(value("0x1p-2"), 0.25);
+    EXPECT_EQ(value("0x1.8p1"), 3.0);
+    EXPECT_EQ(value("0x1P+4"), 16.0);
+    EXPECT_EQ(value("0x.8p0"), 0.5);
+    EXPECT_EQ(value("1_000.5"), 1000.5);
+    EXPECT_EQ(value("1_0e1_0"), 1e11);
+    EXPECT_EQ(value("1.e3"), 1000.0);
+    EXPECT_EQ(value("5."), 5.0);
+    EXPECT_EQ(value(".5"), 0.5);
+    EXPECT_EQ(value("-0.5"), -0.5);
+    EXPECT_EQ(value("+2.5"), 2.5);
+    EXPECT_EQ(value("1E-3"), 0.001);
+    EXPECT_TRUE(std::isinf(value("infinity")) && value("infinity") > 0);
+    EXPECT_TRUE(std::isinf(value("-Inf")) && value("-Inf") < 0);
+    EXPECT_TRUE(std::isnan(value("NaN")));
+}
+
 // selfCgroup: the "0::" line joined onto /sys/fs/cgroup; "" when the file
 // cannot be read or has no such line.
 TEST(SpaceSample, SelfCgroup) {
@@ -183,6 +228,56 @@ TEST(SpaceSample, FuseMounts) {
     std::tie(count, limit) = read("fuse-no-mountinfo");
     EXPECT_EQ(count, 0);
     EXPECT_EQ(limit, 2500);
+}
+
+// Atoi is 64-bit in Go (go-w9c.out): mount_max and pids.current carry
+// 3000000000, and only the int64 bounds are out of range. The old 32-bit
+// reader refused 3000000000, leaving mount_max at go's default 1000.
+TEST(SpaceSample, AtoiIs64Bit) {
+    const auto limit_of = [](const std::string &text) {
+        const ws::test::TempDir dir;
+        std::ofstream(dir("fuse.conf")) << text;
+        std::ofstream(dir("mountinfo")) << "";
+        EnginePaths paths;
+        paths.fuse_conf = dir("fuse.conf");
+        paths.proc_self_mountinfo = dir("mountinfo");
+        return ws::fuse_mounts(paths).second;
+    };
+    EXPECT_EQ(limit_of("mount_max=3000000000\n"), 3000000000);
+    EXPECT_EQ(limit_of("mount_max=-3000000000\n"), -3000000000);
+    EXPECT_EQ(limit_of("mount_max=9223372036854775807\n"), std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(limit_of("mount_max=9223372036854775808\n"), 1000); // Go: out of range
+    EXPECT_EQ(limit_of("mount_max=-9223372036854775808\n"), std::numeric_limits<int64_t>::min());
+    EXPECT_EQ(limit_of("mount_max=-9223372036854775809\n"), 1000); // out of range
+    EXPECT_EQ(limit_of("mount_max=+7\n"), 7);
+    EXPECT_EQ(limit_of("mount_max=007\n"), 7);
+    EXPECT_EQ(limit_of("mount_max=0x10\n"), 1000); // Go: invalid syntax
+    EXPECT_EQ(limit_of("mount_max=3 000\n"), 1000);
+
+    const ws::test::TempDir dir;
+    Sampler s = fixture_sampler(dir);
+    std::filesystem::create_directories(dir("svc"));
+    std::ofstream(dir("svc/pids.current")) << "3000000000\n";
+    const SpaceSample sample = ws::take_space_sample({}, "", kNoQuota, dir("svc"), s);
+    EXPECT_EQ(sample.procs, 3000000000);
+}
+
+// statfs's FsView::error is Go's "statfs %s: %v" of unix.Statfs: the bare
+// strerror text, lowercase and without "(os error N)" (go-w9c-err.out). Go
+// computes it; this case runs the host's statfs itself and compares.
+TEST(SpaceSample, StatfsErrorIsGosText) {
+    const Sampler s = Sampler::on_this_host();
+    const ws::test::TempDir dir;
+    // No device, so no FsView: ask the sampler's statfs the way the sample would.
+    const FsView v = s.statfs("/no-such-path-w9c");
+    EXPECT_EQ(v.error, "statfs /no-such-path-w9c: no such file or directory");
+    const FsView not_dir = s.statfs("/proc/self/cgroup/x");
+    EXPECT_EQ(not_dir.error, "statfs /proc/self/cgroup/x: not a directory");
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(dir("b"), dir("a"), ec);
+    std::filesystem::create_directory_symlink(dir("a"), dir("b"), ec);
+    const FsView loop = s.statfs(dir("a"));
+    EXPECT_EQ(loop.error, "statfs " + dir("a") + ": too many levels of symbolic links");
 }
 
 // deviceOf and the sample's filesystem list: enginePaths' order, no path
@@ -418,5 +513,81 @@ TEST(SpaceSample, StoreQuotaOnTheStoresFilesystem) {
         ws::take_space_sample({"/t"}, "/s", QuotaSettings{"required", 0}, "", s);
     ASSERT_EQ(elsewhere.filesystems.size(), 1u);
     EXPECT_TRUE(elsewhere.filesystems[0].error.empty());
+}
+
+// user_quota=auto that finds no usrquota: measure's checked branch does not
+// run, so Free stays the statfs reading -- Go's another-branch, measured
+// 2026-12-16 on a /dev/shm store: Free = f_bavail exactly, quota=false
+// (go-w9c.out line "w9c shmSample", and w9c_diff.cpp runs the same on C++).
+// The header once claimed Go's Free was 0 here; it is f_bavail.
+TEST(SpaceSample, UncheckedQuotaKeepsStatfsFree) {
+    const ws::test::TempDir dir;
+    std::filesystem::create_directories(dir("store"));
+    const std::string store = dir("store");
+    Sampler s = Sampler::on_this_host();
+    int quota_reads = 0;
+    s.quota.mount_has_quota = [&quota_reads](std::string_view) -> std::expected<bool, std::string> {
+        ++quota_reads;
+        return false; // no usrquota on the mount
+    };
+    s.quota.user_quota = [](std::string_view) -> std::expected<std::pair<uint64_t, uint64_t>, std::string> {
+        ADD_FAILURE() << "an unchecked quota read the user quota";
+        return std::make_pair(uint64_t{0}, uint64_t{0});
+    };
+    s.quota.uid = [] { return 1000u; };
+    const FsView raw = s.statfs(store);
+    const SpaceSample sample = ws::take_space_sample({store}, store, QuotaSettings{"auto", 0}, "", s);
+    ASSERT_EQ(sample.filesystems.size(), 1u);
+    const FsView &v = sample.filesystems[0];
+    EXPECT_EQ(quota_reads, 1);
+    EXPECT_FALSE(v.quota);
+    EXPECT_EQ(v.quota_limit, 0u);
+    EXPECT_EQ(v.quota_used, 0u);
+    EXPECT_EQ(v.free, raw.free) << "Go's Free is the statfs reading when the quota is not checked";
+    EXPECT_GT(v.free, 0u);
+    EXPECT_TRUE(v.error.empty());
+}
+
+// fds is Go's len(os.ReadDir("/proc/self/fd")): the directories' entries
+// without "." and "..", the directory's own descriptor included (go-w9c-fd.out:
+// Go counted 7 where ::readdir, leaking its handle, said 6, 7 and 8 in
+// successive rounds). A plain directory's count is exact; a descriptor leak or
+// the ".." entries would make it drift.
+TEST(SpaceSample, FdsCountsGoReadDir) {
+    const ws::test::TempDir dir;
+    std::filesystem::create_directories(dir("d"));
+    for (const char *name : {"a", "b", "c", "d", "e"}) {
+        std::ofstream(dir(std::string("d/") + name)) << "";
+    }
+    Sampler s = fixture_sampler(dir);
+    s.paths.proc_self_fd = dir("d");
+    const int64_t first = ws::take_space_sample({}, "", kNoQuota, "", s).fds;
+    EXPECT_EQ(first, 5);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(ws::take_space_sample({}, "", kNoQuota, "", s).fds, first) << "the count drifted";
+    }
+    s.paths.proc_self_fd = dir("no-such-dir");
+    EXPECT_EQ(ws::take_space_sample({}, "", kNoQuota, "", s).fds, 0); // Go leaves FDs 0
+}
+
+// An empty service cgroup: Go still computes selfCgroup() and reads the host's
+// pressure files there (go-psi6.out: with a memory.pressure of 7.77 in the cwd
+// Go returned the host's 0, because `if cg == "" || err != nil` throws the
+// relative reading away; a memory.pressure under a relative cgroup "svc" was
+// read instead). A non-empty cgroup is not "": its own file is read.
+TEST(SpaceSample, EmptyServiceCgroupReadsTheHostPressure) {
+    const ws::test::TempDir dir;
+    Sampler s = fixture_sampler(dir);
+    s.paths.proc_pressure_dir = reading("readings/pressure");
+    s.paths.proc_self_cgroup = dir("no-cgroup-file"); // selfCgroup stays ""
+    SpaceSample sample = ws::take_space_sample({}, "", kNoQuota, "", s);
+    EXPECT_EQ(sample.psi_mem, 3.25); // the host's fixture, not 0
+    EXPECT_EQ(sample.psi_cpu, 25.5);
+    // A cgroup of "." is not empty: its pressure file is the cwd's, which the
+    // fixture directory does not have, so the host's file answers.
+    std::filesystem::create_directories(dir("cg"));
+    std::ofstream(dir("cg/memory.pressure")) << "some avg10=9.5 avg60=0.00\n";
+    sample = ws::take_space_sample({}, "", kNoQuota, dir("cg"), s);
+    EXPECT_EQ(sample.psi_mem, 9.5);
 }
 

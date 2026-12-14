@@ -1,0 +1,12 @@
+=== RUN   TestW9CErrProbe
+w9c statfserr "/no-such-path-w9c" -> "statfs /no-such-path-w9c: no such file or directory"
+w9c statfserr "/root/denied-w9c" -> "statfs /root/denied-w9c: permission denied"
+w9c statfserr "/proc/self/cgroup/x" -> "statfs /proc/self/cgroup/x: not a directory"
+w9c statfserr "/no-such-link-w9c" -> "statfs /no-such-link-w9c: no such file or directory"
+w9c statfserr loop -> "statfs /tmp/w9c-loop-733096491/a: too many levels of symbolic links"
+w9c psi empty cg = 0
+w9c psi empty cg with cwd file = 0
+w9c psi empty cg after removal = 0
+--- PASS: TestW9CErrProbe (0.00s)
+PASS
+ok  	build-snapshotter/internal/engine	0.053s

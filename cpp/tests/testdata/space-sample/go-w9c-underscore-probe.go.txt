@@ -1,0 +1,18 @@
+package engine
+
+// W9C underscore-placement probe (2026-12-16), recorded to go-w9c-underscore.out.
+
+package engine
+
+import (
+	"fmt"
+	"strconv"
+	"testing"
+)
+
+func TestW9CUsProbe(t *testing.T) {
+	for _, s := range []string{"1e_3", "1e-_3", ".5_", "_5", "0x_1p0", "0x__1p0", "0x1p_3", "1_e3", "_1e3", "1.5_e3", "5_e3"} {
+		v, err := strconv.ParseFloat(s, 64)
+		fmt.Printf("w9c us %q -> %v err=%v\n", s, v, err)
+	}
+}

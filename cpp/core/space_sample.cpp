@@ -253,6 +253,7 @@ std::optional<double> parse_float(std::string_view s) {
     std::string text;
     text.reserve(s.size());
     std::size_t i = 0;
+    const std::size_t signed_at = i;
     if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
         text.push_back(s[i++]);
     }
@@ -298,22 +299,25 @@ std::optional<double> parse_float(std::string_view s) {
             return std::nullopt; // "1_", "1._5" or "1.5_"
         }
         if (!whole && !frac) {
-            // No digits: Go's special() reads the rest as a letter name.
+            // No digits: Go's special() reads the rest as a letter name, with
+            // the sign in front of it (START is past the sign).
             std::string lower;
-            for (const char c : s.substr(start)) {
+            for (const char c : s.substr(signed_at)) {
                 lower.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
             }
-            // A sign before a letter name is Go's ("-inf", text keeps it); a
-            // digit run followed by a letter is not ("12x"), and neither is
-            // a lone '.'.
-            if (!lower.empty() && (lower.front() == '+' || lower.front() == '-')) {
+            // A sign may precede inf/infinity but never nan, as measured
+            // 2026-12-16 ("-inf" is -Inf, "-nan" an error); a digit run
+            // followed by a letter is not a number ("12x"), and neither is a
+            // lone '.'.
+            const bool signed_name = !lower.empty() && (lower.front() == '+' || lower.front() == '-');
+            if (signed_name) {
                 lower.erase(0, 1);
             } else if (i > start) {
                 return std::nullopt;
             }
             if (lower == "inf" || lower == "infinity") {
                 text += "inf";
-            } else if (lower == "nan") {
+            } else if (lower == "nan" && !signed_name) {
                 text += "nan";
             } else {
                 return std::nullopt;
@@ -379,17 +383,6 @@ std::string cg_path(std::string_view cg, std::string_view name) {
         return std::string(cg);
     }
     return join_path(cg, name);
-}
-
-/// A relative NAME, never an absolute one: Go's os.ReadFile of
-/// filepath.Join("", name) opens NAME against the process's working
-/// directory. A leading separator would let a caller aim the join at "/", so
-/// the name loses its separators first (the join of a resource name has none).
-std::string relative_only(std::string name) {
-    while (!name.empty() && name.front() == '/') {
-        name.erase(0, 1);
-    }
-    return name;
 }
 
 /// Go's len(os.ReadDir(FD_DIR)): the directory's entries without "." and
@@ -474,14 +467,15 @@ uint64_t meminfo(std::string_view key, const EnginePaths &paths) {
 }
 
 double psi_some_avg10(std::string_view cg, std::string_view resource, const EnginePaths &paths) {
-    // filepath.Join(cg, resource+".pressure"): for an empty CG the join is the
-    // bare name (Go's Join drops the empty element), which os.ReadFile resolves
-    // against the process's working directory first -- measured 2026-12-16 with
-    // a memory.pressure in the cwd: Go read that file and returned its avg10.
+    // Go reads filepath.Join(cg, resource+".pressure") and then throws that
+    // reading away whenever cg is empty: `if cg == "" || err != nil` replaces
+    // it with the host's file. Measured 2026-12-16 with memory.pressure in the
+    // cwd (7.77) and the host's 0.00 for memory: Go returned 0, and a
+    // memory.pressure under a relative cgroup "svc" was read (7.77). So only a
+    // non-empty CG reaches a cgroup file here, and an empty one goes straight
+    // to the host's, which is what Go computes.
     std::optional<std::string> data;
-    if (cg.empty()) {
-        data = read_file(relative_only(std::string(resource) + ".pressure"));
-    } else {
+    if (!cg.empty()) {
         data = read_file(cg_path(cg, std::string(resource) + ".pressure"));
     }
     if (!data) {
@@ -582,14 +576,19 @@ Sampler Sampler::on_this_host() {
     };
     s.statfs = [](std::string_view path) -> FsView {
         FsView v;
-        // Go's "statfs %s: %v" of unix.Statfs's errno: the bare strerror text,
+        // Go's "statfs %s: %v" of unix.Statfs's errno: the bare errno text,
         // lowercase, with no "(os error N)" (measured on this host 2026-12-16:
-        // "statfs /no-such-path-w9c: no such file or directory"). An empty or
-        // NUL-bearing path reaches no syscall, and Go's unix.Statfs's own
+        // "statfs /no-such-path-w9c: no such file or directory"). glibc's
+        // strerror capitalises the first letter ("No such file or directory")
+        // and Go's errno.Error() does not, so that letter is folded. An empty
+        // or NUL-bearing path reaches no syscall, and Go's unix.Statfs's own
         // EINVAL text is what %v would print there.
         const auto failure = [&](int errno_value) {
-            const char *text = std::strerror(errno_value);
-            v.error = std::string("statfs ") + std::string(path) + ": " + (text ? text : "unknown error");
+            std::string text = std::strerror(errno_value);
+            if (!text.empty() && text.front() >= 'A' && text.front() <= 'Z') {
+                text.front() = static_cast<char>(text.front() - 'A' + 'a');
+            }
+            v.error = std::string("statfs ") + std::string(path) + ": " + text;
         };
         if (path.empty() || io_error_is_go_invalid(path)) {
             failure(EINVAL);
