@@ -31,28 +31,38 @@ struct ControlConfig {
     std::string previous_log_file;
     std::string log_file;
     std::vector<std::string> project_paths;
-    // The numbers validate bounds (config.go:346-407).
-    int64_t log_max_bytes = 0;
-    int64_t service_memory_max_bytes = 0;
-    int64_t line_max_bytes = 0;
-    int64_t log_keep = 0;
-    int64_t migrations_log_max_bytes = 0;
-    int64_t checkpoint_depth = 0;
+    // The numbers validate bounds (config.go:346-407), in the Go field's own
+    // type (int, int64 or uint64): the type decides which numbers the decoder
+    // takes, and its name is what a refusal says ("of type uint64"). An int
+    // field is int64 here, which is int on this 64-bit host, as Go's is.
+    int64_t log_max_bytes = 0;                // int64
+    int64_t service_memory_max_bytes = 0;     // int64
+    int64_t line_max_bytes = 0;               // int64
+    int64_t log_keep = 0;                     // int
+    int64_t migrations_log_max_bytes = 0;     // int64
+    int64_t checkpoint_depth = 0;             // int
     std::string user_quota;
-    int64_t maintenance_every = 0;
-    int64_t maintenance_interval_seconds = 0;
-    int64_t maintenance_min_interval_seconds = 0;
-    int64_t lock_timeout_seconds = 0;
-    int64_t publication_wait_seconds = 0;
-    int64_t max_clients = 0;
-    int64_t max_clients_per_uid = 0;
-    int64_t read_only_clients = 0;
-    int64_t readonly_plugin_timeout_seconds = 0;
-    int64_t sweep_timeout_seconds = 0;
-    int64_t restore_timeout_seconds = 0;
-    int64_t reap_interval_seconds = 0;
-    int64_t request_timeout_seconds = 0;
-    int64_t cleanup_timeout_seconds = 0;
+    int64_t maintenance_every = 0;            // int
+    int64_t maintenance_interval_seconds = 0; // int
+    int64_t maintenance_min_interval_seconds = 0; // int
+    int64_t lock_timeout_seconds = 0;         // int
+    int64_t publication_wait_seconds = 0;     // int
+    int64_t max_clients = 0;                  // int
+    int64_t max_clients_per_uid = 0;          // int
+    int64_t read_only_clients = 0;            // int
+    int64_t readonly_plugin_timeout_seconds = 0; // int
+    int64_t sweep_timeout_seconds = 0;        // int
+    int64_t restore_timeout_seconds = 0;      // int
+    int64_t reap_interval_seconds = 0;        // int
+    int64_t request_timeout_seconds = 0;      // int
+    int64_t cleanup_timeout_seconds = 0;      // int
+    // The uint64 fields (config.go:57-67, 146): a negative number is refused
+    // by the decoder, and the whole 64-bit range is taken.
+    uint64_t min_free_bytes = 0;
+    uint64_t max_backend_bytes = 0;
+    uint64_t quota_bytes = 0;
+    uint64_t default_reservation_bytes = 0;
+    uint64_t default_worktree_reservation_bytes = 0;
     std::vector<std::string> protect;
 };
 

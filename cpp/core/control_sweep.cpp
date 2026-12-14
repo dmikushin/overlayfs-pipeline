@@ -148,18 +148,36 @@ std::string slog_value(std::string_view value) {
     return bare ? std::string(value) : control::go_quote(value);
 }
 
-// One slog text record as this command writes it (ops.go:63-67 newLogger,
-// ops.go:137 redactingHandler): time, level, msg, the logger's component/op/
-// request, then invocation and pid, then the record's own attributes.
+// The logger this process builds BEFORE setupLogging runs (setupLogging,
+// ops.go:82-148, is called at main.go:386, after the flags at :350 and the
+// config at :368): the package-logger default of ops.go:63-67 newLogger, a
+// text handler carrying component= only. Its records have no op, no request,
+// no invocation and no pid, because those are added by setupLogging's
+// logger = ... .With(...) (ops.go:95, 140). Measured: the w8a5 Go probe's
+// flag and config refusals print "component=workspaced exit=N" and no more.
+std::string slog_line_early(std::string_view level, const std::string &message,
+                            const std::vector<std::pair<std::string, std::string>> &attrs) {
+    std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
+    out += " component=" + slog_value(kProgram);
+    for (const auto &[key, value] : attrs) {
+        out += " " + key + "=" + slog_value(value);
+    }
+    out += "\n";
+    return out;
+}
+
+// One slog text record as this command writes it after setupLogging (ops.go:
+// 95 and 140's .With chain): time, level, msg, the logger's component/op/
+// request, then invocation and pid, then the record's own attributes. The
+// request attribute is ops.go:88-98: $BUILD_SNAPSHOTTER_REQUEST, or this
+// invocation when no request named the process.
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
                       const std::string &invocation,
                       const std::vector<std::pair<std::string, std::string>> &attrs) {
     std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
     out += " component=" + slog_value(kProgram);
     out += " op=" + slog_value("sweep");
-    if (!request.empty()) {
-        out += " request=" + slog_value(request);
-    }
+    out += " request=" + slog_value(request.empty() ? invocation : request);
     out += " invocation=" + slog_value(invocation);
     out += " pid=" + std::to_string(static_cast<long>(::getpid()));
     for (const auto &[key, value] : attrs) {
@@ -511,15 +529,16 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
                                                   : std::vector<std::string>());
     // The id line on stderr, unless the request is quiet (ops.go:99-107).
     const std::string request = sysx::get_env(control::kRequestEnv);
-    if (!request.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
-        run.stderr_text += std::string(kProgram) + ": request " + request + " (explain: " + std::string(kProgram) +
-                            " explain " + request + ")\n";
-    }
+    // The id line is setupLogging's (ops.go:99-107), written once the logger
+    // exists: a flag (main.go:350) or config (main.go:368) refusal is
+    // returned before that call (main.go:386), so the client is told no
+    // request id there and the error record carries no op, request,
+    // invocation or pid. Measured: the w8a5 Go probe f3_order.sh, the
+    // operator's form and the top of a daemon request alike.
     const std::string invocation = new_invocation_id();
-    auto fail = [&](const Fault &fault) {
+    auto fail_early = [&](const Fault &fault) {
         const int code = exit_code_of(fault);
-        run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
-                                     {{"exit", std::to_string(code)}});
+        run.stderr_text += slog_line_early("ERROR", fault.text, {{"exit", std::to_string(code)}});
         run.code = code;
         return run;
     };
@@ -538,7 +557,7 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         // failf writes the usage after the message (flag.go, a ErrHelp does
         // not reach it).
         run.stderr_text += flag_usage();
-        return fail(flags.error());
+        return fail_early(flags.error());
     }
     // The config (main.go:364-372): a load failure is a usage error (Go's
     // loadConfig answers usageError).
@@ -551,8 +570,23 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     if (!cfg) {
         const ErrorKind kind =
             cfg.error().starts_with("no config: pass -config") ? ErrorKind::Usage : ErrorKind::Failure;
-        return fail(Fault{kind, cfg.error()});
+        return fail_early(Fault{kind, cfg.error()});
     }
+    // setupLogging (main.go:386): from here the logger carries op=sweep and
+    // request= (the request's id, or this invocation when none named the
+    // process: ops.go:88-98), invocation and pid, and the client hears its
+    // request id unless the request is quiet (ops.go:105).
+    if (!request.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
+        run.stderr_text += std::string(kProgram) + ": request " + request + " (explain: " + std::string(kProgram) +
+                            " explain " + request + ")\n";
+    }
+    auto fail = [&](const Fault &fault) {
+        const int code = exit_code_of(fault);
+        run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
+                                     {{"exit", std::to_string(code)}});
+        run.code = code;
+        return run;
+    };
     if (auto format = check_state_format(*cfg); !format) {
         return fail(format.error());
     }
@@ -575,7 +609,21 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     const auto lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
     auto swept =
         gc_sweep(sweep_cfg, flags->positional, flags->apply, flags->everything, stop_at, timeout_s, lock_timeout);
-    const GcSweepResult result = swept ? *swept : GcSweepResult{};
+    GcSweepResult result;
+    if (swept) {
+        result = *swept;
+    } else {
+        // A sweep that failed still logged everything up to its error (Go
+        // logs from inside the sweep, and errors.Join is returned after the
+        // last record), so the records it did make are written before the
+        // error record below.
+        result.logs = swept.error().logs;
+    }
+    // The sweep's own records on stderr, in the order the sweep made them
+    // (gc.go:266, 300, 308, 313, 323, 333, 347), each a full slog line.
+    for (const GcSweepLog &record : result.logs) {
+        run.stderr_text += slog_line(record.level, record.msg, request, invocation, record.attrs);
+    }
     // main.go:540-544: the first batch's plan names go out first, one per
     // line, whatever the outcome (a refusal that stopped the sweep still
     // shows what it had planned: a sweep that loses its store has no names).
