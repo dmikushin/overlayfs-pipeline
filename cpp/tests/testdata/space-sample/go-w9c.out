@@ -1,0 +1,36 @@
+=== RUN   TestW9CProbe
+w9c float "0x10" -> 0 err=strconv.ParseFloat: parsing "0x10": invalid syntax
+w9c float "1_e3" -> 0 err=strconv.ParseFloat: parsing "1_e3": invalid syntax
+w9c float "0x_1p0" -> 1 err=<nil>
+w9c float "1__0" -> 0 err=strconv.ParseFloat: parsing "1__0": invalid syntax
+w9c float "_1" -> 0 err=strconv.ParseFloat: parsing "_1": invalid syntax
+w9c float "1_" -> 0 err=strconv.ParseFloat: parsing "1_": invalid syntax
+w9c float "1_.5" -> 0 err=strconv.ParseFloat: parsing "1_.5": invalid syntax
+w9c float "1._5" -> 0 err=strconv.ParseFloat: parsing "1._5": invalid syntax
+w9c float "0x1p_2" -> 0 err=strconv.ParseFloat: parsing "0x1p_2": invalid syntax
+w9c float "0x_1p0" -> 1 err=<nil>
+w9c float "0x1_0p0" -> 16 err=<nil>
+w9c float "0x1_0.8p0" -> 16.5 err=<nil>
+w9c float "0x1.8_p1" -> 0 err=strconv.ParseFloat: parsing "0x1.8_p1": invalid syntax
+w9c float "1_000.5" -> 1000.5 err=<nil>
+w9c float "1_0e1_0" -> 1e+11 err=<nil>
+w9c float "0xp1" -> 0 err=strconv.ParseFloat: parsing "0xp1": invalid syntax
+w9c float "0x1p0" -> 1 err=<nil>
+w9c float "0X1P0" -> 1 err=<nil>
+w9c float "1e+_3" -> 0 err=strconv.ParseFloat: parsing "1e+_3": invalid syntax
+w9c atoi "3000000000" -> 3000000000 err=<nil>
+w9c atoi "-3000000000" -> -3000000000 err=<nil>
+w9c atoi "9223372036854775807" -> 9223372036854775807 err=<nil>
+w9c atoi "9223372036854775808" -> 9223372036854775807 err=strconv.Atoi: parsing "9223372036854775808": value out of range
+w9c atoi "-9223372036854775808" -> -9223372036854775808 err=<nil>
+w9c atoi "-9223372036854775809" -> -9223372036854775808 err=strconv.Atoi: parsing "-9223372036854775809": value out of range
+w9c atoi "2147483648" -> 2147483648 err=<nil>
+w9c atoi "-2147483648" -> -2147483648 err=<nil>
+w9c statfs err="no such file or directory"
+w9c statfs "statfs /no-such-path-w9c: no such file or directory"
+w9c readdir n=7 readdirNames=[0 1 2 3 4 5 6] ReadDir=7 err=<nil>
+w9c join "memory.pressure"
+w9c shmSample root=/dev/shm/w9c-probe-2406659291 quota=false limit=0 used=0 Free=86867546112 statfsBavail=86867546112 statfsFree=86867546112 err="space check: statfs /dev/shm/w9c-probe-2406659291: filesystem unresponsive: statfs /dev/shm/w9c-probe-2406659291 has not returned for 0s (bound 0s)"
+--- PASS: TestW9CProbe (0.00s)
+PASS
+ok  	build-snapshotter/internal/engine	0.052s

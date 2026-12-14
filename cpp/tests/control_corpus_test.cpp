@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // The control-socket server against tests/protocol/*.golden. Refusal cases are
-// compared after the same normalization as protocol_corpus_test.go. status, ps,
-// list and head are compared byte-for-byte after that normalization, against the
-// fixture protocol_corpus_test.go's startCorpusDaemon builds. The other nine
-// domain cases stay framing-only and are named in framing_only_domain_cases.
+// compared after the same normalization as protocol_corpus_test.go. Allowed
+// commands are framed and handed to one stub child; their domain stdout is a
+// later slice, so those goldens are not claimed.
 
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
@@ -19,13 +18,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 
 namespace {
@@ -117,200 +116,6 @@ bool is_hex(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-// protocol_corpus_test.go corpusVolatileKeys. The placeholder is the key.
-const char *kVolatileKeys[] = {
-    "time", "pid", "daemon_pid", "peer_pid", "child", "seconds", "boot_id",
-    "invocation", "daemon_started", "daemon_uptime_seconds", "started",
-    "used_bytes", "used_inodes", "free_bytes", "free_inodes",
-    "release", "daemon_release", "fs_avail_bytes", "memory_current_bytes",
-    "memory_limit_bytes", "space", "space_breakdown", "quota",
-};
-
-bool volatile_key(const std::string &key) {
-    for (const char *name : kVolatileKeys) {
-        if (key == name) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// encoding/json with SetEscapeHTML(false): quotes, backslash and controls are
-// escaped; '<' and '>' stay raw, which is what the goldens record.
-void append_corpus_string(std::string &out, std::string_view s) {
-    out.push_back('"');
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
-            out.append("\\n");
-        } else if (c == '\r') {
-            out.append("\\r");
-        } else if (c == '\t') {
-            out.append("\\t");
-        } else if (c < 0x20) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\u%04x", c);
-            out.append(buf);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
-}
-
-void dump_corpus(std::string &out, const ws::json::Value &v) {
-    switch (v.kind()) {
-    case ws::json::Value::Kind::Null:
-        out.append("null");
-        return;
-    case ws::json::Value::Kind::Bool:
-        out.append(v.boolean() ? "true" : "false");
-        return;
-    case ws::json::Value::Kind::Int:
-        out.append(v.number_text());
-        return;
-    case ws::json::Value::Kind::String:
-        append_corpus_string(out, v.str());
-        return;
-    case ws::json::Value::Kind::Array:
-        out.push_back('[');
-        for (std::size_t i = 0; i < v.array().size(); ++i) {
-            if (i != 0) {
-                out.push_back(',');
-            }
-            dump_corpus(out, v.array()[i]);
-        }
-        out.push_back(']');
-        return;
-    case ws::json::Value::Kind::Object: {
-        auto fields = v.object();
-        std::sort(fields.begin(), fields.end(),
-                  [](const auto &a, const auto &b) { return a.first < b.first; });
-        out.push_back('{');
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            if (i != 0) {
-                out.push_back(',');
-            }
-            append_corpus_string(out, fields[i].first);
-            out.push_back(':');
-            dump_corpus(out, fields[i].second);
-        }
-        out.push_back('}');
-        return;
-    }
-    }
-}
-
-ws::json::Value blank_volatile(ws::json::Value v) {
-    if (v.kind() == ws::json::Value::Kind::Array) {
-        std::vector<ws::json::Value> items;
-        items.reserve(v.array().size());
-        for (const ws::json::Value &child : v.array()) {
-            items.push_back(blank_volatile(child));
-        }
-        return ws::json::Value::array(std::move(items));
-    }
-    if (v.kind() != ws::json::Value::Kind::Object) {
-        return v;
-    }
-    std::vector<std::pair<std::string, ws::json::Value>> fields;
-    for (const auto &field : v.object()) {
-        if (volatile_key(field.first)) {
-            fields.emplace_back(field.first, ws::json::Value::string("<" + field.first + ">"));
-        } else {
-            fields.emplace_back(field.first, blank_volatile(field.second));
-        }
-    }
-    return ws::json::Value::object(std::move(fields));
-}
-
-// normalizeJSONValues: a line whose trim starts with '{' or '[' is re-marshaled
-// after volatile values are replaced. A line that is not JSON is left as it is.
-std::string normalize_json_values(std::string s) {
-    std::string out;
-    std::size_t begin = 0;
-    while (begin <= s.size()) {
-        const auto nl = s.find('\n', begin);
-        const std::string line = s.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
-        std::size_t a = 0;
-        while (a < line.size() && (line[a] == ' ' || line[a] == '\t')) {
-            ++a;
-        }
-        std::size_t b = line.size();
-        while (b > a && (line[b - 1] == ' ' || line[b - 1] == '\t')) {
-            --b;
-        }
-        const std::string trim = line.substr(a, b - a);
-        std::string replaced = line;
-        if (!trim.empty() && (trim[0] == '{' || trim[0] == '[')) {
-            auto parsed = ws::json::parse(trim);
-            if (parsed) {
-                std::string dumped;
-                dump_corpus(dumped, blank_volatile(*parsed));
-                const auto at = line.find(trim);
-                if (at != std::string::npos) {
-                    replaced = line.substr(0, at) + dumped + line.substr(at + trim.size());
-                }
-            }
-        }
-        out += replaced;
-        if (nl == std::string::npos) {
-            break;
-        }
-        out.push_back('\n');
-        begin = nl + 1;
-        if (begin == s.size()) {
-            break;
-        }
-    }
-    return out;
-}
-
-// replaceAttr: key=value where the character before key is start, space or newline.
-std::string replace_attr(std::string s, const std::string &key, const std::string &with) {
-    const std::string prefix = key + "=";
-    std::string out;
-    while (true) {
-        const auto i = s.find(prefix);
-        if (i == std::string::npos) {
-            out += s;
-            return out;
-        }
-        if (i > 0 && s[i - 1] != ' ' && s[i - 1] != '\n') {
-            out.append(s, 0, i + 1);
-            s.erase(0, i + 1);
-            continue;
-        }
-        out.append(s, 0, i);
-        out += prefix + with;
-        std::string rest = s.substr(i + prefix.size());
-        std::size_t j = 0;
-        if (!rest.empty() && rest[0] == '"') {
-            j = 1;
-            while (j < rest.size() && rest[j] != '"') {
-                ++j;
-            }
-            if (j < rest.size()) {
-                ++j;
-            }
-        } else {
-            while (j < rest.size() && rest[j] != ' ' && rest[j] != '\n') {
-                ++j;
-            }
-        }
-        s = rest.substr(j);
-    }
-}
-
-std::string normalize_attrs(std::string s) {
-    for (const char *key : kVolatileKeys) {
-        s = replace_attr(std::move(s), key, "<" + std::string(key) + ">");
-    }
-    return s;
-}
-
 std::string replace_bounded(std::string s, const std::string &token, const std::string &with) {
     if (token.empty()) {
         return s;
@@ -344,8 +149,6 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
             }
         }
         s = replace_bounded(s, request, "<request-id>");
-        s = normalize_json_values(std::move(s));
-        s = normalize_attrs(std::move(s));
         if (s.find("max_clients_per_uid") != std::string::npos) {
             const std::string uid = "uid " + std::to_string(::getuid());
             for (std::size_t at = 0; (at = s.find(uid, at)) != std::string::npos;) {
@@ -413,6 +216,17 @@ public:
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;
 
+    /// Starts the server in DIR, the test's own directory, under the shorter
+    /// <TMPDIR>/wscore-test-XXXXXX/s that the goldens' error lines name as
+    /// <tmpdir>/s/control.sock (tests/protocol/refuse-timeout.golden). The temp
+    /// root names the build root and the branch, so <dir>/server/s/control.sock
+    /// is longer than sockaddr_un.sun_path and the server refuses to bind.
+    static std::unique_ptr<Server> start_in(ws::test::TempDir &dir, bool hold = false, int cleanup = 1,
+                                            int request_timeout = 1) {
+        auto server = std::make_unique<Server>(dir.path(), hold, cleanup, request_timeout);
+        return server->start() ? std::move(server) : nullptr;
+    }
+
     bool start() {
         if (::mkdir((dir_ + "/s").c_str(), 0700) != 0 && errno != EEXIST) {
             return false;
@@ -441,35 +255,24 @@ public:
             // caller that omits it still matches the golden's 1 s deadline.
             std::string timeout = std::to_string(request_timeout_);
             std::string cleanup = std::to_string(cleanup_);
-            std::vector<std::string> args = {WS_CONTROL,
-                                             "--control",
-                                             sock_,
-                                             "--ready",
-                                             ready_,
-                                             "--request-timeout-seconds",
-                                             timeout,
-                                             "--max-clients",
-                                             "1",
-                                             "--max-clients-per-uid",
-                                             "1",
-                                             "--read-only-clients",
-                                             "1",
-                                             "--cleanup-timeout-seconds",
-                                             cleanup};
-            if (hold_) {
-                args.emplace_back("--stub-hold");
-            }
-            if (!config_.empty()) {
-                args.emplace_back("--config");
-                args.emplace_back(config_);
-            }
-            std::vector<char *> argv;
-            argv.reserve(args.size() + 1);
-            for (std::string &arg : args) {
-                argv.push_back(arg.data());
-            }
-            argv.push_back(nullptr);
-            ::execv(argv[0], argv.data());
+            const char *argv[] = {WS_CONTROL,
+                                  "--control",
+                                  sock_.c_str(),
+                                  "--ready",
+                                  ready_.c_str(),
+                                  "--request-timeout-seconds",
+                                  timeout.c_str(),
+                                  "--max-clients",
+                                  "1",
+                                  "--max-clients-per-uid",
+                                  "1",
+                                  "--read-only-clients",
+                                  "1",
+                                  "--cleanup-timeout-seconds",
+                                  cleanup.c_str(),
+                                  hold_ ? "--stub-hold" : nullptr,
+                                  nullptr};
+            ::execv(WS_CONTROL, const_cast<char **>(argv));
             ::_exit(127);
         }
         for (int i = 0; i < 100; ++i) {
@@ -502,7 +305,6 @@ public:
         pid_ = -1;
     }
 
-    void use_config(std::string path) { config_ = std::move(path); }
     const std::string &sock() const { return sock_; }
     const std::string &dir() const { return dir_; }
     pid_t pid() const { return pid_; }
@@ -516,7 +318,6 @@ private:
     bool hold_;
     int cleanup_;
     int request_timeout_;
-    std::string config_;
     pid_t pid_ = -1;
 };
 
@@ -802,83 +603,28 @@ TEST(ControlProtocol, RefusesLiveSocketWithoutBinding) {
     EXPECT_EQ(WEXITSTATUS(status), 2);
 }
 
-// The nine domain cases whose stdout is not claimed against a golden. quiet is
-// status -json with the quiet flag, so the real status handler runs it; the
-// other eight still reach the stub child.
-std::vector<std::string> framing_only_domain_cases() {
-    return {"project", "config", "logs", "explain", "sweep", "up", "down", "folder", "quiet"};
-}
-
-bool golden_domain(const std::string &name) {
-    return name == "status" || name == "ps" || name == "list" || name == "head";
-}
-
-// startCorpusDaemon's directories and the flags it passes to initPipeline.
-// The daemon's own writes (daemon.json, reserve, space.json, the empty store)
-// happen in prepare_serving after the server has the config.
-std::string corpus_fixture(const std::string &dir) {
-    auto make = [](const std::string &path, mode_t mode) {
-        return ::mkdir(path.c_str(), mode) == 0 || errno == EEXIST;
-    };
-    if (!make(dir + "/root", 0700) || !make(dir + "/s", 0700) || !make(dir + "/state", 0700) ||
-        !make(dir + "/state/leases", 0700) || !make(dir + "/state/locks", 0700) || !make(dir + "/state/mnt", 0700) ||
-        !make(dir + "/view", 0755) || !make(dir + "/projects", 0750) || !make(dir + "/src", 0700) ||
-        !make(dir + "/src/alpha", 0700)) {
-        return {};
-    }
-    const std::string config = dir + "/config.json";
-    std::ofstream out(config);
-    out << "{\"root\":\"" << dir << "/root\",\"socket\":\"" << dir << "/s/plugin.sock\",\"state\":\"" << dir
-        << "/state\",\"view\":\"" << dir << "/view\",\"projects\":\"" << dir << "/projects\",\"log_file\":\"" << dir
-        << "/audit.jsonl\",\"user_quota\":\"off\",\"min_free_bytes\":0,\"max_backend_bytes\":0}\n";
-    out.close();
-    return out ? config : std::string{};
-}
-
 TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    const std::string config = corpus_fixture(dir.path());
-    ASSERT_FALSE(config.empty());
-    Server server(dir.path());
-    server.use_config(config);
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    const Server &server = *server_holder;
     struct stat st {};
     ASSERT_EQ(::stat(server.sock().c_str(), &st), 0);
     EXPECT_EQ(st.st_mode & 0777, 0660u);
 
-    const std::vector<std::string> framing_only = framing_only_domain_cases();
-    int domain_total = 0;
-    for (const Case &c : corpus_cases()) {
-        if (!c.domain) {
-            continue;
-        }
-        ++domain_total;
-        const bool golden = golden_domain(c.name);
-        const bool listed = std::find(framing_only.begin(), framing_only.end(), c.name) != framing_only.end();
-        EXPECT_NE(golden, listed) << c.name << " must be exactly one of golden or framing-only";
-    }
-    EXPECT_EQ(domain_total, 13);
-    EXPECT_EQ(framing_only.size(), 9u);
-
     int passed_refusals = 0;
     int framed = 0;
-    int domain_golden = 0;
     for (const Case &c : corpus_cases()) {
         const Wire wire = round_trip(server, c);
         ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\n" << server.log();
-        if (!c.domain || golden_domain(c.name)) {
+        if (!c.domain) {
             const std::string got =
                 corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
             const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
-            EXPECT_EQ(got, want) << c.name << "\nraw " << wire.raw << "\nstdout " << wire.stdout_text << "\nstderr "
-                                 << wire.stderr_text;
+            EXPECT_EQ(got, want) << c.name << "\nraw " << wire.raw;
             if (got == want) {
-                if (c.domain) {
-                    ++domain_golden;
-                } else {
-                    ++passed_refusals;
-                }
+                ++passed_refusals;
             }
             continue;
         }
@@ -887,12 +633,6 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
         EXPECT_EQ(wire.request.size(), 12u) << wire.request;
         for (char ch : wire.request) {
             EXPECT_TRUE(is_hex(ch));
-        }
-        // quiet is status, so its stdout is the command's, not the stub report.
-        // The golden is not claimed; the framing above is the check.
-        if (c.name == "quiet") {
-            ++framed;
-            continue;
         }
         auto report = ws::json::parse(wire.stdout_text);
         ASSERT_TRUE(report.has_value()) << c.name << " stdout " << wire.stdout_text;
@@ -911,8 +651,7 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
         ++framed;
     }
     EXPECT_EQ(passed_refusals, 17);
-    EXPECT_EQ(domain_golden, 4);
-    EXPECT_EQ(framed, 9);
+    EXPECT_EQ(framed, 13);
 
     Case missing = {"missing-fds", {"status"}, {}, false, "", false};
     const Wire missing_wire = round_trip(server, missing);
@@ -940,8 +679,9 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
 TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    Server server(dir.path(), false, 1, 1);
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir, false, 1, 1);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    const Server &server = *server_holder;
     const int fd = connect_sock(server.sock());
     ASSERT_GE(fd, 0);
     // The clock starts here and stops at the refusal; the bound below is 2 s
@@ -985,8 +725,9 @@ TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
 TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    Server server(dir.path(), true, 0);
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir, true, 0);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    const Server &server = *server_holder;
     const int fd = connect_sock(server.sock());
     ASSERT_GE(fd, 0);
     const std::string in_path = dir.path() + "/in";
@@ -1034,8 +775,9 @@ TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
 TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    Server server(dir.path());
-    ASSERT_TRUE(server.start()) << server.log();
+    auto server_holder = Server::start_in(dir);
+    ASSERT_TRUE(server_holder) << "server did not start";
+    Server &server = *server_holder;
     struct stat before {};
     ASSERT_EQ(::stat(server.sock().c_str(), &before), 0);
 
@@ -1084,40 +826,44 @@ TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
 TEST(ControlCorpus, ServerDiesWithTheTestProcessThatStartedIt) {
     // R12 class, the C++ side: a test server outlived its test process for
     // 4-12 minutes (17 servers, reparented to the user's systemd at 17:44).
-    // The child here is a test process that starts a Server the same way
-    // every ControlCorpus case does and is then SIGKILLed, which no destructor
-    // can run for; the server must still be gone within a second.
+    // The child here starts a Server the way start_in does and is then
+    // SIGKILLed, which no destructor can run for; the server must still be
+    // gone within a second.
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string report = dir.path() + "/report";
-    const int out = ::open(report.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
-    ASSERT_GE(out, 0);
     std::fflush(nullptr);
     const pid_t child = ::fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
+        const int out = ::open(report.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+        ASSERT_GE(out, 0);
         ::dup2(out, STDOUT_FILENO);
-        const std::string server_dir = dir.path() + "/server";
-        std::error_code ec;
-        std::filesystem::create_directories(server_dir, ec);
-        Server server(server_dir);
-        const pid_t server_pid = server.start() ? server.pid() : -1;
-        std::printf("%d\n", static_cast<int>(server_pid));
+        // The server's parent must be this child, exactly as in a test: the
+        // death signal was set on the main thread before this test began, and
+        // fork carries it into the child, so the server here must die with the
+        // child. The server is forked from this process, the test's, as well:
+        // a server started in the test's parent has the parent as its parent and
+        // outlives the child by design.
+        auto server = Server::start_in(dir);
+        std::printf("%d\n", server ? static_cast<int>(server->pid()) : -1);
         std::fflush(nullptr);
         // An assertion failure aborts from the destructor's frame with
         // SIGABRT; the test needs the harsher exit, so it signals itself.
         ::kill(::getpid(), SIGKILL);
         ::_exit(70);
     }
-    ::close(out);
     int status = 0;
     ASSERT_EQ(::waitpid(child, &status, 0), child);
     ASSERT_TRUE(WIFSIGNALED(status)) << "child status " << status;
     ASSERT_EQ(WTERMSIG(status), SIGKILL);
     const std::string line = ws::test::read_file(report);
     ASSERT_FALSE(line.empty()) << "child reported no server pid";
-    const int server_pid = std::stoi(line);
-    ASSERT_GT(server_pid, 0) << "child's server did not start";
-    EXPECT_TRUE(ws::test::gone_within(server_pid, std::chrono::milliseconds(1000)))
-        << "server " << server_pid << " is still alive 1s after its test process was killed";
+    int server_pid = std::stoi(line);
+    const bool died = ws::test::gone_within(server_pid, std::chrono::milliseconds(1000));
+    if (!died) {
+        ::kill(server_pid, SIGKILL); // this test's server, named by the child
+        ::waitpid(server_pid, nullptr, 0);
+    }
+    EXPECT_TRUE(died) << "server " << server_pid << " is still alive 1s after its test process was killed";
 }

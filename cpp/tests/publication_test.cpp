@@ -283,7 +283,17 @@ TEST(Publication, ConcurrentAdmissionsLoseNoCount) {
                                               std::to_string(kEvery), std::to_string(kWait.count())}));
     }
     for (std::size_t i = 0; i < children.size(); ++i) {
-        EXPECT_EQ(children[i]->wait(), 0) << "child " << i;
+        // Timed, because a child that exits 1 reports no reason of its own:
+        // measured 2026-12-14 in swarm/tmpx, two of eight children exited 1
+        // after 60 s and 69 s of the 30 s wait below, which is head-of-line
+        // waiting, not a lost count.
+        const auto started = std::chrono::steady_clock::now();
+        const int status = children[i]->wait();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                              started)
+                            .count();
+        EXPECT_EQ(status, 0) << "child " << i << " after " << ms << " ms (its wait bound is " << kWait.count()
+                             << " ms per admission)";
     }
     const std::int64_t total = static_cast<std::int64_t>(kChildren) * kPerChild;
     EXPECT_EQ(counter_of(state), total % kEvery)

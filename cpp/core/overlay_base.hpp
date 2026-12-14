@@ -20,6 +20,7 @@
 #include <expected>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -87,6 +88,9 @@ public:
 
 struct OverlayConfig {
     Layout layout;
+    /// config project_paths: where a project file's path may be
+    /// (project.go pathProblems). A file's path outside them does not load.
+    std::vector<std::string> project_paths;
     std::chrono::seconds lock_timeout{0};
     std::chrono::seconds request_timeout{5};
     /// Empty shadow_root uses Go's default: projects, or <dir(root)>/shadow
@@ -137,6 +141,32 @@ std::expected<void, IoError> receive_overlay_tar(const OverlayConfig &cfg, int f
 /// Regular files, directories and symlinks at local paths only. Anything else
 /// is named, with the member path, and nothing is extracted.
 std::expected<void, IoError> validate_overlay_tar(std::string_view path);
+
+/// A member read_tar_members reports: its name, with a '0' typeflag that a
+/// trailing '/' turns into '5' as archive/tar does.
+struct TarMember {
+    std::string name;
+    char typeflag = '0';
+};
+
+/// The same pass as validate_overlay_tar's, reading FD from its current
+/// position. 'x'/'X' (pax) and 'L'/'K' (GNU long name, long link) are header
+/// metadata and are never yielded; 'g' is a member.
+std::expected<std::vector<TarMember>, IoError> read_tar_members_fd(int fd);
+
+/// The member a header describes: name as read_tar_members reports it, type
+/// flag ('0' for NUL), mode (parse_numeric of the mode field, 0 when the
+/// field will not parse), the size field as archive/tar parses it, and the
+/// link (the long link a preceding 'K' named, else the header's). The header
+/// is one read_tar_members_fd read, which has already refused a checksum and a
+/// size it cannot parse.
+struct TarHeader {
+    TarMember member;
+    unsigned mode = 0;
+    int64_t size = 0;
+    std::string link;
+};
+TarHeader tar_member_header(const char header[512], std::optional<std::string> long_link);
 
 struct StageFile {
     ovl::sys::UniqueFd fd;

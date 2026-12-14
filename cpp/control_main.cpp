@@ -53,6 +53,14 @@ int main(int argc, char **argv) {
             options.cleanup_timeout_seconds = std::atoi(need(i, argc, argv, "--cleanup-timeout-seconds").c_str());
         } else if (arg == "--stub") {
             options.stub_path = need(i, argc, argv, "--stub");
+        } else if (arg == "--log-file") {
+            options.log_file = need(i, argc, argv, "--log-file");
+        } else if (arg == "--state-dir") {
+            options.state_dir = need(i, argc, argv, "--state-dir");
+        } else if (arg == "--request-audit-record") {
+            options.request_audit_record = need(i, argc, argv, "--request-audit-record");
+        } else if (arg == "--request-id") {
+            options.request_id = need(i, argc, argv, "--request-id");
         } else if (arg == "--stub-hold") {
             options.stub_hold = true;
         } else if (arg == "--config") {

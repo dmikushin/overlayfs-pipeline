@@ -143,15 +143,21 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_base.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_seed.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project_claim.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore_state.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore_plan.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project_yaml.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/space_ledger.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/space_sample.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/quota.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_plan.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
@@ -209,6 +215,11 @@ target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>"
 # environment, not a value the test process already cached.
 add_executable(wscore_lifecycle_child "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_child_main.cpp")
 target_link_libraries(wscore_lifecycle_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# Fresh exec for the restore's kill points (folder-planned, folder-applying,
+# folder-written, folder-applied): the same reason as the rechain child.
+add_executable(wscore_restore_child "${CMAKE_CURRENT_SOURCE_DIR}/core/restore_child_main.cpp")
+target_link_libraries(wscore_restore_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -275,9 +286,37 @@ if(NOT WS_FUSE_BIN)
     string(SUBSTRING "${_ws_pin}" 0 12 _ws_pin12)
     set(WS_FUSE_BIN "${_ws_scratch}/fuse-build/fuse-overlayfs-${_ws_pin12}")
 endif()
+# Every test temp dir lives under $TMPDIR, and nothing may go to /tmp (the
+# owner's rule: /tmp is RAM-backed tmpfs, swept hourly). ws::test::TempDir
+# reads it and refuses to make a dir without it (tests/support.hpp).
+#
+# <scratch>/t/<config>-<8 hex of the build root>, never under the build
+# directory: a test binds a control socket under its temp dir and
+# sockaddr_un.sun_path holds 107 bytes, which a build root as short as
+# swarm/tmpx/build already broke at 107 for testhooks (2026-12-14). The scratch
+# root is the one WS_FUSE_BIN is resolved against, and cpp/run-tests.sh computes
+# this same value, creates the directory and removes it after the run.
+if(DEFINED ENV{OVERLAYFS_PIPELINE_SCRATCH} AND NOT "$ENV{OVERLAYFS_PIPELINE_SCRATCH}" STREQUAL "")
+    set(_ws_tmp_scratch "$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+else()
+    set(_ws_tmp_scratch "${CMAKE_CURRENT_SOURCE_DIR}/../.scratch")
+endif()
+# The absolute parent path with its leading slash: run-tests.sh hashes exactly
+# this string. A split/join on "/" dropped the leading slash and the two hashes
+# disagreed (TMPX review, 2026-12-14).
+get_filename_component(_ws_build_config "${CMAKE_BINARY_DIR}" NAME)
+get_filename_component(_ws_build_root "${CMAKE_BINARY_DIR}" DIRECTORY)
+string(SHA1 _ws_build_hex "${_ws_build_root}")
+string(SUBSTRING "${_ws_build_hex}" 0 8 _ws_build_hex)
+set(WS_TEST_TMPDIR "${_ws_tmp_scratch}/t/${_ws_build_config}-${_ws_build_hex}")
+message(STATUS "wscore: test TMPDIR ${WS_TEST_TMPDIR}")
+# The directory itself is made here rather than by a test that runs first,
+# because ctest's own tests (CTest.NoTmpdirFailsWhenAsked) need it to exist too
+# and a test cannot be the creator without depending on the order.
+file(MAKE_DIRECTORY "${WS_TEST_TMPDIR}")
 target_compile_definitions(wscore_tests PRIVATE
     "WS_FUSE_BIN=\"${WS_FUSE_BIN}\""
-    "WS_FOLDER_FUSE_WORK=\"${CMAKE_BINARY_DIR}/folder-fuse-work\""
+    "WS_FOLDER_FUSE_WORK=\"${WS_TEST_TMPDIR}/folder-fuse-work\""
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
@@ -287,6 +326,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
     "WS_LIFECYCLE_CHILD=\"$<TARGET_FILE:wscore_lifecycle_child>\""
+    "WS_RESTORE_CHILD=\"$<TARGET_FILE:wscore_restore_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
@@ -296,7 +336,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
-    "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
+    "WS_TEST_DIR=\"${WS_TEST_TMPDIR}/audit-work\"")
 # The release stamp tests assert against (identity_test.cpp): the commit of
 # this source tree, as a release build names it. -DWS_RELEASE_COMMIT overrides.
 # A tree with no commit is refused, not stamped "unknown": the test would then
@@ -311,4 +351,12 @@ if(NOT WS_RELEASE_COMMIT)
     endif()
 endif()
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
-gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
+gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
+    PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+# The refusal: a test binary started with no TMPDIR must fail the test that asks
+# for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
+# is replaced here, which is also how a caller's TMPDIR stops mattering.
+add_test(NAME CTest.NoTmpdirFailsWhenAsked
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=TMPDIR -- "$<TARGET_FILE:wscore_tests>"
+        "--gtest_filter=TempDir.*")
+set_tests_properties(CTest.NoTmpdirFailsWhenAsked PROPERTIES WILL_FAIL TRUE)

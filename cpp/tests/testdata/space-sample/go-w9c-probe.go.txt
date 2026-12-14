@@ -1,0 +1,81 @@
+package engine
+
+// W9C probe (W9C review, 2026-12-16): strconv.ParseFloat/Atoi, statfs's error text,
+// os.ReadDir vs readdir on /proc/self/fd, filepath.Join("", ...), and sampleSpace's Free
+// on a /dev/shm store with user_quota=auto. Recorded to go-w9c.out, then deleted.
+// Copied here verbatim; see README.md.
+
+package engine
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// TestW9CProbe records, for the W9C review fixes, what Go on this host answers:
+// strconv.ParseFloat / strconv.Atoi syntax, statfs error wording, os.ReadDir
+// against readdir, filepath.Join of an empty cgroup, and sampleSpace's Free on
+// the store when the user quota is not checked (user_quota=auto, no usrquota).
+func TestW9CProbe(t *testing.T) {
+	for _, s := range []string{"0x10", "1_e3", "0x_1p0", "1__0", "_1", "1_", "1_.5", "1._5", "0x1p_2",
+		"0x_1p0", "0x1_0p0", "0x1_0.8p0", "0x1.8_p1", "1_000.5", "1_0e1_0", "0xp1", "0x1p0", "0X1P0", "1e+_3"} {
+		v, err := strconv.ParseFloat(s, 64)
+		fmt.Printf("w9c float %q -> %v err=%v\n", s, v, err)
+	}
+	for _, s := range []string{"3000000000", "-3000000000", "9223372036854775807", "9223372036854775808",
+		"-9223372036854775808", "-9223372036854775809", "2147483648", "-2147483648"} {
+		v, err := strconv.Atoi(s)
+		fmt.Printf("w9c atoi %q -> %d err=%v\n", s, v, err)
+	}
+
+	// statfs of a path that does not exist: unix.Statfs's error, as sampleSpace
+	// prints it with %v.
+	var st unix.Statfs_t
+	err := unix.Statfs("/no-such-path-w9c", &st)
+	fmt.Printf("w9c statfs err=%q\n", fmt.Sprint(err))
+	fmt.Printf("w9c statfs %q\n", fmt.Sprintf("statfs %s: %v", "/no-such-path-w9c", err))
+
+	// os.ReadDir vs a raw readdir count of the same directory.
+	ents, derr := os.ReadDir("/proc/self/fd")
+	n := -1
+	if d, e := os.Open("/proc/self/fd"); e == nil {
+		names, _ := d.Readdirnames(-1)
+		n = len(names)
+		d.Close()
+	}
+	fmt.Printf("w9c readdir n=%d readdirNames=%v ReadDir=%d err=%v\n", n, func() []string {
+		d, _ := os.Open("/proc/self/fd")
+		defer d.Close()
+		names, _ := d.Readdirnames(-1)
+		return names
+	}(), len(ents), derr)
+
+	// filepath.Join("", "memory.pressure") and what it resolves against: a file
+	// of that name in the cwd must win over /proc/pressure/memory.
+	fmt.Printf("w9c join %q\n", filepath.Join("", "memory.pressure"))
+
+	// sampleSpace on a store on /dev/shm with user_quota=auto (unchecked on this
+	// host) and on a tmpfs without quota: what is Free?
+	dir, err := os.MkdirTemp("/dev/shm", "w9c-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	cfg := &Config{Root: dir, UserQuota: "auto"}
+	s := sampleSpace(context.Background(), cfg)
+	if len(s.FS) != 1 {
+		fmt.Printf("w9c shmSample fs=%d\n", len(s.FS))
+		return
+	}
+	v := s.FS[0]
+	var raw unix.Statfs_t
+	_ = unix.Statfs(dir, &raw)
+	fmt.Printf("w9c shmSample root=%s quota=%v limit=%d used=%d Free=%d statfsBavail=%d statfsFree=%d err=%q\n",
+		dir, v.Quota, v.QuotaLimit, v.QuotaUsed, v.Free, raw.Bavail*uint64(raw.Bsize), v.Free, v.Err)
+}

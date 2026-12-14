@@ -10,6 +10,7 @@
 #pragma once
 
 #include <expected>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,8 +62,42 @@ std::vector<std::string> build_outputs(const std::vector<std::string> &ignored,
 /// Files of the upper, not directories, not .git, not whiteouts. Sorted.
 std::expected<std::vector<std::string>, IoError> upper_files(const std::string &upper);
 
+/// Every file upper_files names, its mtime set to now (utimensat,
+/// AT_SYMLINK_NOFOLLOW), except the paths in SKIP: the report's touched list,
+/// in upper_files' order. Go's apply loop's last pass, shared with the
+/// restore's apply_restore.
+std::expected<std::vector<std::string>, IoError> touch_upper_files(const std::string &upper,
+                                                                  const std::set<std::string> &skip);
+
+/// emptyDir (folder.go:1891): every entry below DIR removed with os.RemoveAll
+/// (recursive, a symlink is the link itself), DIR kept. The fork at
+/// 0b11d53a8dab leaves every removed directory in the workdir as work/N and
+/// restarts N at each mount, so a mkdir after a remount fails with EEXIST
+/// (design D4); a workdir holds nothing between mounts. The directory is read
+/// to the end before anything is removed, as Go's os.ReadDir does. One of
+/// this function, not a copy per caller: rechain_apply, apply_restore and
+/// start_folder_mount all empty the folder's workdir.
+std::expected<void, IoError> empty_dir(const std::string &dir);
+
 /// fuse-overlayfs -o OPTS TARGET. The parent exits when the mount is up.
 std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &target, const std::string &opts);
+
+/// One path of a -z diff-tree: the mode and blob before and after, and the
+/// status letter. Go has a rechainEntry for both the rechain's plan and the
+/// restore's plan (folder_rechain_go.go:23).
+struct RechainEntry {
+    std::string path;
+    std::string old_mode;
+    std::string mode;
+    std::string blob;
+    std::string status;
+    bool operator==(const RechainEntry &) const = default;
+};
+
+/// parseDiff (folder_rechain_go.go:176): a -z diff-tree's
+/// ":<mode> <mode> <blob> <blob> <status>\0<path>\0". The input is the raw
+/// bytes, never a trimmed copy.
+std::expected<std::vector<RechainEntry>, IoError> parse_diff(const std::string &raw);
 
 struct RechainRun {
     /// One JSON object plus a newline, as the Go job writes it.
@@ -82,8 +117,10 @@ std::expected<RechainRun, IoError> run_rechain(const FolderRecord &record, const
                                                const std::vector<std::string> &next_lowers,
                                                const std::string &base);
 
-/// The live folder record, state/folders/<id>.json. Field names are the Go
-/// record's. Optional parts this slice does not set are omitted.
+/// The live folder record, state/folders/<id>.json. save_folder_record IS
+/// save_folder (folder_lifecycle.hpp): the daemon and the rechain/restore job
+/// units write one byte form, json.MarshalIndent plus a newline. The read is
+/// loadFolder's own parse.
 std::expected<void, IoError> save_folder_record(const Layout &layout, const FolderRecord &record);
 std::expected<FolderRecord, IoError> load_folder_record(const Layout &layout, std::string_view id);
 std::string folder_record_path(const Layout &layout, std::string_view id);

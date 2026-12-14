@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// The four libc calls the audit writer needs that ovl::sys does not wrap.
+// The libc calls of this repository that ovl::sys does not wrap.
 //
 // cpp/CMakeLists.txt says libc is reached only through ovl::sys. The fork has
-// no clock_gettime, localtime_r, getpid or getenv wrapper, and R9 forbids
-// editing the fork to add one. These live here, in this repository, so the
-// audit writer does not call libc itself. flock stays in lock.cpp, which
-// already calls it.
+// no clock_gettime, localtime_r, getpid or getenv wrapper, and no quotactl_fd,
+// and R9 forbids editing the fork to add one. These live here, in this
+// repository, so the audit writer and the quota measure do not call libc
+// themselves. flock stays in lock.cpp, which already calls it.
 
 #pragma once
 
@@ -47,6 +47,31 @@ struct LocalTime {
 
 /// localtime_r of a CLOCK_REALTIME second. ok is false when the conversion fails.
 LocalTime local_time(int64_t sec) noexcept;
+
+/// struct if_dqblk of <linux/quota.h>, the reply of Q_GETQUOTA. Meaning the
+/// same block layout, spelled out rather than taken from the kernel header:
+/// including <linux/quota.h> beside <sys/xattr.h> redefines the uapi types the
+/// libc headers already declare (the note in sys/statx.hpp). The layout is
+/// fixed at 72 bytes: eight uint64 fields, uint32 valid, uint32 pad.
+struct Dqblk {
+    uint64_t b_hard_limit = 0;
+    uint64_t b_soft_limit = 0;
+    uint64_t cur_space = 0;
+    uint64_t i_hard_limit = 0;
+    uint64_t i_soft_limit = 0;
+    uint64_t cur_inodes = 0;
+    uint64_t b_time = 0;
+    uint64_t i_time = 0;
+    uint32_t valid = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(Dqblk) == 72, "struct if_dqblk");
+
+/// quotactl_fd(2): Q_GETQUOTA for UID on the filesystem of the open
+/// descriptor FD. It works for tmpfs, which has no block device for
+/// quotactl(2) to name. Returns the errno: 0 on success, with Q filled;
+/// ESRCH means the filesystem has no quota enabled.
+int quotactl_fd_getquota(int fd, uint32_t uid, Dqblk &q) noexcept;
 
 /// ovl::sys::spawn_piped plus setsid in the child before dup2/exec (R13).
 /// Go's sessionCommand sets Setsid so a kill(0) from git never reaches this
