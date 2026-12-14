@@ -888,6 +888,15 @@ int serve(const ServeOptions &options) {
     // resets it to -1, so no path can close the number twice or close it and
     // leave the variable naming it.
     int listen_fd = -1;
+    // close, not shutdown: the successor holds a dup of the same open file
+    // description, and shutdown would stop its accept too (Go's listener.Close
+    // only closes this process's descriptor).
+    auto close_listen = [&] {
+        if (listen_fd >= 0) {
+            ::close(listen_fd);
+            listen_fd = -1;
+        }
+    };
     // The inherited ready pipe, owned here until report_ready takes it by
     // value; never closed in this function.
     ovl::sys::UniqueFd ready_fd;
@@ -933,14 +942,14 @@ int serve(const ServeOptions &options) {
         held.plugin = bind_listener(plugin_path, error);
         if (held.plugin < 0) {
             std::fprintf(stderr, "%s\n", error.c_str());
-            ::close(listen_fd);
+            close_listen();
             return 1;
         }
         const std::string plugin_lock = plugin_path + ".lock";
         held.plugin_lock = ::open(plugin_lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (held.plugin_lock < 0 || ::flock(held.plugin_lock, LOCK_EX | LOCK_NB) != 0) {
             std::fprintf(stderr, "handover: plugin lock %s: %s\n", plugin_lock.c_str(), errno_text(errno).c_str());
-            ::close(listen_fd);
+            close_listen();
             return 1;
         }
     }
@@ -973,7 +982,7 @@ int serve(const ServeOptions &options) {
     if (successor) {
         if (auto reported = report_ready(std::move(ready_fd), options.socket_path); !reported) {
             std::fprintf(stderr, "%s\n", reported.error().c_str());
-            ::close(listen_fd);
+            close_listen();
             return 1;
         }
     }
@@ -982,15 +991,6 @@ int serve(const ServeOptions &options) {
     std::mutex conns_mu;
     std::vector<int> conns;
     std::atomic<bool> stopping {false};
-    // close, not shutdown: the successor holds a dup of the same open file
-    // description, and shutdown would stop its accept too (Go's listener.Close
-    // only closes this process's descriptor).
-    auto close_listen = [&] {
-        if (listen_fd >= 0) {
-            ::close(listen_fd);
-            listen_fd = -1;
-        }
-    };
     auto drain = [&] {
         while (in_flight.load() > 0) {
             ::poll(nullptr, 0, 1);
