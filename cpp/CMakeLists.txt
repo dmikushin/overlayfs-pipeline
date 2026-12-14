@@ -293,7 +293,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_ENGINE_TESTDATA=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata\""
     "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
-    "WS_CPP_TESTDATA=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/testdata\""
     "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""

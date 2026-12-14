@@ -42,10 +42,6 @@
 #include "support.hpp"
 #include "sys/stdfs.hpp"
 
-#ifndef WS_CPP_TESTDATA
-#error "WS_CPP_TESTDATA: cpp/tests/testdata of this source tree"
-#endif
-
 namespace {
 
 ws::OverlayConfig seed_config(const std::string &root) {
