@@ -90,9 +90,11 @@ std::string unmarshal_errors(const std::vector<std::string> &errors) {
     constexpr std::string_view kHeader = "yaml: unmarshal errors:";
     constexpr std::string_view kSep = "\n  ";
     constexpr std::string_view kCut = "...(cut)";
+    // Go's decodeError measures its own text; the "project file: " prefix is
+    // added by the caller and is not counted.
     std::string text = "project file: ";
     text += kHeader;
-    std::size_t size = json_size(text);
+    std::size_t size = json_size(kHeader);
     std::size_t listed = 0;
     for (; listed < errors.size() && listed < kMaxProblems; ++listed) {
         const std::size_t cost = json_size(kSep) + json_size(errors[listed]);

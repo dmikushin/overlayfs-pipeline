@@ -176,7 +176,7 @@ func joinProblems(problems []string) string {
 		} else if cost > problemsBudget {
 			// One problem may quote several clipped values (a path, a
 			// root, a pattern): the first is listed cut to the budget.
-			p = cutProblem(p, problemsBudget-len("...(cut)"))
+			p = cutProblem(p, problemsBudget)
 			cost = jsonSize(p)
 		}
 		b.WriteString(p)
