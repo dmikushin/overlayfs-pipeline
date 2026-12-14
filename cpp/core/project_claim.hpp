@@ -36,6 +36,11 @@ inline constexpr std::string_view kLegacyWorktreeClaimPrefix = "worktree:";
 /// bytes, then "...(<n> more bytes)" cut on a rune boundary.
 inline constexpr std::size_t kClientClip = 64;
 
+/// jsonSize / cutJSON (Go's project.go): the bytes a string takes inside a
+/// JSON string, and its longest prefix within N of those bytes.
+std::size_t json_size(std::string_view s);
+std::string cut_json(std::string_view s, std::size_t n);
+
 /// joinProblems' limits (Go's project.go:156-157).
 inline constexpr std::size_t kMaxProblems = 10;
 inline constexpr std::size_t kProblemsBudget = 730;
