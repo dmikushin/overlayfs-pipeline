@@ -290,9 +290,11 @@ if(DEFINED ENV{OVERLAYFS_PIPELINE_SCRATCH} AND NOT "$ENV{OVERLAYFS_PIPELINE_SCRA
 else()
     set(_ws_tmp_scratch "${CMAKE_CURRENT_SOURCE_DIR}/../.scratch")
 endif()
-string(REPLACE "/" ";" _ws_build_parts "${CMAKE_BINARY_DIR}")
-list(POP_BACK _ws_build_parts _ws_build_config)
-string(JOIN "/" _ws_build_root ${_ws_build_parts})
+# The absolute parent path with its leading slash: run-tests.sh hashes exactly
+# this string. A split/join on "/" dropped the leading slash and the two hashes
+# disagreed (TMPX review, 2026-12-14).
+get_filename_component(_ws_build_config "${CMAKE_BINARY_DIR}" NAME)
+get_filename_component(_ws_build_root "${CMAKE_BINARY_DIR}" DIRECTORY)
 string(SHA1 _ws_build_hex "${_ws_build_root}")
 string(SUBSTRING "${_ws_build_hex}" 0 8 _ws_build_hex)
 set(WS_TEST_TMPDIR "${_ws_tmp_scratch}/t/${_ws_build_config}-${_ws_build_hex}")

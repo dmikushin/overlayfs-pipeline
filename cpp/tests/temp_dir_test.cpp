@@ -22,6 +22,8 @@
 #include <memory>
 #include <string>
 
+#include <gtest/gtest-spi.h>
+
 #include "support.hpp"
 
 namespace fs = std::filesystem;
@@ -125,18 +127,22 @@ TEST(TempDir, RefusesWithoutTmpdirInsteadOfUsingTmp) {
     // ctest, which runs this binary once per case) still have it.
     const std::string saved = std::getenv(ws::test::kTempDirEnv) ? std::getenv(ws::test::kTempDirEnv) : "";
     ::unsetenv(ws::test::kTempDirEnv);
-    const std::string path = [&] {
-        ws::test::TempDir dir;
-        return dir.path();
-    }();
+    // The refusal is a non-fatal gtest failure by design; capture it here so
+    // this test asserts it instead of failing on it.
+    static std::string path;
+    path.clear();
+    EXPECT_NONFATAL_FAILURE(
+        {
+            ws::test::TempDir dir;
+            path = dir.path();
+        },
+        "is unset or empty");
     if (saved.empty()) {
         ::unsetenv(ws::test::kTempDirEnv);
     } else {
         ::setenv(ws::test::kTempDirEnv, saved.c_str(), 1);
     }
-    // Expected through the failure the fixture reports, not through a crash:
-    // gtest records the fixture's failed expectation, and the fixture reports
-    // no path: had it fallen back, the path would name /tmp.
+    // No path: had it fallen back, the path would name /tmp.
     EXPECT_TRUE(path.empty()) << "TempDir made " << path << " with no TMPDIR";
     EXPECT_FALSE(saved.empty()) << "TMPDIR was already unset; the refusal above proves nothing";
 }
