@@ -124,5 +124,5 @@ TEST(ProjectFile, DifferentialAgainstGoParseProjectFile) {
             }
         }
     }
-    EXPECT_EQ(total, 141);
+    EXPECT_EQ(total, 143);
 }
