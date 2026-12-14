@@ -91,7 +91,10 @@ struct OverlayConfig {
     /// config project_paths: where a project file's path may be
     /// (project.go pathProblems). A file's path outside them does not load.
     std::vector<std::string> project_paths;
-    std::chrono::seconds lock_timeout{0};
+    /// Go's lockTimeout, carried in milliseconds: a sub-second timeout is the
+    /// wait the caller asked for, not a zero wait. Truncated to seconds, 200ms
+    /// became one try, which is Go's upLock, not upLockWithin.
+    std::chrono::milliseconds lock_timeout{0};
     std::chrono::seconds request_timeout{5};
     /// Empty shadow_root uses Go's default: projects, or <dir(root)>/shadow
     /// when root is not a tmpfs.

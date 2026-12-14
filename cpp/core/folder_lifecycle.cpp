@@ -10,6 +10,8 @@
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
+#include "core/overlay_base.hpp"
+#include "core/project.hpp"
 
 #include <pwd.h>
 #include <sys/stat.h>
@@ -18,9 +20,12 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "sys/stdfs.hpp"
@@ -378,6 +383,10 @@ std::string folder_job_lock_path(const Layout &layout, std::string_view id) {
     return join_path(join_path(layout.state, "locks"), "job-" + std::string(id));
 }
 
+std::string folder_up_lock_path(const Layout &layout, std::string_view project) {
+    return join_path(join_path(layout.state, "locks"), "project-" + std::string(project) + ".up.lock");
+}
+
 std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecord &record) {
     if (auto made = ensure_dir(folder_state_dir(layout), 0700); !made) {
         return made;
@@ -695,6 +704,131 @@ FolderMountRequest mount_request_of(const FolderRecord &record) {
     return request;
 }
 
+// The engine config of a layout whose file is the caller's: project_paths and
+// lock wait come from the world that create got, everything else from the
+// layout. What load_project and overlay_generation read.
+ProjectConfig engine_config(const LifecycleWorld &world) {
+    ProjectConfig cfg;
+    cfg.layout = world.layout;
+    cfg.project_paths = world.project_paths;
+    cfg.lock_wait = world.lock_wait.value_or(world.lock_timeout);
+    cfg.lock_timeout = world.lock_timeout;
+    return cfg;
+}
+
+OverlayConfig overlay_config(const LifecycleWorld &world) {
+    OverlayConfig cfg;
+    cfg.layout = world.layout;
+    cfg.project_paths = world.project_paths;
+    cfg.lock_timeout = world.lock_timeout;
+    return cfg;
+}
+
+// The project's snapshots the store lists now, by key, in Go's Info.Kind text
+// (walkRecords, project.go:999).
+std::expected<SnapshotRecords, IoError> pinned_records(SnapshotStore &store) {
+    SnapshotRecords records;
+    auto walked = store.walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        records.emplace(info.name, std::string(snap_kind_label(info.kind)));
+        return {};
+    });
+    if (!walked) {
+        return std::unexpected(fail(EIO, "folder: list snapshots: " + walked.error().text));
+    }
+    return records;
+}
+
+// overlayCreateBase (folder.go:866-899): what a folder of an overlay base takes
+// from its base at create, the base's current version and the layers of that
+// version. One read, under the base's up lock: overlayUp records a version
+// (saveOverlayVersions) before it releases that lock, so a create that holds
+// the lock sees every version an up that finished before it wrote, and a
+// create that waited for a busy base took the lock after that up let go. The
+// store answers (the base kind's Generation): a version key the store no
+// longer holds is no version, and the refusal below names it.
+std::expected<std::string, IoError> overlay_create_base(LifecycleWorld &world, const std::string &project,
+                                                        FolderRecord &record) {
+    if (world.snaps == nullptr) {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: overlay create needs a snapshot store"));
+    }
+    auto records = pinned_records(*world.snaps);
+    if (!records) {
+        return std::unexpected(records.error());
+    }
+    OverlayProject base_project;
+    base_project.name = project;
+    auto read = overlay_generation(overlay_config(world), base_project, *records);
+    if (!read) {
+        return std::unexpected(read.error());
+    }
+    const std::string gen = *read;
+    if (gen.empty()) {
+        return std::unexpected(
+            fail(EINVAL, "folder: project " + project + " has no version yet; up it with a tar first"));
+    }
+    record.generation = gen;
+    if (auto chained = chain_lowers(world, gen, record.view, record.lowers); !chained) {
+        return std::unexpected(chained.error());
+    }
+    record.pending = FolderPending{"prepare", {}, gen, {}, {}};
+    return gen;
+}
+
+// pinOverlayFolder (folder.go:829-862): the version a folder of an overlay
+// base pins is the base's CURRENT one, read under the base's up lock, so a
+// create that started before a concurrent up advanced the base cannot pin the
+// version that up replaced. The lock is Go's upLockWithin(cfg.lockTimeout()):
+// it waits, and a busy base is upLockWithin's refusal.
+//
+// This lock writes the runtime marker: acquire_up_lock_within is upLockWithin,
+// so while the pin holds it, a caller that finds the lock busy is refused with
+// this create's text, pid and time. UpLock's destructor unlinks whatever is at
+// the marker path when it goes, this create's own marker included.
+//
+// Refusals, Go's texts (folder.go:833-841):
+//   - loadProject fails: the error itself.
+//   - the record is not this overlay base, is down, or declares another path:
+//     "folder <id>: overlay base <project> changed during create; retry".
+//   - no current committed version: "folder: project <project> has no version
+//     yet; up it with a tar first".
+//
+// The journal and the record are saved here, as Go saves them, before the
+// base's up lock is dropped; everything after (prepare, mount) runs unlocked.
+std::expected<std::string, IoError> pin_overlay_folder(LifecycleWorld &world, std::string_view base,
+                                                       std::string_view path_in_container, FolderRecord &record) {
+    const std::string project = record.project;
+    if (!base.empty()) {
+        return std::unexpected(fail(
+            EINVAL, "folder: project " + project +
+                        " is an overlay base: its folders pin the base's current version, and --base names a commit, which it has none of"));
+    }
+    const std::chrono::milliseconds up_wait = world.lock_wait.value_or(world.lock_timeout);
+    auto up = acquire_up_lock_within(overlay_config(world), project, "pinning an overlay version", up_wait);
+    if (!up) {
+        return std::unexpected(up.error());
+    }
+    auto loaded = load_project(engine_config(world), project);
+    if (loaded && (loaded->kind != kOverlayKind || loaded->down)) {
+        return std::unexpected(fail(EINVAL, "folder " + record.id + ": overlay base " + project +
+                                               " changed during create; retry"));
+    }
+    if (loaded && loaded->file.path != std::string(path_in_container)) {
+        return std::unexpected(fail(EINVAL, "folder " + record.id + ": overlay base " + project +
+                                               " changed during create; retry"));
+    }
+    auto gen = overlay_create_base(world, project, record);
+    if (!gen) {
+        return std::unexpected(gen.error());
+    }
+    if (auto journaled = write_folder_create_journal(world.layout, record); !journaled) {
+        return std::unexpected(journaled.error());
+    }
+    if (auto saved = save_folder(world.layout, record); !saved) {
+        return std::unexpected(saved.error());
+    }
+    return *gen;
+}
+
 std::expected<std::string, IoError> published_commit(const std::string &canonical) {
     if (canonical.empty()) {
         return std::unexpected(fail(EINVAL, "folder: project has no published line: no canonical repository"));
@@ -731,11 +865,6 @@ std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, 
     }
     if (spec.kind != "overlay" && spec.kind != "git") {
         return std::unexpected(fail(EINVAL, "folder_lifecycle: kind " + spec.kind + " is neither overlay nor git"));
-    }
-    if (spec.kind == "overlay" && !spec.base.empty()) {
-        return std::unexpected(fail(
-            EINVAL, "folder: project " + spec.project +
-                        " is an overlay base: its folders pin the base's current version, and --base names a commit, which it has none of"));
     }
     auto held = lock_folder(world.layout, id, world.lock_timeout);
     if (!held) {
@@ -798,19 +927,12 @@ std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, 
     };
     std::string base = spec.base;
     if (spec.kind == "overlay") {
-        if (spec.generation.empty()) {
-            return undo_on_error(fail(EINVAL, "folder: project " + spec.project + " has no version yet; up it with a tar first"));
-        }
-        record.generation = spec.generation;
-        if (auto chained = chain_lowers(world, spec.generation, record.view, record.lowers); !chained) {
-            return undo_on_error(chained.error());
-        }
-        record.pending = FolderPending{"prepare", {}, spec.generation, {}, {}};
-        if (auto wrote = write_folder_create_journal(world.layout, record); !wrote) {
-            return undo_on_error(wrote.error());
-        }
-        if (auto saved = save_folder(world.layout, record); !saved) {
-            return undo_on_error(saved.error());
+        // pinOverlayFolder: the version is the base's current one, read under
+        // the base's up lock; spec.generation is not read for an overlay base.
+        // The journal and the record are saved there, under that lock.
+        auto pinned = pin_overlay_folder(world, base, spec.path_in_container, record);
+        if (!pinned) {
+            return undo_on_error(pinned.error());
         }
     } else {
         if (base.empty()) {
