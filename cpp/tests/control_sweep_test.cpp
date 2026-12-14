@@ -81,17 +81,22 @@ std::vector<std::pair<std::string, std::string>> daemon_env() {
     return {{"BUILD_SNAPSHOTTER_REQUEST", "0123456789ab"}};
 }
 
-// A pipeline laid out as protocol_corpus_test.go's initPipeline lays it out,
-// none of its directories made: the command's own opens create them (the
-// store by openShared, state/locks and state/leases by the lock helpers).
+// A config valid for Go's loader as well as this one (config.go:300-417): the
+// keys the sweep reads, and the ones validate requires, which Go refuses at
+// their zero (measured: the w8a Go probe s9_config.py's "all-missing" case
+// names lock_timeout_seconds and sweep_timeout_seconds). A fixture missing
+// one of these is a config Go refuses and this loader refuses too.
 std::string write_config(const ws::test::TempDir &dir, std::string_view extra = {}) {
     const std::string root = dir.path();
     const std::string path = root + "/config.json";
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file << "{\"root\":\"" << root << "/root\",\"socket\":\"" << root << "/s/plugin.sock\",\"state\":\"" << root
          << "/state\",\"view\":\"" << root << "/view\",\"log_file\":\"" << root << "/audit.jsonl\",\"projects\":\""
-         << root << "/projects\",\"project_paths\":[\"" << root
-         << "/src\"],\"lock_timeout_seconds\":600,\"sweep_timeout_seconds\":60" << extra << "}\n";
+         << root << "/projects\",\"project_paths\":[\"" << root << "/src\"],\"control\":\"" << root
+         << "/s/control.sock\",\"lock_timeout_seconds\":600,\"sweep_timeout_seconds\":60,\"log_max_bytes\":4096,"
+         << "\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,"
+         << "\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,"
+         << "\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2" << extra << "}\n";
     return path;
 }
 

@@ -42,13 +42,13 @@ struct ControlConfig {
     int64_t maintenance_every = 0;
     int64_t maintenance_interval_seconds = 0;
     int64_t maintenance_min_interval_seconds = 0;
-    int64_t lock_timeout_seconds = 600;
+    int64_t lock_timeout_seconds = 0;
     int64_t publication_wait_seconds = 0;
     int64_t max_clients = 0;
     int64_t max_clients_per_uid = 0;
     int64_t read_only_clients = 0;
     int64_t readonly_plugin_timeout_seconds = 0;
-    int64_t sweep_timeout_seconds = 60;
+    int64_t sweep_timeout_seconds = 0;
     int64_t restore_timeout_seconds = 0;
     int64_t reap_interval_seconds = 0;
     int64_t request_timeout_seconds = 0;

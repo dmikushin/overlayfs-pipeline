@@ -53,8 +53,9 @@ constexpr std::string_view kProgram = "workspaced";
 // The state format this release reads (identity.go stateFormatVersion).
 constexpr int kStateFormatVersion = 1;
 
-// exitCode (main.go:185-200): usageError 2, refusal 75, else 1.
-enum class ErrorKind { Usage, Refusal, Failure };
+// exitCode (main.go:185-200): usageError 2, refusal 75, else 1. Help is
+// flag.ErrHelp, which dispatch turns into success (main.go:350-353).
+enum class ErrorKind { Usage, Refusal, Failure, Help };
 
 struct Fault {
     ErrorKind kind = ErrorKind::Failure;
@@ -67,6 +68,8 @@ int exit_code_of(const Fault &fault) {
         return control::kExitUsage;
     case ErrorKind::Refusal:
         return control::kExitTempfail;
+    case ErrorKind::Help: // flag.ErrHelp: dispatch returns nil
+        return 0;
     case ErrorKind::Failure:
         break;
     }
@@ -86,13 +89,25 @@ std::string new_invocation_id() {
     return out;
 }
 
-// The usage text a flag error ends with (flag.ContinueOnError prints it after
-// the error; usageText names programName twice).
-std::string usage_text() {
-    std::string out = "usage: " + std::string(kProgram) + " COMMAND [flags] [arguments]\n";
-    out += "run `" + std::string(kProgram) + " help` for the commands\n";
-    return out;
+// flag's PrintDefaults for `sweep`'s three flags (main.go:294-337, sorted by
+// name): "  -NAME" and its type word, then a tab and the usage line. Written
+// byte for byte from the toolchain's own output (probe, flag package in Go
+// 1.27.1): the tab is one byte, and -config's usage names the variable in
+// full.
+std::string flag_defaults() {
+    return "  -apply\n"
+           "    \tperform removals; without it only the plan is printed\n"
+           "  -config string\n"
+           "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+           "  -everything\n"
+           "    \tallow a sweep with no roots at all\n";
 }
+
+// The defaultUsage text (flag.go) that flag.FlagSet.Parse writes before the
+// error it returns: "Usage of sweep:" and the flag block, for every refusal
+// the sweep's flags can produce. Go never prints the program's command usage
+// from here; this port used to, and does not.
+std::string flag_usage() { return "Usage of sweep:\n" + flag_defaults(); }
 
 // time.Now() as slog's TextHandler writes it: RFC 3339 with milliseconds in
 // the host's zone (log/slog TextHandler's appendTime).
@@ -174,18 +189,27 @@ std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string
             continue;
         }
         std::string name = arg.substr(arg.starts_with("--") ? 2 : 1);
+        // flag.parseOne: an empty name, or one that starts with '-' or '=',
+        // is "bad flag syntax".
+        if (name.empty() || name[0] == '-' || name[0] == '=') {
+            flag_stderr = "bad flag syntax: " + arg + "\n";
+            return std::unexpected(Fault{ErrorKind::Usage, "bad flag syntax: " + arg});
+        }
         std::string value;
         bool has_value = false;
-        if (const auto eq = name.find('='); eq != std::string::npos) {
+        // An '=' in the first position cannot split: the loop starts at 1.
+        if (const auto eq = name.find('=', 1); eq != std::string::npos) {
             value = name.substr(eq + 1);
             name = name.substr(0, eq);
             has_value = true;
         }
         if (name == "apply" || name == "everything") {
             if (has_value) {
-                flag_stderr = "invalid boolean value " + control::go_quote(value) + " for -" + name +
-                              ": parse error\n";
-                return std::unexpected(Fault{ErrorKind::Usage, "sweep: invalid boolean value for -" + name});
+                // flag.Value.Set's bool error is strconv.ParseBool's
+                // ErrSyntax, whose text is "parse error".
+                flag_stderr = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error\n";
+                return std::unexpected(Fault{ErrorKind::Usage, "invalid boolean value " + control::go_quote(value) +
+                                                                   " for -" + name + ": parse error"});
             }
             (name == "apply" ? out.apply : out.everything) = true;
             continue;
@@ -194,15 +218,21 @@ std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string
             if (!has_value) {
                 if (i + 1 >= args.size()) {
                     flag_stderr = "flag needs an argument: -config\n";
-                    return std::unexpected(Fault{ErrorKind::Usage, "sweep: flag needs an argument: -config"});
+                    return std::unexpected(Fault{ErrorKind::Usage, "flag needs an argument: -config"});
                 }
                 value = args[++i];
             }
             out.config = value;
             continue;
         }
+        if (name == "help" || name == "h") {
+            // flag.ErrHelp: PrintDefaults, and dispatch returns nil
+            // (main.go:350-353), so the command succeeds.
+            flag_stderr = flag_usage();
+            return std::unexpected(Fault{ErrorKind::Help, ""});
+        }
         flag_stderr = "flag provided but not defined: -" + name + "\n";
-        return std::unexpected(Fault{ErrorKind::Usage, "sweep: flag provided but not defined: -" + name});
+        return std::unexpected(Fault{ErrorKind::Usage, "flag provided but not defined: -" + name});
     }
     return out;
 }
@@ -454,8 +484,16 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     std::string flag_stderr;
     auto flags = parse_sweep_flags(args, flag_stderr);
     if (!flags) {
+        // Parse already wrote the usage into flag_stderr (failf, flag.go);
+        // the error it returns is logged as it is (main.go:350-354, 415).
         run.stderr_text += flag_stderr;
-        run.stderr_text += usage_text();
+        // failf also prints the usage after the message (flag.go); ErrHelp
+        // prints it alone.
+        if (flags.error().kind == ErrorKind::Help) {
+            run.code = 0; // flag.ErrHelp: dispatch returns nil (main.go:350-353)
+            return run;
+        }
+        run.stderr_text += flag_usage();
         return fail(flags.error());
     }
     // The config (main.go:364-372): a load failure is a usage error (Go's

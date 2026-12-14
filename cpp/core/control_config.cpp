@@ -210,9 +210,14 @@ std::string decode_type_error(const json::Value &doc) {
             if (value.kind() != json::Value::Kind::Array) {
                 return type_error(value, key, go_type);
             }
-            for (const json::Value &item : value.array()) {
-                if (item.kind() != json::Value::Kind::String && item.kind() != json::Value::Kind::Null) {
-                    return type_error(item, key, go_type);
+            // An element's refusal names its index and the ELEMENT's Go type,
+            // not the struct: "json: cannot unmarshal number into
+            // Config.protect.0 of type string" (s9_config.py, number-in-list).
+            const auto &items = value.array();
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (items[i].kind() != json::Value::Kind::String && items[i].kind() != json::Value::Kind::Null) {
+                    return "json: cannot unmarshal " + json_type_name(items[i]) + " into Config." + std::string(key) +
+                           "." + std::to_string(i) + " of type string";
                 }
             }
         }
@@ -310,10 +315,10 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     cfg.project_paths = strings_field(*parsed, "project_paths");
     cfg.protect = strings_field(*parsed, "protect");
     cfg.user_quota = string_field(*parsed, "user_quota");
-    // A key the file does not name is the value initPipeline writes (the
-    // struct's tag, else Go's zero): the sweep's two numbers keep their
-    // documented defaults, and every other key its zero, which validate
-    // then judges like any other value.
+    // A key the file does not name is the struct's zero: config.go declares
+    // no tag defaults (600 and 60 are initPipeline's write, not the struct's),
+    // and validate judges an unnamed key's zero like any other value
+    // (all-missing, s9_config.py).
     cfg.log_max_bytes = int_field(*parsed, "log_max_bytes", 0);
     cfg.service_memory_max_bytes = int_field(*parsed, "service_memory_max_bytes", 0);
     cfg.line_max_bytes = int_field(*parsed, "line_max_bytes", 0);
@@ -323,13 +328,13 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     cfg.maintenance_every = int_field(*parsed, "maintenance_every", 0);
     cfg.maintenance_interval_seconds = int_field(*parsed, "maintenance_interval_seconds", 0);
     cfg.maintenance_min_interval_seconds = int_field(*parsed, "maintenance_min_interval_seconds", 0);
-    cfg.lock_timeout_seconds = int_field(*parsed, "lock_timeout_seconds", 600);
+    cfg.lock_timeout_seconds = int_field(*parsed, "lock_timeout_seconds", 0);
     cfg.publication_wait_seconds = int_field(*parsed, "publication_wait_seconds", 0);
     cfg.max_clients = int_field(*parsed, "max_clients", 0);
     cfg.max_clients_per_uid = int_field(*parsed, "max_clients_per_uid", 0);
     cfg.read_only_clients = int_field(*parsed, "read_only_clients", 0);
     cfg.readonly_plugin_timeout_seconds = int_field(*parsed, "readonly_plugin_timeout_seconds", 0);
-    cfg.sweep_timeout_seconds = int_field(*parsed, "sweep_timeout_seconds", 60);
+    cfg.sweep_timeout_seconds = int_field(*parsed, "sweep_timeout_seconds", 0);
     cfg.restore_timeout_seconds = int_field(*parsed, "restore_timeout_seconds", 0);
     cfg.reap_interval_seconds = int_field(*parsed, "reap_interval_seconds", 0);
     cfg.request_timeout_seconds = int_field(*parsed, "request_timeout_seconds", 0);
@@ -367,16 +372,17 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         problems.push_back("log_file must be absolute or empty, got " + go_q(cfg.log_file));
     }
     // config.go:328-345: no configured path may lie inside (or equal) another
-    // configured directory. Go reads a map here, so the order of two problems
-    // that both name the same outer directory is the map's (unspecified);
-    // this walks INNER in Go's list order and OUTER in dirs order, which is
-    // one order that map can produce.
+    // configured directory. Go reads a map here and joins its problems in
+    // Go's sorted order (README's finding 4, s9_config.py: state before
+    // socket, log_file before projects); this walks INNER and OUTER in the
+    // names' sorted order, so any two problems come out sorted too.
     {
         const std::pair<std::string_view, const std::string *> all[] = {
-            {"root", &cfg.root},       {"state", &cfg.state},   {"view", &cfg.view},
-            {"log_file", &cfg.log_file}, {"projects", &cfg.projects}, {"control", &cfg.control}};
+            {"control", &cfg.control}, {"log_file", &cfg.log_file},   {"projects", &cfg.projects},
+            {"root", &cfg.root},       {"socket", &cfg.socket},       {"state", &cfg.state},
+            {"view", &cfg.view}};
         const std::pair<std::string_view, const std::string *> dirs[] = {
-            {"root", &cfg.root}, {"state", &cfg.state}, {"view", &cfg.view}, {"projects", &cfg.projects}};
+            {"projects", &cfg.projects}, {"root", &cfg.root}, {"state", &cfg.state}, {"view", &cfg.view}};
         for (const auto &[inner_name, inner] : all) {
             for (const auto &[outer_name, outer] : dirs) {
                 if (inner_name == outer_name || inner->empty() || outer->empty()) {
