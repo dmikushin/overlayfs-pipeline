@@ -39,6 +39,12 @@ struct EngineConfig {
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;
+    /// error is the loader's own refusal (Go's "config loader: <path>: ...")
+    /// when the document the daemon was given is not acceptable. Go reads the
+    /// file inside every request child, so its daemon keeps serving and each
+    /// request answers exit 75 with this text; this program refuses to serve
+    /// that document and says so. Empty when the document loaded.
+    std::string error;
 };
 
 /// status, ps, list, head. The request child runs these; every other command
@@ -63,7 +69,16 @@ int request_main(int argc, char **argv);
 /// at level=ERROR with the sentence (clipped), the program as "component" and
 /// exit=1, since Go's loader logs through the package logger before dispatch
 /// runs; a sentence this program wrote itself (prefix "commands:") keeps its
-/// plain line. Called by the request child and by the server's own start.
+/// plain line. Called by the request child, and by the server's own start for
+/// a document this program cannot read at all.
 std::string config_refusal_text(const std::string &error);
+
+/// load_serving_config reads the daemon's document at PATH the way the Go
+/// daemon's start does: a document that does not parse, or that validate
+/// refuses, does not stop the daemon (Go reads the file again in every
+/// request and refuses the request instead). Only a file that cannot be read
+/// at all is returned as an error; otherwise the config carries the loader's
+/// refusal in `error` and the request child answers exit 75 with it.
+std::expected<EngineConfig, std::string> load_serving_config(const std::string &path);
 
 } // namespace ws::commands

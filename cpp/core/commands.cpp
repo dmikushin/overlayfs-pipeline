@@ -1823,13 +1823,35 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
     // Config.validate (config.go): user_quota is one of the three values.
     // Refused before serving, as Go's config loader does.
     if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
+        // The sentence is not clipped here: config_refusal_text clips the whole
+        // loader error once, as clipClient does around the logger's message.
         return std::unexpected("config loader: " + cfg.path + ": user_quota must be auto, required or off, got " +
-                               go_quote(clip_client(cfg.user_quota)));
+                               go_quote(cfg.user_quota));
     }
     if (cfg.root.empty() || cfg.state.empty() || cfg.socket.empty() || cfg.view.empty()) {
         return std::unexpected("commands: config " + cfg.path + " is missing root, socket, state or view");
     }
     return cfg;
+}
+
+std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
+    // daemon.go start: the file is read to place the record and the directories
+    // the daemon writes, but a document validate refuses does not stop it (Go
+    // reads the file again in each request child and answers that child exit
+    // 75). Measured: a running Go daemon whose config was rewritten to
+    // user_quota=sometimes answers status with exit 75 and the loader's record.
+    // Only a file the loader cannot read at all keeps Go from starting.
+    auto loaded = load_config(path);
+    if (!loaded) {
+        if (loaded.error().starts_with(std::string_view("commands: read config "))) {
+            return std::unexpected(loaded.error());
+        }
+        EngineConfig cfg;
+        cfg.path = path;
+        cfg.error = loaded.error();
+        return cfg;
+    }
+    return loaded;
 }
 
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
@@ -1882,7 +1904,11 @@ std::string config_refusal_text(const std::string &error) {
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    return slog_text(clip_client(error),
+    // clipClient wraps the WHOLE loader error, not the path and not the value:
+    // "config loader: <path>: <sentence>" is cut at 64 bytes, so the clipped
+    // text keeps the leading path segment and the count is what remains of the
+    // full sentence (Go, probe6.py badquota: "...(77 more bytes)").
+    return slog_text(ws::clip_client(error),
                      {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
 }
 
