@@ -73,6 +73,7 @@ inline constexpr std::chrono::milliseconds kSweepYield{60};
 
 /// gc.go:209-212 as fields. The counters are int like Go's.
 struct GcSweepResult {
+    std::vector<std::string> first_order; ///< the first batch's order, the names Go's sweep shows (main.go:537-544)
     int kept = 0;            ///< Kept: the first batch's plan
     int eligible = 0;        ///< Eligible: the first batch's order
     int removed = 0;         ///< Removed: every completed removal

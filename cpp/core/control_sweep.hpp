@@ -2,23 +2,22 @@
 //
 // The `sweep` request a client sends through the control socket, run the way
 // Go's request child runs it: the command line the daemon builds
-// (daemon.go:1230-1231, `sweep -config FILE [arguments]`), main.go's dispatch
-// of the sweep command (main.go:333-337, 349-420, 537-546) and the command
-// itself (main.go:537-546: sweep then the result line). The store work is
+// (daemon.go:1227-1232, `sweep -config FILE [arguments]`), main.go's dispatch
+// of the sweep command (main.go:333-337, 349-420) and the command itself
+// (main.go:537-546: the names, then the result line). The store work is
 // gc_sweep (gc_sweep.hpp); this file is the command around it.
 //
 // Output this slice reproduces (tests/protocol/README.md, the byte-level
 // contract the corpus records):
 //   - the request line on stderr, `workspaced: request <id> (explain: ...)`,
 //     unless the request is quiet (ops.go:99-106);
-//   - the result line on stdout,
+//   - the first batch's plan names on stdout, one per line (main.go:537-544;
+//     the order gc_plan_sweep planned, sweep's show callback), and then the
+//     result line,
 //     `kept=.. eligible=.. removed=.. failed=.. left=.. leases_removed=.. apply=..`
-//     (main.go:540-545). Dario deviation, recorded: Go also prints the
-//     first batch's plan names before it, one per line, and checkRequest
-//     refuses `sweep -apply` (daemon.go:122-123), so a socket sweep is
-//     always a dry run over a store with no roots: empty names (the corpus
-//     case) or a sweep that changes nothing. Names would need a store case
-//     the corpus does not have; a socket request never removes anything;
+//     (main.go:545). A socket sweep is a dry run (checkRequest, daemon.go:122)
+//     over whatever store the config names, and the operator's
+//     `sweep -apply -config FILE` removes what it names;
 //   - a failure as one slog text line on stderr, `<time> level=ERROR msg=".."
 //     component=workspaced op=sweep request=<id> invocation=<inv> pid=<pid>
 //     exit=<code>` (main.go:409-418, ops.go:60-67, 137).

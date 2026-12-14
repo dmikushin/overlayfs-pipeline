@@ -489,9 +489,11 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
         }
         BatchPlan plan = std::move(*planned);
 
-        // gc.go:264-272: the first batch counts the plan; without apply the
-        // sweep ends here.
+        // gc.go:264-272: the first batch counts the plan and shows its names
+        // (sweep's show callback, main.go:540-544); without apply the sweep
+        // ends here.
         if (batch_no == 0) {
+            result.first_order = plan.plan.order;
             result.kept = static_cast<int>(plan.plan.keep.size());
             result.eligible = static_cast<int>(plan.plan.order.size());
         }

@@ -149,6 +149,29 @@ TEST(ControlSweep, NoRootsIsExitOneWithTheResultLine) {
     EXPECT_TRUE(contains(run.err, " exit=1\n")) << run.err;
 }
 
+// The socket shape over a store with removable snapshots: the request child
+// prints the first batch's plan names before the result line, as Go's daemon
+// does for the same request (the w8a Go probe s1_names.sh, socket shape:
+// stdout "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0
+// leases_removed=0 apply=false\n", exit 0), and removes nothing.
+TEST(ControlSweep, ADryRunPrintsThePlanNamesThenTheResultLine) {
+    ws::test::TempDir dir;
+    const std::string config = write_config(dir);
+    {
+        ws::SnapshotStore store = open_store(dir("root"));
+        commit_snapshot(store, "alpha", "");
+        commit_snapshot(store, "beta", "");
+        commit_snapshot(store, "rootname", "");
+        store.close();
+    }
+    const ChildRun run = request_child({"sweep", "-config", config, "rootname"}, daemon_env());
+    EXPECT_EQ(run.code, 0) << run.err;
+    EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
+    ws::SnapshotStore store = open_store(dir("root"));
+    EXPECT_EQ(names_of(store), (std::vector<std::string>{"alpha", "beta", "rootname"}));
+    store.close();
+}
+
 // A quiet request is told nothing (ops.go:105): no id line, the log line
 // still.
 TEST(ControlSweep, QuietRequestHasNoIdLine) {
@@ -162,23 +185,29 @@ TEST(ControlSweep, QuietRequestHasNoIdLine) {
     EXPECT_TRUE(contains(run.err, "sweep has no roots")) << run.err;
 }
 
-// -apply as the operator's own command line: the plan's names are removed
-// leaf-first, the result line counts them, and the maintenance stamp is
-// written with this process's pid.
-TEST(ControlSweep, ApplyRemovesThePlanAndStamps) {
+// -apply as the operator's own command line: the plan's names are printed
+// first, one per line, then the result line that counts them (main.go:540-545),
+// the names are removed leaf-first, and the maintenance stamp is written.
+//
+// What Go prints for this command line on this store, recorded by the w8a
+// Go probe s1_names.sh (direct shape, the same layout, root `rootname` over
+// alpha and beta): "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0
+// leases_removed=0 apply=true\n", exit 0.
+TEST(ControlSweep, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     {
         ws::SnapshotStore store = open_store(dir("root"));
-        commit_snapshot(store, "gone", "");
-        commit_snapshot(store, "kept", "");
+        commit_snapshot(store, "alpha", "");
+        commit_snapshot(store, "beta", "");
+        commit_snapshot(store, "rootname", "");
         store.close();
     }
-    const ChildRun run = request_child({"sweep", "-apply", "-config", config, "kept"}, daemon_env());
+    const ChildRun run = request_child({"sweep", "-apply", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
-    EXPECT_EQ(run.out, "kept=1 eligible=1 removed=1 failed=0 left=0 leases_removed=0 apply=true\n");
+    EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0 leases_removed=0 apply=true\n");
     ws::SnapshotStore store = open_store(dir("root"));
-    EXPECT_EQ(names_of(store), (std::vector<std::string>{"kept"}));
+    EXPECT_EQ(names_of(store), (std::vector<std::string>{"rootname"}));
     store.close();
     // `kept` stays: the operator named it as a root.
     const std::string stamp = ws::test::read_file(dir("state/maintenance.stamp"));

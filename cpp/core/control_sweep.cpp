@@ -21,6 +21,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <expected>
@@ -35,6 +36,7 @@
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/gc_sweep.hpp"
+#include "core/identity.hpp"
 #include "core/path_util.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
@@ -205,11 +207,194 @@ std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string
     return out;
 }
 
+// strings.TrimSpace: the leading and trailing run of code points
+// unicode.IsSpace. The set is the Go toolchain's (1.27.1) unicode version:
+// the ASCII six, U+0085, U+00A0 and the White_Space ranges. Measured with
+// probe S6.
+std::size_t utf8_len(unsigned char lead) {
+    if (lead < 0x80) {
+        return 1;
+    }
+    if ((lead & 0xe0) == 0xc0) {
+        return 2;
+    }
+    if ((lead & 0xf0) == 0xe0) {
+        return 3;
+    }
+    if ((lead & 0xf8) == 0xf0) {
+        return 4;
+    }
+    return 1; // a byte that starts no code point: RuneError, one byte wide
+}
+
+// The code point at AT and its width; a malformed sequence is U+FFFD, one
+// byte wide (utf8.DecodeRuneInString).
+std::pair<char32_t, std::size_t> decode_rune(std::string_view text, std::size_t at) {
+    const auto lead = static_cast<unsigned char>(text[at]);
+    const std::size_t width = utf8_len(lead);
+    if (width == 1) {
+        return {lead < 0x80 ? static_cast<char32_t>(lead) : 0xfffd, 1};
+    }
+    if (at + width > text.size()) {
+        return {0xfffd, 1};
+    }
+    char32_t rune = lead & (width == 2 ? 0x1f : (width == 3 ? 0x0f : 0x07));
+    for (std::size_t k = 1; k < width; ++k) {
+        const auto cont = static_cast<unsigned char>(text[at + k]);
+        if ((cont & 0xc0) != 0x80) {
+            return {0xfffd, 1};
+        }
+        rune = (rune << 6) | (cont & 0x3f);
+    }
+    return {rune, width};
+}
+
+bool is_go_space(char32_t rune) {
+    switch (rune) {
+    case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x20: // '\t' '\n' '\v' '\f' '\r' ' '
+    case 0x85:  // U+0085 NEXT LINE
+    case 0xa0:  // U+00A0 NO-BREAK SPACE
+        return true;
+    default:
+        break;
+    }
+    return (rune >= 0x1680 && rune <= 0x1680) || (rune >= 0x2000 && rune <= 0x200a) || rune == 0x2028 ||
+           rune == 0x2029 || rune == 0x202f || rune == 0x205f || rune == 0x3000;
+}
+
+std::string trim_space(std::string_view text) {
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const auto [rune, width] = decode_rune(text, begin);
+        if (!is_go_space(rune)) {
+            break;
+        }
+        begin += width;
+    }
+    std::size_t end = text.size();
+    while (end > begin) {
+        // The rune that ends at END: walk back to its lead byte.
+        std::size_t start = end - 1;
+        std::size_t back = 0;
+        while (start > begin && back < 3 && (static_cast<unsigned char>(text[start]) & 0xc0) == 0x80) {
+            --start;
+            ++back;
+        }
+        const auto [rune, width] = decode_rune(text, start);
+        if (start + width != end || !is_go_space(rune)) {
+            break;
+        }
+        end = start;
+    }
+    return std::string(text.substr(begin, end - begin));
+}
+
+// strconv.Atoi: optional sign, then digits only, and int64's range (the port
+// is 64-bit like Go on this host). True only then; OUT is the value.
+bool atoi_go(std::string_view text, int64_t &out) {
+    if (text.empty()) {
+        return false;
+    }
+    bool negative = false;
+    std::size_t at = 0;
+    if (text[0] == '+' || text[0] == '-') {
+        negative = text[0] == '-';
+        at = 1;
+    }
+    if (at == text.size()) {
+        return false;
+    }
+    int64_t value = 0;
+    for (; at < text.size(); ++at) {
+        if (text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        const int digit = text[at] - '0';
+        if (value > (INT64_MAX - digit) / 10) {
+            return false; // strconv: ErrRange, which readStateFormat refuses too
+        }
+        value = value * 10 + digit;
+    }
+    out = negative ? -value : value;
+    return true;
+}
+
+// strconv.Quote of the trimmed text, which identity.go's unsupportedFormat
+// takes as its %s: control_protocol's go_quote, whose control bytes follow
+// encoding/json's escapes (\u0008, \u000c), moved to the strconv quote's,
+// which is Go's own escape table (U+0008 is "\b", U+000C "\f", U+007F
+// "\x7f"; measured with probe S7).
+std::string go_rune_quote(std::string_view text) {
+    std::string out = "\"";
+    for (std::size_t at = 0; at < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[at]);
+        if (lead < 0x80) {
+            if (lead == '"' || lead == '\\') {
+                out.push_back('\\');
+                out.push_back(static_cast<char>(lead));
+            } else if (lead == '\a') {
+                out += "\\a";
+            } else if (lead == '\b') {
+                out += "\\b";
+            } else if (lead == '\f') {
+                out += "\\f";
+            } else if (lead == '\n') {
+                out += "\\n";
+            } else if (lead == '\r') {
+                out += "\\r";
+            } else if (lead == '\t') {
+                out += "\\t";
+            } else if (lead == '\v') {
+                out += "\\v";
+            } else if (lead < 0x20 || lead == 0x7f) {
+                char buf[8];
+                std::snprintf(buf, sizeof buf, "\\x%02x", lead);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(lead));
+            }
+            ++at;
+            continue;
+        }
+        // strconv.Quote escapes an invalid byte as \xNN, and U+2028/U+2029
+        // as their \u form (IsPrint's exclusions); otherwise it keeps the
+        // UTF-8 bytes as they are.
+        const auto [rune, width] = decode_rune(text, at);
+        if (width == 1) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\x%02x", lead);
+            out += buf;
+            at += 1;
+            continue;
+        }
+        if (rune == 0x2028 || rune == 0x2029) {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(rune));
+            out += buf;
+        } else {
+            out.append(text.substr(at, width));
+        }
+        at += width;
+    }
+    out.push_back('"');
+    return out;
+}
+
 // checkStateFormat (identity.go:83-113): <state>/format_version, a missing
-// file being format 1, a version other than this release's a refusal.
+// file being format 1 (no record, identity.go:84-87), a record that is not a
+// positive number or a format this release does not read an unsupported
+// format, which is a REFUSAL (exit 75, identity.go:74-78):
+//   "state format %s is not supported by this release (%s reads format %d and
+//    migrates older ones at the daemon's start): activate a release that
+//    supports format %s"
+// %s is the trimmed record quoted (strconv.Quote) when it is not a number,
+// and the number itself when it is. The release is this build's.
 std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
     const std::string path = join_path(cfg.state, "format_version");
-    auto read = ovl::sys::stdfs::read_to_string(path);
+    // Go's os.ReadFile: the bytes, readStateFormat's strings.TrimSpace and
+    // strconv.Atoi taking any of them (a record that is not UTF-8 is a
+    // format to report, not a read to fail: probe S7's "\xff" case).
+    auto read = ovl::sys::stdfs::read(path);
     if (!read) {
         if (read.error() == ENOENT) {
             return {};
@@ -217,22 +402,23 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
         return std::unexpected(Fault{ErrorKind::Failure,
                                      "state format: read " + path + ": " + ovl::sys::stdfs::io_error_text(read.error())});
     }
-    std::string text = *read;
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ' || text.back() == '\t')) {
-        text.pop_back();
-    }
-    char *end = nullptr;
-    errno = 0;
-    const long found = std::strtol(text.c_str(), &end, 10);
-    if (end == text.c_str() || *end != '\0' || errno != 0 || found < 1) {
-        return std::unexpected(Fault{ErrorKind::Failure,
-                                     "state format: unsupported state format version " + control::go_quote(text) +
-                                         "; this release reads " + std::to_string(kStateFormatVersion)});
+    const std::string text =
+        trim_space(std::string_view(reinterpret_cast<const char *>(read->data()), read->size()));
+    int64_t found = 0;
+    const bool numeric = atoi_go(text, found);
+    auto unsupported = [&](const std::string &shown) {
+        const std::string release = release_id(WS_RELEASE_COMMIT);
+        return Fault{ErrorKind::Refusal,
+                     "state format " + shown + " is not supported by this release (" + release + " reads format " +
+                         std::to_string(kStateFormatVersion) +
+                         " and migrates older ones at the daemon's start): activate a release that supports format " +
+                         shown};
+    };
+    if (!numeric || found < 1) {
+        return std::unexpected(unsupported(go_rune_quote(text)));
     }
     if (found > kStateFormatVersion) {
-        return std::unexpected(Fault{ErrorKind::Failure,
-                                     "state format: unsupported state format version " + std::to_string(found) +
-                                         "; this release reads " + std::to_string(kStateFormatVersion)});
+        return std::unexpected(unsupported(std::to_string(found)));
     }
     if (found < kStateFormatVersion) {
         return std::unexpected(Fault{ErrorKind::Refusal, "state format " + std::to_string(found) +
@@ -274,9 +460,16 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     }
     // The config (main.go:364-372): a load failure is a usage error (Go's
     // loadConfig answers usageError).
+    // config.go:262-274: parseConfig's errors carry no usageError, so a
+    // refused config is exit 1 (exitCode's default), not 2. Measured with the
+    // w8a Go probe: an unknown key, a malformed value and a broken rule all
+    // exit 1. Only a missing config (loadConfig's own usageError, config.go:243)
+    // is exit 2.
     auto cfg = load_control_config(flags->config);
     if (!cfg) {
-        return fail(Fault{ErrorKind::Usage, cfg.error()});
+        const ErrorKind kind =
+            cfg.error().starts_with("no config: pass -config") ? ErrorKind::Usage : ErrorKind::Failure;
+        return fail(Fault{kind, cfg.error()});
     }
     if (auto format = check_state_format(*cfg); !format) {
         return fail(format.error());
@@ -287,7 +480,7 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         return fail(Fault{ErrorKind::Failure,
                           "open snapshot store " + cfg->root + ": " + (store.error().text.empty() ? IoError{store.error().errno_value}.to_string() : store.error().text)});
     }
-    // The sweep and the result line (main.go:540-546). A caller that does not
+    // The sweep and the result line (main.go:537-546). A caller that does not
     // read its stdout cannot hold a lock: the names go out after the sweep
     // released the maintenance lock, which is also where Go prints them.
     GcSweepConfig sweep_cfg;
@@ -301,6 +494,13 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     auto swept =
         gc_sweep(sweep_cfg, flags->positional, flags->apply, flags->everything, stop_at, timeout_s, lock_timeout);
     const GcSweepResult result = swept ? *swept : GcSweepResult{};
+    // main.go:540-544: the first batch's plan names go out first, one per
+    // line, whatever the outcome (a refusal that stopped the sweep still
+    // shows what it had planned: a sweep that loses its store has no names).
+    // Go's Fprintln per name: each on its own line.
+    for (const std::string &name : result.first_order) {
+        run.stdout_text += name + "\n";
+    }
     char line[256];
     std::snprintf(line, sizeof line, "kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%s\n",
                   result.kept, result.eligible, result.removed, result.failed, result.left, result.leases_removed,

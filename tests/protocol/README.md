@@ -236,13 +236,14 @@ build's git id or the host at that moment, not the socket: `release`,
   socket refusal is recorded; the operator command is not a socket request.
   The C++ request child runs the same command for both, so its `sweep` cases
   (`cpp/tests/control_sweep_test.cpp`) drive it with `-apply` directly.
-- `sweep` in the C++ service prints no plan names before the result line.
-  Dario deviation. A socket request cannot carry `-apply`
-  (`daemon.go:122-123`), so a socket sweep is a dry run, and a store with
-  roots, which is what would give names, has no socket recording; the
-  corpus case's dry run has none. The C++ request child also runs an
-  operator's `sweep -apply -config FILE` (there is no C++ operator binary),
-  and that run prints the result line only.
+- `sweep` over a store with removable snapshots. The corpus case's store has
+  none (its dry run has no roots and no names), and the socket cannot carry
+  `-apply` (`daemon.go:122-123`), so no recording shows names or a removal.
+  Both are covered by the C++ tests against Go measured on this host: the
+  Go probe `sweep rootname` over a populated store prints `alpha` and `beta`
+  before the result line (socket shape, `main.go:540-544`), and the
+  operator's `sweep -apply -config FILE rootname` prints the same two names
+  and removes them (`cpp/tests/control_sweep_test.cpp`).
 - In-process `daemon()` inside `go test` is not a usable harness. `engineBin`
   is the test binary (`main.go:151-156`); a request that passes `checkRequest`
   is exec'd as `request-supervisor` of that binary (`daemon.go:1227-1232`).
