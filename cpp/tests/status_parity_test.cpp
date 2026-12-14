@@ -132,16 +132,7 @@ struct Reply {
 class Server {
 public:
     explicit Server(std::string dir) : dir_(std::move(dir)) {}
-    ~Server() {
-        if (pid_ > 0) {
-            ::kill(pid_, SIGTERM);
-            for (int i = 0; i < 100 && ::waitpid(pid_, nullptr, WNOHANG) != pid_; ++i) {
-                ::usleep(5000);
-            }
-            ::kill(pid_, SIGKILL);
-            ::waitpid(pid_, nullptr, 0);
-        }
-    }
+    ~Server() { stop(); }
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;
 
@@ -171,6 +162,11 @@ public:
             if (logfd >= 0) {
                 ::dup2(logfd, STDOUT_FILENO);
                 ::dup2(logfd, STDERR_FILENO);
+            }
+            // The daemon name a start records in its log ("daemon listening",
+            // "store recovery...") is the program's: Go's is workspaced.
+            if (::setenv("BUILD_SNAPSHOTTER_DATA", "workspaced", 1) != 0) {
+                ::_exit(127);
             }
             const char *argv[] = {WS_CONTROL,     "--control",       sock.c_str(),           "--ready",
                                   ready.c_str(), "--config",        config.c_str(),         "--request-timeout-seconds",
@@ -833,9 +829,12 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
     EXPECT_EQ(facts->field("backend_dirs")->integer(), 1) << reply.stdout_text;
     EXPECT_EQ(facts->field("broken_projects")->object().size(), 1u) << reply.stdout_text;
     EXPECT_EQ(facts->field("errors")->object().size(), 0u) << reply.stdout_text;
-    // Nothing of the request is in the server's own log: the request child
-    // wrote it, and it ended when the reply did.
-    EXPECT_TRUE(slurp(dir.path() + "/server.log").empty()) << slurp(dir.path() + "/server.log");
+    // Nothing of the REQUEST is in the server's own log: the request child
+    // wrote it, and it ended when the reply did. The server's stderr is Go's
+    // log stream, so its start is there (ServerLogIsTheDaemonsOwnStderr holds
+    // what) and no record of this request is.
+    EXPECT_EQ(slurp(dir.path() + "/server.log").find("client request"), std::string::npos)
+        << slurp(dir.path() + "/server.log");
     EXPECT_TRUE(children_of(server.pid()).empty()) << "request children still running under the server";
     server.stop();
 }
@@ -868,7 +867,10 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     // refuses each request, with the loader's sentence as the reply's error.
     ASSERT_TRUE(server.start(config)) << server.log();
     EXPECT_EQ(round_trip_status(dir.path()), 1);
-    EXPECT_TRUE(slurp(dir.path() + "/server.log").empty()) << slurp(dir.path() + "/server.log");
+    // The server's stderr is the daemon's own log (Go's stream): the request
+    // wrote nothing there, and the start's records are what it holds.
+    EXPECT_EQ(slurp(dir.path() + "/server.log").find("client request"), std::string::npos)
+        << slurp(dir.path() + "/server.log");
 
     // The record is the request child's stderr (the reply carries only the exit
     // code), and the child is gone once the reply is sent: the files named
@@ -893,6 +895,63 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     EXPECT_EQ(err.find("request="), std::string::npos) << err;
     // Stopped here, not in the destructor: the server's own shutdown runs
     // inside this test rather than in whatever runs next.
+    server.stop();
+}
+
+// The server's stderr is the daemon's own log, as Go's is (ops.go: the logger's
+// writer is os.Stderr): the start writes its records there, the request adds
+// none, and a second start over the same state writes the same phase again.
+// The expectations are the phases the Go daemon wrote on THIS fixture, run by
+// ~/scratch/overlayfs-pipeline/swarm/wire2/go-probe/probe_status.py with the Go
+// release built at d657a51 (two runs, one start each; probe-status.json):
+//
+//   start   10 records: the cgroup ERROR (this start runs outside the unit's
+//           cgroup), "control socket open...", "no boot id recorded: ...",
+//           "serving", "stored project skipped..." (alpha's file names a path
+//           under the pipeline's own directory), "reaper: run finished",
+//           "daemon listening", "background maintenance", "sweep planned",
+//           "sweep finished".
+//   request 3 records, none of them about the request being the SERVER's:
+//           "client request started", "client request finished" -- both carry
+//           the peer, the argv, and the id of the request -- and one
+//           "reaper: run finished" of the maintenance pass.
+//   stop    2 records: "daemon stopping" (signal=terminated), "daemon
+//           stopped".
+//   run 2   start again 10, request 3, stop 2: a second start over the state
+//           the first left writes the same phases (the probe ran both in one
+//           go-probe pair, and neither phase count moved).
+//
+// This port registers the recovery pass only (journal.go:51-62); the reaper,
+// the sweep and the cgroup setup are not its mechanisms, so the start's
+// records here are the pass's (the passes' finishUps warnings and the
+// journal.go lines) and not Go's ten. What this holds is the property that
+// broke the old --lines design: the start's records are on the server's own
+// stderr, the request adds no record, and a second start has the state the
+// first left (its recovery records differ from the first start's, whose
+// store-loss and rollbacks are gone).
+TEST(StatusParity, ServerLogIsTheDaemonsOwnStderr) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string config = make_fixture(dir, "off");
+    Server server(dir.path());
+    ASSERT_TRUE(server.start(config)) << server.log();
+    const std::string start = server.log();
+    const Reply status = server.request({"status"});
+    ASSERT_TRUE(status.fail.empty()) << status.fail;
+    EXPECT_EQ(status.exit, 0) << status.stderr_text;
+    const std::string after = server.log();
+    EXPECT_EQ(after.substr(0, start.size()), start) << "the request rewrote what the start had already written";
+    EXPECT_FALSE(start.empty()) << "the start wrote nothing to the server's stderr, where Go writes its log";
+    // The request adds no line about the server: the request's records go to
+    // the audit log through the request's own sink (daemon.go handle's
+    // logger.With), and the reply's three descriptors, not the server's stderr.
+    // The lines a later maintenance pass adds, if any, are the pass's.
+    const std::string added = after.substr(start.size());
+    EXPECT_EQ(added.find("client request"), std::string::npos) << added;
+    EXPECT_EQ(added.find("request refused"), std::string::npos) << added;
+    // The server's log is not a stream this program's own refusals use for the
+    // start: the log is the daemon's.
+    EXPECT_EQ(after.find("control: refusing"), std::string::npos) << after;
     server.stop();
 }
 

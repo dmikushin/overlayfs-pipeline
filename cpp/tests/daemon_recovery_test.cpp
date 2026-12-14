@@ -20,6 +20,218 @@
 //   state/locks/*.up.lock left by the up-lock probes of finishUps and
 //   finishReleases.
 //
+// Lines: one whole stderr of the daemon, emptied after each phase so one
+// phase's records are read alone. Open before the fork, so the daemon's fd is
+// this file's and a read sees every byte already written (a file the daemon
+// kept open, not a pipe a test must not let fill).
+class Log {
+public:
+    explicit Log(const std::string &path) : path_(path) {
+        fd_ = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
+    }
+    ~Log() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+    Log(const Log &) = delete;
+    Log &operator=(const Log &) = delete;
+    int fd() const { return fd_; }
+    // The bytes written since the last call, and nothing before it.
+    std::string take() {
+        if (fd_ < 0) {
+            return {};
+        }
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0) {
+            return {};
+        }
+        std::string out(static_cast<std::size_t>(st.st_size) - offset_, '\0');
+        if (!out.empty()) {
+            const ssize_t n = ::pread(fd_, out.data(), out.size(), static_cast<off_t>(offset_));
+            out.resize(n > 0 ? static_cast<std::size_t>(n) : 0u);
+        }
+        offset_ += out.size();
+        return out;
+    }
+    const std::string &path() const { return path_; }
+
+private:
+    std::string path_;
+    int fd_ = -1;
+    std::size_t offset_ = 0;
+};
+
+std::vector<std::string> lines_of(const std::string &text) {
+    std::vector<std::string> out;
+    std::string::size_type begin = 0;
+    while (begin < text.size()) {
+        const auto nl = text.find('\n', begin);
+        if (nl == std::string::npos) {
+            out.push_back(text.substr(begin));
+            break;
+        }
+        out.push_back(text.substr(begin, nl - begin));
+        begin = nl + 1;
+    }
+    return out;
+}
+
+std::string join(const std::vector<std::string> &lines, std::string_view sep) {
+    std::string out;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i != 0) {
+            out += sep;
+        }
+        out += lines[i];
+    }
+    return out;
+}
+
+// A daemon of THIS build (WS_CONTROL's serve()), forked with its stdout and
+// stderr on LOG, the way a test starts every process it owns. It is stopped by
+// PID when the object goes away, however the test ends.
+class Started {
+public:
+    Started() = default;
+    ~Started() { stop(); }
+    Started(const Started &) = delete;
+    Started &operator=(const Started &) = delete;
+
+    // ARGV names the server's flags; the process is done once READY exists and
+    // the socket answers a connect.
+    bool start(const std::vector<std::string> &flags, Log &log, const std::string &ready) {
+        const pid_t parent = ::getpid();
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            return false;
+        }
+        if (pid == 0) {
+            // SIGTERM as StatusParity's server takes it: this process handles
+            // it, so a killed test still reaps the daemon.
+            if (!ws::test::set_parent_death_signal(SIGTERM) || ::getppid() != parent) {
+                ::_exit(127);
+            }
+            ::dup2(log.fd(), STDOUT_FILENO);
+            ::dup2(log.fd(), STDERR_FILENO);
+            std::vector<char *> argv;
+            argv.push_back(const_cast<char *>(WS_CONTROL));
+            for (const std::string &flag : flags) {
+                argv.push_back(const_cast<char *>(flag.c_str()));
+            }
+            argv.push_back(nullptr);
+            ::execv(WS_CONTROL, argv.data());
+            ::_exit(127);
+        }
+        pid_ = pid;
+        for (int i = 0; i < 2000; ++i) {
+            if (::access(ready.c_str(), R_OK) == 0) {
+                return true;
+            }
+            if (::waitpid(pid_, nullptr, WNOHANG) == pid_) {
+                pid_ = -1;
+                return false;
+            }
+            ::usleep(5000);
+        }
+        return false;
+    }
+
+    void stop() {
+        if (pid_ <= 0) {
+            return;
+        }
+        ::kill(pid_, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 100; ++i) {
+            if (::waitpid(pid_, &status, WNOHANG) == pid_) {
+                pid_ = -1;
+                return;
+            }
+            ::usleep(5000);
+        }
+        ::kill(pid_, SIGKILL);
+        ::waitpid(pid_, nullptr, 0);
+        pid_ = -1;
+    }
+
+    pid_t pid() const { return pid_; }
+
+private:
+    pid_t pid_ = -1;
+};
+
+// One request over the control socket with the three descriptors on files: the
+// reply's exit, or -1 when the reply is not a JSON object with one. ARGV is
+// the request's command line.
+int request_exit(const std::string &socket, const std::string &dir, const std::vector<std::string> &request_argv) {
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (socket.size() >= sizeof addr.sun_path) {
+        return -1;
+    }
+    std::memcpy(addr.sun_path, socket.data(), socket.size());
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    std::string argv_json = "[";
+    for (std::size_t i = 0; i < request_argv.size(); ++i) {
+        if (i != 0) {
+            argv_json += ",";
+        }
+        argv_json += "\"" + request_argv[i] + "\"";
+    }
+    argv_json += "]";
+    const std::string line = "{\"argv\":" + argv_json + "}\n";
+    std::vector<int> rights;
+    for (const char *name : {"stdin", "stdout", "stderr"}) {
+        rights.push_back(::open((dir + "/1-" + name).c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
+    }
+    iovec iov {};
+    iov.iov_base = const_cast<char *>(line.data());
+    iov.iov_len = line.size();
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    std::vector<char> control(CMSG_SPACE(rights.size() * sizeof(int)));
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(rights.size() * sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), rights.data(), rights.size() * sizeof(int));
+    int exit_code = -1;
+    if (::sendmsg(fd, &msg, 0) == static_cast<ssize_t>(line.size())) {
+        timeval tv {};
+        tv.tv_sec = 20;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        std::string wire;
+        char buf[4096];
+        while (wire.find('\n') == std::string::npos) {
+            const ssize_t n = ::read(fd, buf, sizeof buf);
+            if (n <= 0) {
+                break;
+            }
+            wire.append(buf, static_cast<std::size_t>(n));
+        }
+        auto parsed = ws::json::parse(wire.substr(0, wire.find('\n')));
+        if (parsed && parsed->is_object() && parsed->field("exit") != nullptr) {
+            exit_code = static_cast<int>(parsed->field("exit")->integer());
+        }
+    }
+    ::close(fd);
+    for (int file : rights) {
+        ::close(file);
+    }
+    return exit_code;
+}
+
 // The fixture, one leftover per wired step and for the start-time recovery:
 //   state/boot-id           another boot's id       -> resetBoot clears leases and mnt
 //   state/store-id, root/.store-id  different ids   -> a store-loss record, head gone
@@ -27,13 +239,13 @@
 //   state/ups/alpha.json    a killed up, no record  -> rolled back
 //   state/ups/beta.json     a killed up, no record  -> rolled back
 //   state/archives/a1.json  a killed archive        -> partial removed, journal gone
-//   state/releases/gone     a killed down           -> kept: its project has
-//                                                      no record, and Go's
+//   state/releases/gone     a killed down           -> the journal goes: Go's
 //                                                      finishReleases removes
-//                                                      the journal only for a
-//                                                      record that loads (a
-//                                                      load error that is not
-//                                                      ENOENT means no record)
+//                                                      the journal of a project
+//                                                      with no record too
+//                                                      (noProjectError Is
+//                                                      ErrNotExist,
+//                                                      project.go:429-450)
 //   state/.alpha.json-123   an atomic temp, 2 min   -> swept
 //   state/.beta.json-45     an atomic temp, now     -> kept (a live writer's)
 //   projects/.incoming/sp1  a spool file, 2 min     -> swept
@@ -47,7 +259,9 @@
 
 #include "core/atomic_write.hpp"
 #include "core/commands.hpp"
+#include "core/control_server.hpp"
 #include "core/journal.hpp"
+#include "core/json_go.hpp"
 #include "core/path_util.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
@@ -56,18 +270,21 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <csignal>
+#include <cstring>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <gtest/gtest.h>
 
 namespace {
 
@@ -88,7 +305,10 @@ void put(const std::string &path, const std::string &bytes, time_t age = 0) {
     (void)::write(fd, bytes.data(), bytes.size());
     ::close(fd);
     if (age > 0) {
-        const struct timespec times[2] = {{0, 0}, {::time(nullptr) - age, 0}};
+        // Access and change times move with the mtime: the atomic-temp sweep
+        // reads the whole change time (mtime and ctime), and a ctime left at
+        // the present would make the 2-minute-old temp a fresh file.
+        const struct timespec times[2] = {{::time(nullptr) - age, 0}, {::time(nullptr) - age, 0}};
         ::utimensat(AT_FDCWD, path.c_str(), times, 0);
     }
 }
@@ -161,12 +381,10 @@ Fixture make_fixture(ws::test::TempDir &dir) {
     mkdirs(f.s("output.tar"));
     put(partial, "half an archive\n");
     put(st + "/archives/a1.json", "{\"partial\":\"" + partial + "\"}\n", kPast);
-    // A killed down: its record loads and says down, so finishReleases
-    // releases its snapshots. The record is Go's projectState JSON with the
-    // state.go's fields the loader reads; the release itself finds no store
-    // socket and is logged, not fatal, and the journal goes either way? No:
-    // a failed release keeps it (git_source.go down's releaseProjectSnapshots
-    // over the plugin socket, which this fixture has none of).
+    // A killed down of a project with no record (none is written under
+    // projects/): Go's finishReleases takes the up lock, loadProject returns
+    // noProjectError (Is(ErrNotExist), project.go:429-450), the Down branch is
+    // not taken, and the journal is removed (journal.go:361-392).
     put(st + "/releases/gone", "down\n", kPast);
     // writeAtomic temporaries (".<base>-<digits>", the age filter a minute).
     put(st + "/.alpha.json-123", "{\"file\":\"", kPast);
@@ -268,11 +486,9 @@ TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
     // finishArchives: the partial and its journal.
     EXPECT_FALSE(exists(f.s("output.tar.partial-a1")));
     EXPECT_FALSE(exists(f.state() + "/archives/a1.json"));
-    // finishReleases, Go's journal.go:361-392: the project has no record, and
-    // loadProject's noProjectError is ENOENT, so neither branch runs and the
-    // journal is removed. The port's finish_releases does the same when its
-    // recovery config is registered (required for the journal to be removed at
-    // all: with none, load_project fails for want of a projects directory).
+    // finishReleases, Go's journal.go:361-392: the project has no record,
+    // loadProject's noProjectError Is ErrNotExist (project.go:429-450), so the
+    // Down branch is not taken and the journal is removed all the same.
     EXPECT_FALSE(exists(f.state() + "/releases/gone"));
     // sweepAtomicTemps and sweepIncoming: the stale one goes, the fresh one
     // stays.
@@ -285,6 +501,112 @@ TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
     EXPECT_FALSE(exists(f.projects() + "/alpha.git"));
     // loadRestores leaves its series.
     EXPECT_TRUE(exists(f.state() + "/restore/gamma.json"));
+}
+
+// The start through the socket: wscore_control --config over the fixture
+// above, one status request, and the leftovers of the wired steps are gone.
+// This is serve()'s wiring of recover_store, load_restores and the first
+// recovery pass (daemon.go startAttempt and startMaintenance, before the first
+// request), which the two tests above reach only by calling the functions
+// themselves. The socket starts the daemon here as Go's does: recoverStore
+// marks the first boot, so the fixture's old lease and mount point stay
+// (resetBoot keeps them under "no boot id recorded", storeloss.go:238), and
+// the pass sweeps the store-loss journal it wrote.
+TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir);
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    ASSERT_GE(log.fd(), 0);
+    const std::string ready = f.s("ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "20",
+                              "--max-clients", "2", "--max-clients-per-uid", "2", "--read-only-clients", "2",
+                              "--cleanup-timeout-seconds", "1"},
+                             log, ready))
+        << "the server did not start: " << log.take();
+    // The start's own records are on its stderr, where Go's logger writes
+    // (ops.go), and none of them is this program's refusal.
+    const std::string started = log.take();
+    EXPECT_FALSE(started.empty()) << "the start wrote nothing to its stderr";
+    EXPECT_EQ(started.find("control: refusing"), std::string::npos) << started;
+
+    ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
+    // daemon.go startAttempt: the store recovery ran (the state's id is this
+    // start's, the fixture's recorded id is replaced), and loadRestores read
+    // the series and left it.
+    EXPECT_EQ(ws::read_trim(f.state() + "/store-id").size(), 32u);
+    EXPECT_NE(ws::read_trim(f.state() + "/store-id"), "11111111111111111111111111111111");
+    EXPECT_TRUE(exists(f.state() + "/restore/gamma.json"));
+    // The first recovery pass, before the request was served: the stale atomic
+    // temp and both up journals are gone, and the fresh temp stays.
+    EXPECT_FALSE(exists(f.state() + "/.alpha.json-123"));
+    EXPECT_TRUE(exists(f.state() + "/.beta.json-45"));
+    EXPECT_FALSE(exists(f.state() + "/ups/alpha.json"));
+    EXPECT_FALSE(exists(f.state() + "/ups/beta.json"));
+    EXPECT_FALSE(exists(f.projects() + "/.incoming/sp1"));
+    // The boot and store decisions of a first start over another boot's
+    // state: the old lease and mount point are kept, because the recovery
+    // recorded this boot rather than clearing the previous one.
+    EXPECT_TRUE(exists(f.state() + "/leases/orphan.lease"));
+    EXPECT_TRUE(exists(f.state() + "/mnt/orphan"));
+    // The request left no refusal on the server's stderr: the daemon's start
+    // is not the program's refusal stream.
+    const std::string served = log.take();
+    EXPECT_EQ(served.find("control: refusing"), std::string::npos) << served;
+    const pid_t was = server.pid();
+    server.stop();
+    EXPECT_NE(::kill(was, 0), 0) << "the server outlived its stop";
+}
+
+// reap_interval_seconds below 1 is a document Go's loader refuses: validate
+// says "reap_interval_seconds must be at least 1" (config.go:399-400), and
+// Go's start loads the document with loadConfig before it serves (main.go:366),
+// so its daemon exits 1 and writes the loader's record on stderr; no recovery
+// pass runs. This server keeps serving (the corpus's refused-document
+// contract) and therefore runs NO pass either, since a pass on a 0-second
+// interval is a wakeup storm and Go has no ticker on that document (measured:
+// 0 s wait_for ~1M wakeups/s).
+TEST(DaemonRecovery, ReapIntervalBelowOneRunsNoRecoveryPass) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir);
+    const std::string body = ws::test::read_file(f.config);
+    std::string doc = body;
+    const auto at = doc.find("\"reap_interval_seconds\": 3600");
+    ASSERT_NE(at, std::string::npos) << doc;
+    doc.replace(at, std::strlen("\"reap_interval_seconds\": 3600"), "\"reap_interval_seconds\": 0");
+    const std::string zero = f.s("config-zero.json");
+    put(zero, doc);
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("zero.err"));
+    ASSERT_GE(log.fd(), 0);
+    const std::string ready = f.s("ready-zero");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", zero, "--request-timeout-seconds", "20"},
+                             log, ready))
+        << "the server did not start: " << log.take();
+    // A status request: the request child reads this document, finds the
+    // loader's refusal in it, and answers exit 1 with the record on the
+    // request's stderr; the server relays that code.
+    EXPECT_EQ(request_exit(sock, f.root, {"status"}), 1);
+    // Go's sentence is the start's record, as Go's own log carries it: the
+    // loader refuses the document before any pass could run.
+    const std::string started = log.take();
+    EXPECT_NE(started.find("reap_interval_seconds must be at least 1"), std::string::npos) << started;
+    // No pass ran: every leftover the pass owns is still there (the store
+    // recovery still runs, at startAttempt, before the loader's refusal
+    // matters; its own journalling is not asserted here).
+    EXPECT_TRUE(exists(f.state() + "/.alpha.json-123"));
+    EXPECT_TRUE(exists(f.state() + "/ups/alpha.json"));
+    EXPECT_TRUE(exists(f.state() + "/ups/beta.json"));
+    EXPECT_TRUE(exists(f.state() + "/archives/a1.json"));
+    EXPECT_TRUE(exists(f.state() + "/releases/gone"));
+    EXPECT_TRUE(exists(f.projects() + "/.incoming/sp1"));
+    server.stop();
 }
 
 } // namespace
