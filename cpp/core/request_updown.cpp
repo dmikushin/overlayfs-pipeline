@@ -26,6 +26,8 @@
 
 #include "core/request_updown.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -37,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -54,12 +57,14 @@
 #include "core/project.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
+#include "sys/stdfs.hpp"
 
 namespace ws::request {
 
 namespace {
 
 using commands::EngineConfig;
+
 using control::kExitFailure;
 using control::kExitTempfail;
 using control::kExitUsage;
@@ -84,24 +89,74 @@ void write_fd(int fd, std::string_view bytes) {
     }
 }
 
-std::string read_fd_all(int fd, std::size_t limit) {
-    std::string out;
-    char buf[65536];
-    for (;;) {
-        if (limit != 0 && out.size() >= limit) {
-            break;
-        }
-        const std::size_t want = limit != 0 ? std::min(sizeof buf, limit - out.size()) : sizeof buf;
-        const ssize_t n = ::read(fd, buf, want);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        out.append(buf, static_cast<std::size_t>(n));
+/// The text Go writes for a duration in a message: time.Duration prints a
+/// whole number of seconds as "20s" and a fraction with its unit
+/// ("1.5s", "1500ms"), which the ports' go_seconds does not.
+std::string go_duration(std::chrono::milliseconds ms) {
+    if (ms.count() == 0) {
+        return "0s";
+    }
+    if (ms.count() % 1000 == 0) {
+        return std::to_string(ms.count() / 1000) + "s";
+    }
+    std::string out = std::to_string(ms.count()) + "ms";
+    while (out.size() > 2 && out[out.size() - 3] == '0') {
+        out.erase(out.size() - 2, 1);
     }
     return out;
+}
+
+/// readIdle (modules.go:285-329): copies FD into OUT until EOF; poll waits at
+/// most IDLE for each read; more than LIMIT bytes is TooLarge and no byte for
+/// IDLE is Idle. The descriptor is left exactly as it is — its blocking mode
+/// belongs to the client.
+enum class ReadIdle { Ok, Idle, TooLarge, Io };
+
+struct ReadIdleResult {
+    ReadIdle kind = ReadIdle::Ok;
+    int errno_value = 0;
+    int64_t n = 0;
+};
+
+ReadIdleResult read_idle(int fd, std::chrono::milliseconds idle, int64_t limit, std::string *out) {
+    ReadIdleResult res;
+    std::vector<char> buf(1 << 20);
+    for (;;) {
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int waited = ::poll(&pfd, 1, static_cast<int>(idle.count()));
+        if (waited < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            res.kind = ReadIdle::Io;
+            res.errno_value = errno;
+            return res;
+        }
+        if (waited == 0) {
+            res.kind = ReadIdle::Idle;
+            return res;
+        }
+        const ssize_t got = ::read(fd, buf.data(), buf.size());
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN) {
+                continue;
+            }
+            res.kind = ReadIdle::Io;
+            res.errno_value = errno;
+            return res;
+        }
+        if (got == 0) {
+            return res;
+        }
+        if (res.n + got > limit) {
+            res.kind = ReadIdle::TooLarge;
+            return res;
+        }
+        out->append(buf.data(), static_cast<std::size_t>(got));
+        res.n += got;
+    }
 }
 
 /// time.Now() as slog's TextHandler writes the time attribute: RFC3339Nano
@@ -140,13 +195,34 @@ int exit_code_of(Kind kind) {
     return kExitFailure;
 }
 
-/// The class of a landed port's failure. A port states a refused argument as
-/// EINVAL, the errno of every usage sentence it carries (project.cpp
-/// "up: path ... must be absolute", purge_refusal, the project file's
-/// problems); every other failure is exit 1, which is exitCode's own
-/// fallthrough too. (No port reports a refusal — the class of exit 75 — for
-/// these two commands; see the note in request_updown.hpp.)
-Kind kind_of(const IoError &error) { return error.errno_value == EINVAL ? Kind::Usage : Kind::Other; }
+/// The class of a landed port's failure, read through Go's exitCode
+/// (main.go:185-200) wrappers: a refused argument is EINVAL (the errno of
+/// every usage sentence a port carries: project.cpp "up: path ... must be
+/// absolute", purge_refusal, the project file's problems), and a refusal is
+/// the errno of the sentence Go wraps in refusal{}:
+///
+///   - the busy up lock (project.cpp:462 "retry when it is done", EAGAIN;
+///     project.go upLockWithin) and its lock timeout (also EAGAIN here, as
+///     Go's upLock reports every lockFile failure by that sentence);
+///   - a stream a client stopped sending (ETIMEDOUT, Go's errIdle);
+///   - overlay_base.cpp's EAGAIN "up: ... (up --source from a checkout that
+///     has it)" (git_source.go:146 refusal{...}) and "the published line ...
+///     kept moving" (git_source.go:265 refusal{...});
+///   - the ledger's EDQUOT (overlay_base.cpp byte_refusal / entry_refusal).
+/// Everything else is exit 1, exitCode's own fallthrough.
+Kind kind_of(const IoError &error) {
+    switch (error.errno_value) {
+    case EINVAL:
+        return Kind::Usage;
+    case EAGAIN:
+    case ETIMEDOUT:
+    case EDQUOT:
+        return Kind::Refusal;
+    default:
+        break;
+    }
+    return Kind::Other;
+}
 
 // ---- the client's stderr: ops.go asyncWriter (524-590) ---------------------
 
@@ -623,6 +699,47 @@ std::optional<FlagSet> flag_set_of(const std::string &command) {
 
 // ---- the commands (main.go:449-467) ----------------------------------------
 
+/// spool (modules.go:241-274) as the up command uses it: WHAT's stream is
+/// copied under maxSpoolBytes into projects/.incoming, then dropped — this
+/// child reads it for its command's one use and nothing keeps the name, as
+/// Go's spooled *os.File is closed when up returns. Its three sentences are
+/// spool's; more than the bound is a usage error, no byte for IDLE a refusal.
+std::optional<std::pair<Kind, std::string>> spool_stream(const EngineConfig &cfg, int fd, std::string_view what,
+                                                         std::chrono::milliseconds idle, std::string &bytes) {
+    const int64_t limit = 16LL << 30; // maxSpoolBytes (modules.go:235-238)
+    const std::string dir = cfg.projects + "/.incoming";
+    std::error_code ignored;
+    std::filesystem::create_directories(dir, ignored);
+    if (!std::filesystem::is_directory(dir)) {
+        return std::make_pair(Kind::Other, "receive " + std::string(what) + ": " + dir + ": not a directory");
+    }
+    const std::string name = dir + "/" + std::string(what) + "-" + std::to_string(sysx::get_pid());
+    auto created = ovl::sys::stdfs::open(name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (!created) {
+        return std::make_pair(Kind::Other,
+                              "receive " + std::string(what) + ": " + IoError{created.error()}.to_string());
+    }
+    // Anonymous, as Go unlinks its CreateTemp name before the copy.
+    (void)ovl::sys::stdfs::remove_file(name);
+    bytes.clear();
+    const ReadIdleResult read = read_idle(fd, idle, limit, &bytes);
+    created->reset();
+    switch (read.kind) {
+    case ReadIdle::TooLarge:
+        return std::make_pair(Kind::Usage,
+                              "receive " + std::string(what) + ": more than " + std::to_string(limit) + " bytes");
+    case ReadIdle::Idle:
+        return std::make_pair(Kind::Refusal, "receive " + std::string(what) + ": the client sent nothing for " +
+                                                 go_duration(idle) + " (request_timeout_seconds); cut off");
+    case ReadIdle::Io:
+        return std::make_pair(Kind::Other,
+                              "receive " + std::string(what) + ": " + IoError{read.errno_value}.to_string());
+    case ReadIdle::Ok:
+        break;
+    }
+    return std::nullopt;
+}
+
 ProjectConfig project_config_of(const EngineConfig &cfg) {
     ProjectConfig out;
     out.layout.root = cfg.root;
@@ -679,14 +796,39 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
     }
     const int64_t objects_fd = set.integer("objects-fd", -1);
     const int64_t modules_fd = set.integer("modules-fd", -1);
-    const std::string file = read_fd_all(static_cast<int>(file_fd), 0);
+    // The project file: readClientFile (daemon.go:1656-1675, called on an up
+    // that carries descriptors at daemon.go:1231-1234), Go's maxRequest bound
+    // and its idle cut, the port of which git_source.go:29-40 repeats inside
+    // up. Both sentences are readClientFile's.
+    const auto idle = std::chrono::milliseconds(1000 * std::max<int64_t>(cfg.request_timeout_seconds, 1));
+    std::string file;
+    const ReadIdleResult read = read_idle(static_cast<int>(file_fd), idle, control::kMaxRequest, &file);
+    switch (read.kind) {
+    case ReadIdle::TooLarge:
+        return std::make_pair(Kind::Usage,
+                              "up: project file larger than " + std::to_string(control::kMaxRequest) + " bytes");
+    case ReadIdle::Idle:
+        return std::make_pair(Kind::Refusal, "up: the client sent no project file bytes for " + go_duration(idle) +
+                                                 " (request_timeout_seconds); cut off");
+    case ReadIdle::Io:
+        return std::make_pair(Kind::Other,
+                              "up: read the project file: " + IoError{read.errno_value}.to_string());
+    case ReadIdle::Ok:
+        break;
+    }
+    // objects and modules: spool (modules.go:241-274), which Go runs only on
+    // an up that is not busy (git_source.go:86-104).
+    std::optional<std::pair<Kind, std::string>> failure;
     std::string objects;
     if (objects_fd >= 0) {
-        objects = read_fd_all(static_cast<int>(objects_fd), 0);
+        failure = spool_stream(cfg, static_cast<int>(objects_fd), "objects", idle, objects);
     }
     std::string modules;
-    if (modules_fd >= 0) {
-        modules = read_fd_all(static_cast<int>(modules_fd), 0);
+    if (!failure && modules_fd >= 0) {
+        failure = spool_stream(cfg, static_cast<int>(modules_fd), "modules", idle, modules);
+    }
+    if (failure) {
+        return failure;
     }
     auto result =
         project_up(project_config_of(cfg), file, objects, modules_fd >= 0 ? &modules : nullptr, set.str("tip"));

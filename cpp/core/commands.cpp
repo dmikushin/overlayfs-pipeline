@@ -1878,6 +1878,7 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     cfg.user_quota = json_string(parsed.field("user_quota"));
     cfg.control = json_string(parsed.field("control"));
     cfg.line_max_bytes = json_int(parsed.field("line_max_bytes"), 0);
+    cfg.request_timeout_seconds = json_int(parsed.field("request_timeout_seconds"), 0);
     const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
     const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
     cfg.min_free_bytes = min_free < 0 ? 0 : static_cast<uint64_t>(min_free);

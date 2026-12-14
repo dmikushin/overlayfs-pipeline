@@ -37,6 +37,10 @@ struct EngineConfig {
     /// line_max_bytes (Go's Config.LineMaxBytes, 0: 1 MiB): the bound of one
     /// pending stderr line (ops.go setupLogging:141-146).
     int64_t line_max_bytes = 0;
+    /// request_timeout_seconds (Go's Config.RequestTimeoutSeconds): how long
+    /// a client may go without sending a byte of its request's streams
+    /// (readIdle, modules.go:285-329; validate requires at least 1).
+    int64_t request_timeout_seconds = 0;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
     /// log_max_bytes truncates the audit log's positioning header (Go's LogMaxBytes); log_keep is how many rotated

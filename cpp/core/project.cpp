@@ -956,6 +956,15 @@ void finish_releases(const Layout &layout) {
     }
 }
 
+
+/// git_source.go up after the client's streams are read and after the busy
+/// probe below: the journal, the purge it finishes, the claim, the up lock
+/// and the rest.
+std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cfg, const ProjectFile &spec,
+                                                         const std::string &file, std::string_view objects,
+                                                         const std::string *modules, std::string_view tip);
+
+/// git_source.go up: the file, the busy probe, then project_up_parsed.
 std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std::string_view file,
                                                   std::string_view objects, const std::string *modules,
                                                   std::string_view tip) {
@@ -965,13 +974,34 @@ std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std:
     if (file.size() > static_cast<std::size_t>(control::kMaxRequest)) {
         return fail(EINVAL, "up: project file larger than " + std::to_string(control::kMaxRequest) + " bytes");
     }
-    auto spec = parse_project_file(cfg, file);
-    if (!spec) {
-        return std::unexpected(spec.error());
+    auto parsed = parse_project_file(cfg, file);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
     }
-    auto journal = write_up_journal(cfg.layout, spec->project, sysx::get_pid());
+    // Git source.go:86-93: a second up of a project being brought up ends at
+    // once (75), before its upload is copied, and the lock is not held while
+    // the client's streams are read (a stalled stream must not hold the
+    // project). The probe is upLock's zero wait, so a held lock is the busy
+    // refusal never the lock wait.
+    {
+        auto probe = project_up_lock(cfg.layout, parsed->project, "bringing up");
+        if (!probe) {
+            return std::unexpected(probe.error());
+        }
+        probe->release();
+    }
+    return project_up_parsed(cfg, *parsed, std::string(file), objects, modules, tip);
+}
+
+/// git_source.go up after the client's streams are read and after the busy
+/// probe above: the journal, the purge it finishes, the claim, the up lock
+/// and the rest.
+std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cfg, const ProjectFile &spec,
+                                                         const std::string &file, std::string_view objects,
+                                                         const std::string *modules, std::string_view tip) {
+    auto journal = write_up_journal(cfg.layout, spec.project, sysx::get_pid());
     if (!journal) {
-        auto probe = project_up_lock(cfg.layout, spec->project, "bringing up");
+        auto probe = project_up_lock(cfg.layout, spec.project, "bringing up");
         if (!probe) {
             return std::unexpected(probe.error());
         }
@@ -982,17 +1012,17 @@ std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std:
     guard.hold = std::move(*journal);
     WS_KILL_POINT("up-journaled");
     {
-        auto lock = project_up_lock(cfg.layout, spec->project, "finishing a purge");
+        auto lock = project_up_lock(cfg.layout, spec.project, "finishing a purge");
         if (!lock) {
             return std::unexpected(lock.error());
         }
-        auto purged = run_purge(cfg.layout, spec->project);
+        auto purged = run_purge(cfg.layout, spec.project);
         lock->release();
         if (!purged) {
             return std::unexpected(purged.error());
         }
     }
-    if (auto claimed = claim(cfg.layout, recorded_claims(cfg), spec->project, spec->path, cfg.lock_wait); !claimed) {
+    if (auto claimed = claim(cfg.layout, recorded_claims(cfg), spec.project, spec.path, cfg.lock_wait); !claimed) {
         return std::unexpected(claimed.error());
     }
     struct ClaimBack {
@@ -1003,33 +1033,33 @@ std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std:
                 (void)ovl::sys::stdfs::remove_file(claim_path(cfg->layout, name));
             }
         }
-    } claim_back{&cfg, spec->project};
+    } claim_back{&cfg, spec.project};
     {
-        auto probe = project_up_lock(cfg.layout, spec->project, "bringing up");
+        auto probe = project_up_lock(cfg.layout, spec.project, "bringing up");
         if (!probe) {
             return std::unexpected(probe.error());
         }
         probe->release();
     }
-    auto lock = project_up_lock(cfg.layout, spec->project, "bringing up");
+    auto lock = project_up_lock(cfg.layout, spec.project, "bringing up");
     if (!lock) {
         return std::unexpected(lock.error());
     }
-    if (!spec->path.empty()) {
-        if (auto prepared = prepare_path(spec->path); !prepared) {
+    if (!spec.path.empty()) {
+        if (auto prepared = prepare_path(spec.path); !prepared) {
             return std::unexpected(prepared.error());
         }
     }
-    auto old = load_project(cfg, spec->project);
+    auto old = load_project(cfg, spec.project);
     const bool had = old.has_value();
     int64_t owner = had ? old->owner : 0;
-    const GitSourceProject source = git_project(cfg, *spec);
+    const GitSourceProject source = git_project(cfg, spec);
     auto repo_there = ovl::sys::stdfs::exists(source.repo);
     const bool repo_exists = repo_there && *repo_there;
     bool advanced = false;
     if (!repo_exists) {
         if (objects.empty()) {
-            return fail(EINVAL, "up: project " + spec->project +
+            return fail(EINVAL, "up: project " + spec.project +
                                     " is new; give its first published commit with --source REPO");
         }
         if (auto [uid, client] = peer_uid(); client) {
@@ -1045,8 +1075,8 @@ std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std:
             return std::unexpected(moved.error());
         }
         advanced = *moved;
-    } else if (!spec->path.empty()) {
-        auto published = published_of(source.repo, spec->project);
+    } else if (!spec.path.empty()) {
+        auto published = published_of(source.repo, spec.project);
         if (!published) {
             return std::unexpected(published.error());
         }
@@ -1059,40 +1089,40 @@ std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std:
     if (had) {
         epoch = old->epoch;
         fresh = old->down;
-        if (!spec->path.empty() && old->file.path != spec->path) {
+        if (!spec.path.empty() && old->file.path != spec.path) {
             ++epoch;
             fresh = true;
         }
     }
-    if (had && old->file_text == file && !fresh && !advanced && epoch == old->epoch && spec->path.empty()) {
-        auto published = published_of(source.repo, spec->project);
+    if (had && old->file_text == file && !fresh && !advanced && epoch == old->epoch && spec.path.empty()) {
+        auto published = published_of(source.repo, spec.project);
         if (!published) {
             return std::unexpected(published.error());
         }
         ProjectOutcome out;
         out.epoch = epoch;
         out.published = *published;
-        out.line = "project " + spec->project + " is up to date (epoch " + std::to_string(epoch) + ", published " +
+        out.line = "project " + spec.project + " is up to date (epoch " + std::to_string(epoch) + ", published " +
                    *published + ")\n";
         return out;
     }
-    if (!spec->path.empty() && !cfg.seed) {
-        return fail(ENOSYS, "up: source checkout of project " + spec->project +
+    if (!spec.path.empty() && !cfg.seed) {
+        return fail(ENOSYS, "up: source checkout of project " + spec.project +
                                 " is not registered in this slice");
     }
     bool seeded = false;
     std::string current;
     for (int attempt = 1;; ++attempt) {
-        auto tip_now = published_of(source.repo, spec->project);
+        auto tip_now = published_of(source.repo, spec.project);
         if (!tip_now) {
             return std::unexpected(tip_now.error());
         }
         current = *tip_now;
-        if (!spec->path.empty()) {
+        if (!spec.path.empty()) {
             ProjectRecord probe;
-            probe.name = spec->project;
+            probe.name = spec.project;
             probe.repo = source.repo;
-            probe.file = *spec;
+            probe.file = spec;
             probe.file_text = std::string(file);
             probe.epoch = epoch;
             probe.owner = owner;
@@ -1111,26 +1141,26 @@ std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std:
         if (!maintenance) {
             return std::unexpected(maintenance.error());
         }
-        auto state = state_lock(cfg, spec->project);
+        auto state = state_lock(cfg, spec.project);
         if (!state) {
             return std::unexpected(state.error());
         }
-        auto now = published_of(source.repo, spec->project);
+        auto now = published_of(source.repo, spec.project);
         if (!now) {
             return std::unexpected(now.error());
         }
-        if ((fresh || advanced) && !spec->path.empty() && *now != current) {
+        if ((fresh || advanced) && !spec.path.empty() && *now != current) {
             if (attempt >= 3) {
-                return fail(EAGAIN, "up: the published line of " + spec->project + " kept moving while its new epoch " +
+                return fail(EAGAIN, "up: the published line of " + spec.project + " kept moving while its new epoch " +
                                         std::to_string(epoch) + " was seeded; run up again");
             }
             continue;
         }
         const bool unchanged = had && old->file_text == file && !fresh && epoch == old->epoch && !seeded;
         ProjectRecord saved;
-        saved.name = spec->project;
+        saved.name = spec.project;
         saved.repo = source.repo;
-        saved.file = *spec;
+        saved.file = spec;
         saved.file_text = std::string(file);
         saved.epoch = epoch;
         saved.down = false;
@@ -1140,21 +1170,22 @@ std::expected<ProjectOutcome, IoError> project_up(const ProjectConfig &cfg, std:
             return std::unexpected(wrote.error());
         }
         WS_KILL_POINT("up-state-saved");
-        (void)remove_release_journal(cfg.layout, spec->project);
+        (void)remove_release_journal(cfg.layout, spec.project);
         ProjectOutcome out;
         out.epoch = epoch;
         out.published = *now;
         out.seeded = seeded;
         if (unchanged) {
-            out.line = "project " + spec->project + " is up to date (epoch " + std::to_string(epoch) + ", published " +
+            out.line = "project " + spec.project + " is up to date (epoch " + std::to_string(epoch) + ", published " +
                        *now + ")\n";
         } else {
-            out.line = "project " + spec->project + " is up (epoch " + std::to_string(epoch) + ", published " + *now +
+            out.line = "project " + spec.project + " is up (epoch " + std::to_string(epoch) + ", published " + *now +
                        ", seeded " + (seeded ? "true" : "false") + ")\n";
         }
         return out;
     }
 }
+
 
 std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, std::string_view name, bool purge) {
     auto lock = project_up_lock(cfg.layout, name, "going down");
