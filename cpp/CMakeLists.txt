@@ -296,7 +296,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
-    "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
+    "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/tmp/audit-work\"")
 # The release stamp tests assert against (identity_test.cpp): the commit of
 # this source tree, as a release build names it. -DWS_RELEASE_COMMIT overrides.
 # A tree with no commit is refused, not stamped "unknown": the test would then
@@ -311,4 +311,17 @@ if(NOT WS_RELEASE_COMMIT)
     endif()
 endif()
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
-gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
+# Every test's temp dirs live under $TMPDIR (see ws::test::TempDir in
+# tests/support.hpp), and nothing may go to /tmp. ctest gives each test this
+# value, so a plain `ctest` in the build dir uses it, not the caller's TMPDIR
+# and not /tmp. It is the same directory cpp/run-tests.sh creates and exports.
+set(WS_TEST_TMPDIR "${CMAKE_BINARY_DIR}/tmp")
+gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
+    PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+# The refusal: a test binary started with no TMPDIR must fail the test that asks
+# for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
+# is replaced here, which is also how a caller's TMPDIR stops mattering.
+add_test(NAME CTest.NoTmpdirFailsWhenAsked
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=TMPDIR -- "$<TARGET_FILE:wscore_tests>"
+        "--gtest_filter=TempDir.*")
+set_tests_properties(CTest.NoTmpdirFailsWhenAsked PROPERTIES WILL_FAIL TRUE)

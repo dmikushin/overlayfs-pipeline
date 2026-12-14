@@ -166,9 +166,15 @@ for c in "${configs[@]}"; do
     check_cache "$dir" "$c"
     cmake -S "$srcdir" -B "$dir" "${opts[@]}" "-DCMAKE_BUILD_TYPE=$build_type"
     cmake --build "$dir" "-j$jobs"
+    # Every test temp dir lives under TMPDIR (ws::test::TempDir refuses /tmp),
+    # and it belongs to this build directory. cpp/CMakeLists.txt gives ctest the
+    # same value; exporting it here also covers a test helper that reads it
+    # through the script's environment.
+    tmpdir=$dir/tmp
+    mkdir -p "$tmpdir"
     # -C names this configuration explicitly: ctest switches to multi-config as
     # soon as it is given --config, and Ninja then needs -C to find the tests.
-    if ! ctest --test-dir "$dir" -C "$build_type" --output-on-failure "${ctest_args[@]}"; then
+    if ! TMPDIR=$tmpdir ctest --test-dir "$dir" -C "$build_type" --output-on-failure "${ctest_args[@]}"; then
         failed+=("$c")
     fi
 done
