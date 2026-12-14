@@ -22,6 +22,7 @@
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
+#include "core/project.hpp"
 #include "core/sysx.hpp"
 #include "sys/io.hpp"
 #include "sys/stdfs.hpp"
@@ -31,7 +32,6 @@ namespace {
 
 constexpr std::string_view kStagePrefix = ".overlay-stage-";
 constexpr std::string_view kStageSuffix = ".upload";
-constexpr int64_t kMaxProjectName = 64;
 constexpr int64_t kMaxRequest = 64LL << 10;
 constexpr int kTmpfsMagic = 0x01021994;
 
@@ -86,23 +86,6 @@ std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
         }
     }
     return {};
-}
-
-bool project_name_ok(std::string_view name) {
-    if (name.empty() || name.size() > static_cast<std::size_t>(kMaxProjectName)) {
-        return false;
-    }
-    const auto head = static_cast<unsigned char>(name[0]);
-    if (!std::islower(head) && !std::isdigit(head)) {
-        return false;
-    }
-    for (char c : name) {
-        const auto u = static_cast<unsigned char>(c);
-        if (!std::islower(u) && !std::isdigit(u) && c != '-') {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool is_overlay_stage(std::string_view name) {
@@ -1054,99 +1037,14 @@ std::expected<void, IoError> save_project(const OverlayConfig &cfg, const Overla
     return atomic_write(record_path(cfg, project.name), body);
 }
 
-struct ParsedFile {
-    std::string project;
-    std::string path;
-    std::string restart;
-    int64_t version = 0;
-};
-
-std::expected<ParsedFile, IoError> parse_project_file(std::string_view text);
-
-
-std::expected<ParsedFile, IoError> parse_project_file(std::string_view text) {
-    ParsedFile out;
-    bool saw_project = false;
-    bool saw_path = false;
-    bool saw_version = false;
-    bool saw_restart = false;
-    std::size_t i = 0;
-    while (i < text.size()) {
-        std::size_t nl = text.find('\n', i);
-        if (nl == std::string_view::npos) {
-            nl = text.size();
-        }
-        std::string_view line = text.substr(i, nl - i);
-        if (!line.empty() && line.back() == '\r') {
-            line.remove_suffix(1);
-        }
-        i = nl < text.size() ? nl + 1 : text.size();
-        if (line.empty() || line.starts_with('#')) {
-            continue;
-        }
-        const std::size_t colon = line.find(':');
-        if (colon == std::string_view::npos) {
-            return std::unexpected(err_text(EINVAL, "up: project file: a line is not key: value"));
-        }
-        std::string_view key = line.substr(0, colon);
-        std::string_view value = line.substr(colon + 1);
-        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-            value.remove_prefix(1);
-        }
-        if (key == "project") {
-            out.project = std::string(value);
-            saw_project = true;
-        } else if (key == "path") {
-            out.path = std::string(value);
-            saw_path = true;
-        } else if (key == "version") {
-            if (value.empty() || value.find_first_not_of("0123456789") != std::string_view::npos) {
-                return std::unexpected(err_text(EINVAL, "up: project file: version is not an integer"));
-            }
-            out.version = 0;
-            for (char c : value) {
-                out.version = out.version * 10 + (c - '0');
-            }
-            saw_version = true;
-        } else if (key == "restart") {
-            out.restart = std::string(value);
-            saw_restart = true;
-        } else if (key == "folder") {
-            // Nested YAML is not this slice's parser. A bare scalar is accepted
-            // so a file the engine would accept is not refused for a key this
-            // slice does not act on.
-            if (value.empty()) {
-                return std::unexpected(err_text(
-                    EINVAL, "up: project file: nested key folder is not parsed by the overlay slice"));
-            }
-        } else {
-            return std::unexpected(err_text(EINVAL, "up: project file: field " + std::string(key) + " not found"));
-        }
-    }
-    if (!saw_project || !saw_path || !saw_version) {
-        return std::unexpected(err_text(EINVAL, "up: project file must name version, project and path"));
-    }
-    if (!saw_version || out.version != 1) {
-        return std::unexpected(err_text(EINVAL, "version must be 1, got " + std::to_string(out.version)));
-    }
-    if (saw_restart && out.restart != "no" && out.restart != "unless-stopped") {
-        return std::unexpected(err_text(EINVAL, "restart must be no or unless-stopped, got \"" +
-                                                    clip_client(out.restart) + "\""));
-    }
-    if (!project_name_ok(out.project)) {
-        return std::unexpected(err_text(EINVAL, "project " + clip_client(out.project) +
-                                                    " must match ^[a-z0-9][a-z0-9-]{0,63}$"));
-    }
-    for (const std::string_view prefix : {"flat-", "build-", "ckpt-", "arch-", "rest-"}) {
-        if (out.project.starts_with(prefix)) {
-            return std::unexpected(err_text(EINVAL, "project \"" + clip_client(out.project) + "\" starts with " +
-                                                        std::string(prefix) + ", a reserved snapshot prefix"));
-        }
-    }
-    if (out.path.empty() || out.path.front() != '/') {
-        return std::unexpected(err_text(EINVAL, "path " + clip_client(out.path) + " must be an absolute canonical path"));
-    }
-    return out;
+// The ProjectConfig ws::parse_project_file checks a file against (project_paths
+// and layout are all it reads). Go's overlayUp hands its own cfg to
+// parseProjectFile, so overlay_up passes these two fields.
+ProjectConfig parser_config_of(const OverlayConfig &cfg) {
+    ProjectConfig parsed;
+    parsed.layout = cfg.layout;
+    parsed.project_paths = cfg.project_paths;
+    return parsed;
 }
 
 std::expected<void, IoError> prepare_path(std::string_view path) {
@@ -1981,7 +1879,11 @@ std::expected<OverlayUpResult, IoError> overlay_up(const OverlayConfig &cfg, int
     if (static_cast<int64_t>(file_bytes->size()) > kMaxRequest) {
         return std::unexpected(err_text(EINVAL, "up: project file larger than " + std::to_string(kMaxRequest) + " bytes"));
     }
-    auto spec = parse_project_file(*file_bytes);
+    // R14: one project-file parser, the libyaml one, for up and for every other
+    // reader. Go's overlayUp calls parseProjectFile(cfg, data) like project up.
+    ProjectConfig parsed_with = parser_config_of(cfg);
+    parsed_with.config_path = "the overlay base's config";
+    auto spec = ws::parse_project_file(parsed_with, *file_bytes);
     if (!spec) {
         return std::unexpected(spec.error());
     }
