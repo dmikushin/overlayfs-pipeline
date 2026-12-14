@@ -336,12 +336,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
-    "WS_TEST_DIR=\"${WS_TEST_TMPDIR}/audit-work\""
-    # The process table, for the case that holds ws::test::process_state and
-    # ws::test::proc_stat_field to it directly: those two are what the leak
-    # check reads a start clock from, so they are checked against /proc, not
-    # only against each other.
-    "WS_PROC=\"/proc\"")
+    "WS_TEST_DIR=\"${WS_TEST_TMPDIR}/audit-work\"")
 # The release stamp tests assert against (identity_test.cpp): the commit of
 # this source tree, as a release build names it. -DWS_RELEASE_COMMIT overrides.
 # A tree with no commit is refused, not stamped "unknown": the test would then

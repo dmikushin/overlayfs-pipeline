@@ -793,7 +793,7 @@ TEST(Handover, NoProcessOutlivesItsTest) {
     ws::test::TempDir dir;
     const std::string log = dir("control.log");
 
-    // The two /proc reads the check decides on, against the process that is
+    // The two /proc reads the decision rests on, against the process that is
     // certainly running: this one. A PID that is gone has neither a state nor
     // a start clock (below, once one is gone).
     EXPECT_NE(ws::test::process_state(::getpid()), 'Z');
