@@ -6,7 +6,16 @@
 // directory. What is checked is the command boundary: the result line, the
 // names the plan removes, the exit status, the refusals (the config, the
 // command line, the store), the quiet request's silence, and that the sweep
-// went through ws::gc_sweep (the removal and the maintenance stamp).
+// went through ws::gc_sweep (the removal, the lease prune, the maintenance
+// stamp).
+//
+// Every expected line below is Go's own output for the same command, recorded
+// on this host by the w8a5 probe (/home/marcusmae/scratch/wst/w8a5/goprobe/
+// f2_sweep.sh, f3_order.sh; Go built from this tree). The expected text is
+// Go's with time, invocation and pid folded to <time>, <invocation> and <pid>
+// -- the fold the recorder applied to its own Go lines, applied by fold()
+// below to the child's line the same way, so the two are compared as Go
+// wrote them and not as this build does.
 
 #include <fcntl.h>
 #include <sys/prctl.h>
@@ -77,30 +86,31 @@ ChildRun request_child(const std::vector<std::string> &argv, const std::vector<s
     return run;
 }
 
-// The RECORDS of stderr -- the time= lines -- each with its volatile values
-// folded: time=<time>, invocation=<invocation>, pid=<pid> (the shape the Go
-// probe recorded). The id line is not a record and is not among them.
-std::vector<std::string> records_of(const std::string &stderr) {
+// One line with its volatile values folded, as the Go probe folded its own
+// lines: the record's time= token to time=<time>, invocation= to
+// <invocation> and pid= to <pid>. Everything else stays the bytes written.
+std::string fold(std::string line) {
+    const auto fold_token = [&line](const std::string &key, const std::string &to) {
+        for (std::size_t k = line.find(key); k != std::string::npos; k = line.find(key, k + to.size())) {
+            const std::size_t stop = line.find(' ', k);
+            line.replace(k, (stop == std::string::npos ? line.size() : stop) - k, to);
+        }
+    };
+    fold_token("time=", "time=<time>");
+    fold_token("invocation=", "invocation=<invocation>");
+    fold_token("pid=", "pid=<pid>");
+    return line;
+}
+
+// stderr split into lines, each folded. A trailing newline makes no empty
+// last line (the probes compared the lines Go wrote, the newline apart).
+std::vector<std::string> lines_of(const std::string &stderr) {
     std::vector<std::string> out;
     for (std::size_t at = 0; at < stderr.size();) {
         const std::size_t nl = stderr.find('\n', at);
         const std::size_t end = nl == std::string::npos ? stderr.size() : nl;
-        std::string line = stderr.substr(at, end - at);
+        out.push_back(fold(stderr.substr(at, end - at)));
         at = end + 1;
-        if (!line.starts_with("time=")) {
-            continue;
-        }
-        if (const std::size_t stop = line.find(' '); stop != std::string::npos) {
-            line.replace(0, stop, "time=<time>");
-        }
-        for (const char *name : {"invocation", "pid"}) {
-            const std::string key = std::string(name) + "=";
-            if (const std::size_t k = line.find(key); k != std::string::npos) {
-                const std::size_t stop = line.find(' ', k);
-                line.replace(k, (stop == std::string::npos ? line.size() : stop) - k, key + "<" + name + ">");
-            }
-        }
-        out.push_back(std::move(line));
     }
     return out;
 }
@@ -108,6 +118,11 @@ std::vector<std::string> records_of(const std::string &stderr) {
 std::vector<std::pair<std::string, std::string>> daemon_env() {
     return {{"BUILD_SNAPSHOTTER_REQUEST", "0123456789ab"}};
 }
+
+// The id line the daemon's setupLogging writes for a request that names one
+// (ops.go:99-107): Go's own line, measured (w8a5 probe f2_sweep.sh), with the
+// id the request has.
+constexpr const char *kIdLine = "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)";
 
 // A config valid for Go's loader as well as this one (config.go:300-417): the
 // keys the sweep reads, and the ones validate requires, which Go refuses at
@@ -143,6 +158,27 @@ void commit_snapshot(ws::SnapshotStore &store, const std::string &name, const st
     }
 }
 
+// The lease file Go's daemon keeps for a snapshot (gc.go:125-142's
+// <state>/leases/<key>.lease), empty, as `serve` leaves it: the w8a5 probe's
+// store has one per snapshot (pop/state/leases/{alpha,beta,rootname}.lease)
+// and Go's -apply over it removes the two of the removed tree
+// (leases_removed=2, f2_sweep.sh). This store writes none of its own, so the
+// fixture lays them out.
+void lease_file(const ws::test::TempDir &dir, const std::string &key) {
+    std::filesystem::create_directories(dir("state/leases"));
+    std::ofstream file(dir("state/leases/" + key + ".lease"), std::ios::binary | std::ios::trunc);
+}
+
+std::vector<std::string> lease_names(const ws::test::TempDir &dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(dir("state/leases"), ec)) {
+        names.push_back(entry.path().filename().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
 std::vector<std::string> names_of(ws::SnapshotStore &store) {
     std::vector<std::string> names;
     auto walked = store.walk([&](const ws::SnapInfo &info) -> std::expected<void, ws::SnapError> {
@@ -160,6 +196,19 @@ ws::SnapshotStore open_store(const std::string &root) {
     return opened ? std::move(*opened) : ws::SnapshotStore{};
 }
 
+// The store the w8a5 probe swept: rootname over alpha and beta, each over the
+// empty parent, the three lease files beside it (f2_sweep.sh's `pop`).
+void populate(const ws::test::TempDir &dir) {
+    ws::SnapshotStore store = open_store(dir("root"));
+    commit_snapshot(store, "alpha", "");
+    commit_snapshot(store, "beta", "");
+    commit_snapshot(store, "rootname", "");
+    store.close();
+    for (const char *key : {"alpha", "beta", "rootname"}) {
+        lease_file(dir, key);
+    }
+}
+
 } // namespace
 
 // The corpus case (tests/protocol/sweep.golden), without the config file:
@@ -171,8 +220,7 @@ TEST(ControlSweepGoValues, NoRootsIsExitOneWithTheResultLine) {
     const ChildRun run = request_child({"sweep", "-config", config}, daemon_env());
     EXPECT_EQ(run.code, 1) << run.err;
     EXPECT_EQ(run.out, "kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
-    EXPECT_TRUE(contains(run.err, "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n"))
-        << run.err;
+    EXPECT_TRUE(contains(run.err, std::string(kIdLine) + "\n")) << run.err;
     const std::string refusal =
         "msg=\"sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to "
         "reclaim every unleased snapshot without -everything\"";
@@ -182,44 +230,42 @@ TEST(ControlSweepGoValues, NoRootsIsExitOneWithTheResultLine) {
     EXPECT_TRUE(contains(run.err, " exit=1\n")) << run.err;
 }
 
-// A dry run over a store with removable snapshots: the request child prints
-// the first batch's plan names before the result line, as Go's daemon does
-// for the same request (the w8a Go probe s1_names.sh, socket shape:
-// stdout "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0
-// leases_removed=0 apply=false\n", exit 0), and removes nothing. Go prints
-// the same two names, in that order, for the same store and root run as an
-// operator's own `sweep -config FILE rootname` (probe w8a3/sweep-go).
+// A dry run over the probe's store: the request child prints the first
+// batch's plan names before the result line and removes nothing. Go's own
+// output for these two lines over this store is the w8a5 probe's
+// socket-dry / operator-dry rows (f2_sweep.sh): "alpha\nbeta\nkept=1
+// eligible=2 removed=0 failed=0 left=0 leases_removed=0 apply=false", exit 0,
+// the id line, then "sweep planned" and "sweep finished" on stderr.
 TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
-    {
-        ws::SnapshotStore store = open_store(dir("root"));
-        commit_snapshot(store, "alpha", "");
-        commit_snapshot(store, "beta", "");
-        commit_snapshot(store, "rootname", "");
-        store.close();
-    }
+    populate(dir);
     const ChildRun run = request_child({"sweep", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
-    // The INFO records Go's sweep writes on stderr, in its order (gc.go:266,
-    // 347), measured for this request against Go's workspaced on this host
-    // (w8a5 probe f2_sweep.sh). The request's id is the record's request=.
-    const std::string request = "0123456789ab";
-    EXPECT_EQ(records_of(run.err),
+    // The whole of stderr: Go writes these three lines and no other (w8a5
+    // probe f2_sweep.sh, operator-dry, Go's record with its time, invocation
+    // and pid folded by the recorder).
+    EXPECT_EQ(lines_of(run.err),
               (std::vector<std::string>{
-                  "level=INFO msg=\"sweep planned\" component=workspaced op=sweep request=" + request +
-                      " invocation=<invocation> pid=<pid> roots=rootname kept=1 eligible=2 apply=false",
-                  "level=INFO msg=\"sweep finished\" component=workspaced op=sweep request=" + request +
-                      " invocation=<invocation> pid=<pid> kept=1 eligible=2 removed=0 failed=0 leases_removed=0 apply=false"}))
+                  kIdLine,
+                  "time=<time> level=INFO msg=\"sweep planned\" component=workspaced op=sweep "
+                  "request=0123456789ab invocation=<invocation> pid=<pid> roots=rootname kept=1 eligible=2 "
+                  "apply=false",
+                  "time=<time> level=INFO msg=\"sweep finished\" component=workspaced op=sweep "
+                  "request=0123456789ab invocation=<invocation> pid=<pid> kept=1 eligible=2 removed=0 failed=0 "
+                  "leases_removed=0 apply=false"}))
         << run.err;
     ws::SnapshotStore store = open_store(dir("root"));
     EXPECT_EQ(names_of(store), (std::vector<std::string>{"alpha", "beta", "rootname"}));
     store.close();
+    // A dry run prunes nothing: all three lease files stay.
+    EXPECT_EQ(lease_names(dir), (std::vector<std::string>{"alpha.lease", "beta.lease", "rootname.lease"}));
 }
 
 // A quiet request is told nothing (ops.go:105): no id line, the log line
-// still.
+// still (w8a5 probe f2_sweep.sh's socket-quiet row: records equal to the
+// naming request's, the id line absent).
 TEST(ControlSweepGoValues, QuietRequestHasNoIdLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
@@ -229,49 +275,45 @@ TEST(ControlSweepGoValues, QuietRequestHasNoIdLine) {
     EXPECT_EQ(run.code, 1) << run.err;
     EXPECT_FALSE(contains(run.err, "workspaced: request")) << run.err;
     EXPECT_TRUE(contains(run.err, "sweep has no roots")) << run.err;
+    EXPECT_TRUE(contains(run.err, " op=sweep request=0123456789ab invocation=")) << run.err;
 }
 
 // -apply: the plan's names are printed first, one per line, then the result
-// line that counts them (main.go:540-545), the names are removed
-// leaf-first, and the maintenance stamp is written.
+// line that counts them (main.go:540-545), the names are removed leaf-first,
+// the removed tree's lease files are pruned and the maintenance stamp is
+// written.
 //
-// What Go prints for the same command line on the same store, recorded by
-// the w8a Go probe s1_names.sh (the same layout, root `rootname` over alpha
-// and beta): "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0
-// leases_removed=0 apply=true\n", exit 0.
+// Go's own output over the probe's store (w8a5 probe f2_sweep.sh,
+// operator-apply): stdout "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0
+// left=0 leases_removed=2 apply=true\n", and stderr the id line, "sweep
+// planned", one "snapshot removed" per name in removal order, and "sweep
+// finished".
 TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
-    {
-        ws::SnapshotStore store = open_store(dir("root"));
-        commit_snapshot(store, "alpha", "");
-        commit_snapshot(store, "beta", "");
-        commit_snapshot(store, "rootname", "");
-        store.close();
-    }
+    populate(dir);
     const ChildRun run = request_child({"sweep", "-apply", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
-    EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0 leases_removed=0 apply=true\n");
-    // Go's records for this command line (w8a5 probe f2_sweep.sh,
-    // operator-apply): the plan, each removal (gc.go:323, after the kill
-    // point) and the finish. leases_removed counts this tree's lease files,
-    // a store-level number the C++ store's own prune answers.
-    const std::string request = "0123456789ab";
-    const std::string tail = " invocation=<invocation> pid=<pid>";
-    const std::vector<std::string> records = records_of(run.err);
-    ASSERT_EQ(records.size(), 4u) << run.err;
-    EXPECT_EQ(records[0], "level=INFO msg=\"sweep planned\" component=workspaced op=sweep request=" + request +
-                              tail + " roots=rootname kept=1 eligible=2 apply=true");
-    EXPECT_EQ(records[1], "level=INFO msg=\"snapshot removed\" component=workspaced op=sweep request=" + request +
-                              tail + " snapshot=alpha kind=Committed parent=\"\"");
-    EXPECT_EQ(records[2], "level=INFO msg=\"snapshot removed\" component=workspaced op=sweep request=" + request +
-                              tail + " snapshot=beta kind=Committed parent=\"\"");
-    EXPECT_EQ(records[3].rfind("msg=\"sweep finished\"", 0), 14u) << records[3];
-    EXPECT_NE(records[3].find(" apply=true"), std::string::npos) << records[3];
+    EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0 leases_removed=2 apply=true\n");
+    EXPECT_EQ(lines_of(run.err),
+              (std::vector<std::string>{
+                  kIdLine,
+                  "time=<time> level=INFO msg=\"sweep planned\" component=workspaced op=sweep "
+                  "request=0123456789ab invocation=<invocation> pid=<pid> roots=rootname kept=1 eligible=2 "
+                  "apply=true",
+                  "time=<time> level=INFO msg=\"snapshot removed\" component=workspaced op=sweep "
+                  "request=0123456789ab invocation=<invocation> pid=<pid> snapshot=alpha kind=Committed parent=\"\"",
+                  "time=<time> level=INFO msg=\"snapshot removed\" component=workspaced op=sweep "
+                  "request=0123456789ab invocation=<invocation> pid=<pid> snapshot=beta kind=Committed parent=\"\"",
+                  "time=<time> level=INFO msg=\"sweep finished\" component=workspaced op=sweep "
+                  "request=0123456789ab invocation=<invocation> pid=<pid> kept=1 eligible=2 removed=2 failed=0 "
+                  "leases_removed=2 apply=true"}))
+        << run.err;
     ws::SnapshotStore store = open_store(dir("root"));
     EXPECT_EQ(names_of(store), (std::vector<std::string>{"rootname"}));
     store.close();
-    // `kept` stays: the operator named it as a root.
+    // `kept` stays, and its lease with it: the operator named it as a root.
+    EXPECT_EQ(lease_names(dir), (std::vector<std::string>{"rootname.lease"}));
     const std::string stamp = ws::test::read_file(dir("state/maintenance.stamp"));
     EXPECT_FALSE(stamp.empty()) << "the sweep writes state/maintenance.stamp";
     EXPECT_EQ(stamp.find_first_not_of("0123456789\n"), std::string::npos) << stamp;
@@ -284,39 +326,35 @@ TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
 // command prefix; main.go:350-354, 415). The refusal happens before
 // setupLogging (main.go:386), so there is no id line and the record carries
 // no op, request, invocation or pid: Go's own output on this host for the
-// same command (w8a5 probe f3_order.sh, the operator's form and the top of a
-// daemon request alike).
+// same command at the top of a daemon request (w8a5 probe f3_order.sh,
+// flag-unknown-top) is exactly these bytes, on stderr, nothing on stdout.
 TEST(ControlSweepGoValues, UnknownFlagIsExitTwo) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     const ChildRun run = request_child({"sweep", "-verbose", "-config", config}, daemon_env());
     EXPECT_EQ(run.code, 2) << run.err;
     EXPECT_EQ(run.out, "") << run.out;
-    const std::string wanted =
-        "flag provided but not defined: -verbose\n"
-        "Usage of sweep:\n"
-        "  -apply\n"
-        "    \tperform removals; without it only the plan is printed\n"
-        "  -config string\n"
-        "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
-        "  -everything\n"
-        "    \tallow a sweep with no roots at all\n";
-    EXPECT_EQ(run.err.compare(0, wanted.size(), wanted), 0) << run.err;
-    // The record after it, its time folded.
-    ASSERT_GT(run.err.size(), wanted.size()) << run.err;
-    std::string logged = run.err.substr(wanted.size());
-    if (const std::size_t t = logged.find("time="); t == 0) {
-        logged.erase(0, logged.find(' '));
-    }
-    EXPECT_EQ(logged, "level=ERROR msg=\"flag provided but not defined: -verbose\" component=workspaced exit=2\n")
-        << logged;
+    EXPECT_EQ(lines_of(run.err),
+              (std::vector<std::string>{
+                  "flag provided but not defined: -verbose",
+                  "Usage of sweep:",
+                  "  -apply",
+                  "    \tperform removals; without it only the plan is printed",
+                  "  -config string",
+                  "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)",
+                  "  -everything",
+                  "    \tallow a sweep with no roots at all",
+                  "time=<time> level=ERROR msg=\"flag provided but not defined: -verbose\" component=workspaced "
+                  "exit=2"}))
+        << run.err;
 }
 
 // -h and -help are flag.ErrHelp: the usage alone, once, and exit 0 (the
 // dispatch returns nil on ErrHelp, main.go:350-353). The usage is printed
 // before setupLogging, so no id line precedes it: Go's own output on this
-// host for `sweep -h -config FILE` is the usage on stderr, nothing on
-// stdout, exit 0 (w8a5 probe f3_order.sh).
+// host at the top of a daemon request for `sweep -h -config FILE` is the
+// usage on stderr, nothing on stdout, exit 0 (w8a5 probe f3_order.sh,
+// help-h-top).
 TEST(ControlSweepGoValues, HelpPrintsTheUsageOnceAndExitsZero) {
     for (const char *flag : {"-h", "-help"}) {
         ws::test::TempDir dir;
@@ -337,7 +375,12 @@ TEST(ControlSweepGoValues, HelpPrintsTheUsageOnceAndExitsZero) {
 }
 
 // No -config and no $BUILD_SNAPSHOTTER_CONFIG is Go's loadConfig usage
-// refusal (config.go:243), exit 2.
+// refusal (config.go:243), exit 2, recorded before setupLogging, so no id
+// line and no op/request/invocation/pid. (Go's dispatch has one earlier gate:
+// a client command with none named is the workspace program's, main.go:238-246.
+// This case is the operator's own `sweep` with the flag and the variable both
+// absent but the daemon's request context present, which is the config
+// loader's own refusal; the gate's sentence is not exercised here.)
 TEST(ControlSweepGoValues, MissingConfigIsExitTwo) {
     ws::test::TempDir dir;
     auto env = daemon_env();
@@ -347,6 +390,7 @@ TEST(ControlSweepGoValues, MissingConfigIsExitTwo) {
     EXPECT_TRUE(contains(run.err, "msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create "
                                   "one with `init`)\""))
         << run.err;
+    EXPECT_FALSE(contains(run.err, "workspaced: request")) << run.err;
 }
 
 // A store that does not open is Go's "open snapshot store" sentence with

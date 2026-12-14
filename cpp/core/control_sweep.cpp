@@ -454,11 +454,14 @@ std::string go_rune_quote(std::string_view text) {
             ++at;
             continue;
         }
-        // An invalid byte is utf8.RuneError, which strconv.Quote writes as
-        // the replacement character (quote.go's width == 1 case).
+        // An invalid UTF-8 sequence is strconv.Quote's width == 1 case
+        // (quote.go: `\x%02x` per byte: Go's own audit record for a
+        // format_version of "\xff2" reads \"\\xff2\", w8ar probe
+        // s10/ff-2/requests/0123456789ab.log), not the replacement
+        // character: only DecodeRune's callers, which replace, see U+FFFD.
         const auto [rune, width] = decode_rune(text, at);
-        if (width == 1) {
-            out += "\xef\xbf\xbd";
+        if (width == 1 && rune == 0xfffd) {
+            escape("\\x%02x", static_cast<unsigned char>(text[at]));
             at += 1;
             continue;
         }
