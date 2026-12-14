@@ -42,6 +42,10 @@ std::vector<JournalPoint> journal_points() {
         {"daemon-project", "down-state-saved", env, "project.cpp:ws::project_down"},
         {"daemon-project", "down-released-one", env, "project.cpp:ws::release_project_snapshots"},
         {"daemon-up-existing", "up-seeded", env, "project.cpp:ws::project_up"},
+        // journalpoints.go:64-65, daemon-store: sweep's removal, pruneLeases'
+        // unlink. Subsequence of journalPoints() (gc.go:321, gc.go:379).
+        {"daemon-store", "sweep-removed", env, "gc_sweep.cpp:ws::gc_sweep"},
+        {"daemon-store", "prune-lease-removed", env, "gc_sweep.cpp:ws::prune_leases"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-pins", "modules-ref-created", env, "modules.cpp:ws::receive_modules"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},

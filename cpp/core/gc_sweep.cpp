@@ -264,21 +264,6 @@ std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcS
         return GcLeaseFact{GcLease::Free};
     };
 
-    // gc.go:144-157: flat-<base> probes leasePath(cfg, base), i.e.
-    // leaseKey(base), and closes that file at once (gc.go:150-156): it is not
-    // recorded, so it never protects base's own record.
-    auto probe_base = [&](std::string_view base) -> GcLeaseFact {
-        // gc.go:147-156 opens leasePath(cfg, base) and closes that file at
-        // once, storing nothing in plan.leases.
-        const std::string key = gc_lease_key(base);
-        const std::string path = join_path(lease_dir(cfg), key + ".lease");
-        LeaseProbe probed = probe(path);
-        if (probed.err != 0) {
-            throw ProbeFailure{"probe lease of " + std::string(base) + ": " + IoError(probed.err).to_string()};
-        }
-        return GcLeaseFact{probed.held ? GcLease::Held : GcLease::Free};
-    };
-
     auto views = folder_views(cfg);
     if (!views) {
         return std::unexpected(std::move(views.error()));
@@ -289,7 +274,7 @@ std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcS
     world.generations = std::move(*generations);
     world.views = std::move(*views);
     world.probe = probe_key;
-    world.probe_base = probe_base;
+    
     std::expected<GcPlan, std::string> planned = std::unexpected(std::string());
     try {
         planned = gc_plan_sweep(world, roots, everything);

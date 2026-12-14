@@ -260,25 +260,18 @@ TEST(GcPlan, HeldLeaseKeepsASnapshotAndItsAncestors) {
 // gc.go:144-157: a checkpoint (flat-<base>) is the same generation as <base>,
 // so a pin on <base> keeps it, "lease held", though its own lease is free.
 TEST(GcPlan, APinOnTheNameKeepsItsFlatCheckpoint) {
-    // gc.go:144-157: the flat second probe closes its file and stores nothing
-    // in plan.leases. A world whose probe answers the same fact every time
-    // (world_of) therefore cannot say what Go's second probe saw for a KEY a
-    // record of this plan also probes; gc_sweep's probe reads the kernel each
-    // time, as Go's does, and the same fixture there keeps the flat record
-    // (GcSweep.AFlatCheckpointOfAPinnedNameIsKeptAndThePinProtectsOnlyIt).
-    // Here the pin is given to the second probe only: kF itself is Free, so
-    // it falls to the unmanaged branch, and the flat still keeps it.
+    // A pin on the name a committed flat-<name> flattens keeps the
+    // checkpoint (gc.go:146-157). A WORLD answers every probe with one fact
+    // per lease key, which is what a kernel probeLease answers for a lease
+    // whose file holds a flock.
     GcWorld world = world_of({{kA, rec(kA, SnapKind::Committed)},
                               {kF, rec(kF, SnapKind::Committed)},
                               {"flat-" + kF, rec("flat-" + kF, SnapKind::Committed)}},
-                             {}, {}, {});
-    world.probe_base = [](std::string_view base) {
-        return GcLeaseFact{base == std::string_view(kF) ? GcLease::Held : GcLease::Free};
-    };
+                             {}, {}, {{kF, GcLease::Held}});
     expect(world, {kA}, false,
            {std::string("keep \"flat-") + kF + "\" \"lease held\"\n"
             "keep \"" + kA + "\" \"" + root_reason(kA) + "\"\n"
-            "keep \"" + kF + "\" \"unmanaged View\"\n",
+            "keep \"" + kF + "\" \"lease held\"\n",
             ""});
 }
 

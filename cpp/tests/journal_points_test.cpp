@@ -127,6 +127,8 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-project\tdown-state-saved\t" + env + "\tproject.cpp:ws::project_down\n"
         "daemon-project\tdown-released-one\t" + env + "\tproject.cpp:ws::release_project_snapshots\n"
         "daemon-up-existing\tup-seeded\t" + env + "\tproject.cpp:ws::project_up\n"
+        "daemon-store\tsweep-removed\t" + env + "\tgc_sweep.cpp:ws::gc_sweep\n"
+        "daemon-store\tprune-lease-removed\t" + env + "\tgc_sweep.cpp:ws::prune_leases\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-pins\tmodules-ref-created\t" + env + "\tmodules.cpp:ws::receive_modules\n"
         "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"

@@ -104,16 +104,9 @@ struct GcWorld {
     std::vector<std::string> generations;
     /// folderViews (gc.go:113): view name -> folder id.
     std::map<std::string, std::string> views;
-    /// probeLease for a lease key (gc.go:132-142). GcLeaseFact has no error
-    /// channel; a caller whose probe can fail (gc_sweep's kernel probe)
-    /// reports the failure out of band and makes this return the fact as if
-    /// the probe had not failed.
+    /// probeLease for a lease key (gc.go:132-157). Only a failed probe exists
+    /// as a failure in planSweep; the fact is what the decisions read.
     std::function<GcLeaseFact(std::string_view lease_key)> probe;
-    /// probeLease(leasePath(cfg, base)) (gc.go:147), the SECOND probe of a
-    /// flat-<base> name: BASE is the name without its leading "flat-" and
-    /// leaseKey applies to it (gc_lease_key). Empty means no second probe:
-    /// the key probe of gc.go:132 already answered for that key.
-    std::function<GcLeaseFact(std::string_view base)> probe_base;
 };
 
 /// The planSweep outcome that is pure: keep (name -> reason) and order

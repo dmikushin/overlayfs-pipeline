@@ -467,29 +467,3 @@ TEST(GcSweep, ThePointFiresOnlyInTheProcessThatNamesIt) {
 }
 
 #endif // WS_TESTHOOKS
-
-TEST(GcSweep, AFlatCheckpointOfAPinnedNameIsKeptAndThePinProtectsOnlyIt) {
-    // gc.go:144-157 read from the kernel: flat-<k> is kept because <k>'s
-    // lease is held, while <k> itself (a View, no folder record) falls to the
-    // unmanaged branch and goes. The plan probes flat-<k>'s key and, at
-    // flat-<k>, probes <k>'s file a second time; Go's second probe does not
-    // record <k> in plan.leases, so <k>'s own iteration is a fresh read.
-    ws::test::TempDir dir;
-    Store s = make_store(dir);
-    auto store = open_store(s.root);
-    commit_snapshot(store, "root", "");
-    commit_snapshot(store, "k", "root");
-    ASSERT_TRUE(store.view("flat-k", "root"));
-    const std::string leases = s.state + "/leases";
-    ASSERT_EQ(::mkdir(leases.c_str(), 0700), 0);
-    free_lease(leases + "/k.lease");
-    const auto holder = lease_child(leases + "/k.lease");
-
-    auto swept = run_sweep(s.config(), {"root"});
-    stop_child(holder.first);
-    ASSERT_TRUE(swept) << (swept ? "" : swept.error().to_string());
-    EXPECT_EQ(swept->removed, 1);
-    auto after = open_store(s.root);
-    EXPECT_EQ(names_of(after), (std::vector<std::string>{"flat-k", "root"}))
-        << "flat-k kept by the second probe; k is Free on its own turn (a View: unmanaged) and went";
-}

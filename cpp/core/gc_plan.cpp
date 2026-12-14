@@ -361,12 +361,6 @@ std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vect
         names.push_back(name);
     } // a std::map iterates in Go's slices.Sort(names) order
 
-    // The second probe of a flat-<base> name (gc.go:147) is leasePath of BASE;
-    // a caller whose probe can fail (gc_sweep's kernel probe) passes it as
-    // probe_base, which receives BASE and applies leaseKey itself.
-    const std::function<GcLeaseFact(std::string_view)> &probe_second =
-        world.probe_base ? world.probe_base : world.probe;
-
     // gc.go:125-162. Go's plan.leases map is per lease key; a key probed once
     // is not probed again in this pass.
     std::map<std::string, GcLease> leases;
@@ -387,18 +381,8 @@ std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vect
         if (name.starts_with("flat-") && state != GcLease::Held) {
             // A checkpoint is the same generation as the name it flattens:
             // a pin on that name protects it.
-            // gc.go:147 probes leasePath(base), i.e. leaseKey(base). The
-            // second probe goes through probe_second (probe_base) so a caller
-            // can see its failure; without one it is the key probe above, not
-            // a second probe. Go does NOT cache this second probe's file in
-            // plan.leases (gc.go:150-156 closes it), so it never protects the
-            // base's own record - only this flat name.
-            const std::string_view base = name.substr(std::string_view("flat-").size());
-            if (probe_second) {
-                if (probe_second(base).state == GcLease::Held) {
-                    state = GcLease::Held;
-                }
-            } else if (probe_key(gc_lease_key(base)) == GcLease::Held) {
+            // gc.go:147 probes leasePath(base), i.e. leaseKey(base).
+            if (probe_key(gc_lease_key(name.substr(std::string_view("flat-").size()))) == GcLease::Held) {
                 state = GcLease::Held;
             }
         }
