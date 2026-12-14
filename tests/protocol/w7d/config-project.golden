@@ -1,0 +1,12 @@
+argv: config -project alpha
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 0
+reply.error: 
+stdout: |
+  version: 1
+  project: alpha
+  path: <tmpdir>/src/alpha
+stderr: workspaced: request 334434adc236 (explain: workspaced explain 334434adc236)

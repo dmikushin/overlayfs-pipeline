@@ -1,0 +1,11 @@
+argv: logs 000000000000
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 1
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request e227d8c01f44 (explain: workspaced explain e227d8c01f44)
+  time=<time> level=ERROR msg="logs: no audit record of request 000000000000 in <tmpdir>/f/audit.jsonl and no transcript (open <tmpdir>/f/requests/000000000000.log: no such file or directory)" component=workspaced op=logs request=e227d8c01f44 invocation=<invocation> pid=<pid> exit=1

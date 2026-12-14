@@ -1,0 +1,9 @@
+argv: logs frontface0001
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: logs: takes at most one request id (12 hex digits) (not allowed through the control socket)
+stdout: 
+stderr: 

@@ -1774,7 +1774,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
 // filepath.Dir: everything before the last slash, cleaned to "/" at the root;
 // "." for a path with no slash (log_file is absolute in a valid config).
-std::string dir_of(const std::string &path) {
+[[maybe_unused]] std::string dir_of(const std::string &path) {
     const auto slash = path.rfind('/');
     if (slash == std::string::npos) {
         return ".";
@@ -1969,7 +1969,7 @@ constexpr std::string_view kUsageTemplate =
     "space, lock timeout); a failing build command keeps its own status.\n";
 
 // usageText (main.go:170-171): the template with the program's name twice.
-std::string usage_text() {
+[[maybe_unused]] std::string usage_text() {
     std::string out;
     const std::string name(kProgramName);
     std::size_t start = 0;
@@ -1985,7 +1985,6 @@ std::string usage_text() {
     }
 }
 
-namespace {
 
 
 // ---------------------------------------------------------------------------
@@ -2067,31 +2066,12 @@ bool request_id_ok(std::string_view id) {
     return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
-} // namespace
-
-// ---------------------------------------------------------------------------
-// The read side of the audit log (explain.go readAudit and logsOfRequest, with
-// argv.go's helpers), the stored project file (git_source.go showConfig over
-// project.go loadProject), and config and logs run as main.go runs them
-// (main.go:303-355 flags, 421-424 positional, 475-484 dispatch).
-
-// The fields of one record: its top-level keys and values.
+// One record as readAudit yields it: the line, and its top-level fields in the
+// order encoding/json re-encodes them.
 using RecordFields = std::vector<std::pair<std::string, json::Value>>;
 
-/// json.Unmarshal of one line into map[string]any, re-marshalled the way Go
-/// writes that map (keys sorted, encoding/json's escaping); nothing when
-/// encoding/json refuses the line, which readAudit drops as it drops any
-/// unmarshal failure. A fraction is taken as a float64 and written back in its
-/// shortest form, which is the text encoding/json writes for a map[string]any
-/// value; a number outside int64/uint64's range is refused, as it is there.
-std::optional<std::string> unmarshal_record_line(std::string_view line);
-
-/// The top-level fields of a record line, or nothing when encoding/json
-/// would refuse it (a duplicate key, a number it cannot hold).
-std::optional<RecordFields> record_fields(std::string_view line);
-
-/// fmt.Sprint of the Go value a JSON value decodes into.
-std::string go_sprint(const json::Value &value);
+/// argvLimit bounds each argument shown by -full-argv.
+constexpr std::size_t kArgvLimit = 200;
 
 const json::Value *field_of(const RecordFields &fields, std::string_view key) {
     for (const auto &[k, v] : fields) {
@@ -2101,81 +2081,6 @@ const json::Value *field_of(const RecordFields &fields, std::string_view key) {
     }
     return nullptr;
 }
-
-/// readAudit (explain.go): FN for every record, the rotations of the previous
-/// log first, then log_file's, each oldest rotation first. A file of the
-/// previous log that cannot be opened (other than missing) is named in NOTES
-/// and skipped: the current log alone still answers.
-std::expected<std::vector<std::string>, std::string> read_audit(
-    const EngineConfig &cfg, const std::function<void(const RecordFields &)> &fn);
-
-/// fullArgv (argv.go): ref -> the full command line, from the live argv file
-/// and its log_keep rotations, oldest first.
-std::expected<std::map<std::string, std::vector<std::string>>, std::string> full_argv(const EngineConfig &cfg);
-
-/// recordArgv's words (argv.go): the full list when it is known (an old record
-/// holds it inline, a new one by ref in FULL), else nothing.
-std::optional<std::vector<std::string>> record_argv(const RecordFields &fields, std::string_view key,
-                                                    const std::map<std::string, std::vector<std::string>> *full);
-
-/// flagValue (argv.go): the value of -NAME in a command's arguments.
-std::string flag_value(const std::vector<std::string> &args, std::string_view name);
-
-/// argvLimit bounds each argument shown by -full-argv.
-constexpr std::size_t kArgvLimit = 200;
-
-/// truncateArg (explain.go): an argument over argvLimit bytes cut on a rune
-/// boundary, naming the bytes left; otherwise valid UTF-8 with every invalid
-/// run replaced.
-std::string truncate_arg(std::string_view arg);
-
-/// command (explain.go): the command, its project and the count of further
-/// arguments; full shows every argument, each cut at argvLimit.
-std::string command_line(const std::vector<std::string> &argv, bool full);
-
-/// The names some request schema declares boolean (argv.go schemaBool).
-bool schema_bool(std::string_view name);
-
-/// The names some request schema takes a value for (argv.go schemaValue).
-bool schema_value(std::string_view name);
-
-
-/// parseFlags (argv.go): the leading flags of a request's arguments into
-/// name -> value; a boolean flag's entry is empty.
-std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args);
-
-/// oidPattern: a full commit id.
-bool oid_pattern(std::string_view text);
-
-/// dedentArgv (argv.go): the arguments an argv of a command today's daemon
-/// does not admit carried after its flags, longest first.
-std::vector<std::pair<std::string, std::string>> dedent_argv(const std::vector<std::string> &words);
-
-/// The free-text fields of a record redactFreeText rewrites (argv.go).
-bool free_text_field(std::string_view key);
-
-/// redactValue (argv.go): every secret in the free-text fields of VALUE.
-void redact_value(json::Value &value, const std::vector<std::pair<std::string, std::string>> &secrets);
-
-/// hideSecrets (explain.go): the secrets of the request's argv, and the
-/// free-text fields of FIELDS with them replaced.
-std::vector<std::pair<std::string, std::string>> hide_secrets(
-    RecordFields &fields, const std::map<std::string, std::vector<std::string>> *full);
-
-/// A text with every secret replaced (strings.NewReplacer).
-std::string replace_secrets(std::string text, const std::vector<std::pair<std::string, std::string>> &secrets);
-
-/// redactRecord (explain.go): the line logs shows of a record.
-std::string redact_record(const RecordFields &fields, bool full,
-                          const std::map<std::string, std::vector<std::string>> *full_args);
-
-/// engineLogLine (argv.go): a line of the engine's own text log (slog text).
-bool engine_log_line(std::string_view line);
-
-/// logger_warn: a WARN record through the process's logger (slog's default
-/// logger), on the client's stderr and in the audit log after the process's
-/// own attributes.
-void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs);
 
 /// The flags of one command line as main.go's flag package parses them.
 struct FlagSet {
@@ -2193,20 +2098,15 @@ struct FlagSet {
 FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                     const std::vector<std::string> &bools);
 
-/// usageError for one command (main.go:560-561): the message and the
-/// command's own usage text, then the record main.go's deferred func writes.
+/// usageError for one command (main.go:560-561, ops.go:35): Go's flag set
+/// writes its usage to stderr when the flags fail to parse, then the command
+/// returns the message alone, which main.go's deferred func records.
 int command_usage_error(std::string_view command, std::string_view message);
 
-/// logsOfRequest (explain.go): every audit record of request ID (command
-/// lines redacted unless FULL), then its transcript.
-int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full);
-
-/// logs (git_source.go): the audit log's records about one project (all of
-/// them without one), the last 200.
-int logs_project(const EngineConfig &cfg, const std::string &name);
-
-/// showConfig (git_source.go): the stored project file(s).
-int show_config(const EngineConfig &cfg, const std::string &name);
+/// logger_warn: a WARN record through the process's logger (slog's default
+/// logger), on the client's stderr and in the audit log, after the process's
+/// own attributes.
+void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs);
 
 /// config (daemon.go:105, main.go:475-476): showConfig -project P, the stored
 /// project file of P ("project P does not exist on this service" when there is
@@ -2217,11 +2117,6 @@ int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args);
 /// -project P (logs_project), logs (the log's last 200 records).
 int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args);
 
-} // namespace
-
-namespace {
-
-
 // ---------------------------------------------------------------------------
 // The read side of the audit log (explain.go readAudit and logsOfRequest, with
 // argv.go's helpers), the stored project file (git_source.go showConfig over
@@ -2230,7 +2125,6 @@ namespace {
 
 // One record as readAudit yields it: the line, and its top-level fields in the
 // order encoding/json re-encodes them.
-using RecordFields = std::vector<std::pair<std::string, json::Value>>;
 
 /// A decoded number's text, or nullptr when it is not a form encoding/json
 /// accepts (exponent and fraction of the plain decimal grammar only). A
@@ -2597,11 +2491,143 @@ std::string field_str(const RecordFields &fields, std::string_view key) {
     if (field == nullptr || field->kind() == json::Value::Kind::Null) {
         return {};
     }
-    if (field->kind() == json::Value::Kind::String || field->kind() == json::Value::Kind::Int ||
-        field->kind() == json::Value::Kind::Int) {
+    if (field->kind() == json::Value::Kind::String || field->kind() == json::Value::Kind::Int) {
         return go_sprint(*field);
     }
     return {};
+}
+
+/// json.Unmarshal of one line into map[string]any, re-marshalled the way Go
+/// writes that map (keys sorted, encoding/json's escaping). A line
+/// encoding/json refuses is dropped by the caller, as readAudit drops one
+/// json.Unmarshal refuses.
+[[maybe_unused]] std::optional<std::string> unmarshal_record_line(std::string_view line) {
+    RecordFields fields;
+    if (!parse_go_object(line, fields)) {
+        return std::nullopt;
+    }
+    std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    return json::Value::object(std::move(fields)).dump();
+}
+
+/// The top-level fields of a record line, or nothing when encoding/json
+/// would refuse it (a duplicate key, a number it cannot hold).
+std::optional<RecordFields> record_fields(std::string_view line) {
+    RecordFields fields;
+    if (!parse_go_object(line, fields)) {
+        return std::nullopt;
+    }
+    std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    return fields;
+}
+
+/// readAudit (explain.go): FN for every record, the rotations of the previous
+/// log first, then log_file's, each oldest rotation first. A file of the
+/// previous log that cannot be opened (other than missing) is named in NOTES
+/// and skipped: the current log alone still answers.
+std::expected<std::vector<std::string>, std::string> read_audit(
+    const EngineConfig &cfg, const std::function<void(const RecordFields &)> &fn) {
+    std::vector<std::string> notes;
+    if (cfg.log_file.empty()) {
+        return std::unexpected("the config has no log_file");
+    }
+    std::map<std::string, bool> legacy;
+    std::vector<std::string> bases{cfg.log_file};
+    if (!cfg.previous_log_file.empty() && cfg.previous_log_file != cfg.log_file) {
+        bases = {cfg.previous_log_file, cfg.log_file};
+    }
+    std::vector<std::string> paths;
+    for (const std::string &base : bases) {
+        for (int64_t i = static_cast<int64_t>(cfg.log_keep); i >= 1; --i) {
+            paths.push_back(base + "." + std::to_string(i));
+            legacy[paths.back()] = base != cfg.log_file;
+        }
+        paths.push_back(base);
+        legacy[base] = base != cfg.log_file;
+    }
+    for (const std::string &path : paths) {
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            if (bytes.error() == ENOENT) {
+                continue;
+            }
+            if (legacy[path]) {
+                notes.push_back("previous audit log " + path + " skipped: " + ovl::sys::stdfs::io_error_text(bytes.error()));
+                continue;
+            }
+            return std::unexpected("open " + path + ": " + ovl::sys::stdfs::io_error_text(bytes.error()));
+        }
+        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        std::size_t begin = 0;
+        while (begin < data.size()) {
+            const auto nl = data.find('\n', begin);
+            const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            begin = nl == std::string::npos ? data.size() : nl + 1;
+            auto fields = record_fields(line);
+            if (!fields) {
+                continue;
+            }
+            fn(*fields);
+        }
+    }
+    return notes;
+}
+
+/// The names some request schema declares boolean (argv.go schemaBool).
+bool schema_bool(std::string_view name) {
+    for (std::string_view flag : {"purge", "json", "usage", "full-argv"}) {
+        if (flag == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The names some request schema takes a value for (argv.go schemaValue).
+bool schema_value(std::string_view name) {
+    for (std::string_view flag : {"project", "file-fd", "objects-fd", "modules-fd", "tip", "kind", "tar-fd",
+                                  "tar-bytes", "tar-sha256", "op", "id", "base", "pid", "label"}) {
+        if (flag == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// parseFlags (argv.go): the leading flags of a request's arguments into
+/// name -> value; a boolean flag's entry is empty.
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+    std::map<std::string, std::string> out;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--" || arg.empty() || arg[0] != '-' || arg == "-") {
+            break;
+        }
+        std::string name = arg;
+        while (!name.empty() && name[0] == '-') {
+            name.erase(0, 1);
+        }
+        const auto eq = name.find('=');
+        if (eq != std::string::npos) {
+            out[name.substr(0, eq)] = name.substr(eq + 1);
+            continue;
+        }
+        if (!schema_bool(name) && i + 1 < args.size() &&
+            (schema_value(name) || args[i + 1].empty() || args[i + 1][0] != '-')) {
+            out[name] = args[i + 1];
+            ++i;
+            continue;
+        }
+        out[name] = "";
+    }
+    return out;
+}
+
+/// flagValue (argv.go): the value of -NAME in a command's arguments.
+std::string flag_value(const std::vector<std::string> &args, std::string_view name) {
+    const auto flags = parse_request_flags(args);
+    const auto it = flags.find(std::string(name));
+    return it == flags.end() ? std::string() : it->second;
 }
 
 /// fullArgv (argv.go): ref -> the full command line, from the live argv file
@@ -2948,20 +2974,6 @@ void redact_value(json::Value &value, const std::vector<std::pair<std::string, s
     }
 }
 
-/// hideSecrets (explain.go): the secrets of the request's argv (its first
-/// record that has one), and the free-text fields of FIELDS with them
-/// replaced.
-std::vector<std::pair<std::string, std::string>> hide_secrets(
-    RecordFields &fields, const std::map<std::string, std::vector<std::string>> *full) {
-    const auto secrets = dedent_argv(record_argv(fields, "argv", full).value_or(std::vector<std::string>{}));
-    for (auto &[key, value] : fields) {
-        if (free_text_field(key)) {
-            redact_value(value, secrets);
-        }
-    }
-    return secrets;
-}
-
 /// redactRecord (explain.go): the line logs shows of a record. Without full an
 /// old release's inline list is summarized (argv as the command line, args as
 /// its count) and the redacted object stays as it is; with full a list known
@@ -3030,19 +3042,25 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
     for (const std::string &note : *read) {
         write_fd(STDOUT_FILENO, "# note: " + note + "\n");
     }
-    std::vector<std::pair<std::string, std::string>> secrets;
-    for (RecordFields &fields : records) {
-        if (full) {
-            hide_secrets(fields, &full_args);
-        } else {
-            secrets = hide_secrets(fields, &full_args);
-        }
-    }
     std::vector<std::string> argv;
     for (const RecordFields &fields : records) {
         if (auto words = record_argv(fields, "argv", &full_args)) {
             argv = *words;
             break;
+        }
+    }
+    // hideSecrets: one redactor for the request, built from its argv; an
+    // exec request from an earlier release keeps its secrets hidden in the
+    // records' free text and in the transcript.
+    std::vector<std::pair<std::string, std::string>> secrets;
+    if (!full) {
+        secrets = dedent_argv(argv);
+        for (RecordFields &fields : records) {
+            for (auto &[key, value] : fields) {
+                if (free_text_field(key)) {
+                    redact_value(value, secrets);
+                }
+            }
         }
     }
     std::string first;
@@ -3083,8 +3101,14 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
         transcript_failed = file.error();
     }
     if (found == 0 && transcript_failed != 0) {
+        // Go's PathError: "open <path>: <strerror>", the syscall's own text
+        // (glibc's leading capital folded to Go's lower case).
+        std::string why = std::strerror(transcript_failed);
+        if (!why.empty()) {
+            why[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(why[0])));
+        }
         return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file + " and no transcript (open " +
-                         path + ": " + ovl::sys::stdfs::io_error_text(transcript_failed) + ")");
+                         path + ": " + why + ")");
     }
     return 0;
 }
@@ -3155,13 +3179,25 @@ int show_config(const EngineConfig &cfg, const std::string &name) {
     return 0;
 }
 
-/// The flags of one command line as main.go's flag package parses them.
-struct FlagSet {
-    std::map<std::string, std::string> values;
-    std::vector<std::string> positional;
-    std::string error;
-    bool help = false;
-};
+/// usageError for one command (main.go:560-561, ops.go:35): Go's flag set
+/// writes its usage to stderr when the flags fail to parse, then the command
+/// returns the message alone, which main.go's deferred func records.
+int command_usage_error(std::string_view command, std::string_view message) {
+    std::string usage;
+    if (command == "config") {
+        usage = "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+                "  -project string\n    \tproject name\n";
+    } else if (command == "logs") {
+        usage = "Usage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+                "  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n"
+                "  -project string\n    \tproject name\n";
+    }
+    if (!usage.empty()) {
+        write_fd(STDERR_FILENO, usage);
+    }
+    g_last_error = std::string(message);
+    return kExitUsage;
+}
 
 /// parse_flags parses ARGV as Go's flag package does for a flag set DEFINING
 /// only DEFINED (those in BOOLS take no value): -NAME VALUE, -NAME=VALUE,
@@ -3321,7 +3357,6 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return logs_project(cfg, project);
 }
 
-namespace {
 
 // The operator's `sweep` as a request child runs it (control_sweep.hpp): the
 // command line with the daemon's `-config FILE` already in it, its names and
@@ -3346,6 +3381,7 @@ int cmd_sweep(const std::vector<std::string> &argv) {
     write_fd(STDERR_FILENO, err);
     return run.code;
 }
+
 
 } // namespace
 
@@ -3436,7 +3472,6 @@ bool domain_command(std::string_view name) {
 // the document is complete enough to run a command. The flow below is one
 // sequence: load_config raises the whole floor on top of it, and
 // load_config_or_refusal returns it with the loader's own refusal inside.
-namespace {
 struct Filled {
     EngineConfig cfg;
     /// Every field a request needs (the paths, the thresholds) was present and
@@ -3454,6 +3489,7 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     cfg.view = json_string(parsed.field("view"));
     cfg.projects = json_string(parsed.field("projects"));
     cfg.log_file = json_string(parsed.field("log_file"));
+    cfg.previous_log_file = json_string(parsed.field("previous_log_file"));
     cfg.user_quota = json_string(parsed.field("user_quota"));
     const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
     const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
@@ -3478,7 +3514,7 @@ Filled fill_config(const json::Value &parsed, std::string path) {
         return field == nullptr || field->kind() == json::Value::Kind::Int;
     };
     bool complete = true;
-    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "user_quota"}) {
+    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "previous_log_file", "user_quota"}) {
         complete = complete && string_field(name);
     }
     for (const char *name : {"min_free_bytes", "max_backend_bytes", "log_max_bytes", "log_keep"}) {
@@ -3493,10 +3529,6 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     return Filled{std::move(cfg), complete};
 }
 
-} // namespace
-} // namespace
-
-namespace {
 
 std::expected<EngineConfig, std::string> load_config(std::string path) {
     bool missing = false;
