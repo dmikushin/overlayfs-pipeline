@@ -63,6 +63,8 @@ int main(int argc, char **argv) {
             options.request_id = need(i, argc, argv, "--request-id");
         } else if (arg == "--stub-hold") {
             options.stub_hold = true;
+        } else if (arg == "--lines") {
+            options.lines_path = need(i, argc, argv, "--lines");
         } else if (arg == "--config") {
             options.config_path = need(i, argc, argv, "--config");
         } else {
