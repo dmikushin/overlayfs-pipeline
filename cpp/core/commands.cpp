@@ -32,6 +32,7 @@
 
 #include "core/audit.hpp"
 #include "core/control_protocol.hpp"
+#include "core/control_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
@@ -1816,8 +1817,39 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
 } // namespace
 
+namespace {
+
+// The operator's `sweep` as a request child runs it (control_sweep.hpp): the
+// command line with the daemon's `-config FILE` already in it, its names and
+// result line on stdout, its refusal record on stderr, and its exit code.
+//
+// The id line is this file's, written once above (Go's setupLogging as the
+// child opens its logger), so the one control_sweep_run would write first is
+// dropped here: the same child, one line. It is Go's line for the request,
+// `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
+// stderr_text starts with when the request names an id and is not quiet.
+int cmd_sweep(const std::vector<std::string> &argv) {
+    const std::string id = sysx::get_env(control::kRequestEnv);
+    const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
+    ws::ControlSweepRun run = ws::control_sweep_run(argv, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+    std::string err = run.stderr_text;
+    const std::string id_line = std::string(kProgramName) + ": request " + id + " (explain: " + std::string(kProgramName) +
+                                " explain " + id + ")\n";
+    if (!id.empty() && err.starts_with(id_line)) {
+        err.erase(0, id_line.size());
+    }
+    write_fd(STDOUT_FILENO, run.stdout_text);
+    write_fd(STDERR_FILENO, err);
+    return run.code;
+}
+
+} // namespace
+
 bool domain_command(std::string_view name) {
-    return name == "status" || name == "ps" || name == "list" || name == "head";
+    // sweep is W8A's domain (control_sweep.hpp) and runs here, through
+    // request_main's sweep branch: the server spawns the child as --request
+    // once this says yes, and the stub's own sweep branch is then unreachable.
+    return name == "status" || name == "ps" || name == "list" || name == "head" || name == "sweep";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
@@ -2081,6 +2113,12 @@ int request_main(int argc, char **argv) {
     }
     if (command == "head") {
         return cmd_head(*cfg);
+    }
+    if (command == "sweep") {
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        return cmd_sweep(request);
     }
     write_fd(STDERR_FILENO, "commands: " + command + " is not a domain command of this slice\n");
     return 1;

@@ -9,6 +9,7 @@
 
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
+#include "core/control_sweep.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/sysx.hpp"
@@ -29,12 +30,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -628,14 +631,23 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     std::vector<std::string> argv;
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
                         commands::domain_command(request.argv[0]);
+    // The sweep runs in the request child whether or not this server was
+    // started with --config: the child reads its config from
+    // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
+    // in its own environment (write_corpus_config), and main.go's dispatch
+    // gates only status/ps/list/head/config/logs on the server's config.
+    // Before this, a sweep through a --config-less server fell to the stub's
+    // stateless report and the corpus golden (ControlCorpus.Refusals...) could
+    // never match.
+    const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
     argv.push_back(options.stub_path);
-    argv.push_back(options.stub_hold ? "--request-stub-hold" : (domain ? "--request" : "--request-stub"));
+    argv.push_back(options.stub_hold ? "--request-stub-hold" : ((domain || sweep) ? "--request" : "--request-stub"));
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
     // it, and it would land between "--request" and the command name, which
     // request_main takes as the command ("--stub-exit=0 is not a domain
     // command of this slice").
-    if (!domain && !options.stub_hold) {
+    if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
     argv.insert(argv.end(), request.argv.begin(), request.argv.end());
@@ -984,6 +996,32 @@ int stub_main(int argc, char **argv) {
     }
     if (mode != "--request-stub") {
         return 2;
+    }
+    // argv as the daemon forwards it: the command name starts right after the
+    // mode word. The sweep is the one command whose domain this slice runs
+    // (control_sweep.hpp); every other command keeps the stub report below,
+    // which is the shape that command's slice will replace.
+    if (argc >= 3 && std::string(argv[2]) == "sweep") {
+        std::vector<std::string> request(argv + 2, argv + argc);
+        const std::string peer_uid = sysx::get_env(kPeerUidEnv);
+        ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+        // read(2) loops: a command that writes more than a pipe carries in one
+        // call must not be cut, exactly as Go's writes see every byte.
+        for (const std::string *stream : {&run.stdout_text, &run.stderr_text}) {
+            const int fd = stream == &run.stdout_text ? STDOUT_FILENO : STDERR_FILENO;
+            std::size_t at = 0;
+            while (at < stream->size()) {
+                const ssize_t n = ::write(fd, stream->data() + at, stream->size() - at);
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                at += static_cast<std::size_t>(n);
+            }
+        }
+        return run.code;
     }
     int extras = 0;
     for (int fd = 3;; ++fd) {

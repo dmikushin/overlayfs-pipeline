@@ -7,6 +7,7 @@
 
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -142,6 +143,36 @@ std::string replace_bounded(std::string s, const std::string &token, const std::
 std::string corpus_text(const Case &c, int exit_code, const std::string &error, const std::string &request,
                         const std::string &stdout_text, const std::string &stderr_text, const std::string &dir) {
     auto norm = [&](std::string s) {
+        // The run values of every slog line, one line at a time: the same
+        // zeros as Go's corpusNormalize (replaceAttr "time=<time>=\"<time>\""
+        // and normalizeAttrs over corpusVolatileKeys). `time` starts the line;
+        // `pid` and `invocation` follow a space.
+        std::string out;
+        std::size_t begin = 0;
+        while (begin <= s.size()) {
+            const std::size_t nl = s.find('\n', begin);
+            std::string line = s.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            if (const std::size_t space = line.find(' '); line.starts_with("time=") && space != std::string::npos) {
+                line.replace(0, space, "time=<time>");
+            }
+            for (const char *key : {"pid", "invocation"}) {
+                const std::string prefix = std::string(" ") + key + "=";
+                const std::string replacement = prefix + "<" + key + ">";
+                for (std::size_t at = 0; (at = line.find(prefix, at)) != std::string::npos;) {
+                    const std::size_t value_begin = at + prefix.size();
+                    const std::size_t stop = line.find(' ', value_begin);
+                    line.replace(at, (stop == std::string::npos ? line.size() : stop) - at, replacement);
+                    at += replacement.size();
+                }
+            }
+            out += line;
+            if (nl == std::string::npos) {
+                break;
+            }
+            out += '\n';
+            begin = nl + 1;
+        }
+        s = std::move(out);
         if (!dir.empty()) {
             for (std::size_t at = 0; (at = s.find(dir, at)) != std::string::npos;) {
                 s.replace(at, dir.size(), "<tmpdir>");
@@ -207,11 +238,13 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
     return b;
 }
 
+
 class Server {
 public:
     explicit Server(std::string dir, bool hold = false, int cleanup = 1, int request_timeout = 1)
         : dir_(std::move(dir)), sock_(dir_ + "/s/control.sock"), ready_(dir_ + "/ready"), log_(dir_ + "/server.log"),
-          hold_(hold), cleanup_(cleanup), request_timeout_(request_timeout) {}
+          hold_(hold), cleanup_(cleanup), request_timeout_(request_timeout),
+          config_(ws::test::write_corpus_config(dir_)) {}
     ~Server() { stop(); }
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;
@@ -272,6 +305,7 @@ public:
                                   cleanup.c_str(),
                                   hold_ ? "--stub-hold" : nullptr,
                                   nullptr};
+            ::setenv("BUILD_SNAPSHOTTER_CONFIG", config_.c_str(), 1);
             ::execv(WS_CONTROL, const_cast<char **>(argv));
             ::_exit(127);
         }
@@ -318,6 +352,7 @@ private:
     bool hold_;
     int cleanup_;
     int request_timeout_;
+    std::string config_;
     pid_t pid_ = -1;
 };
 
@@ -628,6 +663,9 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
             }
             continue;
         }
+        if (c.name == "sweep") {
+            continue; // its domain is checked byte for byte below
+        }
         EXPECT_EQ(wire.exit_code, 0) << c.name << " raw " << wire.raw;
         EXPECT_TRUE(wire.error.empty()) << c.name;
         EXPECT_EQ(wire.request.size(), 12u) << wire.request;
@@ -651,7 +689,27 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
         ++framed;
     }
     EXPECT_EQ(passed_refusals, 17);
-    EXPECT_EQ(framed, 13);
+    EXPECT_EQ(framed, 12);
+
+    // `sweep` runs this slice's domain (control_sweep.hpp), byte for byte
+    // against the Go daemon's recording: the reply, the counters on stdout
+    // and the request child's own stderr after the same normalization.
+    int swept = 0;
+    for (const Case &c : corpus_cases()) {
+        if (c.name.rfind("sweep", 0) != 0) {
+            continue;
+        }
+        const Wire wire = round_trip(server, c);
+        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\n" << server.log();
+        const std::string got =
+            corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
+        const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
+        EXPECT_EQ(got, want) << c.name << "\nraw " << wire.raw;
+        if (got == want) {
+            ++swept;
+        }
+    }
+    EXPECT_EQ(swept, 1) << "the sweep cases the corpus records";
 
     Case missing = {"missing-fds", {"status"}, {}, false, "", false};
     const Wire missing_wire = round_trip(server, missing);
