@@ -26,9 +26,10 @@
 //
 // The store's filesystem carries measure's user-quota branch (core/quota.hpp):
 // for path == root, measure_quota decides FsView::quota/error and, when it
-// checks the quota, sets PATH's FsView free to the quota's remaining bytes, as
-// Go's sampleSpace does (`v.Free = h.available()`, space.go's headroom.available
-// with FsAvail 0) -- which drops the statfs reading for that filesystem.
+// checks the quota, sets PATH's FsView free to Go's `v.Free = h.available()`
+// over this filesystem's FsAvail = f_bavail (quota.hpp go_headroom), which is
+// min(f_bavail, limit-used) for a nonzero limit and f_bavail itself for an
+// accounting-only quota (limit 0).
 // When the quota is NOT checked, Go takes a separate branch and leaves v.Free
 // as statfs's f_bavail; the sampler does the same. Measured on this host
 // 2026-12-16 for user_quota=auto on a tmpfs without usrquota: Go Free =
