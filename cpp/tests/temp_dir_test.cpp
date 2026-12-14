@@ -118,6 +118,29 @@ TEST(TempDir, RemovedWhenTheTestReturnsEarly) {
     EXPECT_FALSE(fs::exists(path)) << "TempDir outlived its destructor: " << path;
 }
 
+TEST(TempDir, RefusesWithoutTmpdirInsteadOfUsingTmp) {
+    // The refusal CTest.NoTmpdirFailsWhenAsked depends on: a TempDir made with
+    // no TMPDIR fails instead of taking temp_directory_path's /tmp. The
+    // variable is put back before this test ends, so the tests after it (and
+    // ctest, which runs this binary once per case) still have it.
+    const std::string saved = std::getenv(ws::test::kTempDirEnv) ? std::getenv(ws::test::kTempDirEnv) : "";
+    ::unsetenv(ws::test::kTempDirEnv);
+    const std::string path = [&] {
+        ws::test::TempDir dir;
+        return dir.path();
+    }();
+    if (saved.empty()) {
+        ::unsetenv(ws::test::kTempDirEnv);
+    } else {
+        ::setenv(ws::test::kTempDirEnv, saved.c_str(), 1);
+    }
+    // Expected through the failure the fixture reports, not through a crash:
+    // gtest records the fixture's failed expectation, and the fixture reports
+    // no path: had it fallen back, the path would name /tmp.
+    EXPECT_TRUE(path.empty()) << "TempDir made " << path << " with no TMPDIR";
+    EXPECT_FALSE(saved.empty()) << "TMPDIR was already unset; the refusal above proves nothing";
+}
+
 TEST(TempDir, UnwindsInAForkedChildWithoutTouchingTheParentsDir) {
     // Every fork site of the suite ends its child with _exit or exec. This is
     // the one that lets ASSERT_* return through the child's copy of the setup
