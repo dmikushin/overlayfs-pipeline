@@ -501,19 +501,10 @@ func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[strin
 // when the owner may chmod (GNU tar: "could not change access and modification
 // times"), so under the service's umask 0027 a 0644 member lands 0640
 // (ruling R15, measured). Each member is chmod'ed to its header mode
-// explicitly, after the extraction, from the archive's own listing; a
-// directory, a regular file and a symlink are all covered by the one rule.
-// The listing prints the mode symbolically (rw-r--r--), which chmod does not
-// take as a number (measured: "chmod: invalid mode: 'rwxr-xr-x'"), so the
-// permission bits are read off it here. The listing stops at each entry's date,
-// so which column holds the seconds is measured, not assumed: the long form
-// names a symlink's target after its name ("abs -> /etc/hostname", not the
-// file's name) and shows the seconds only under --full-time (measured, and
-// --quoting-style=escape does not change either one). The setuid, setgid and
-// sticky bits, which mkdir cannot mask and tar applies itself, are not
-// re-applied (do not write a tmpfile's 01460 as 0660). The listing is read in
-// this shell (while, not piped into a subshell), so a failed chmod is the
-// script's failure.
+// explicitly; the mode comes from the archive, applied after every extract,
+// so a directory, a regular file or a symlink is covered by the one rule.
+// The listing is read in this shell (while, not piped into a subshell), so a
+// failed chmod is the script's failure.
 const overlayExtract = `
 mkdir -p -- "$2"
 # The build's working directory is the view, and run -commit captures the view;
@@ -528,21 +519,10 @@ mount --bind "$PWD" "$2"
 # survive, and a file that replaced a directory cannot be extracted over it.
 find "$2" -mindepth 1 -delete
 tar --extract --file "$1" --directory "$2" --no-same-owner
-tar --list --verbose --quoting-style=escape --file "$1" | while IFS=' ' read -r mode _ _ _ _ member; do
+tar --list --verbose --file "$1" | while IFS=' ' read -r mode _ _ _ _ member; do
 	case $mode in
 	[h-]*) ;; # a hard link's mode is the worker's dash; the file it links has one
-	*)
-		bits=
-		for at in 0 3 6; do
-			perm=0
-			rwx=${mode:at+1:3}
-			case $rwx in *r*) perm=$((perm + 4)) ;; esac
-			case $rwx in *w*) perm=$((perm + 2)) ;; esac
-			case $rwx in *[xXtT]*) perm=$((perm + 1)) ;; esac
-			bits=$bits$perm
-		done
-		chmod -- "$bits" "$2/$member"
-		;;
+	*) chmod -- "${mode:1}" "$2/$member" ;;
 	esac
 done
 `
@@ -606,23 +586,19 @@ func nextOverlayVersion(v *overlayVersions, hash string) (n int, noop bool) {
 // a committed snapshot without a matching marker - a seed killed before its
 // marker, or a retry that brought a different tar for the same number - is
 // removed and seeded again. Without that proof the retry would record a version
-// whose content is the killed attempt's.
-//
-// overlaySeedWith is the same with the extraction named by EXTRACT (nil:
-// overlayExtractRun, the `run -commit`), so a test can drive the reuse rule and
-// the failure path without a config file and an absolute -config; overlaySeed
-// is the production call.
+// whose content is the killed attempt's. overlaySeedWith is the same with the
+// extraction named by EXTRACT (nil: overlayExtractRun), so a test can make the
+// extraction fail; overlaySeed is the production call.
 func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int, sha256Hex string) error {
 	return overlaySeedWith(ctx, cfg, p, key, n, sha256Hex, nil)
 }
 
-func overlaySeedWith(ctx context.Context, cfg *Config, p *project, key string, n int, sha256Hex string,
-	extract extractFn) error {
-	tar := overlayTarPath(cfg, p.name, n)
-	if p.file.Path == "" {
-		return usageError{fmt.Errorf("project %s declares no path", p.name)}
+func overlaySeedWith(ctx context.Context, cfg *Config, p *project, key string, n int, sha256Hex string, extract extractFn) error {
+	self, err := engineBin()
+	if err != nil {
+		return err
 	}
-	sn, closeConn, err := seedStore(cfg)
+	sn, closeConn, err := dial(cfg)
 	if err != nil {
 		return err
 	}
@@ -638,26 +614,26 @@ func overlaySeedWith(ctx context.Context, cfg *Config, p *project, key string, n
 		}
 	}
 	closeConn()
-	if extract == nil {
-		self, err := engineBin()
-		if err != nil {
-			return err
-		}
-		extract = func(ctx context.Context) error { return overlayExtractRun(ctx, self, cfg, p, key, tar) }
+	tar := overlayTarPath(cfg, p.name, n)
+	if p.file.Path == "" {
+		return usageError{fmt.Errorf("project %s declares no path", p.name)}
 	}
-	if err := extract(ctx); err != nil {
+	if extract == nil {
+		extract = overlayExtractRun
+	}
+	if err := extract(ctx, self, cfg, p, key, tar); err != nil {
 		return fmt.Errorf("seed version %s of project %s from %s: %w", key, p.name, tar, err)
 	}
 	return writeAtomic(overlaySeededPath(cfg, p.name, n), []byte(strings.ToLower(sha256Hex)+"\n"))
 }
 
-// extractFn is one seed's extraction (overlayExtractRun in production): an
-// error is the seed's failure, and the caller names it.
-type extractFn func(ctx context.Context) error
+// extractFn runs the seed's extraction of TAR into P's path as snapshot KEY's
+// run -commit (overlayExtractRun); an error is the seed's failure.
+type extractFn func(ctx context.Context, self string, cfg *Config, p *project, key, tar string) error
 
-// overlayExtractRun is the extraction overlaySeed runs without one given: the
-// engine binary SELF as `run -commit KEY` over overlayExtract, the script
-// given the tar and the project path.
+// overlayExtractRun is the extraction overlaySeed runs: the engine binary itself
+// as `run -commit KEY` over overlayExtract, the script given the tar and the
+// project path. SELF is the binary overlaySeed resolved (engineBin).
 func overlayExtractRun(ctx context.Context, self string, cfg *Config, p *project, key, tar string) error {
 	argv := []string{"run", "-config", cfg.path, "-commit", key, "--",
 		"bash", "-euc", overlayExtract, "seed", tar, p.file.Path}
@@ -668,21 +644,6 @@ func overlayExtractRun(ctx context.Context, self string, cfg *Config, p *project
 		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_PATH="+p.file.Path, "OVERLAY_LAND_TAR="+tar)
 	cmd.Stdout, cmd.Stderr = buildOutput, buildOutput
 	return cmd.Run()
-}
-
-// seedStore is the store overlaySeed reads its key from: the plugin the engine
-// serves (dial), or, when no plugin socket is configured at all, the store this
-// process opens itself (`serve` not started: the C++ seed's model, and the one
-// the tests drive). A configured socket that is not there stays dial's refusal.
-var seedStore = func(cfg *Config) (Snapshotter, func(), error) {
-	if cfg.Socket != "" {
-		return dial(cfg)
-	}
-	sn, err := openStoreShared(cfg.Root)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open snapshot store %s: %w", cfg.Root, err)
-	}
-	return backend{sn, cfg.Root}, func() { sn.Close() }, nil
 }
 
 // overlaySeededFrom reports whether version N's snapshot is proven to be
