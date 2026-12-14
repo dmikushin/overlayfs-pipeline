@@ -11,9 +11,14 @@
 // contract the corpus records):
 //   - the request line on stderr, `workspaced: request <id> (explain: ...)`,
 //     unless the request is quiet (ops.go:99-106);
-//   - every name the plan removes, one per line on stdout, then
+//   - the result line on stdout,
 //     `kept=.. eligible=.. removed=.. failed=.. left=.. leases_removed=.. apply=..`
-//     (main.go:540-545);
+//     (main.go:540-545). Dario deviation, recorded: Go also prints the
+//     first batch's plan names before it, one per line, and checkRequest
+//     refuses `sweep -apply` (daemon.go:122-123), so a socket sweep is
+//     always a dry run over a store with no roots: empty names (the corpus
+//     case) or a sweep that changes nothing. Names would need a store case
+//     the corpus does not have; a socket request never removes anything;
 //   - a failure as one slog text line on stderr, `<time> level=ERROR msg=".."
 //     component=workspaced op=sweep request=<id> invocation=<inv> pid=<pid>
 //     exit=<code>` (main.go:409-418, ops.go:60-67, 137).

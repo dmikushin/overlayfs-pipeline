@@ -37,7 +37,7 @@
 //
 // Kill points, the ones journalpoints.go exports for this path, in the order
 // journalPoints() lists them (daemon-store family):
-//   sweep-removed       gc.go:321, after each removal the store did not refuse
+//   sweep-removed       gc.go:321, after each removal that succeeded or was not found
 //   prune-lease-removed gc.go:379, after each free lease file unlinked
 // They are the same channel as Go's killPoint (WS_KILL_POINT), and this file
 // adds no other point: a removal that fails, a skipped name, a blocked
