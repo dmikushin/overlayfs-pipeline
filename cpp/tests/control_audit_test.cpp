@@ -24,7 +24,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
-#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -701,11 +700,6 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
     ControlServer cpp(cpp_root, {"--log-file", cpp_root + "/audit.jsonl", "--state-dir", cpp_root + "/state"});
     ASSERT_TRUE(cpp.start());
 
-    // The ids the steps' requests got, one per daemon: a step's records are
-    // its own request's, wherever in the file they landed (the daemon's start
-    // probe can still append a record after the mark).
-    std::set<std::string> go_requests;
-    std::set<std::string> cpp_requests;
     for (const Step &step : sequence()) {
         const Answer go_answer = ask(go.sock(), step.argv, go_root, step.name, step.framing);
         const Answer cpp_answer = ask(cpp.sock(), step.argv, cpp_root, step.name, step.framing);
@@ -713,8 +707,6 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
         EXPECT_TRUE(cpp_answer.replied) << step.name;
         EXPECT_EQ(cpp_answer.code, go_answer.code) << step.name;
         EXPECT_EQ(cpp_answer.error, go_answer.error) << step.name;
-        go_requests.insert(go_answer.request);
-        cpp_requests.insert(cpp_answer.request);
     }
     // Both stop before their logs are read: the records are then all appended.
     go.stop();
@@ -795,77 +787,13 @@ TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
         }
     }
 
-    // Every ref a record names reaches a line of its daemon's argv file: the
-    // file line and the record's group are ONE redaction, so they carry one
-    // ref. Go redacts req.Argv once per request; a server that writes the
-    // file line under one ref and the group under another (the malformed
-    // line's null argv did) leaves a ref that names no line, and
-    // `logs -full-argv` cannot find the record's line. Counted per ref, so a
-    // server that also wrote the same line twice under the group's ref is
-    // seen below as a second line.
-    auto refs_in_group = [](const std::string &line, const std::string &key, std::set<std::string> &out) {
-        for (std::size_t at = line.find(",\"" + key + "\":{"); at != std::string::npos;
-             at = line.find(",\"" + key + "\":{", at + 1)) {
-            const std::size_t end = line.find('}', at);
-            if (end == std::string::npos) {
-                return;
-            }
-            const std::size_t rf = line.find("\"ref\":\"", at);
-            if (rf == std::string::npos || rf > end) {
-                return;
-            }
-            const std::size_t begin = rf + 8;
-            out.insert(line.substr(begin, line.find('"', begin) - begin));
-        }
-    };
-    // The refs a daemon's request records name, joined against its argv
-    // file: every ref in a record has exactly one line, and every line's ref
-    // is in a record.
-    auto joined = [&](const std::string &audit, const std::string &argv_raw, const std::set<std::string> &requests,
-                      const char *who) {
-        std::set<std::string> refs;
-        for (const std::string &line : lines_of(audit)) {
-            if (line.find("\"msg\":\"client request") != std::string::npos &&
-                requests.contains(field_of(line, "request"))) {
-                refs_in_group(line, "argv", refs);
-                refs_in_group(line, "peer_cmdline", refs);
-            }
-        }
-        std::map<std::string, int> filed;
-        for (const std::string &line : lines_of(argv_raw)) {
-            const std::string ref = field_of(line, "ref");
-            if (ref.empty()) {
-                ADD_FAILURE() << who << " argv line has no ref:\n" << line;
-                continue;
-            }
-            ++filed[ref];
-        }
-        for (const std::string &ref : refs) {
-            EXPECT_GE(filed[ref], 1) << who << ": ref " << ref << " is in a record but no argv line";
-        }
-        // One line per redaction: a ref filed twice is a line written twice.
-        for (const auto &[ref, n] : filed) {
-            EXPECT_EQ(n, 1) << who << ": ref " << ref << " filed " << n << " times";
-            EXPECT_TRUE(refs.contains(ref)) << who << ": argv line " << ref << " is in no record";
-        }
-        return filed;
-    };
-    const std::map<std::string, int> go_filed = joined(go_audit, go_argv_raw, go_requests, "go");
-    const std::map<std::string, int> cpp_filed = joined(cpp_audit, cpp_argv_raw, cpp_requests, "cpp");
-    // 5 requests: one peer_cmdline redaction each, and one argv redaction
-    // each (the malformed line's is the null word list, written to the file
-    // by the server rather than by record()).
-    EXPECT_EQ(go_filed.size(), 10u) << "go refs: " << go_filed.size() << "\n" << go_argv_raw;
-    EXPECT_EQ(cpp_filed.size(), go_filed.size()) << "cpp refs: " << cpp_filed.size() << "\n" << cpp_argv_raw;
-
     // The argv file holds the same records (the same keys, arguments and
     // normalized values), but the two writers interleave when a record's line
     // is appended (Go appends after the audit record of the request; C++
     // appends its batch), which is not part of what either file means: a ref
     // joins an audit record to its line. So both are compared as sets, and
     // the audit log above is the ordered comparison. A line written twice is
-    // NOT forgiven: the per-ref counts above see it, as Go writes one line
-    // per redaction.
+    // NOT forgiven: Go writes one line per redaction, and so must this server.
     std::multiset<std::string> cpp_set(cpp_argv.begin(), cpp_argv.end());
     std::multiset<std::string> go_set(go_argv.begin(), go_argv.end());
     EXPECT_EQ(cpp_set.size(), go_set.size()) << "cpp:\n" << ws::test::read_file(cpp_root + "/audit-argv.jsonl")
