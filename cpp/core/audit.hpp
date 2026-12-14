@@ -216,8 +216,11 @@ public:
     /// peer_cmdline), under REF: the argv file holds them, the audit records
     /// carry the redacted group under the same ref. Go's With writes this
     /// once per request (redactingHandler.WithAttrs).
+    /// NO_WORDS writes the line of a request line that could not be read:
+    /// Go's nil argv, which the file holds as null.
     virtual void request_command_line(std::string_view key, const std::vector<std::string> &words,
-                                      std::string_view ref, std::string_view request) = 0;
+                                      std::string_view ref, std::string_view request,
+                                      bool no_words = false) = 0;
     /// The id this process's argv file holds on every line: Go's requestID,
     /// which in the daemon is the daemon's own invocation id (ops.go
     /// setupLogging). Empty from a sink that writes no argv file.
@@ -254,7 +257,8 @@ public:
         record(level, msg, attrs);
     }
     void request_command_line(std::string_view key, const std::vector<std::string> &words,
-                              std::string_view ref, std::string_view request) override;
+                              std::string_view ref, std::string_view request,
+                              bool no_words = false) override;
     void request_flush() override { flush(); }
     std::string request_argv_id() const override { return identity_.invocation; }
 

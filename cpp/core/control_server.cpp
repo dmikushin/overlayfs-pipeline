@@ -568,9 +568,9 @@ public:
         }
     }
     void request_command_line(std::string_view key, const std::vector<std::string> &words,
-                              std::string_view ref, std::string_view request) override {
+                              std::string_view ref, std::string_view request, bool no_words = false) override {
         if (inner_ != nullptr) {
-            inner_->request_command_line(key, words, ref, request);
+            inner_->request_command_line(key, words, ref, request, no_words);
         }
     }
     void request_flush() override {
@@ -777,6 +777,12 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // former, as Go's nil slice marshals). The flush is bounded by the sink,
     // so a hung log does not hold a slot past one bound.
     auto reply_refused = [&](int code, std::string error, std::vector<Attr> extra) {
+        // A line that could not be read leaves req.Argv a nil slice in Go,
+        // whose redaction still fills the argv file; AuditSession (which knows
+        // this server's invocation) takes that line, as {"argv":null,...}.
+        if (!read.ok && sink != nullptr) {
+            sink->request_command_line("argv", {}, new_short_id(), argv_id, true);
+        }
         std::vector<Attr> attrs{Attr::argv("argv", read.request.argv), Attr::integer("exit", code)};
         attrs.insert(attrs.end(), extra.begin(), extra.end());
         attrs.push_back(Attr::str("error", error));

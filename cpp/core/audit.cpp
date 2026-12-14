@@ -1026,10 +1026,10 @@ std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(LogConf
 }
 
 void AuditSession::request_command_line(std::string_view key, const std::vector<std::string> &words,
-                                        std::string_view ref, std::string_view request) {
+                                        std::string_view ref, std::string_view request, bool no_words) {
     Item item;
     item.argv = true;
-    item.line = argv_line(words, false, key, ref, request);
+    item.line = argv_line(words, no_words, key, ref, request);
     enqueue(std::move(item));
 }
 
@@ -1059,15 +1059,22 @@ void AuditSession::record(Level level, std::string_view message, std::vector<Att
         // carrier): not a command line to rewrite, and inlined as it is.
         const bool cmdline_key = attr.kind == Attr::Kind::String &&
                                  (attr.key == "peer_cmdline" || attr.key == "caller_cmdline");
-        if (list_key || cmdline_key) {
+        // An empty word list is a request whose line could not be read: Go's
+        // nil slice, whose file line is {"argv":null,...} (the server writes
+        // it; this loop would write an empty list) and whose record group is
+        // the group of no words, which redacted_group makes here.
+        const bool nil_argv = list_key && attr.list.empty();
+        if ((list_key || cmdline_key) && (!nil_argv || list_key)) {
             const std::vector<std::string> words =
                 list_key ? attr.list : fields_of(attr.text);
             const std::string ref = new_id12();
             const bool with_command = attr.key != "args";
-            Item argv_item;
-            argv_item.argv = true;
-            argv_item.line = argv_line(words, false, attr.key, ref, argv_request);
-            enqueue(std::move(argv_item));
+            if (!nil_argv) {
+                Item argv_item;
+                argv_item.argv = true;
+                argv_item.line = argv_line(words, false, attr.key, ref, argv_request);
+                enqueue(std::move(argv_item));
+            }
             // '\x01' marks text as an already-encoded JSON value (the redacted
             // group). A string attribute is quoted; this one must be inlined.
             Attr group = Attr::str(attr.key, std::string(1, '\x01') + redacted_group(words, ref, with_command));
