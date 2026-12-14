@@ -10,13 +10,9 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <time.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <charconv>
-#include <cmath>
-#include <climits>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -362,7 +358,6 @@ std::pair<int, int> fuse_mounts(const EnginePaths &paths) {
     int limit = 1000;
     if (const std::optional<std::string> data = read_file(paths.fuse_conf)) {
         for (const std::string_view raw : split_lines(*data)) {
-            // strings.SplitN(line, "#", 2)[0], then TrimSpace of it.
             // Go: strings.TrimSpace(strings.SplitN(line, "#", 2)[0]).
             const std::string_view line = trim_go_space(raw.substr(0, raw.find('#')));
             const std::size_t eq = line.find('=');
