@@ -741,6 +741,8 @@ TEST(Handover, GoDaemonHandsToCpp) {
     EXPECT_NO_LEAK(started);
 }
 
+} // namespace
+
 namespace {
 
 // The two pipes a signal handler writes to, and the slots it reads them from
