@@ -1661,7 +1661,7 @@ std::expected<void, IoError> reclaim_overlay_archives(const OverlayConfig &cfg, 
         if (project->kind != kOverlayKind) {
             continue;
         }
-        auto lock = acquire_up_lock_within(cfg, name, "reclaiming overlay archives", cfg.lock_timeout);
+        auto lock = acquire_up_lock(cfg, name, "reclaiming overlay archives");
         if (!lock) {
             if (lock.error().errno_value == ETIMEDOUT) {
                 continue;
