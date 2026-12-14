@@ -52,11 +52,29 @@ namespace {
 
 constexpr int kReserveSpares = 4;
 constexpr int64_t kReserveSpareBytes = 64 << 10;
+// The error the Go dispatch would return for the running command; its text
+// is the message of the deferred func's record (request_main, below).
+std::string g_last_error;
+
 constexpr std::string_view kConfigEnv = "BUILD_SNAPSHOTTER_CONFIG";
+// init's defaults (config.go:431-433): log_keep 4, log_max_bytes 16 MiB.
+constexpr int kDefaultLogKeep = 4;
+constexpr int64_t kDefaultLogMaxBytes = 16LL << 20;
 // exitUsage and exitFailure of main.go: a refusal this program states is a
 // usage error (exit 2); anything else that fails is exit 1.
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
+
+// g_recorded: the record of this process's failure has been written already
+// (usage_error, or main.go's audit.recorded state for a usage error: Go's
+// flushClient then only exits), so request_main writes none for it.
+bool g_recorded = false;
+
+// logger.Error(err, "exit", code): main.go's deferred func, the record on the
+// client's stderr in slog's text format and in the audit log in slog's JSON
+// format, appended before it returns as flushAudit appends before Go's
+// process ends.
+void log_error(int exit_code);
 
 void write_fd(int fd, std::string_view bytes) {
     while (!bytes.empty()) {
@@ -474,21 +492,6 @@ json::Value u64_or_int(uint64_t value) {
         return json::Value::integer(static_cast<int64_t>(value));
     }
     return json::Value::number(std::to_string(value));
-}
-
-void fill_spares(const std::string &dir) {
-    for (int i = 0; i < kReserveSpares; ++i) {
-        const std::string path = join_path(dir, "spare-" + std::to_string(i));
-        auto existing = ovl::sys::stdfs::symlink_metadata(path);
-        if (existing && blocks_bytes(*existing) >= kReserveSpareBytes) {
-            continue;
-        }
-        auto fd = ovl::sys::stdfs::open(path, O_WRONLY | O_CREAT, 0600);
-        if (!fd) {
-            continue;
-        }
-        (void)ovl::sys::fallocate(fd->as_raw_fd(), 0, 0, kReserveSpareBytes);
-    }
 }
 
 // projectNames lists the stored project records by name. project.go
@@ -1309,52 +1312,6 @@ const std::string &invocation_id() {
     return id;
 }
 
-// slog's TextHandler (log/slog handler.go appendTextValue, appendKey), the
-// part of it the records here use: the message and string attributes. A string is written bare unless it is empty, carries
-// a space, '"', '=' or a byte below 0x20 or the DEL, or starts with '!'
-// (needsQuoting), in which case it is strconv.Quote'd: Go's escapes, which is
-// what go_quote writes. Keys are bare.
-std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
-                      std::string_view level = "ERROR") {
-    auto value = [](std::string_view v) {
-        const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
-        bool quote = v.empty();
-        for (const char ch : v) {
-            const unsigned char c = static_cast<unsigned char>(ch);
-            if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
-                quote = true;
-                break;
-            }
-        }
-        if (!v.empty() && v.front() == '!') {
-            quote = true;
-        }
-        return quote ? go_quote(v) : std::string(v);
-    };
-    std::string line = "time=" + utc_rfc3339(sysx::realtime_clock().sec) + " level=" + std::string(level) +
-                       " msg=" + value(message);
-    for (const auto &[key, text] : attrs) {
-        line += " " + key + "=" + value(text);
-    }
-    line.push_back('\n');
-    return line;
-}
-
-// config_loader_record is the config loader's own stderr record: slog's text
-// handler at level=ERROR, the WHOLE loader sentence as the message, the
-// program as "component" and exit=1. The loader's error reaches main.go:134's
-// final logger.Error(err.Error(), "exit", code) unclipped: clipClient is
-// argv.go's redaction of a command line, and a loader path is not one
-// (measured: the Go daemon on probe6.py's badquota fixture prints
-// msg="config loader: <path>: user_quota must be auto, required or off, got
-// \"sometimes\"" in full, probe6-review.log status-json-badquota). Go's loader
-// logs through the package logger before dispatch runs, so there is no op,
-// request or invocation.
-std::string config_loader_record(const EngineConfig &cfg, std::string_view sentence) {
-    (void)cfg;
-    return slog_text(sentence, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
-}
-
 // main.go:134: a command that fails logs its error on stderr as one structured
 // text record (slog's TextHandler, keys in the order this program attaches
 // them) before it exits. The error is the record's message, rendered as %v
@@ -1815,6 +1772,524 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
+// filepath.Dir: everything before the last slash, cleaned to "/" at the root;
+// "." for a path with no slash (log_file is absolute in a valid config).
+std::string dir_of(const std::string &path) {
+    const auto slash = path.rfind('/');
+    if (slash == std::string::npos) {
+        return ".";
+    }
+    if (slash == 0) {
+        return "/";
+    }
+    return path.substr(0, slash);
+}
+
+void fill_spares(const std::string &dir) {
+    for (int i = 0; i < kReserveSpares; ++i) {
+        const std::string path = join_path(dir, "spare-" + std::to_string(i));
+        auto existing = ovl::sys::stdfs::symlink_metadata(path);
+        if (existing && blocks_bytes(*existing) >= kReserveSpareBytes) {
+            continue;
+        }
+        auto fd = ovl::sys::stdfs::open(path, O_WRONLY | O_CREAT, 0600);
+        if (!fd) {
+            continue;
+        }
+        (void)ovl::sys::fallocate(fd->as_raw_fd(), 0, 0, kReserveSpareBytes);
+    }
+}
+
+std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                      std::string_view level = "ERROR") {
+    auto value = [](std::string_view v) {
+        const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
+        bool quote = v.empty();
+        for (const char ch : v) {
+            const unsigned char c = static_cast<unsigned char>(ch);
+            if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
+                quote = true;
+                break;
+            }
+        }
+        if (!v.empty() && v.front() == '!') {
+            quote = true;
+        }
+        return quote ? go_quote(v) : std::string(v);
+    };
+    std::string line = "time=" + utc_rfc3339(sysx::realtime_clock().sec) + " level=" + std::string(level) +
+                       " msg=" + value(message);
+    for (const auto &[key, text] : attrs) {
+        line += " " + key + "=" + value(text);
+    }
+    line.push_back('\n');
+    return line;
+}
+
+// handler at level=ERROR, the WHOLE loader sentence as the message, the
+// program as "component" and exit=1. The loader's error reaches main.go:134's
+// final logger.Error(err.Error(), "exit", code) unclipped: clipClient is
+// argv.go's redaction of a command line, and a loader path is not one
+// (measured: the Go daemon on probe6.py's badquota fixture prints
+// msg="config loader: <path>: user_quota must be auto, required or off, got
+// \"sometimes\"" in full, probe6-review.log status-json-badquota). Go's loader
+// logs through the package logger before dispatch runs, so there is no op,
+// request or invocation.
+std::string config_loader_record(const EngineConfig &cfg, std::string_view sentence) {
+    (void)cfg;
+    return slog_text(sentence, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+}
+
+} // namespace
+
+// The Go error's text of a command that failed: the deferred func's record
+// message (fail_with).
+int fail_with(const std::string &message) {
+    g_last_error = message;
+    return kExitFailure;
+}
+
+// explain.go's Record.str: a string as it is, an integer in decimal, a list or
+// object as fmt's %v, an absent or null field as "".
+std::string record_str(const json::Value &record, std::string_view key) {
+    const json::Value *field = record.field(key);
+    if (field == nullptr || field->kind() == json::Value::Kind::Null) {
+        return {};
+    }
+    switch (field->kind()) {
+    case json::Value::Kind::String:
+        return field->str();
+    case json::Value::Kind::Int:
+        return field->number_text();
+    default:
+        return {};
+    }
+}
+
+// The line logsOfRequest prints for one record: the record as the audit log
+// holds it, re-encoded by Go's json.Marshal of the decoded map (keys sorted,
+// Go's escapes). Nothing in it is rewritten for display, since the corpus
+// records no request whose line holds a command list of an earlier release;
+// a record reader that must redact one is explain's (-full-argv), which is not
+// ported.
+std::string record_text(const json::Value &record) {
+    auto quote = [](std::string_view s) { return slog_json_string(s); };
+    std::function<std::string(const json::Value &)> value = [&](const json::Value &v) -> std::string {
+        switch (v.kind()) {
+        case json::Value::Kind::Null:
+            return "null";
+        case json::Value::Kind::Bool:
+            return v.boolean() ? "true" : "false";
+        case json::Value::Kind::Int:
+            return v.number_text();
+        case json::Value::Kind::String:
+            return quote(v.str());
+        case json::Value::Kind::Array: {
+            std::string out = "[";
+            for (std::size_t i = 0; i < v.array().size(); ++i) {
+                if (i != 0) {
+                    out.push_back(',');
+                }
+                out += value(v.array()[i]);
+            }
+            return out + "]";
+        }
+        case json::Value::Kind::Object: {
+            auto fields = v.object();
+            std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            std::string out = "{";
+            for (std::size_t i = 0; i < fields.size(); ++i) {
+                if (i != 0) {
+                    out.push_back(',');
+                }
+                out += quote(fields[i].first) + ":" + value(fields[i].second);
+            }
+            return out + "}";
+        }
+        }
+        return "null";
+    };
+    return value(record);
+}
+
+// usageTemplate (main.go:25-81), copied from Go and filled by usage_text: the
+// program's name twice, the comma in "[path:," included.
+constexpr std::string_view kUsageTemplate =
+    "usage: %s <command> [-config FILE] [flags]\n"
+    "\n"
+    "  %s -version   print the release commit, build date, state format and whether test hooks are built in\n"
+    "\n"
+    "Every command reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.\n"
+    "\n"
+    "  init      create a config and its private directories (provision.sh)\n"
+    "  journal-points  print the kill points of every destructive action (R4 tests)\n"
+    "  check-quota-mount PATH\n"
+    "            fail (exit 1, with the fstab line needed) unless the filesystem\n"
+    "            holding PATH is mounted with usrquota (provision.sh, the unit)\n"
+    "  serve     run the OverlayFS snapshot plugin on the configured socket\n"
+    "  status    show configuration, head, pause flag, space and inventory\n"
+    "  head      print the published generation\n"
+    "  list      list snapshots (-usage adds bytes and inodes)\n"
+    "  run       commit a command's result in a mounted snapshot as NAME (up starts it to\n"
+    "            materialize a git base's source): run -commit NAME [-generation G] [-protect R]... -- cmd...\n"
+    "  sweep     reclaim unprotected snapshots: sweep [-apply] [-everything] [ROOT...]\n"
+    "  remove    delete one unprotected committed leaf: remove [-apply] NAME\n"
+    "  archive   write a committed snapshot as tar: archive -o FILE NAME\n"
+    "  restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME\n"
+    "  pin       hold a lease on NAME (an existing snapshot) while a command runs: pin NAME -- cmd...\n"
+    "  pause     refuse new builds: pause -reason TEXT\n"
+    "  resume    admit builds again\n"
+    "  daemon    run the plugin and serve clients on the config's control socket\n"
+    "  check-state  exit 0 if this release accepts the state format on disk (its own or an older one), non-zero naming both formats if not\n"
+    "  handover  PREFIX: hand the serving daemons over to the release PREFIX/current names (install.sh --activate, systemctl reload)\n"
+    "  generation  print the generation snapshot of the project's published line: generation -project P\n"
+    "\n"
+    "Projects (declared by overlayfs-pipeline.yml in the project's repository):\n"
+    "  up        converge a project to its file: up [-f FILE] [--source REPO] (--source: HEAD of REPO becomes the source of a new project\n"
+    "            or fast-forwards an existing one; its tree is checked out into a snapshot at path:,\n"
+    "            no project code runs)\n"
+    "  down      mark the project down: down PROJECT (operator: -project P -purge also deletes it)\n"
+    "  ps        one line per project\n"
+    "  config    print the stored project file: config [PROJECT]\n"
+    "  logs      audit records about a project: logs [-project P] (the last 200); logs [-full-argv] REQUEST (every record and the transcript of one request)\n"
+    "  explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT (who, when, phase, outcome, cause, snapshot)\n"
+    "  project   print the project's canonical repository and published ref: project -project P\n"
+    "  folder    agent folders: folder create --project P [--name N] [--base REV] | release ID | ls | status ID |\n"
+    "            rechain ID [--base REV] | lease ID | unlease ID  [--json]\n"
+    "  agent     inside a folder's sandbox: one request to the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT): agent OP ...\n"
+    "\n"
+    "Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,\n"
+    "explain, project, status, list, head, sweep (plan only) and folder\n"
+    "are sent to the daemon at $BUILD_SNAPSHOTTER_CONTROL (default\n"
+    "/run/overlayfs-pipeline/control.sock). Everything else is for operators, run\n"
+    "as the service user with -config.\n"
+    "\n"
+    "Internal (started by the engine itself, not for users): folder-mount,\n"
+    "folder-job, mount-worker, mount-worker-wait, fork-mount-helper,\n"
+    "build-exec-gate, request-supervisor, fs-read, audit-append, restore-runtime\n"
+    "(a project's restore after a store loss).\n"
+    "\n"
+    "Exit status: 0 success, 1 failure, 2 usage, 75 refused for now (paused, low\n"
+    "space, lock timeout); a failing build command keeps its own status.\n";
+
+// usageText (main.go:170-171): the template with the program's name twice.
+std::string usage_text() {
+    std::string out;
+    const std::string name(kProgramName);
+    std::size_t start = 0;
+    while (true) {
+        const auto at = kUsageTemplate.find("%s", start);
+        if (at == std::string_view::npos) {
+            out.append(kUsageTemplate.substr(start));
+            return out;
+        }
+        out.append(kUsageTemplate.substr(start, at - start));
+        out += name;
+        start = at + 2;
+    }
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// The request's log (main.go's deferred logger.Error and flushClient).
+//
+// The Go engine's first process of a daemon request prints the request
+// banner, then a command that fails is followed by the one record the
+// deferred func writes: on the client's stderr and in the audit log. Nothing
+// a command prints reaches stdout before it succeeded (clientStdout is
+// written by flushClient), so a failing command leaves stdout empty.
+
+// The process's request while a command runs (request_main sets these): the id
+// the daemon chose, this process's invocation id and the command's op, the
+// three fields every record of it carries.
+std::string g_request_id;
+std::string g_invocation;
+std::string g_op;
+EngineConfig *g_log_cfg = nullptr;
+
+std::string now_rfc3339() {
+    const auto clock = sysx::realtime_clock();
+    return rfc3339_nano(clock.sec, static_cast<int32_t>(clock.nsec));
+}
+
+// slog's TextHandler value: bare when every byte is 0x21..0x7E and none is '=',
+// otherwise the JSON-quoted form (NEEDS_QUOTE in log/slog/handler.go). An empty
+// value is quoted.
+std::string text_value(std::string_view text) {
+    bool quote = text.empty();
+    for (unsigned char c : text) {
+        if (c < 0x21 || c > 0x7E || c == '=') {
+            quote = true;
+            break;
+        }
+    }
+    return quote ? slog_json_string(text) : std::string(text);
+}
+
+// logger.Error(err, "exit", code) of the deferred func: the record on the
+// client's stderr, then in the audit log (the append is complete before this
+// returns, as flushAudit is before Go's process ends).
+void log_error(int exit_code) {
+    const std::string when = now_rfc3339();
+    const int pid = sysx::get_pid();
+    const std::vector<std::pair<std::string, std::string>> base = {
+        {"component", std::string(kProgramName)},
+        {"op", g_op},
+        {"request", g_request_id},
+        {"invocation", g_invocation},
+        {"pid", std::to_string(pid)},
+    };
+    std::string text = "time=" + text_value(when) + " level=ERROR msg=" + text_value(g_last_error);
+    for (const auto &item : base) {
+        text += " " + item.first + "=" + text_value(item.second);
+    }
+    text += " exit=" + std::to_string(exit_code) + "\n";
+    write_fd(STDERR_FILENO, text);
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
+        return;
+    }
+    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"ERROR\",\"msg\":" + slog_json_string(g_last_error);
+    for (const auto &item : base) {
+        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
+    }
+    line += ",\"exit\":" + std::to_string(exit_code) + "}\n";
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (!fd) {
+        return;
+    }
+    (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
+
+
+// requestIDPattern (explain.go): ^[0-9a-f]{12}$.
+bool request_id_ok(std::string_view id) {
+    return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+// fullArgv (argv.go): ref -> the full command line, from the live argv file and
+// its log_keep rotations. A file the caller cannot read is the error Go names
+// (it reads the file the service wrote, 0600); a ref's list is kept as it is.
+std::expected<std::map<std::string, std::vector<std::string>>, std::string> full_argv(const EngineConfig &cfg) {
+    std::map<std::string, std::vector<std::string>> out;
+    const std::string base = argv_file_path(cfg.log_file);
+    std::vector<std::string> paths;
+    for (int32_t i = static_cast<int32_t>(cfg.log_keep); i >= 1; --i) {
+        paths.push_back(base + "." + std::to_string(i));
+    }
+    paths.push_back(base);
+    for (const std::string &path : paths) {
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            if (bytes.error() == ENOENT) {
+                continue;
+            }
+            return std::unexpected("full command lines are in " + path + ", readable by the service only: " +
+                                   ovl::sys::stdfs::io_error_text(bytes.error()));
+        }
+        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        std::size_t begin = 0;
+        while (begin <= data.size()) {
+            const auto nl = data.find('\n', begin);
+            const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            if (nl == std::string::npos) {
+                begin = data.size() + 1;
+            } else {
+                begin = nl + 1;
+            }
+            auto parsed = json::parse(line);
+            if (!parsed || !parsed->is_object()) {
+                continue;
+            }
+            const json::Value *ref = parsed->field("ref");
+            const json::Value *argv = parsed->field("argv");
+            if (ref == nullptr || ref->kind() != json::Value::Kind::String || ref->str().empty()) {
+                continue;
+            }
+            std::vector<std::string> words;
+            if (argv != nullptr && argv->kind() == json::Value::Kind::Array) {
+                for (const json::Value &word : argv->array()) {
+                    words.push_back(word.kind() == json::Value::Kind::String ? word.str() : std::string());
+                }
+            }
+            out[ref->str()] = std::move(words);
+        }
+    }
+    return out;
+}
+
+// The dispatcher's refusal (main.go:560-561, usageError): the message, the
+// whole usage text, then the record the deferred func writes (main.go:128
+// does not exempt a usage error). The record's message is Error(): the message
+// line and then the usage, which slog's text handler writes as one quoted
+// value spanning both lines, next to component= and exit=2. The corpus records
+// no wrong invocation of these commands against Go; both parts are Go's own
+// code paths.
+int usage_error(std::string_view message) {
+    const std::string usage = usage_text();
+    write_fd(STDERR_FILENO, std::string(message) + "\n" + usage);
+    g_last_error = std::string(message) + "\n" + usage;
+    log_error(kExitUsage);
+    g_recorded = true;
+    return kExitUsage;
+}
+
+// config (daemon.go:105, main.go:475-476): showConfig with an empty project
+// name, which is projectNames() then the stored project file of each. The
+// corpus fixture's projects directory is empty, so the listing has no entry
+// and nothing is printed. A named project (config PROJECT) and a non-empty
+// listing both need readTranscript's sibling, the stored file's writer, which
+// this slice does not port: the project is refused, and a stored project that
+// is listed is broken as status lists it, so a wrong body cannot pass as the
+// file's bytes.
+int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    std::vector<std::string> positional;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "-project") {
+            if (i + 1 >= args.size()) {
+                return usage_error("flag needs an argument: -project");
+            }
+            positional.push_back(args[++i]);
+            continue;
+        }
+        if (arg.starts_with("-project=")) {
+            positional.push_back(arg.substr(std::string("-project=").size()));
+            continue;
+        }
+        if (arg.starts_with("-") && arg != "-") {
+            return usage_error("flag provided but not defined: " + arg);
+        }
+        positional.push_back(arg);
+    }
+    std::string list_error;
+    const std::vector<std::string> names = project_names(cfg, list_error);
+    if (!list_error.empty()) {
+        return fail_with(list_error);
+    }
+    if (!positional.empty()) {
+        const std::string &name = positional[0];
+        if (positional.size() > 1) {
+            return usage_error("config takes at most one project name");
+        }
+        if (!ws::project_name_ok(name)) {
+            return usage_error("project name " + control::go_quote(ws::clip_client(name)) +
+                               " must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)");
+        }
+        return fail_with("config: the stored project file of " + name +
+                         " is not shown by this slice (the project file writer is not ported)");
+    }
+    int broken = 0;
+    for (const std::string &name : names) {
+        ++broken;
+        write_fd(STDERR_FILENO, "# " + name + ": broken: config: the stored project file of " + name +
+                                    " is not shown by this slice\n");
+    }
+    return broken == 0 ? 0 : kExitFailure;
+}
+
+// logs ID (daemon.go:106, main.go:477-479): logsOfRequest without -full-argv,
+// the audit records of one request and then its transcript.
+int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    constexpr std::string_view usage =
+        "logs takes -project P (its last 200 records) or one request id (all its records and its transcript)";
+    const bool full = has_flag(args, "-full-argv");
+    if (full) {
+        // fullArgv reads the service-only file; this port's requests write no
+        // file there, so the command stops where Go's stops when it cannot read
+        // one (logs -full-argv: ...). The corpus records no such call.
+        auto filled = full_argv(cfg);
+        if (!filled) {
+            return fail_with("logs -full-argv: " + filled.error());
+        }
+    }
+    // daemon.go's schema (logs): -full-argv is a bool flag, -project takes a
+    // value (this port answers only requests), and at most one positional,
+    // which is a request id. -project is refused before any output.
+    std::vector<std::string> positional;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "-full-argv") {
+            continue;
+        }
+        if (arg == "-project") {
+            return usage_error("unknown flag -project for logs: only the records of one request id are shown");
+        }
+        if (arg.starts_with("-project=")) {
+            return usage_error("unknown flag -project for logs: only the records of one request id are shown");
+        }
+        if (arg.starts_with("-") && arg != "-") {
+            return usage_error("unknown flag " + arg + " for logs");
+        }
+        positional.push_back(arg);
+    }
+    if (positional.size() != 1 || !request_id_ok(positional[0])) {
+        return usage_error(usage);
+    }
+    const std::string &id = positional[0];
+    if (cfg.log_file.empty()) {
+        return fail_with("the config has no log_file");
+    }
+    // readAudit (explain.go): the rotations oldest first, then the live file.
+    // A rotation the caller cannot open (other than missing) is skipped; the
+    // live file that cannot be opened is the command's error.
+    std::vector<std::string> paths;
+    for (int32_t i = static_cast<int32_t>(cfg.log_keep); i >= 1; --i) {
+        paths.push_back(cfg.log_file + "." + std::to_string(i));
+    }
+    paths.push_back(cfg.log_file);
+    std::vector<std::string> records;
+    for (const std::string &path : paths) {
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            if (bytes.error() == ENOENT) {
+                continue;
+            }
+            return fail_with("logs: open " + path + ": " + ovl::sys::stdfs::io_error_text(bytes.error()));
+        }
+        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        std::size_t begin = 0;
+        while (begin < data.size()) {
+            const auto nl = data.find('\n', begin);
+            const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            begin = nl == std::string::npos ? data.size() : nl + 1;
+            auto parsed = json::parse(line);
+            if (parsed && parsed->is_object() && record_str(*parsed, "request") == id) {
+                records.emplace_back(record_text(*parsed));
+            }
+        }
+    }
+    for (const std::string &line : records) {
+        write_fd(STDOUT_FILENO, line + "\n");
+    }
+    // What Go prints next is the transcript: '# transcript <path>' and the
+    // file's lines (explain.go logsOfRequest, the requests/<id>.log directory
+    // beside the audit log), which Go reads back through readTranscript to
+    // recompute the terminal a client saw. This port's request child writes no
+    // transcript, and printing a file as its lines would replace that reader
+    // with an identity, so the line is only named. The reader belongs to the
+    // slice that ports a command whose child writes a transcript.
+    const std::string transcript = join_path(join_path(dir_of(cfg.log_file), "requests"), id + ".log");
+    if (ovl::sys::stdfs::path_exists(transcript)) {
+        write_fd(STDOUT_FILENO, "# transcript " + transcript + " (not shown: the transcript reader is not ported)\n");
+    }
+    if (records.empty()) {
+        // Go's PathError from os.Open on the transcript: "open <path>: <errno>",
+        // the errno text lowercased as strerror gives it
+        // ("no such file or directory").
+        std::string why = std::strerror(ENOENT);
+        if (!why.empty()) {
+            why[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(why[0])));
+        }
+        return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file +
+                         " and no transcript (open " + transcript + ": " + why + ")");
+    }
+    return 0;
+}
+
 } // namespace
 
 namespace {
@@ -1845,11 +2320,87 @@ int cmd_sweep(const std::vector<std::string> &argv) {
 
 } // namespace
 
+// `--request <command> [flags...]`: the request child of the control server,
+// the engine's first process of a daemon request (setupLogging). Its stderr is
+// the client's; it prints the request banner and leaves stdout empty.
+int request_main(int argc, char **argv) {
+    if (argc < 3 || std::string_view(argv[1]) != "--request") {
+        write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
+        return 2;
+    }
+    const std::string command = argv[2];
+    std::vector<std::string> args;
+    for (int i = 3; i < argc; ++i) {
+        args.emplace_back(argv[i]);
+    }
+    // A file or document that does not load at all is the loader's failure; a
+    // document validate refuses is the loader's record too, and the request
+    // stops there (Go's runtime gate refuses it with the same sentence). No
+    // banner and no second record: the loader wrote its own.
+    auto cfg = load_config_or_refusal(sysx::get_env(kConfigEnv));
+    if (!cfg) {
+        write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        return kExitFailure;
+    }
+    if (!cfg->error.empty()) {
+        write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
+        return kExitFailure;
+    }
+    g_log_cfg = &*cfg;
+    g_request_id = sysx::get_env(control::kRequestEnv);
+    g_invocation = control::new_request_id();
+    g_op = command;
+    // setupLogging's topOfRequest branch (ops.go): the id line, unless the
+    // client asked not to be told it.
+    if (sysx::get_env(control::kRequestQuietEnv) != "1") {
+        write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
+                                    std::string(kProgramName) + " explain " + g_request_id + ")\n");
+    }
+    g_last_error.clear();
+    g_recorded = false;
+    int code = kExitFailure;
+    if (command == "status") {
+        code = cmd_status(*cfg, args);
+    } else if (command == "ps") {
+        code = cmd_ps(*cfg);
+    } else if (command == "list") {
+        code = cmd_list(*cfg, args);
+    } else if (command == "head") {
+        code = cmd_head(*cfg);
+    } else if (command == "config") {
+        code = cmd_config(*cfg, args);
+    } else if (command == "logs") {
+        code = cmd_logs(*cfg, args);
+    } else if (command == "sweep") {
+        // The operator's sweep (W8A, control_sweep.hpp): its run writes the
+        // request's records itself, so main.go's deferred func logs nothing
+        // more (the record of a failed request is already the sweep's).
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        code = cmd_sweep(request);
+        g_recorded = true;
+    }
+    if (code != 0 && !g_recorded) {
+        // A command that failed without naming its error leaves main.go's
+        // dispatch no error of its own, so the deferred func's record carries
+        // the exit status (logger.Error(err, "exit", code)). A command that
+        // set its own message through fail_with keeps it: that text is the
+        // error Go's command returned, which the record's msg holds.
+        if (g_last_error.empty()) {
+            g_last_error = "exit status " + std::to_string(code);
+        }
+        log_error(code);
+    }
+    return code;
+}
+
 bool domain_command(std::string_view name) {
     // sweep is W8A's domain (control_sweep.hpp) and runs here, through
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
-    return name == "status" || name == "ps" || name == "list" || name == "head" || name == "sweep";
+    return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
+           name == "logs" || name == "sweep";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
@@ -2062,66 +2613,6 @@ std::string config_refusal_text(const std::string &error) {
         return error + "\n";
     }
     return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
-}
-
-int request_main(int argc, char **argv) {
-    if (argc < 3 || std::string_view(argv[1]) != "--request") {
-        write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
-        return 2;
-    }
-    const std::string command = argv[2];
-    std::vector<std::string> args;
-    for (int i = 3; i < argc; ++i) {
-        args.emplace_back(argv[i]);
-    }
-    const std::string config_path = sysx::get_env(kConfigEnv);
-    // The daemon runs the read-only commands (daemon.go readOnlyCommands) in
-    // its own process with logCfg nil, so a request's status/ps/list/head
-    // leaves no audit log and no request transcript behind. This child is that
-    // process for every request, so it opens neither: the log file is a
-    // consumer status would otherwise count (engine.logs) after the parent
-    // had counted none.
-    // A file or document that does not load at all is the loader's failure;
-    // a document validate refuses is the loader's record too, and the request
-    // stops there (Go's runtime gate refuses it with the same sentence).
-    auto cfg = load_config_or_refusal(config_path);
-    if (!cfg) {
-        // Only a file the loader cannot read at all: its error is already the
-        // record (config_refusal_text), or this program's own line.
-        write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
-        return kExitFailure;
-    }
-    if (!cfg->error.empty()) {
-        // A document validate refuses: the loader's record, printed once, and
-        // the command does not run (Go's runtime gate refuses it the same way).
-        write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
-        return kExitFailure;
-    }
-    if (sysx::get_env(control::kRequestQuietEnv) != "1") {
-        const std::string id = sysx::get_env(control::kRequestEnv);
-        const std::string name(kProgramName);
-        write_fd(STDERR_FILENO, name + ": request " + id + " (explain: " + name + " explain " + id + ")\n");
-    }
-    if (command == "status") {
-        return cmd_status(*cfg, args);
-    }
-    if (command == "ps") {
-        return cmd_ps(*cfg);
-    }
-    if (command == "list") {
-        return cmd_list(*cfg, args);
-    }
-    if (command == "head") {
-        return cmd_head(*cfg);
-    }
-    if (command == "sweep") {
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        return cmd_sweep(request);
-    }
-    write_fd(STDERR_FILENO, "commands: " + command + " is not a domain command of this slice\n");
-    return 1;
 }
 
 } // namespace ws::commands

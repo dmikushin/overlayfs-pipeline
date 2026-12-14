@@ -31,6 +31,9 @@ inline constexpr std::string_view kPeerCmdlineEnv = "BUILD_SNAPSHOTTER_PEER_CMDL
 inline constexpr std::string_view kDaemonPidEnv = "BUILD_SNAPSHOTTER_DAEMON_PID";
 inline constexpr std::string_view kRequestEnv = "BUILD_SNAPSHOTTER_REQUEST";
 inline constexpr std::string_view kRequestQuietEnv = "BUILD_SNAPSHOTTER_REQUEST_QUIET";
+/// The engine sets it in the descendants of its request's first process;
+/// such a process writes neither the banner nor the transcript (ops.go).
+inline constexpr std::string_view kRequestNestedEnv = "BUILD_SNAPSHOTTER_REQUEST_NESTED";
 
 struct Request {
     std::vector<std::string> argv;
