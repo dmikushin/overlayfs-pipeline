@@ -1,10 +1,3 @@
-    // MUTANT FLAKE2 (not for landing): a packaged_task has an fd, and the
-    // create's own folder lock (an ofd lock) reports that fd as its holder.
-    std::packaged_task<std::expected<ws::FolderCreateResult, ws::IoError>()> task(
-        [&] { return ws::folder_create(world, overlay_spec()); });
-    auto fut = task.get_future();
-    std::thread mutant_thread(std::move(task));
-    mutant_thread.detach();
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/folder_lifecycle.hpp"
@@ -811,35 +804,6 @@ std::expected<std::string, IoError> pin_overlay_folder(LifecycleWorld &world, st
     }
     const std::chrono::milliseconds up_wait = world.lock_wait.value_or(world.lock_timeout);
     auto up = acquire_up_lock_within(overlay_config(world), project, "pinning an overlay version", up_wait);
-    // MUTANT FLAKE2 (not for landing): the removed self-stall -- a create that
-    // waits its own base's up lock for the full lock_timeout.
-    if (up) {
-        auto lapin = [&]() -> std::expected<UpLock, IoError> {
-            OverlayConfig acfg = overlay_config(world);
-            auto opened = ovl::sys::stdfs::open(
-                join_path(join_path(acfg.layout.state, "locks"), "project-" + project + ".up.lock"), O_CREAT | O_RDWR, 0600);
-            if (!opened) {
-                return std::unexpected(fail(opened.error(), "mutant open"));
-            }
-            ovl::sys::UniqueFd f = std::move(*opened);
-            const auto deadline = std::chrono::steady_clock::now() + world.lock_timeout;
-            while (::flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) != 0) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    return std::unexpected(fail(ETIMEDOUT, "mutant waited lock_timeout"));
-                }
-                ::usleep(20000);
-            }
-            auto again = acquire_up_lock_within(acfg, project, "pinning an overlay version", acfg.lock_timeout);
-            if (!again) {
-                return std::unexpected(again.error());
-            }
-            return std::move(*again);
-        };
-        auto lk = lapin();
-        if (!lk) {
-            return std::unexpected(lk.error());
-        }
-    }
     if (!up) {
         return std::unexpected(up.error());
     }
