@@ -461,8 +461,40 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	}()
 	// Shutdown closes the listener and every connection, idle or not, so no
 	// peer keeps a stopped daemon alive.
+	// A connection maps to the release of its unread hold until that hold
+	// is released here (releaseClosedUnread) or by its handler.
 	var mu sync.Mutex
-	conns := map[*net.UnixConn]struct{}{}
+	conns := map[*net.UnixConn]func(){}
+	// A serial client closes a connection whose request is not read yet and
+	// connects again before that handler's read has returned; that hold would
+	// refuse the new connection "not read yet". As cpp/core/control_server.cpp
+	// release_closed_unread: before admitting, release the hold of every
+	// connection whose peer has hung up (poll POLLHUP|POLLERR, no wait). The
+	// release is idempotent (once), so the handler's later call is a no-op.
+	releaseClosedUnread := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for conn, release := range conns {
+			if release == nil {
+				continue
+			}
+			raw, err := conn.SyscallConn()
+			if err != nil {
+				continue
+			}
+			hup := false
+			_ = raw.Control(func(fd uintptr) {
+				one := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+				if n, err := unix.Poll(one, 0); err == nil && n > 0 && one[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+					hup = true
+				}
+			})
+			if hup {
+				release()
+				conns[conn] = nil
+			}
+		}
+	}
 	go func() {
 		<-ctx.Done()
 		listener.Close()
@@ -514,6 +546,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			conn.Close()
 			continue
 		}
+		releaseClosedUnread()
 		unread, why := adm.connect(cred.Uid)
 		if why != "" {
 			logger.Warn("client refused", "peer_uid", cred.Uid, "reason", why)
@@ -524,7 +557,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			continue
 		}
 		mu.Lock()
-		conns[conn] = struct{}{}
+		conns[conn] = unread
 		mu.Unlock()
 		if ctx.Err() != nil {
 			conn.Close()
@@ -1096,6 +1129,11 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	read, files, err := readRequest(conn)
 	req = read
 	_ = conn.SetReadDeadline(time.Time{})
+	// The read is over, whatever its outcome (a request, a refusal to come,
+	// the peer's close): the connection leaves the unread stage now, not when
+	// this handler returns after its reply, which the client may already have
+	// read and connected again (cpp/core/control_server.cpp handle_connection).
+	unread()
 	defer func() {
 		for _, f := range files {
 			f.Close()

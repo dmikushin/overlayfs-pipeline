@@ -4,6 +4,7 @@
 
 #include "core/json_go.hpp"
 
+#include "core/folder_lifecycle.hpp"
 #include "core/folder_overlay.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
@@ -11,6 +12,7 @@
 #include "sys/process.hpp"
 #include "sys/stdfs.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
@@ -308,20 +311,15 @@ struct Plan {
     std::string head;
     std::string t_tree;
     std::string index_tree;
-    struct Entry {
-        std::string path;
-        std::string old_mode;
-        std::string mode;
-        std::string blob;
-        std::string status;
-    };
-    std::vector<Entry> entries;
+    std::vector<RechainEntry> entries;
     std::vector<std::string> gitlinks;
     std::vector<std::string> conflicts;
 };
 
-std::expected<std::vector<Plan::Entry>, IoError> parse_diff(const std::string &raw) {
-    std::vector<Plan::Entry> out;
+} // namespace
+
+std::expected<std::vector<RechainEntry>, IoError> parse_diff(const std::string &raw) {
+    std::vector<RechainEntry> out;
     std::size_t i = 0;
     while (i < raw.size()) {
         const std::size_t a = raw.find('\0', i);
@@ -352,10 +350,12 @@ std::expected<std::vector<Plan::Entry>, IoError> parse_diff(const std::string &r
         if (fields.size() != 5) {
             return std::unexpected(fail(EINVAL, "diff-tree record " + meta));
         }
-        out.push_back(Plan::Entry{path, fields[0], fields[1], fields[3], fields[4]});
+        out.push_back(RechainEntry{path, fields[0], fields[1], fields[3], fields[4]});
     }
     return out;
 }
+
+namespace {
 
 bool contains_mode(const std::string &mode, const char *needle) { return mode.find(needle) != std::string::npos; }
 
@@ -642,7 +642,7 @@ std::expected<Plan, IoError> load_plan(const std::string &path) {
     plan.index_tree = take("index_tree");
     if (const json::Value *entries = parsed->field("entries")) {
         for (const json::Value &entry : entries->array()) {
-            Plan::Entry item;
+            RechainEntry item;
             item.path = entry.field("path") ? entry.field("path")->str() : "";
             item.old_mode = entry.field("old_mode") ? entry.field("old_mode")->str() : "";
             item.mode = entry.field("mode") ? entry.field("mode")->str() : "";
@@ -664,26 +664,53 @@ std::expected<Plan, IoError> load_plan(const std::string &path) {
     return plan;
 }
 
+} // namespace
+
 std::expected<void, IoError> empty_dir(const std::string &dir) {
-    auto entries = ovl::sys::stdfs::read_dir(dir);
-    if (!entries) {
-        return std::unexpected(fail(entries.error(), "read " + dir));
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::unexpected(fail(errno, "empty " + dir + ": the directory cannot be opened"));
     }
-    for (const auto &entry : *entries) {
-        if (entry.ok() && S_ISDIR(entry.metadata->st_mode)) {
-            auto removed = ovl::sys::stdfs::remove_dir_all(entry.path);
-            if (!removed) {
-                return std::unexpected(fail(removed.error(), "remove " + entry.path));
-            }
-        } else {
-            auto removed = ovl::sys::stdfs::remove_file(entry.path);
-            if (!removed && removed.error() != ENOENT) {
-                return std::unexpected(fail(removed.error(), "remove " + entry.path));
-            }
+    DIR *listing = ::fdopendir(fd);
+    if (listing == nullptr) {
+        const int err = errno;
+        ::close(fd);
+        return std::unexpected(fail(err, "empty " + dir + ": fdopendir"));
+    }
+    std::vector<std::string> entries;
+    // ReadDir's whole list first. readdir signals the end of the stream with
+    // NULL and then leaves errno alone, so errno is cleared before each call
+    // and a non-zero value after NULL is the only failure.
+    int read_err = 0;
+    while (true) {
+        errno = 0;
+        const dirent *entry = ::readdir(listing);
+        if (entry == nullptr) {
+            read_err = errno;
+            break;
+        }
+        const std::string_view name = entry->d_name;
+        if (name == "." || name == "..") {
+            continue;
+        }
+        entries.emplace_back(name);
+    }
+    ::closedir(listing);
+    if (read_err != 0) {
+        return std::unexpected(fail(read_err, "empty " + dir + ": readdir"));
+    }
+    for (const std::string &name : entries) {
+        const std::string path = join_path(dir, name);
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        if (ec) {
+            return std::unexpected(fail(ec.value(), "empty " + dir + ": remove " + path + " (" + ec.message() + ")"));
         }
     }
     return {};
 }
+
+namespace {
 
 std::expected<void, IoError> remove_nofollow(const std::string &root, const std::string &rel) {
     auto parts = split_rel(rel);
@@ -1016,106 +1043,13 @@ std::expected<RechainReport, IoError> rechain_apply(const Runner &runner, const 
         }
     }
     std::set<std::string> skip(ignored->begin(), ignored->end());
-    auto files = upper_files(upper_of(runner.record));
-    if (!files) {
-        return std::unexpected(files.error());
-    }
-    std::vector<std::string> touched;
-    const auto now = ws::sysx::realtime_clock();
-    timespec ts[2] = {};
-    ts[0].tv_sec = now.sec;
-    ts[0].tv_nsec = now.nsec;
-    ts[1] = ts[0];
-    for (const std::string &path : *files) {
-        if (skip.count(path) != 0) {
-            continue;
-        }
-        auto parts = split_rel(path);
-        if (!parts || parts->empty()) {
-            return std::unexpected(fail(EINVAL, "touch " + path));
-        }
-        std::string parent = upper_of(runner.record);
-        for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
-            parent = join_path(parent, (*parts)[i]);
-        }
-        const int fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0) {
-            return std::unexpected(fail(errno, "open " + parent));
-        }
-        if (::utimensat(fd, parts->back().c_str(), ts, AT_SYMLINK_NOFOLLOW) != 0) {
-            const int err = errno;
-            ::close(fd);
-            return std::unexpected(fail(err, "utimensat " + path));
-        }
-        ::close(fd);
-        touched.push_back(path);
+    auto touched = touch_upper_files(upper_of(runner.record), skip);
+    if (!touched) {
+        return std::unexpected(touched.error());
     }
     WS_KILL_POINT("folder-applied");
     return rechain_report(std::move(written), std::move(deleted), std::move(skipped), std::move(deleted_build),
-                          std::move(dropped), std::move(touched), bytes);
-}
-
-json::Value git_json(const FolderGit &git) {
-    std::vector<std::pair<std::string, json::Value>> fields = {
-        {"base", json::Value::string(git.base)},
-        {"gen_commit", json::Value::string(git.gen_commit)},
-        {"head", json::Value::string(git.head)},
-        {"repo", json::Value::string(git.repo)},
-        {"empty_hooks", json::Value::string(git.empty_hooks)},
-        {"canonical", json::Value::string(git.canonical)},
-        {"rechains", json::Value::integer(git.rechains)},
-    };
-    if (!git.conflicts.empty()) {
-        fields.emplace_back("conflicts", json::Value::strings(git.conflicts));
-    }
-    if (git.cleaned) {
-        fields.emplace_back("cleaned", json::Value::object({{"base", json::Value::string(git.cleaned->base)},
-                                                            {"files", json::Value::integer(git.cleaned->files)},
-                                                            {"bytes", json::Value::integer(git.cleaned->bytes)}}));
-    }
-    if (git.waiting_rechain) {
-        fields.emplace_back("waiting_rechain", json::Value::object({{"at", json::Value::string(git.waiting_rechain->at)},
-                                                                    {"reason", json::Value::string(git.waiting_rechain->reason)},
-                                                                    {"base", json::Value::string(git.waiting_rechain->base)}}));
-    }
-    return json::Value::object(std::move(fields));
-}
-
-FolderGit git_from(const json::Value &value) {
-    FolderGit git;
-    auto str = [&](const char *key) {
-        const json::Value *field = value.field(key);
-        return field && field->kind() == json::Value::Kind::String ? field->str() : std::string();
-    };
-    git.base = str("base");
-    git.gen_commit = str("gen_commit");
-    git.head = str("head");
-    git.repo = str("repo");
-    git.empty_hooks = str("empty_hooks");
-    git.canonical = str("canonical");
-    if (const json::Value *n = value.field("rechains")) {
-        git.rechains = n->integer();
-    }
-    if (const json::Value *conflicts = value.field("conflicts")) {
-        for (const json::Value &item : conflicts->array()) {
-            git.conflicts.push_back(item.str());
-        }
-    }
-    if (const json::Value *cleaned = value.field("cleaned")) {
-        FolderCleaned item;
-        item.base = cleaned->field("base") ? cleaned->field("base")->str() : "";
-        item.files = cleaned->field("files") ? cleaned->field("files")->integer() : 0;
-        item.bytes = cleaned->field("bytes") ? cleaned->field("bytes")->integer() : 0;
-        git.cleaned = item;
-    }
-    if (const json::Value *waiting = value.field("waiting_rechain")) {
-        FolderWaiting item;
-        item.at = waiting->field("at") ? waiting->field("at")->str() : "";
-        item.reason = waiting->field("reason") ? waiting->field("reason")->str() : "";
-        item.base = waiting->field("base") ? waiting->field("base")->str() : "";
-        git.waiting_rechain = item;
-    }
-    return git;
+                          std::move(dropped), std::move(*touched), bytes);
 }
 
 std::expected<ovl::sys::UniqueFd, IoError> lock_folder(const Layout &layout, std::string_view id) {
@@ -1403,6 +1337,45 @@ std::expected<std::vector<std::string>, IoError> upper_files(const std::string &
     return out;
 }
 
+std::expected<std::vector<std::string>, IoError> touch_upper_files(const std::string &upper,
+                                                                  const std::set<std::string> &skip) {
+    auto files = upper_files(upper);
+    if (!files) {
+        return std::unexpected(files.error());
+    }
+    std::vector<std::string> touched;
+    const auto now = ws::sysx::realtime_clock();
+    timespec ts[2] = {};
+    ts[0].tv_sec = now.sec;
+    ts[0].tv_nsec = now.nsec;
+    ts[1] = ts[0];
+    for (const std::string &path : *files) {
+        if (skip.count(path) != 0) {
+            continue;
+        }
+        auto parts = split_rel(path);
+        if (!parts || parts->empty()) {
+            return std::unexpected(fail(EINVAL, "touch " + path));
+        }
+        std::string parent = upper;
+        for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
+            parent = join_path(parent, (*parts)[i]);
+        }
+        const int fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            return std::unexpected(fail(errno, "open " + parent));
+        }
+        if (::utimensat(fd, parts->back().c_str(), ts, AT_SYMLINK_NOFOLLOW) != 0) {
+            const int err = errno;
+            ::close(fd);
+            return std::unexpected(fail(err, "utimensat " + path));
+        }
+        ::close(fd);
+        touched.push_back(path);
+    }
+    return touched;
+}
+
 std::expected<void, IoError> unmount_quiet(const std::string &path) {
     const char *helper = "/usr/bin/fusermount3";
     if (::access(helper, X_OK) != 0) {
@@ -1420,70 +1393,26 @@ std::string folder_record_path(const Layout &layout, std::string_view id) {
 }
 
 std::expected<void, IoError> save_folder_record(const Layout &layout, const FolderRecord &record) {
-    std::vector<std::pair<std::string, json::Value>> fields = {
-        {"id", json::Value::string(record.id)},
-        {"project", json::Value::string(record.project)},
-        {"owner_uid", json::Value::integer(record.owner_uid)},
-        {"owner_gid", json::Value::integer(record.owner_gid)},
-        {"kind", json::Value::string(record.kind)},
-        {"generation", json::Value::string(record.generation)},
-        {"lowers", json::Value::strings(record.lowers)},
-        {"view", json::Value::string(record.view)},
-        {"views", json::Value::integer(record.views)},
-        {"mount", json::Value::string(record.mount)},
-        {"store", json::Value::string(record.store)},
-        {"build_dirs", json::Value::strings(record.build_dirs)},
-        {"ignored_work", json::Value::strings(record.ignored_work)},
-    };
-    if (record.git) {
-        fields.emplace_back("git", git_json(*record.git));
-    }
-    return atomic_write(folder_record_path(layout, record.id), json::Value::object(fields).dump() + "\n");
+    // saveFolder, one writer for the whole engine: record bytes are
+    // json.MarshalIndent(r, "", " ") plus a newline (folder_lifecycle.cpp's
+    // save_folder). This function used to write json.Marshal, compact and
+    // without the newline, so a record the rechain and restore jobs saved was
+    // not byte-equal to one the daemon saved, and a reader comparing the two
+    // forms saw two records.
+    return save_folder(layout, record);
 }
 
 std::expected<FolderRecord, IoError> load_folder_record(const Layout &layout, std::string_view id) {
-    auto text = read_bytes(folder_record_path(layout, id));
+    // parse_folder_record_json is loadFolder's json.Unmarshal: the whole
+    // struct, pending, lost, restored and lease included. This loader read a
+    // hand-listed subset and dropped those four, so a record written with a
+    // pending job (a restore after a store loss) read back with none.
+    const std::string path = folder_record_path(layout, id);
+    auto text = read_bytes(path);
     if (!text) {
         return std::unexpected(text.error());
     }
-    auto parsed = json::parse(*text);
-    if (!parsed) {
-        return std::unexpected(fail(EINVAL, parsed.error()));
-    }
-    FolderRecord record;
-    auto str = [&](const char *key) {
-        const json::Value *field = parsed->field(key);
-        return field && field->kind() == json::Value::Kind::String ? field->str() : std::string();
-    };
-    record.id = str("id");
-    record.project = str("project");
-    record.owner_uid = parsed->field("owner_uid") ? parsed->field("owner_uid")->integer() : 0;
-    record.owner_gid = parsed->field("owner_gid") ? parsed->field("owner_gid")->integer() : 0;
-    record.kind = str("kind");
-    record.generation = str("generation");
-    if (const json::Value *lowers = parsed->field("lowers")) {
-        for (const json::Value &item : lowers->array()) {
-            record.lowers.push_back(item.str());
-        }
-    }
-    record.view = str("view");
-    record.views = parsed->field("views") ? parsed->field("views")->integer() : 0;
-    record.mount = str("mount");
-    record.store = str("store");
-    if (const json::Value *dirs = parsed->field("build_dirs")) {
-        for (const json::Value &item : dirs->array()) {
-            record.build_dirs.push_back(item.str());
-        }
-    }
-    if (const json::Value *work = parsed->field("ignored_work")) {
-        for (const json::Value &item : work->array()) {
-            record.ignored_work.push_back(item.str());
-        }
-    }
-    if (const json::Value *git = parsed->field("git")) {
-        record.git = git_from(*git);
-    }
-    return record;
+    return parse_folder_record_json(*text, path);
 }
 
 std::expected<RechainRun, IoError> run_rechain(const FolderRecord &record, const std::string &fuse, std::string_view mode,

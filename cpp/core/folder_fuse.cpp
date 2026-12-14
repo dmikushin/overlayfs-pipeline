@@ -3,6 +3,7 @@
 #include "core/folder_fuse.hpp"
 
 #include "core/child_env.hpp"
+#include "core/folder_rechain.hpp"
 #include "core/sysx.hpp"
 
 #include <dirent.h>
@@ -210,60 +211,6 @@ std::string proc_stack(pid_t pid) {
 }
 
 bool proc_alive(pid_t pid) { return pid > 0 && ::access(("/proc/" + std::to_string(pid)).c_str(), F_OK) == 0; }
-
-// emptyDir (folder.go:1887-1902): remove every entry below dir, keep dir. The
-// fork at 0b11d53a8dab leaves every removed directory in the workdir as work/N
-// and restarts N at each mount, so a mkdir after a remount fails with EEXIST
-// (design D4); a workdir holds nothing between mounts. Go's os.RemoveAll is
-// recursive, so a work/N that is a directory with contents goes whole.
-std::expected<void, IoError> empty_dir(const std::string &dir) {
-    const std::string name = go_clean(dir);
-    const int fd = ::open(name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        return std::unexpected(fail(errno, "folder_fuse: empty " + name +
-                                               " failed: the directory cannot be opened (" + errno_text(errno) + ")"));
-    }
-    DIR *listing = ::fdopendir(fd);
-    if (listing == nullptr) {
-        const int err = errno;
-        ::close(fd);
-        return std::unexpected(fail(err, "folder_fuse: empty " + name + " failed: fdopendir (" + errno_text(err) + ")"));
-    }
-    std::vector<std::string> entries;
-    // The directory is read to the end before anything is removed, as Go's
-    // ReadDir does; a readdir error would silently truncate the list. readdir
-    // signals the end of the stream with NULL and sets nothing, so errno must
-    // be cleared before each call: the only course that sets it is a failure.
-    int read_err = 0;
-    while (true) {
-        errno = 0;
-        const dirent *entry = ::readdir(listing);
-        if (entry == nullptr) {
-            read_err = errno;
-            break;
-        }
-        const std::string_view entry_name = entry->d_name;
-        if (entry_name == "." || entry_name == "..") {
-            continue;
-        }
-        entries.emplace_back(entry_name);
-    }
-    ::closedir(listing);
-    if (read_err != 0) {
-        return std::unexpected(fail(read_err, "folder_fuse: empty " + name + " failed: readdir (" +
-                                                 errno_text(read_err) + ")"));
-    }
-    for (const std::string &entry : entries) {
-        const std::string path = go_join(name, entry);
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-        if (ec) {
-            return std::unexpected(fail(ec.value(), "folder_fuse: empty " + name + " failed: remove " + path +
-                                                         " (" + ec.message() + ")"));
-        }
-    }
-    return {};
-}
 
 } // namespace
 
@@ -563,6 +510,7 @@ std::expected<SupervisedMount, IoError> start_folder_mount(const std::string &bi
     // folderMount empties the workdir after folderDirs and before the exec
     // (folder.go:1990). The caller makes the store directories; this step
     // runs here, so that no daemon ever sees a workdir a previous mount left.
+    // The one emptyDir (folder_rechain.hpp), as the rechain and the restore use.
     const auto emptied = empty_dir(go_join(request.store, "work"));
     if (!emptied) {
         return std::unexpected(emptied.error());

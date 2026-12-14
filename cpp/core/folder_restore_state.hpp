@@ -22,9 +22,10 @@
 //   divergence). The refusal's reason is the job's stderr line and the job
 //   exits 3 (the Python's read_shadow contract).
 //
-// Not this slice: the restore's execution (plan entries, apply, HEAD/index in
-// the git view), the daemon's in-memory tuning of a series (running, cancel,
-// done) and what a restore does after a store loss changed the shadow.
+// The restore's execution in C++ is core/folder_restore.hpp (planRestore,
+// applyRestore, runRestoreGoWith). Not this slice: the daemon's in-memory
+// tuning of a series (running, cancel, done) and what a restore does after a
+// store loss changed the shadow.
 
 #pragma once
 
@@ -105,6 +106,13 @@ struct ShadowSnapshot {
     std::string base;
     std::string index_tree;
     std::string taken;
+    /// The record's "modes": path -> permission bits as text, sorted by path
+    /// (encoding/json emits a map's keys sorted). Absent and null are refused
+    /// (nil in Go); {} is an empty map; a non-string value is refused with
+    /// Go's UnmarshalTypeError text (measured 2026-12-13, go1.27.1: a number
+    /// under a path yields "json: cannot unmarshal number into Go struct
+    /// field shadowSnapshot.modes.<path> of type string").
+    std::vector<std::pair<std::string, std::string>> modes;
     /// nil in the record (absent or "modes": null) is refused
     bool modes_present = false;
     /// Git's shadowSnapshot.Commit: the ref's commit, json:"-"

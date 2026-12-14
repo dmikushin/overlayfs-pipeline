@@ -10,6 +10,7 @@
 #include "core/reaper.hpp"
 #include "core/folder_repo.hpp"
 
+#include "core/json_go.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -287,6 +288,51 @@ TEST(FolderLifecycle, JobLockIsOutsideTheFolderNamespace) {
     }
     auto again = ws::lock_folder_job(layout, "job-x", std::chrono::milliseconds{0});
     EXPECT_FALSE(again);
+}
+
+// saveFolder (folder.go:272) writes json.MarshalIndent(r, "", " ") plus one
+// newline. The rechain and restore job units save through
+// save_folder_record, which must write those same bytes: a reader that holds
+// a daemon's record and a job unit's compares them as one form. Measured on
+// d3e60a8: save_folder_record wrote compact JSON with no newline.
+TEST(FolderLifecycle, RecordBytesAreSaveFolderBytes) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    ws::FolderRecord record;
+    record.id = "f1";
+    record.project = "p";
+    record.kind = "git";
+    record.git = ws::FolderGit{};
+    record.git->repo = "/r/f1.git";
+    record.git->canonical = "/c.git";
+    record.git->base = "b1";
+    record.git->empty_hooks = "/r/hooks";
+    record.generation = "g1";
+    record.view = "folder-f1-1";
+    record.views = 1;
+    record.store = "/s";
+    record.created = "2026-12-08T10:00:00Z";
+    record.pending = ws::FolderPending{"restore", {}, "b2", "b1", {}};
+    auto saved = ws::save_folder_record(layout, record);
+    ASSERT_TRUE(saved) << (saved ? "" : saved.error().to_string());
+    const std::string got = ws::test::read_file(ws::folder_record_file(layout, "f1"));
+    // json.MarshalIndent of the same struct: the compact Marshal, indented,
+    // then the newline append(data, '\n') adds.
+    auto parsed = ws::json::parse(ws::folder_record_compact_json(record));
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error());
+    const std::string want = parsed->dump_indent("", " ") + "\n";
+    EXPECT_EQ(got, want) << "the job unit writes saveFolder's bytes";
+    // The same statement, said on the shape a compact writer fails: the top
+    // line is `{`, the first body line starts with one space, and the last
+    // byte is the newline alone.
+    EXPECT_EQ(got.rfind("{\n \"id\": \"f1\"", 0), 0u) << got.substr(0, 40);
+    EXPECT_EQ(got.back(), '\n');
+    // The whole struct survives the parse: a job unit rereads its pending.
+    auto reread = ws::load_folder_record(layout, "f1");
+    ASSERT_TRUE(reread) << (reread ? "" : reread.error().to_string());
+    ASSERT_TRUE(reread->pending);
+    EXPECT_EQ(reread->pending->base, "b2");
 }
 
 TEST(FolderLifecycle, RecordWithoutGitIsRefusedForAGitKind) {
