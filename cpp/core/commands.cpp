@@ -1879,24 +1879,26 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
     // load_config without the raised floor: a document validate refuses still
     // carries every path the request needs, so the loader's error goes into
     // EngineConfig::error instead of replacing the document.
-    auto loaded = load_config(path);
+    // A copy of PATH, owned here: load_config takes it by value and returns it
+    // inside the error, so the caller's PATH can be gone once that call returns
+    // (a reference into the moved-from argument read back as an empty string,
+    // which the sanitizer build reports as a stack use-after-scope).
+    std::string owned = path;
+    auto loaded = load_config(owned);
     if (loaded) {
         return loaded;
     }
-    // A copy: load_config took PATH by value and returned it inside the error,
-    // so PATH may be gone once the call returns (it read as an empty string
-    // here, and the document looked like a file with no root or state).
     const std::string error = loaded.error();
     if (error.starts_with("commands: ")) {
         return std::unexpected(error);
     }
     bool missing = false;
-    const std::string body = read_file(path, &missing);
+    const std::string body = read_file(owned, &missing);
     auto parsed = json::parse(body);
     if (!parsed || !parsed->is_object()) {
         return std::unexpected(error);
     }
-    Filled filled = fill_config(*parsed, std::move(path));
+    Filled filled = fill_config(*parsed, std::move(owned));
     if (!filled.complete) {
         // A document whose fields are not what a command reads is Go's
         // encoding/json failure: there is nothing to run with.

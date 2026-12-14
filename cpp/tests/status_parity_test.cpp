@@ -178,17 +178,37 @@ public:
             ::execv(argv[0], const_cast<char **>(argv));
             ::_exit(127);
         }
+        // Ready AND the pid reaped-then-checked: waitpid() reaps an exited
+        // child, so asking it first and then looking for the file reads a
+        // server that has already gone as one that is starting (under a
+        // sanitizer build this test then sent its request to a dead server and
+        // saw "read config ...: no such file").
+        bool exited = false;
         for (int i = 0; i < 4000; ++i) {
-            if (::access(ready.c_str(), R_OK) == 0) {
-                return true;
-            }
             if (::waitpid(pid_, nullptr, WNOHANG) == pid_) {
-                pid_ = -1;
-                return false;
+                exited = true;
+                break;
+            }
+            if (::access(ready.c_str(), R_OK) == 0) {
+                break;
             }
             ::usleep(5000);
         }
-        return false;
+        if (exited || ::access(ready.c_str(), R_OK) != 0) {
+            pid_ = -1;
+            return false;
+        }
+        // The child writes the ready file before it listens; the connect below
+        // is what makes the next request's connection succeed.
+        for (int i = 0; i < 3000; ++i) {
+            const int fd = connect_sock(sock);
+            if (fd >= 0) {
+                ::close(fd);
+                break;
+            }
+            ::usleep(2000);
+        }
+        return true;
     }
 
     // socket: a path to the same server through another name (a symlink).
@@ -534,6 +554,12 @@ TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
     Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
+    // Unverified hypothesis for the sanitizer build only: the request child
+    // may see the sanitizer runtime's two extra descriptors (a dup of its
+    // standard streams) as the request's, count them, not run `--request`, and
+    // come up as a control server that takes this fixture's socket. The
+    // release and testhooks builds pass this test; the sanitizer build fails
+    // it after the text-form test has run (logs/asan-status3.log).
     const Reply reply = server.request({"head"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
