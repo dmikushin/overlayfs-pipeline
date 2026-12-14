@@ -137,7 +137,7 @@ ws::SnapshotStore open_store(const std::string &root) {
 // The corpus case (tests/protocol/sweep.golden), without the config file:
 // nothing to plan from is the command's own refusal, exit 1, with the result
 // line Go prints before it.
-TEST(ControlSweep, NoRootsIsExitOneWithTheResultLine) {
+TEST(ControlSweepGoValues, NoRootsIsExitOneWithTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     const ChildRun run = request_child({"sweep", "-config", config}, daemon_env());
@@ -154,12 +154,14 @@ TEST(ControlSweep, NoRootsIsExitOneWithTheResultLine) {
     EXPECT_TRUE(contains(run.err, " exit=1\n")) << run.err;
 }
 
-// The socket shape over a store with removable snapshots: the request child
-// prints the first batch's plan names before the result line, as Go's daemon
-// does for the same request (the w8a Go probe s1_names.sh, socket shape:
+// A dry run over a store with removable snapshots: the request child prints
+// the first batch's plan names before the result line, as Go's daemon does
+// for the same request (the w8a Go probe s1_names.sh, socket shape:
 // stdout "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0
-// leases_removed=0 apply=false\n", exit 0), and removes nothing.
-TEST(ControlSweep, ADryRunPrintsThePlanNamesThenTheResultLine) {
+// leases_removed=0 apply=false\n", exit 0), and removes nothing. The
+// operator's own `sweep -config FILE` dry run over the same store is
+// ControlSweepGoValues.DryRunPrintsThePlanNames.
+TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     {
@@ -179,7 +181,7 @@ TEST(ControlSweep, ADryRunPrintsThePlanNamesThenTheResultLine) {
 
 // A quiet request is told nothing (ops.go:105): no id line, the log line
 // still.
-TEST(ControlSweep, QuietRequestHasNoIdLine) {
+TEST(ControlSweepGoValues, QuietRequestHasNoIdLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     auto env = daemon_env();
@@ -198,7 +200,7 @@ TEST(ControlSweep, QuietRequestHasNoIdLine) {
 // Go probe s1_names.sh (direct shape, the same layout, root `rootname` over
 // alpha and beta): "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0
 // leases_removed=0 apply=true\n", exit 0.
-TEST(ControlSweep, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
+TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     {
@@ -221,26 +223,46 @@ TEST(ControlSweep, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     EXPECT_EQ(stamp.back(), '\n') << stamp;
 }
 
-// A flag the command does not take is Go's flag refusal and exit 2.
-TEST(ControlSweep, UnknownFlagIsExitTwo) {
+// A flag the command does not take is Go's flag refusal and exit 2: the
+// flag package's own line, then the command's usage as it prints it ("Usage
+// of sweep:" and its three flags), then the error logged as it is (no
+// command prefix; main.go:350-354, 415). Recorded from Go on this host by
+// the w8a Go probe S5 (with-config) and S8-flag.
+TEST(ControlSweepGoValues, UnknownFlagIsExitTwo) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     const ChildRun run = request_child({"sweep", "-verbose", "-config", config}, daemon_env());
     EXPECT_EQ(run.code, 2) << run.err;
-    EXPECT_TRUE(contains(run.err, "flag provided but not defined: -verbose\n")) << run.err;
-    EXPECT_TRUE(contains(run.err, "usage: workspaced COMMAND")) << run.err;
-    // The sentence Go writes there has the program's prefix (an error the
-    // command returns is logged as it is; main.go:415): this one names the
-    // failure, not the command.
-    EXPECT_TRUE(contains(run.err, " level=ERROR msg=\"sweep: flag provided but not defined: -verbose\""))
-        << run.err;
-    EXPECT_TRUE(contains(run.err, " exit=2\n")) << run.err;
-    EXPECT_TRUE(run.out.empty()) << run.out;
+    EXPECT_EQ(run.out, "") << run.out;
+    const std::string wanted =
+        "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n"
+        "flag provided but not defined: -verbose\n"
+        "Usage of sweep:\n"
+        "  -apply\n"
+        "\tperform removals; without it only the plan is printed\n"
+        "  -config string\n"
+        "\tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+        "  -everything\n"
+        "\tallow a sweep with no roots at all\n";
+    EXPECT_EQ(run.err.compare(0, wanted.size(), wanted), 0) << run.err;
+    // The line after it, without its volatile time, invocation and pid.
+    ASSERT_GT(run.err.size(), wanted.size()) << run.err;
+    std::string logged = run.err.substr(wanted.size());
+    logged.erase(0, logged.find(' ')); // the record's time=...
+    for (const char *key : {" invocation=", " pid="}) {
+        const std::size_t k = logged.find(key);
+        ASSERT_NE(k, std::string::npos) << logged;
+        logged.erase(k, logged.find(' ', k + 1) - k);
+    }
+    EXPECT_EQ(logged,
+              " level=ERROR msg=\"flag provided but not defined: -verbose\" component=workspaced op=sweep "
+              "request=0123456789ab exit=2\n")
+        << logged;
 }
 
 // No -config and no $BUILD_SNAPSHOTTER_CONFIG is Go's loadConfig usage
 // refusal (config.go:243), exit 2.
-TEST(ControlSweep, MissingConfigIsExitTwo) {
+TEST(ControlSweepGoValues, MissingConfigIsExitTwo) {
     ws::test::TempDir dir;
     auto env = daemon_env();
     env.emplace_back("BUILD_SNAPSHOTTER_CONFIG", "");
@@ -251,19 +273,11 @@ TEST(ControlSweep, MissingConfigIsExitTwo) {
         << run.err;
 }
 
-// A config key the struct does not have is refused (DisallowUnknownFields),
-// and a store that does not open is Go's "open snapshot store" sentence with
-// exit 1 and no result line.
-TEST(ControlSweep, BadConfigAndUnopenableStoreAreRefused) {
-    ws::test::TempDir dir;
-    const std::string unknown = write_config(dir, ",\"no_such_key\":1");
-    const ChildRun config_run = request_child({"sweep", "-config", unknown}, daemon_env());
-    EXPECT_EQ(config_run.code, 2) << config_run.err;
-    // slog quotes the sentence, so the inner quotes are backslashed.
-    EXPECT_TRUE(contains(config_run.err, "msg=\"config loader: parse " + unknown +
-                                             ": json: unknown field \\\"no_such_key\\\"\""))
-        << config_run.err;
-
+// A store that does not open is Go's "open snapshot store" sentence with
+// exit 1 and no result line. A config key the struct does not have is the
+// config loader's refusal, exit 1 (ControlSweep.ConfigRefusalsAreGoS, from
+// the Go probe).
+TEST(ControlSweepGoValues, UnopenableStoreIsRefused) {
     ws::test::TempDir store_dir;
     std::ofstream file(store_dir("root"), std::ios::binary | std::ios::trunc);
     file << "not a directory\n";

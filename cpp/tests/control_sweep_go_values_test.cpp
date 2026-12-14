@@ -168,29 +168,13 @@ void RunCases(const FormatCase *cases, std::size_t count) {
 
 // The state format record (identity.go:74-113): a record that is not a
 // positive number, or one this release does not read, is a refusal (exit 75)
-// with Go's sentence, naming the record as strconv.Quote writes it. The trim
-// is strings.TrimSpace's set (the ASCII six, U+0085, U+00A0 and the
-// White_Space ranges; probe s10_format_records.py), the quote is
-// strconv.Quote's, not encoding/json's (U+007F is \\x7f, an invalid byte
-// \\xff, U+2028 \\u2028; probe S7). Every "want" is Go's own output for that
-// record, with RELEASE standing for Go's release stamp.
-// The state format record (identity.go:74-113): a record that is not a
-// positive number, or one this release does not read, is a refusal (exit 75)
-// with Go's sentence, naming the trimmed record as strconv.Quote writes it
-// (U+007F is \\x7f, an invalid byte \\xff, U+2028 \\u2028: strconv's table,
-// not encoding/json's). The trim is strings.TrimSpace's set: the ASCII six,
-// U+0085, U+00A0 and the White_Space ranges. Every row is Go's own answer on
-// this host (probe s10_format_records.py, Go from this tree at 1.27.1) for the
-// bytes of its second field.
-// The state format record (identity.go:74-113): a record that is not a
-// positive number, or one this release does not read, is a refusal (exit 75)
 // with Go's sentence, naming the trimmed record as strconv.Quote writes it.
 // The trim is strings.TrimSpace's set (the ASCII six, U+0085, U+00A0 and the
 // White_Space ranges); the quote is strconv's table, not encoding/json's
 // (U+007F is \\x7f, an invalid byte \\xff, U+2028 \\u2028). Each row's record
 // is its bytes in decimal, and its message is Go's own answer on this host
 // (probe s10_format_records.py: Go built from this tree by go 1.27.1).
-TEST(ControlSweep, StateFormatRefusalsAreGoS) {
+TEST(ControlSweepGoValues, StateFormatRefusalsAreGoS) {
     static const FormatCase kCases[] = {
         {{50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 75, "msg=\"state format 2 is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2\" component=workspaced exit=75"},
         {{103, 97, 114, 98, 97, 103, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 7, 75, "msg=\"state format \\\"garbage\\\" is not supported by this release (RELEASE reads format 1 and migrates older ones at the daemon's start): activate a release that supports format \\\"garbage\\\"\" component=workspaced exit=75"},
@@ -224,7 +208,7 @@ TEST(ControlSweep, StateFormatRefusalsAreGoS) {
 // KEYS removed from it, or -- SET "{}" with no KEYS -- nothing at all.
 // "<D>" in a value and in a message is the case's directory. Statuses and
 // messages are Go's own output.
-TEST(ControlSweep, ConfigRefusalsAreGoS) {
+TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
     struct Case {
         const char *name;
         const char *set;
@@ -306,13 +290,15 @@ TEST(ControlSweep, ConfigRefusalsAreGoS) {
         const std::size_t stop = value_end(text, k + at.size());
         return text.substr(0, k + at.size()) + value + text.substr(stop);
     };
-    // KEY and its value removed together with the comma after it.
+    // KEY and its value removed with the comma that joins it to the next
+    // member.
     const auto erase_field = [](std::string text, const std::string &key) {
         const std::string at = "\"" + key + "\":";
         const std::size_t k = text.find(at);
         if (k == std::string::npos) {
             return text;
         }
+        // Its end: after the whole value (an array or an object included).
         std::size_t stop = k + at.size();
         if (text[stop] == '[') {
             stop = text.find(']', stop) + 1;
@@ -325,12 +311,15 @@ TEST(ControlSweep, ConfigRefusalsAreGoS) {
                 ++stop;
             }
         }
-        if (stop < text.size() && text[stop] == ',') {
-            ++stop;
-        }
+        // Its start is the key's quote; one comma goes with it -- the one
+        // before it, or the one after it when it is the first member.
         std::size_t begin = k;
-        if (begin > 0 && text[begin - 1] == ',') {
+        if (k > 0 && text[k - 1] == ',') {
             --begin;
+        } else {
+            while (stop < text.size() && text[stop] == ',') {
+                ++stop;
+            }
         }
         return text.erase(begin, stop - begin);
     };
@@ -347,7 +336,7 @@ TEST(ControlSweep, ConfigRefusalsAreGoS) {
             "\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}";
         // The two shapes the cases need: no keys at all, or SET's keys taken
         // from its own literal and put over the baseline (a null member is
-        // Go's null: it sets nothing and stays out).
+        // Go's null: it sets nothing, so a baseline value it names stays).
         std::vector<std::pair<std::string, std::string>> members;
         const std::string set = c.set;
         if (set == "{}") {
@@ -378,6 +367,8 @@ TEST(ControlSweep, ConfigRefusalsAreGoS) {
                 }
                 if (set.compare(colon + 1, 4, std::string("null")) != 0) {
                     members.emplace_back(key, set.substr(colon + 1, stop - colon - 1));
+                } else if (text.find("\"" + key + "\":") != std::string::npos) {
+                    members.emplace_back(key, "null");
                 }
                 at = set.find(',', stop);
                 if (at == std::string::npos) {
@@ -400,7 +391,6 @@ TEST(ControlSweep, ConfigRefusalsAreGoS) {
             std::ofstream file(path, std::ios::binary | std::ios::trunc);
             file << text << "\n";
         }
-        std::fprintf(stderr, "CASE %s TEXT %s\n", c.name, text.c_str());
         const ChildResult run = request_child({"sweep", "-config", path});
         std::string want = c.message;
         for (std::size_t at = want.find("<D>"); at != std::string::npos; at = want.find("<D>", at)) {
