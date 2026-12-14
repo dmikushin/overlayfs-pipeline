@@ -105,6 +105,9 @@ std::string project_state_bytes(std::string_view file, int64_t epoch, bool down,
 /// parseProjectFile. The error text starts with "project file: ".
 std::expected<ProjectFile, IoError> parse_project_file(const ProjectConfig &cfg, std::string_view data);
 
+/// projectName (project.go:58): the pattern a project's name satisfies.
+bool project_name_ok(std::string_view name);
+
 std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std::string_view name);
 std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const ProjectRecord &record);
 

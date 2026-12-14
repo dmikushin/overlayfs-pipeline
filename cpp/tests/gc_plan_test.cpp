@@ -17,10 +17,12 @@
 // Cases without a Go counterpart are built from planSweep's own branches
 // (gc.go:17-207). Most expectations are the plan the real Go planSweep
 // produced on the same in-memory facts (swarm slice W5B1 called planSweep
-// with an in-memory Snapshotter on each fixture and pasted its output here),
-// except the two RootChain cases: Go's roots list there also held the
-// generation, added by projectGenerations, which this slice does not port
-// (see RootChainKeptWithReasonsTheRestLeafFirst).
+// with an in-memory Snapshotter on each fixture and pasted its output here).
+// The two RootChain cases below pass the generation alone as the roots, as
+// W5B1 did: what planSweep does with THAT roots list. W5B2 ported
+// projectGenerations, so the sweep's real roots come from the projects; the
+// same fixtures with those roots, and Go's end-to-end plan, are in the
+// GcProjectRoots cases at the end of this file.
 //
 // The lease facts of the fixtures are written by hand (GcLease). One test
 // produces them from the kernel instead: a real flock, taken the way a
@@ -34,6 +36,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
 #include <tuple>
@@ -44,6 +47,7 @@
 #include "core/gc_plan.hpp"
 #include "core/lock.hpp"
 #include "core/json_go.hpp"
+#include "core/overlay_base.hpp"
 #include "support.hpp"
 
 namespace {
@@ -196,8 +200,8 @@ TEST(GcPlan, OverlayUpPinsSnapshotThroughPublication) {
 // resolvable flat-kC has no parent, so neither it nor kC, kB, kA is kept and
 // all three are removed leaf first (gc.go:96-104). The Go probe recorded
 // earlier kept the chain because its roots list also held kC, added by
-// projectGenerations, which this slice does not port; with this roots list
-// this is Go's plan.
+// projectGenerations (W5B2 ports it); with this roots list this is what
+// planSweep does.
 TEST(GcPlan, RootChainKeptWithReasonsTheRestLeafFirst) {
     const std::string flat = "flat-" + kC;
 
@@ -494,6 +498,250 @@ TEST(GcPlan, LeaseFactsAgreeWithARealFlock) {
     ASSERT_TRUE(plan.has_value()) << plan.error();
     EXPECT_EQ(keep_reason(*plan, kA), "lease held");
     EXPECT_TRUE(plan->order.empty());
+}
+
+// ---------------------------------------------------------------------------
+// projectGenerations (project.go:906): the roots a sweep takes from the
+// projects. The fixtures are Go's; every expectation below is what the real Go
+// projectGenerations and planSweep printed on this host for the same fixture
+// (the W5B2 probe; its output is in the W5B2 report).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// root, state, projects and the trees under one private directory; the
+/// trees sit beside the pipeline's own directories, as config project_paths
+/// asks (project.go pathProblems), so a stored file naming one loads.
+ws::OverlayConfig sweep_config(const ws::test::TempDir &dir) {
+    ws::OverlayConfig cfg;
+    cfg.layout.root = dir("root");
+    cfg.layout.state = dir("state");
+    cfg.layout.projects = dir("projects");
+    cfg.project_paths = {dir("trees")};
+    for (const std::string &made : {cfg.layout.root, cfg.layout.state, cfg.layout.projects, dir("trees"),
+                                    ws::folder_state_dir(cfg.layout)}) {
+        std::filesystem::create_directories(made);
+    }
+    return cfg;
+}
+
+void write_bytes(const std::string &path, std::string_view bytes) {
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    std::ofstream out(path, std::ios::binary);
+    out << bytes;
+}
+
+/// A stored project as up leaves it: a record whose file loads (or FILE), and
+/// a canonical repository with nothing published (its generation is none).
+void store_project(const ws::OverlayConfig &cfg, const std::string &name, std::string_view file = {}) {
+    std::string text(file);
+    if (text.empty()) {
+        text = "version: 1\nproject: " + name + "\npath: " + cfg.project_paths.at(0) + "/" + name + "\n";
+    }
+    const std::string record =
+        ws::json::Value::object({{"file", ws::json::Value::string(text)},
+                                 {"epoch", ws::json::Value::integer(1)},
+                                 {"down", ws::json::Value::boolean(false)}})
+            .dump();
+    write_bytes(cfg.layout.projects + "/" + name + ".json", record);
+    ASSERT_EQ(::system(("git init -q --bare " + cfg.layout.projects + "/" + name + ".git").c_str()), 0);
+}
+
+/// The record of an overlay base: the file names no kind, the record does.
+void store_overlay_project(const ws::OverlayConfig &cfg, const std::string &name) {
+    const std::string text = "version: 1\nproject: " + name + "\npath: " + cfg.project_paths.at(0) + "/" + name + "\n";
+    const std::string record =
+        ws::json::Value::object({{"file", ws::json::Value::string(text)},
+                                 {"epoch", ws::json::Value::integer(1)},
+                                 {"kind", ws::json::Value::string("overlay")}})
+            .dump();
+    write_bytes(cfg.layout.projects + "/" + name + ".json", record);
+}
+
+std::map<std::string, ws::SnapInfo> records_of(const std::vector<std::string> &names, ws::SnapKind kind,
+                                               const std::vector<std::pair<std::string, std::string>> &parents = {}) {
+    std::map<std::string, ws::SnapInfo> records;
+    for (const std::string &name : names) {
+        records[name] = ws::SnapInfo{name, "", kind, 0, 0};
+    }
+    for (const auto &[name, parent] : parents) {
+        records.at(name).parent = parent;
+    }
+    return records;
+}
+
+/// The plan as text, each name as Go's probe printed it (%q): keep "<name>"
+/// "<reason>" in name order, then remove "<name>".
+std::string text_of(const ws::GcPlan &plan) {
+    std::string out;
+    for (const auto &[name, reason] : plan.keep) {
+        out += "keep \"" + name + "\" \"" + reason + "\"\n";
+    }
+    for (const std::string &name : plan.order) {
+        out += "remove \"" + name + "\"\n";
+    }
+    return out;
+}
+
+} // namespace
+
+// brokenproject_test.go TestBrokenProjectSnapshotsProtectedBySweep: p's file
+// loads, q's carries the retired landing: section, so it does not. A broken
+// project cannot name its generation, so each committed snapshot of it (flat-
+// or not) is a root; the active one is not, and qq's is not q's. Go's roots:
+// ["flat-q.1.git-bbbb", "q.1.git-aaaa"].
+TEST(GcProjectRoots, BrokenProjectSnapshotsProtectedBySweep) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_project(cfg, "p");
+    store_project(cfg, "q", "version: 1\nproject: q\nlanding:\n  verify: tools/pipeline-verify.sh\nworktree:\n  root: /srv/wt\n");
+    const std::string qa = "q.1.git-aaaa";
+    const std::string qflat = "flat-q.1.git-bbbb";
+    auto records = records_of({qa, qflat, "q.1.git-cccc", "qq.1.git-dddd", "p.1.git-eeee"}, ws::SnapKind::Committed);
+    records.at("q.1.git-cccc").kind = ws::SnapKind::Active;
+    auto roots = ws::project_root_generations(cfg, records);
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    EXPECT_EQ(*roots, (std::vector<std::string>{qflat, qa}));
+}
+
+// A stored project whose name loadProject refuses (usage error, not
+// ErrNotExist) is broken in loadProjectsForPass, so its committed snapshots
+// are roots. Go's roots, measured by the W5B2 review: ["UPPER.1.git-aaaa"].
+TEST(GcProjectRoots, AnInvalidlyNamedStoredProjectIsBroken) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_project(cfg, "UPPER");
+    const auto records = records_of({"UPPER.1.git-aaaa"}, ws::SnapKind::Committed);
+    auto roots = ws::project_root_generations(cfg, records);
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    EXPECT_EQ(*roots, (std::vector<std::string>{"UPPER.1.git-aaaa"}));
+}
+
+// overlay_base_test.go TestProjectGenerationsForAnOverlayBase: an overlay
+// base's roots are the versions its kind names, the current one alone here -
+// not every committed snapshot whose name starts with the project's, which is
+// what an unloadable project gets. The unreferenced older version is eligible.
+TEST(GcProjectRoots, OverlayBaseAddsTheCurrentVersionAlone) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_overlay_project(cfg, "ov");
+    ws::OverlayVersions versions;
+    versions.versions_null = false;
+    versions.versions.push_back({1, "ov.1.dir-1", "", 0});
+    versions.versions.push_back({2, "ov.1.dir-2", "", 0});
+    ASSERT_TRUE(ws::save_overlay_versions(cfg, "ov", versions).has_value());
+    auto roots = ws::project_root_generations(cfg, records_of({"ov.1.dir-1", "ov.1.dir-2"}, ws::SnapKind::Committed));
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    EXPECT_EQ(*roots, std::vector<std::string>{"ov.1.dir-2"});
+}
+
+// overlay_base_test.go TestOverlayRoots, through projectGenerations: a folder
+// record of the base on version 1 keeps that version too; a git-kind folder
+// and a folder of another project naming it do not.
+TEST(GcProjectRoots, OverlayFolderPinsAnOlderVersion) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_overlay_project(cfg, "ov");
+    ws::OverlayVersions versions;
+    versions.versions_null = false;
+    versions.versions.push_back({1, "ov.1.dir-1", "", 0});
+    versions.versions.push_back({2, "ov.1.dir-2", "", 0});
+    ASSERT_TRUE(ws::save_overlay_versions(cfg, "ov", versions).has_value());
+    const std::string folders = ws::folder_state_dir(cfg.layout);
+    write_bytes(folders + "/f1.json", "{\"id\":\"f1\",\"project\":\"ov\",\"kind\":\"overlay\",\"generation\":\"ov.1.dir-1\"}\n");
+    write_bytes(folders + "/g1.json", "{\"id\":\"g1\",\"project\":\"ov\",\"kind\":\"git\",\"generation\":\"ov.1.dir-1\"}\n");
+    write_bytes(folders + "/f2.json", "{\"id\":\"f2\",\"project\":\"other\",\"kind\":\"overlay\",\"generation\":\"ov.1.dir-1\"}\n");
+    auto roots = ws::project_root_generations(cfg, records_of({"ov.1.dir-1", "ov.1.dir-2"}, ws::SnapKind::Committed));
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    EXPECT_EQ(*roots, (std::vector<std::string>{"ov.1.dir-1", "ov.1.dir-2"}));
+}
+
+// A record naming a kind this release does not know refuses the roots
+// (kindOf, project.go:924) rather than planning on roots it cannot derive.
+TEST(GcProjectRoots, AnUnknownKindRefuses) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    write_bytes(cfg.layout.projects + "/x.json",
+                ws::json::Value::object({{"file", ws::json::Value::string("version: 1\nproject: x\npath: " + cfg.project_paths.at(0) + "/x\n")},
+                                         {"epoch", ws::json::Value::integer(1)},
+                                         {"kind", ws::json::Value::string("tar")}})
+                    .dump());
+    auto roots = ws::project_root_generations(cfg, {});
+    ASSERT_FALSE(roots.has_value()) << "an unknown kind planned roots";
+    EXPECT_EQ(roots.error(), "project x: its record names kind \"tar\", and this release knows \"git\" and \"overlay\"");
+}
+
+// gc_folder_view_test.go viewSweepFixture, end to end: the project publishes
+// nothing, so projectGenerations adds no root and the caller's kA decides. The
+// view the folder record names is kept by name, the view no record names by
+// the default branch, and kB is removed. Go's plan for the same fixture.
+TEST(GcProjectRoots, ViewFixturePlanMatchesGo) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_project(cfg, "p");
+    write_bytes(ws::folder_state_dir(cfg.layout) + "/f.json",
+                "{\"id\":\"f\",\"project\":\"p\",\"kind\":\"git\",\"generation\":\"" + kA +
+                    "\",\"view\":\"folder-f-1\",\"views\":1,\"base\":\"" + std::string(40, 'a') + "\"}\n");
+    auto records = records_of({kA, kB, "folder-f-1", "nobodys-view-1"}, ws::SnapKind::Committed,
+                              {{"folder-f-1", kA}, {"nobodys-view-1", kA}});
+    records.at("folder-f-1").kind = ws::SnapKind::View;
+    records.at("nobodys-view-1").kind = ws::SnapKind::View;
+    auto roots = ws::project_root_generations(cfg, records);
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    EXPECT_TRUE(roots->empty()) << "a project with nothing published has no generation";
+    GcWorld world = world_of(records, {{"folder-f-1", "f"}}, *roots, {});
+    const auto plan = ws::gc_plan_sweep(world, {kA}, false);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    EXPECT_EQ(text_of(*plan), "keep \"folder-f-1\" \"folder f view\"\n"
+                              "keep \"nobodys-view-1\" \"unmanaged View\"\n"
+                              "keep \"" + kA + "\" \"root " + kA + "\"\n"
+                              "remove \"" + kB + "\"\n");
+}
+
+// W5B1's RootChain plan (gc_plan_test.cpp: RootChainKeptWithReasonsTheRestLeafFirst)
+// gave planSweep the generation alone. With the roots Go actually passes - the
+// project's record is broken, so every committed snapshot of it is a root -
+// Go's plan keeps the chain (flat-kC, kA, kB) and removes only kC, which its
+// flat checkpoint supersedes. planSweep is unchanged: its roots argument is
+// what moved.
+TEST(GcProjectRoots, RootChainWithABrokenProjectKeepsTheChain) {
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_project(cfg, "p", "version: 1\nproject: p\nlanding:\n  verify: x\n");
+    const auto records = records_of({kA, kB, kC, "flat-" + kC}, ws::SnapKind::Committed, {{kB, kA}, {kC, kB}});
+    auto roots = ws::project_root_generations(cfg, records);
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    EXPECT_EQ(*roots, (std::vector<std::string>{"flat-" + kC, kA, kB, kC}));
+    GcWorld world = world_of(records, {}, *roots, {});
+    const auto plan = ws::gc_plan_sweep(world, {kC}, false);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    EXPECT_EQ(text_of(*plan), "keep \"flat-" + kC + "\" \"root " + kC + "\"\n"
+                              "keep \"" + kA + "\" \"root " + kA + "\"\n"
+                              "keep \"" + kB + "\" \"root " + kB + "\"\n"
+                              "remove \"" + kC + "\"\n");
+}
+
+// The same, with an active build whose parent is kA: the active snapshot is
+// not committed, so the broken project does not root it, and it is removed
+// first; the chain goes as above. Go's plan for the same fixture.
+TEST(GcProjectRoots, RootChainWithABrokenProjectAndABuild) {
+    const std::string build = "build-" + std::string(32, '1');
+    ws::test::TempDir dir;
+    const ws::OverlayConfig cfg = sweep_config(dir);
+    store_project(cfg, "p", "version: 1\nproject: p\nlanding:\n  verify: x\n");
+    auto records = records_of({kA, kB, kC, "flat-" + kC, build}, ws::SnapKind::Committed,
+                              {{kB, kA}, {kC, kB}, {build, kA}});
+    records.at(build).kind = ws::SnapKind::Active;
+    auto roots = ws::project_root_generations(cfg, records);
+    ASSERT_TRUE(roots.has_value()) << roots.error();
+    GcWorld world = world_of(records, {}, *roots, {});
+    const auto plan = ws::gc_plan_sweep(world, {kC}, false);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    EXPECT_EQ(text_of(*plan), "keep \"flat-" + kC + "\" \"root " + kC + "\"\n"
+                              "keep \"" + kA + "\" \"root " + kA + "\"\n"
+                              "keep \"" + kB + "\" \"root " + kB + "\"\n"
+                              "remove \"" + build + "\"\n"
+                              "remove \"" + kC + "\"\n");
 }
 
 } // namespace

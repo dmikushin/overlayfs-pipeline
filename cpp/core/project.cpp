@@ -179,18 +179,6 @@ std::string go_quote(std::string_view s) {
     return out;
 }
 
-bool project_name_ok(std::string_view name) {
-    if (name.empty() || name.size() > static_cast<std::size_t>(kMaxProjectName)) {
-        return false;
-    }
-    const auto ok = [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
-    };
-    if (name[0] == '-' || !ok(name[0])) {
-        return false;
-    }
-    return std::all_of(name.begin(), name.end(), ok);
-}
 
 std::string name_rule() {
     return "^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)";
@@ -657,6 +645,19 @@ std::string project_state_bytes(std::string_view file, int64_t epoch, bool down,
 
 std::expected<ProjectFile, IoError> parse_project_file(const ProjectConfig &cfg, std::string_view data) {
     return parse_project_file_impl(cfg, data);
+}
+
+bool project_name_ok(std::string_view name) {
+    if (name.empty() || name.size() > static_cast<std::size_t>(kMaxProjectName)) {
+        return false;
+    }
+    const auto ok = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+    };
+    if (name[0] == '-' || !ok(name[0])) {
+        return false;
+    }
+    return std::all_of(name.begin(), name.end(), ok);
 }
 
 std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std::string_view name) {
