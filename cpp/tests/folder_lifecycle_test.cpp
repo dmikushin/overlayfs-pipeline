@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <future>
 #include <set>
 #include <sstream>
 
@@ -491,20 +492,30 @@ TEST(FolderLifecycle, OverlayCreateRefusesABaseWithNoVersionYet) {
     EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
 }
 
+// A folder's create and release leave nothing behind, and the create of a free
+// base waits on no lock of its own.
+//
+// "Waits on no lock" is an event, not a duration. A 5 s wall clock said
+// otherwise on 2026-12-17 under -j 32 load: a create of 51.3 s that succeeded,
+// correct code (answer 2.63 s). The lock_timeout here is one hour, as in
+// OverlayBase.ReclaimSkipsABusyBaseWithoutWaiting: a create that waited its
+// own base's up lock for the full timeout -- what the deleted pins list did --
+// cannot return inside the 60 s fail-safe below, whatever the disk does. The
+// 60 s is a guard against hanging, not the property; no passing run depends on
+// its value, and on a fail the future is waited for so its 1 h is paid here
+// rather than in the fixture's unwinding.
 TEST(FolderLifecycle, OverlayCreateAndReleaseLeaveNothing) {
     Fixture fixture("life");
     auto world = fixture.world();
-    const auto started = std::chrono::steady_clock::now();
-    auto ran = ws::folder_create(world, overlay_spec());
-    const auto took = std::chrono::steady_clock::now() - started;
-    ASSERT_TRUE(ran) << ran.error().to_string();
-    // A create on a base with a current version and no concurrent up waits on
-    // no lock at all. The deleted pins list made this create wait its own
-    // lock_timeout (5s here, 600s in production) for a pid that was itself.
-    // Measured with the list put back: 6.7s here, and one run of this binary
-    // took 24.7s on a machine loading 60 while an unstaged create takes 0.6s
-    // to 0.9s; 5s separates the wait from that machine's noise.
-    EXPECT_LT(took, std::chrono::seconds{5}) << "create of a free base took " << took.count();
+    // The pin wait only: the create also takes its folder and job locks for
+    // lock_timeout, and those are the create's own, not a base's.
+    world.lock_wait = std::chrono::hours{1};
+    auto fut = std::async(std::launch::async, [&] { return ws::folder_create(world, overlay_spec()); });
+    const auto status = fut.wait_for(std::chrono::seconds{60});
+    const bool returned = status == std::future_status::ready;
+    EXPECT_TRUE(returned) << "create of a free base did not return within 60 s: it waited a lock_timeout";
+    auto ran = fut.get();
+    ASSERT_TRUE(ran) << (ran ? "" : ran.error().to_string());
     EXPECT_EQ(ran->record.kind, "overlay");
     EXPECT_FALSE(ran->record.git);
     EXPECT_EQ(ran->record.generation, "ov.1.dir-1");
