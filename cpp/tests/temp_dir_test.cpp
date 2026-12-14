@@ -4,14 +4,19 @@
 // back to /tmp. Before this test, TempDir used temp_directory_path (=$TMPDIR or
 // /tmp), so the dirs of failed runs collected in /tmp (122 on 2026-12-14), and
 // a forked child's own TempDir could remove the parent's dir. ctest gives the
-// tests TMPDIR=<build>/tmp (cpp/CMakeLists.txt), cpp/run-tests.sh creates it,
+// tests TMPDIR=<scratch>/t/<config>-<8 hex of the build root>
+// (cpp/CMakeLists.txt), cpp/run-tests.sh creates and removes it around the run,
 // and the refusal without it is the case CTest.NoTmpdirFailsWhenAsked.
 
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -64,6 +69,37 @@ TEST(TempDir, LivesUnderTmpdirAndNotUnderTmp) {
     // from a neighbour.
     EXPECT_FALSE(under("/tmp", "/tmp/x")) << "'/tmp' is under '/tmp/x'";
     EXPECT_FALSE(under("/tmpx", "/tmp")) << "'/tmpx' is under '/tmp'";
+}
+
+TEST(TempDir, LongestSocketPathStaysUnderTheLimit) {
+    // A test binds a control socket under its temp dir, and a unix socket path
+    // is limited to 107 bytes: a 108-byte one fails with EINVAL, measured on
+    // this host in this scratch root (swarm/tmpx/socketlen, 2026-12-14). The
+    // suffixes are the longest any test builds; handover_test.cpp and
+    // control_corpus_test.cpp bind these names.
+    constexpr std::size_t kSunPath = sizeof(sockaddr_un::sun_path); // 108, NUL included
+    const char *const suffixes[] = {"/s/control.sock", "/c.sock", "/notify.sock"};
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    // The dir itself, the suffix appended to it, and the NUL: a bind of exactly
+    // this many bytes is what the kernel accepts.
+    for (const char *suffix : suffixes) {
+        const std::size_t len = dir.path().size() + std::strlen(suffix) + 1;
+        EXPECT_LT(len, kSunPath) << dir.path() << suffix << " is " << len - 1 << " bytes, and sun_path holds "
+                                 << kSunPath - 1;
+    }
+    // The longest a test builds, bound for real: the bound above is about a
+    // computed string until a socket is made from it.
+    const std::string sock = dir.path() + "/s/control.sock";
+    fs::create_directories(dir.path() + "/s");
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(fd, 0);
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock.c_str(), sock.size() + 1);
+    const socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + sock.size() + 1);
+    EXPECT_EQ(::bind(fd, reinterpret_cast<sockaddr *>(&addr), len), 0) << sock << ": " << std::strerror(errno);
+    ::close(fd);
 }
 
 TEST(TempDir, RemovedWhenTheTestReturnsEarly) {

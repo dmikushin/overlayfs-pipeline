@@ -39,9 +39,11 @@ namespace ws::test {
 /// swept hourly. So this class never falls back to it. Before, TempDir used
 /// temp_directory_path, which is $TMPDIR or /tmp, so a bare `ctest` wrote
 /// there and each failed run left its dir behind (122 of them, 2026-12-14).
-/// Now cpp/run-tests.sh sets TMPDIR=<build-root>/<config>/tmp, cpp/CMakeLists.txt
-/// gives every ctest test the same value, and a process without TMPDIR fails
-/// the test that asks for a TempDir instead of quietly using /tmp.
+/// Now the temp dirs are $TMPDIR with the name of the build root and the
+/// branch in them, cpp/CMakeLists.txt gives every ctest test the one value
+/// <scratch>/t/<config>-<8 hex of the build root> and cpp/run-tests.sh creates
+/// and removes it, and a process without TMPDIR fails the test that asks for a
+/// TempDir instead of quietly using /tmp.
 inline constexpr const char *kTempDirEnv = "TMPDIR";
 
 /// The directory of the running test, created under $TMPDIR; it is removed
@@ -98,10 +100,11 @@ public:
 
     /// The directory NAME under the test's own dir, created if missing: the
     /// short root a test gives every program that builds a unix socket under
-    /// it, which sockaddr_un limits to 107 bytes. The dir under $TMPDIR names
-    /// the build root and the branch, so <dir>/run/control.sock was a longer
-    /// path than the limit once and Handover.ZeroCutAndRecord and
-    /// Handover.BadReleaseKeepsServing failed to bind (2026-12-14).
+    /// it, because a socket path is limited to 107 bytes. A socket at
+    /// <dir>/run/control.sock was too long once, and Handover.ZeroCutAndRecord
+    /// and Handover.BadReleaseKeepsServing failed to bind (2026-12-14); the
+    /// one-name suffix these callers use stays under the limit
+    /// (temp_dir_test.cpp, TempDir.LongestSocketPathStaysUnderTheLimit).
     std::string walk(const std::string &name) const {
         if (path_.empty()) {
             return {};

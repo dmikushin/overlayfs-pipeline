@@ -404,6 +404,7 @@ TEST(Handover, ZeroCutAndRecord) {
     const std::string current = dir.walk("p") + "/current";
     std::filesystem::create_directory_symlink(release, current);
     const std::string sock = dir("c.sock");
+    // dir("run"), created for its mode: the plugin socket's parent.
     std::filesystem::create_directories(dir("run"));
     const std::string ready = dir("ready");
     const std::string program = current + "/workspaced";
@@ -558,6 +559,7 @@ TEST(Handover, GoDaemonHandsToCpp) {
     std::filesystem::create_directories(dir("backend"));
     std::filesystem::create_directories(dir("log"));
     ::chmod(dir("run").c_str(), 0700);
+    // dir("run"), created for its mode: the plugin socket's parent.
     const std::string entry = dir.walk("p") + "/current/workspaced";
     const Captured init = run_in(dir.path(), {entry, "init", "-config", cfg, "-root", dir("backend"), "-socket", dir("run/plugin.sock"),
                                               "-state", dir("state"), "-view", dir("view"), "-log-file", dir("log/audit.jsonl"),
