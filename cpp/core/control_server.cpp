@@ -8,6 +8,7 @@
 
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
+#include "core/control_sweep.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/sysx.hpp"
@@ -28,12 +29,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -730,6 +733,32 @@ int stub_main(int argc, char **argv) {
     }
     if (mode != "--request-stub") {
         return 2;
+    }
+    // argv as the daemon forwards it: the command name starts right after the
+    // mode word. The sweep is the one command whose domain this slice runs
+    // (control_sweep.hpp); every other command keeps the stub report below,
+    // which is the shape that command's slice will replace.
+    if (argc >= 3 && std::string(argv[2]) == "sweep") {
+        std::vector<std::string> request(argv + 2, argv + argc);
+        const std::string peer_uid = sysx::get_env(kPeerUidEnv);
+        ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+        // read(2) loops: a command that writes more than a pipe carries in one
+        // call must not be cut, exactly as Go's writes see every byte.
+        for (const std::string *stream : {&run.stdout_text, &run.stderr_text}) {
+            const int fd = stream == &run.stdout_text ? STDOUT_FILENO : STDERR_FILENO;
+            std::size_t at = 0;
+            while (at < stream->size()) {
+                const ssize_t n = ::write(fd, stream->data() + at, stream->size() - at);
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                at += static_cast<std::size_t>(n);
+            }
+        }
+        return run.code;
     }
     int extras = 0;
     for (int fd = 3;; ++fd) {
