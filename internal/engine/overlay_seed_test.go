@@ -16,6 +16,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -109,6 +110,26 @@ func seedTestProjectOf(cfg *Config, name, path string) *project {
 		state: projectState{Epoch: 1, Kind: overlayKindName}}
 }
 
+// seedTestExtractRunsHere makes the seed's extraction run from this test
+// instead of re-executing the test binary as the engine: under `go test`
+// engineBin() is the test binary, and the binary TestMain starts runs the suite
+// again, whose daemon waits on this store's boot lock - the seed never returned
+// (measured: a 10-minute timeout). The command is the production seedExtractTree
+// with the same tar, path and environment overlayExtractRun gives the whole
+// script; only the sandbox's initial bind is left out, because without its user
+// namespace `mount` is refused ("must be superuser"), and with $PWD set to the
+// path it binds a directory onto itself.
+func seedTestExtractRunsHere(t *testing.T) {
+	t.Helper()
+	saved := overlayExtractCommand
+	t.Cleanup(func() { overlayExtractCommand = saved })
+	overlayExtractCommand = func(ctx context.Context, _ string, argv ...string) *exec.Cmd {
+		cmd := sessionCommandContext(ctx, "bash", "-euc", seedExtractTree, "seed", argv[len(argv)-2], argv[len(argv)-1])
+		cmd.Dir = argv[len(argv)-1]
+		return cmd
+	}
+}
+
 // umaskTest sets the process umask to MASK for the test and restores it.
 func umaskTest(t *testing.T, mask int) {
 	t.Helper()
@@ -124,6 +145,7 @@ func umaskTest(t *testing.T, mask int) {
 // would be 0640. The tree is compared whole, so an implicit parent's own mode is
 // covered too: the oracle's usr/ (no header) is 0750, mkdir's 0755 masked.
 func TestOverlaySeedKeepsHeaderModesUnderServiceUmask(t *testing.T) {
+	seedTestExtractRunsHere(t)
 	umaskTest(t, 0o027)
 	cfg := seedTestSnapshotter(t)
 	dir := t.TempDir()

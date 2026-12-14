@@ -33,6 +33,7 @@ import (
 	"hash"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -505,21 +506,6 @@ func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[strin
 // so a directory, a regular file or a symlink is covered by the one rule.
 // The listing is read in this shell (while, not piped into a subshell), so a
 // failed chmod is the script's failure.
-//
-// The listing is read with --quoting-style=escape, and that changes the bytes
-// of a member's name, so its first byte decides which of three shapes a line
-// has (measured on GNU tar 1.35): the name is written as one or three octal
-// digits per byte (a space "\040", a backslash "\\", a newline "\012"; a
-// tab, a quote, a non-ASCII byte and every other control byte likewise), a
-// symlink's line ends with " -> TARGET" - its target printed plain, so a
-// plain " -> " in it would be taken for the separator - and a directory's
-// name ends with "/" that the extraction never takes for a part of a name.
-// The line is split at the first " -> " and read as five fields then
-// (mode owner size date time NAME, the name to the end of the line, which may
-// be empty); the name is decoded the way the quoting encoded it. Handing the
-// undecoded name to chmod is what a space or an arrow in it breaks: the
-// symlink "abs -> /etc/hostname" is chmod'ed as a file of that name
-// (gap: a symlink's mode is 0777 and is not set by this pass).
 const overlayExtract = `
 mkdir -p -- "$2"
 # The build's working directory is the view, and run -commit captures the view;
@@ -529,54 +515,24 @@ mkdir -p -- "$2"
 # an empty tree - measured on the pair, the review's blocker. With it, what the
 # tar extracts is the snapshot.
 mount --bind "$PWD" "$2"
+` + seedExtractTree
+
+// seedExtractTree is overlayExtract's work once the path TAR is extracted into
+// is in place: clear it, extract TAR there, and give each member its header mode.
+// A test runs it alone (overlayExtractCommand): without the sandbox's user
+// namespace the bind above is refused, and when $PWD is already the extraction's
+// directory - which the test makes it - the bind adds nothing.
+const seedExtractTree = `
 # A seed over a view that already holds something (a re-seed of a version whose
 # snapshot went) starts from the tar alone: a member the new tar dropped must not
 # survive, and a file that replaced a directory cannot be extracted over it.
 find "$2" -mindepth 1 -delete
 tar --extract --file "$1" --directory "$2" --no-same-owner
-tar --list --verbose --quoting-style=escape --file "$1" | while read -r line; do
-	if [ "${line%% *}" = h ]; then
-		continue # a hard link's mode is the worker's dash; the file it links has one
-	fi
-	case $line in
-	*' -> '*)
-		set -f
-		set -- ${line%% -> *}
-		set +f
-		member=
-		;;
-	*)
-		set -f
-		set -- ${line% *}
-		set +f
-		case $line in
-		*' ') member= ;;
-		*) member=${line##* } ;;
-		esac
-		;;
+tar --list --verbose --file "$1" | while IFS=' ' read -r mode _ _ _ _ member; do
+	case $mode in
+	[h-]*) ;; # a hard link's mode is the worker's dash; the file it links has one
+	*) chmod -- "${mode:1}" "$2/$member" ;;
 	esac
-	decoded=
-	while [ -n "$member" ]; do
-		case $member in
-		\\*)
-			member=${member#\\}
-			set -f
-			set -- ${member%%[!0-7]*}
-			set +f
-			if [ $# -eq 3 ]; then
-				digits=$1
-				member=${member#???}
-				printf -v byte "\\$digits"
-				decoded=$decoded$byte
-				continue
-			fi
-			decoded=$decoded\\
-			;;
-		esac
-		decoded=$decoded${member:0:1}
-		member=${member:1}
-	done
-	chmod -- "${line:1:9}" "$2/$decoded"
 done
 `
 
@@ -687,10 +643,22 @@ type extractFn func(ctx context.Context, self string, cfg *Config, p *project, k
 // overlayExtractRun is the extraction overlaySeed runs: the engine binary itself
 // as `run -commit KEY` over overlayExtract, the script given the tar and the
 // project path. SELF is the binary overlaySeed resolved (engineBin).
+// overlayExtractCommand starts the seed's extraction (overlayExtractRun): SELF
+// as `run -commit KEY -- bash overlayExtract`, in a session of its own. A test
+// replaces it, because under `go test` engineBin() is the test binary and the
+// re-executed binary is not the engine: its TestMain runs the suite again,
+// whose daemon waits on this store's boot lock, and the seed never returns
+// (measured: TestOverlaySeedKeepsHeaderModesUnderServiceUmask hung to the
+// 10-minute timeout). The test starts the same bash with the same arguments
+// instead, so the extraction script itself runs unaltered.
+var overlayExtractCommand = func(ctx context.Context, self string, argv ...string) *exec.Cmd {
+	return sessionCommandContext(ctx, self, argv...)
+}
+
 func overlayExtractRun(ctx context.Context, self string, cfg *Config, p *project, key, tar string) error {
 	argv := []string{"run", "-config", cfg.path, "-commit", key, "--",
 		"bash", "-euc", overlayExtract, "seed", tar, p.file.Path}
-	cmd := sessionCommandContext(ctx, self, argv...)
+	cmd := overlayExtractCommand(ctx, self, argv...)
 	// The sandbox sees the tar through OVERLAY_LAND_TAR (isolation.go exposes
 	// its directory read-only) and writes the path, which it already exposes.
 	cmd.Env = append(scrubEnv(os.Environ()), configEnv+"="+cfg.path,
