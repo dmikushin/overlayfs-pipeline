@@ -3,9 +3,12 @@
 // planRestore, applyRestore and runRestoreGoWith (folder_restore.hpp states
 // which Go lines each one is). The git runs are folder_repo.hpp's
 // service_git_output with restore_alternates: the exact command line and
-// environment Go's restoreRunner.git builds. The entry writes and the mtime
-// pass are folder_rechain.hpp's plan_entries and touch_upper_files, the two
-// halves Go's rechain apply and applyRestore share.
+// environment Go's restoreRunner.git builds, and its raw output (a blob's
+// bytes are content). The entry writes and the mtime pass are
+// folder_rechain.hpp's plan_entries and touch_upper_files, the two halves
+// Go's rechain apply and applyRestore share; the diff parse and the workdir
+// empty are folder_rechain.hpp's parse_diff and empty_dir, as are the
+// rechain's.
 
 #include "core/folder_restore.hpp"
 
@@ -67,14 +70,29 @@ std::string git_view_of(const FolderRecord &folder) { return git_view_path(folde
 // gitLine: strings.TrimSpace of a git run's stdout.
 std::string git_line(std::string out) { return trim_space(out); }
 
-std::expected<std::string, RestoreFailure> git(const FolderRecord &folder, const std::string &obj,
-                                               const std::vector<std::string> &args) {
+// restoreRunner.git: cmd.Output() as it is, untrimmed. OBJ empty runs on the
+// view's own objects, OBJ set makes the plan's store the run's
+// GIT_OBJECT_DIRECTORY. The result is content, not a name: a blob keeps its
+// own leading and trailing bytes. git_line is what a name read through this
+// call gets.
+std::expected<std::string, RestoreFailure> git_raw(const FolderRecord &folder, const std::string &obj,
+                                                   const std::vector<std::string> &args) {
     auto ran = obj.empty() ? service_git_output_at(folder, git_view_of(folder), restore_alternates(folder), args)
                            : service_git_output_at_objects(folder, git_view_of(folder), restore_alternates(folder), obj, args);
     if (!ran) {
         return std::unexpected(failure(kGoFailure, ran.error().to_string()));
     }
-    return git_line(*ran);
+    return *ran;
+}
+
+// The same run where the answer is one name (gitLine).
+std::expected<std::string, RestoreFailure> git(const FolderRecord &folder, const std::string &obj,
+                                               const std::vector<std::string> &args) {
+    auto ran = git_raw(folder, obj, args);
+    if (!ran) {
+        return std::unexpected(ran.error());
+    }
+    return git_line(std::move(*ran));
 }
 
 // Two sorted, de-duplicated lists unioned and sorted again (Go's
@@ -136,44 +154,6 @@ merge(const FolderRecord &folder, const std::string &obj, const std::string &bas
     return std::pair<std::string, std::vector<std::string>>{first, std::move(conflicts)};
 }
 
-// parseDiff (folder_rechain_go.go:176's rechainEntry list): a -z diff-tree's
-// ":<mode> <mode> <blob> <blob> <status>\0<path>\0".
-std::expected<std::vector<RestorePlanEntry>, RestoreFailure> parse_diff(const std::string &raw) {
-    std::vector<RestorePlanEntry> out;
-    std::size_t i = 0;
-    while (i < raw.size()) {
-        const std::size_t nul = raw.find('\0', i);
-        const std::string meta = raw.substr(i, nul == std::string::npos ? std::string::npos : nul - i);
-        if (nul == std::string::npos) {
-            break;
-        }
-        const std::size_t path_end = raw.find('\0', nul + 1);
-        const std::string path = raw.substr(nul + 1, path_end == std::string::npos ? std::string::npos : path_end - nul - 1);
-        i = path_end == std::string::npos ? raw.size() : path_end + 1;
-        if (meta.empty()) {
-            continue;
-        }
-        std::vector<std::string> fields;
-        std::size_t start = meta[0] == ':' ? 1 : 0;
-        while (start <= meta.size()) {
-            const std::size_t sp = meta.find(' ', start);
-            const std::size_t stop = sp == std::string::npos ? meta.size() : sp;
-            if (stop > start) {
-                fields.push_back(meta.substr(start, stop - start));
-            }
-            if (sp == std::string::npos) {
-                break;
-            }
-            start = sp + 1;
-        }
-        if (fields.size() != 5) {
-            return std::unexpected(failure(kGoFailure, "diff-tree record " + meta));
-        }
-        out.push_back(RestorePlanEntry{path, fields[0], fields[1], fields[3], fields[4]});
-    }
-    return out;
-}
-
 bool has_mode(const std::string &mode, const char *needle) { return mode.find(needle) != std::string::npos; }
 
 std::expected<void, IoError> remove_any(const std::string &path) {
@@ -189,20 +169,18 @@ bool path_exists(const std::string &path) {
     return ::lstat(path.c_str(), &st) == 0;
 }
 
-// emptyDir (folder.go:1891): every entry below DIR removed, the directory
-// kept. An unreadable DIR is Go's os.ReadDir error.
-std::expected<void, IoError> empty_dir(const std::string &dir) {
-    auto entries = ovl::sys::stdfs::read_dir(dir);
-    if (!entries) {
-        return std::unexpected(IoError(entries.error(), "read " + dir));
+// The shared parseDiff (folder_rechain.cpp) on one type for both plans.
+std::expected<std::vector<RestorePlanEntry>, RestoreFailure> parse_plan_diff(const std::string &raw) {
+    auto parsed = parse_diff(raw);
+    if (!parsed) {
+        return std::unexpected(failure(kGoFailure, parsed.error().to_string()));
     }
-    for (const auto &entry : *entries) {
-        auto removed = ovl::sys::stdfs::remove_dir_all(entry.path);
-        if (!removed) {
-            return std::unexpected(IoError(removed.error(), "remove " + entry.path));
-        }
+    std::vector<RestorePlanEntry> out;
+    out.reserve(parsed->size());
+    for (const RechainEntry &entry : *parsed) {
+        out.push_back(RestorePlanEntry{entry.path, entry.old_mode, entry.mode, entry.blob, entry.status});
     }
-    return {};
+    return out;
 }
 
 } // namespace
@@ -212,11 +190,11 @@ std::vector<std::string> restore_alternates(const FolderRecord &folder) {
     // GIT_OBJECT_DIRECTORY (git, below), where git writes the plan's commits
     // and trees and therefore also reads them. As a read-only alternate it
     // made the plan store empty, and nothing outside ever had those objects.
-    // The folder's own repository stays: it resolves a resumed plan's writes
-    // before the first run synced them away into the view and itself.
+    // These are Go's two (restoreRunner.gitEnv) plus the folder's canonical
+    // and sent objects (folder_alternates). The folder's own repository is
+    // not one: Go's gitEnv does not name it.
     std::vector<std::string> alternates = {join_path(git_view_of(folder), "objects"),
-                                           join_path(shadow_repo(folder), "objects"),
-                                           join_path(folder.git->repo, "objects")};
+                                           join_path(shadow_repo(folder), "objects")};
     const auto more = folder_alternates(folder);
     alternates.insert(alternates.end(), more.begin(), more.end());
     return alternates;
@@ -316,24 +294,14 @@ std::expected<RestorePlan, RestoreFailure> plan_restore(const FolderRecord &fold
     if (!base_tree) {
         return std::unexpected(base_tree.error());
     }
-    auto diff = git(folder, obj, {"diff-tree", "-r", "-z", "--no-renames", *base_tree, plan.t_tree});
-    if (!diff) {
-        return std::unexpected(diff.error());
-    }
-    // parseDiff reads the raw -z bytes: the trim git_line applies would eat a
-    // record's trailing NUL-free text, but not a mode or a blob name. The
-    // diff's paths cannot hold a newline before its NUL, so TrimSpace is the
-    // empty-output check alone.
     // The plan's objects are the run's GIT_OBJECT_DIRECTORY, the same as
     // every other plan run (merge-tree wrote t_tree there): as a read-only
-    // alternate this call could not see it.
-    auto ran_diff = service_git_output_at_objects(
-        folder, git_view_of(folder), restore_alternates(folder), obj,
-        service_git_argv(folder, {"diff-tree", "-r", "-z", "--no-renames", *base_tree, plan.t_tree}));
+    // alternate this call could not see it. parseDiff reads the raw -z bytes.
+    auto ran_diff = git_raw(folder, obj, {"diff-tree", "-r", "-z", "--no-renames", *base_tree, plan.t_tree});
     if (!ran_diff) {
-        return std::unexpected(failure(kGoFailure, ran_diff.error().to_string()));
+        return std::unexpected(ran_diff.error());
     }
-    auto entries = parse_diff(*ran_diff);
+    auto entries = parse_plan_diff(*ran_diff);
     if (!entries) {
         return std::unexpected(entries.error());
     }
@@ -418,12 +386,14 @@ std::expected<RestoreReport, RestoreFailure> apply_restore(const FolderRecord &f
             report.deleted.push_back(entry.path);
         } else {
             // The plan's objects as the run's object directory, as every plan
-            // and apply run has them (gitEnv): the blob is read where it was
-            // written.
-            auto blob = service_git_output_at_objects(folder, git_view_of(folder), restore_alternates(folder), obj,
-                                                      service_git_argv(folder, {"cat-file", "blob", entry.blob}));
+            // and apply run has them (gitEnv), and raw: Go's cat-file output is
+            // the blob's bytes, so a restored file keeps its own leading and
+            // trailing whitespace. The trimmed read this used to make wrote a
+            // blob "A2\n" as "A2"; FolderRestore.BlobBytesSurviveTheRestore
+            // fails on it.
+            auto blob = git_raw(folder, obj, {"cat-file", "blob", entry.blob});
             if (!blob) {
-                return std::unexpected(failure(kGoFailure, blob.error().to_string()));
+                return std::unexpected(blob.error());
             }
             const std::string kind = entry.mode == "120000" ? "symlink" : "file";
             const uint32_t mode = entry.mode == "100755" ? 0755 : 0644;

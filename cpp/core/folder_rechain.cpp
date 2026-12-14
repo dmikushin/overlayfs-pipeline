@@ -4,6 +4,7 @@
 
 #include "core/json_go.hpp"
 
+#include "core/folder_lifecycle.hpp"
 #include "core/folder_overlay.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
@@ -11,6 +12,7 @@
 #include "sys/process.hpp"
 #include "sys/stdfs.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
@@ -308,20 +311,15 @@ struct Plan {
     std::string head;
     std::string t_tree;
     std::string index_tree;
-    struct Entry {
-        std::string path;
-        std::string old_mode;
-        std::string mode;
-        std::string blob;
-        std::string status;
-    };
-    std::vector<Entry> entries;
+    std::vector<RechainEntry> entries;
     std::vector<std::string> gitlinks;
     std::vector<std::string> conflicts;
 };
 
-std::expected<std::vector<Plan::Entry>, IoError> parse_diff(const std::string &raw) {
-    std::vector<Plan::Entry> out;
+} // namespace
+
+std::expected<std::vector<RechainEntry>, IoError> parse_diff(const std::string &raw) {
+    std::vector<RechainEntry> out;
     std::size_t i = 0;
     while (i < raw.size()) {
         const std::size_t a = raw.find('\0', i);
@@ -352,10 +350,12 @@ std::expected<std::vector<Plan::Entry>, IoError> parse_diff(const std::string &r
         if (fields.size() != 5) {
             return std::unexpected(fail(EINVAL, "diff-tree record " + meta));
         }
-        out.push_back(Plan::Entry{path, fields[0], fields[1], fields[3], fields[4]});
+        out.push_back(RechainEntry{path, fields[0], fields[1], fields[3], fields[4]});
     }
     return out;
 }
+
+namespace {
 
 bool contains_mode(const std::string &mode, const char *needle) { return mode.find(needle) != std::string::npos; }
 
@@ -642,7 +642,7 @@ std::expected<Plan, IoError> load_plan(const std::string &path) {
     plan.index_tree = take("index_tree");
     if (const json::Value *entries = parsed->field("entries")) {
         for (const json::Value &entry : entries->array()) {
-            Plan::Entry item;
+            RechainEntry item;
             item.path = entry.field("path") ? entry.field("path")->str() : "";
             item.old_mode = entry.field("old_mode") ? entry.field("old_mode")->str() : "";
             item.mode = entry.field("mode") ? entry.field("mode")->str() : "";
@@ -664,26 +664,53 @@ std::expected<Plan, IoError> load_plan(const std::string &path) {
     return plan;
 }
 
+} // namespace
+
 std::expected<void, IoError> empty_dir(const std::string &dir) {
-    auto entries = ovl::sys::stdfs::read_dir(dir);
-    if (!entries) {
-        return std::unexpected(fail(entries.error(), "read " + dir));
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::unexpected(fail(errno, "empty " + dir + ": the directory cannot be opened"));
     }
-    for (const auto &entry : *entries) {
-        if (entry.ok() && S_ISDIR(entry.metadata->st_mode)) {
-            auto removed = ovl::sys::stdfs::remove_dir_all(entry.path);
-            if (!removed) {
-                return std::unexpected(fail(removed.error(), "remove " + entry.path));
-            }
-        } else {
-            auto removed = ovl::sys::stdfs::remove_file(entry.path);
-            if (!removed && removed.error() != ENOENT) {
-                return std::unexpected(fail(removed.error(), "remove " + entry.path));
-            }
+    DIR *listing = ::fdopendir(fd);
+    if (listing == nullptr) {
+        const int err = errno;
+        ::close(fd);
+        return std::unexpected(fail(err, "empty " + dir + ": fdopendir"));
+    }
+    std::vector<std::string> entries;
+    // ReadDir's whole list first. readdir signals the end of the stream with
+    // NULL and then leaves errno alone, so errno is cleared before each call
+    // and a non-zero value after NULL is the only failure.
+    int read_err = 0;
+    while (true) {
+        errno = 0;
+        const dirent *entry = ::readdir(listing);
+        if (entry == nullptr) {
+            read_err = errno;
+            break;
+        }
+        const std::string_view name = entry->d_name;
+        if (name == "." || name == "..") {
+            continue;
+        }
+        entries.emplace_back(name);
+    }
+    ::closedir(listing);
+    if (read_err != 0) {
+        return std::unexpected(fail(read_err, "empty " + dir + ": readdir"));
+    }
+    for (const std::string &name : entries) {
+        const std::string path = join_path(dir, name);
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        if (ec) {
+            return std::unexpected(fail(ec.value(), "empty " + dir + ": remove " + path + " (" + ec.message() + ")"));
         }
     }
     return {};
 }
+
+namespace {
 
 std::expected<void, IoError> remove_nofollow(const std::string &root, const std::string &rel) {
     auto parts = split_rel(rel);
@@ -1366,14 +1393,13 @@ std::string folder_record_path(const Layout &layout, std::string_view id) {
 }
 
 std::expected<void, IoError> save_folder_record(const Layout &layout, const FolderRecord &record) {
-    // saveFolder writes json.Marshal(r), the whole struct: pending (a job unit
-    // reads it), lost, restored, lease and git. This writer used to spell fewer
-    // fields out by hand and dropped those five, so a record it saved and
-    // load_folder_record read back had no pending: a restore after a store loss
-    // (whose recovery rereads its pending) saw none. folder_record_compact_json
-    // already is json.Marshal of the struct, and parse_folder_record_json
-    // reads it back.
-    return atomic_write(folder_record_path(layout, record.id), folder_record_compact_json(record));
+    // saveFolder, one writer for the whole engine: record bytes are
+    // json.MarshalIndent(r, "", " ") plus a newline (folder_lifecycle.cpp's
+    // save_folder). This function used to write json.Marshal, compact and
+    // without the newline, so a record the rechain and restore jobs saved was
+    // not byte-equal to one the daemon saved, and a reader comparing the two
+    // forms saw two records.
+    return save_folder(layout, record);
 }
 
 std::expected<FolderRecord, IoError> load_folder_record(const Layout &layout, std::string_view id) {

@@ -434,7 +434,9 @@ bool seed_fixture(const ws::test::TempDir &dir, const Fixture &f, Seed &seed) {
 
 std::string perm_string(mode_t mode);
 
-// want_upper: the expected lines (the fixture's want.upper).
+// want_upper: the expected lines (the fixture's want.upper). A file's content
+// IS its trailing newline, as the Go literals carry it ("u.txt -rw-r--r-- U\n"),
+// so the want is the file's bytes and nothing here trims them.
 std::vector<std::string> want_upper(const std::vector<std::string> &lines) { return lines; }
 
 // walk_upper: every path below ROOT (no . or ..), depth first, through
@@ -728,7 +730,7 @@ std::map<std::string, Fixture> fixtures() {
         // compared on its own (the Go fixtures name one there only).
         f.want.m_tree = "fbc660d36c3395c9a3fbf01e638ecd69476a4e29";
 
-        f.want.upper = want_upper({"n.txt -rw-r--r-- N-agent"});
+        f.want.upper = want_upper({"n.txt -rw-r--r-- N-agent\n"});
         out["old-base-below-published"] = f;
     }
     {
@@ -741,7 +743,7 @@ std::map<std::string, Fixture> fixtures() {
         f.want.exit = 0;
         f.want.plan = true;
         f.want.report = expected_report({{"a.txt", "0600"}}, {"a.txt", "sub/s.txt", "u.txt"}, {"a.txt", "sub/s.txt", "u.txt"});
-        f.want.upper = want_upper({"a.txt -rw------- A2", "sub d", "sub/s.txt -rw-r--r-- S2", "u.txt -rw-r--r-- U"});
+        f.want.upper = want_upper({"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"});
         out["edited-index-odd-mode"] = f;
     }
     {
@@ -800,7 +802,7 @@ std::map<std::string, Fixture> fixtures() {
         f.want.exit = 0;
         f.want.plan = true;
         f.want.report = expected_report({{"a.txt", "0600"}}, {"a.txt", "sub/s.txt", "u.txt"}, {"a.txt", "sub/s.txt", "u.txt"}, true);
-        f.want.upper = want_upper({"a.txt -rw------- A2", "sub d", "sub/s.txt -rw-r--r-- S2", "u.txt -rw-r--r-- U"});
+        f.want.upper = want_upper({"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"});
         out["resumed-plan"] = f;
     }
     {
@@ -844,6 +846,30 @@ std::map<std::string, Fixture> fixtures() {
                               "a link the client placed (ruling F1)";
         out["upper-symlink-on-the-way"] = f;
     }
+    {
+        // A blob's own leading and trailing whitespace is content, and a
+        // restore writes it back byte for byte. Go's restoreRunner.git returns
+        // cmd.Output() untrimmed; a trimmed read wrote "A2\n" as "A2" (this
+        // case fails on commit d3e60a8 and passes on the raw read). The wants
+        // are the blob bytes, as Go's upperSnapshot reads the files: no Go
+        // fixture has whitespace at a blob's edge, so this case is the C++
+        // port's own.
+        Fixture f;
+        f.base = b;
+        f.shadow.w = both;
+        f.shadow.w["sub/s.txt"] = {"100644", "  lead and trail  \n"};
+        f.shadow.w["ws.txt"] = {"100644", "\n\n  A2  \n\n"};
+        f.shadow.w["node"] = {"120000", "a.txt"};
+        f.shadow.index = b;
+        f.shadow.taken = "2026-01-01T00:00:00Z";
+        f.want.exit = 0;
+        f.want.plan = true;
+        f.want.report = expected_report({}, {"a.txt", "sub/s.txt", "u.txt", "ws.txt"},
+                                        {"a.txt", "sub/s.txt", "u.txt", "ws.txt"});
+        f.want.upper = want_upper({"a.txt -rw-r--r-- A2\n", "sub d", "sub/s.txt -rw-r--r--   lead and trail  \n",
+                                   "u.txt -rw-r--r-- U\n", "ws.txt -rw-r--r-- \n\n  A2  \n\n"});
+        out["blob-whitespace"] = f;
+    }
     return out;
 }
 
@@ -858,7 +884,10 @@ const std::set<std::string> kGoDiverges = {"record-without-modes"};
 
 TEST(FolderRestore, Differential) {
     const auto all = fixtures();
-    ASSERT_EQ(all.size(), 9u);
+    // Go's nine (folder_restore_diff_test.go restoreFixtures), plus this
+    // port's own blob-whitespace case: a want at a blob's edge no Go fixture
+    // carries.
+    ASSERT_EQ(all.size(), 10u);
     int replayed = 0;
     for (const auto &kv : all) {
         SCOPED_TRACE(kv.first);
@@ -892,8 +921,9 @@ TEST(FolderRestore, Differential) {
         }
     }
     // A floor against a silent skip: every fixture that compares equal, and
-    // the one divergence the Go test names.
-    EXPECT_EQ(replayed, 9);
+    // the one divergence the Go test names. Nine are Go's; blob-whitespace is
+    // the one this port adds.
+    EXPECT_EQ(replayed, 10);
 }
 
 namespace {

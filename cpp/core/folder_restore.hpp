@@ -49,12 +49,13 @@ struct RestoreFailure {
     std::string write_refusal;
 };
 
-/// The restore's git alternates: the folder's git view, the shadow repository
-/// and the folder's own, then the folder's canonical objects
-/// (restoreRunner.gitEnv, folder_restore_go.go:138-152). The plan's object
+/// The restore's git alternates: the folder's git view and the shadow
+/// repository (restoreRunner.gitEnv, folder_restore_go.go:138-152), then the
+/// folder's canonical and sent objects (folder_alternates). The plan's object
 /// store is not among them: it is the run's GIT_OBJECT_DIRECTORY (git,
 /// folder_restore.cpp), where git writes and reads the plan's commits and
-/// trees.
+/// trees. The folder's own repository is not among them either: Go's gitEnv
+/// does not name it.
 std::vector<std::string> restore_alternates(const FolderRecord &folder);
 
 /// The restore's git view (buildFolderGitView), reached by the tests through

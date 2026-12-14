@@ -9,6 +9,9 @@
 
 #pragma once
 
+#include <sys/file.h>
+#include <unistd.h>
+
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -105,7 +108,9 @@ std::expected<std::string, IoError> service_git_output(const FolderRecord &folde
 /// environment Go's folderGitEnv builds). Trimmed stdout, the error text
 /// above.
 /// service_git_output_at with an object directory (Go's gitEnv obj: the
-/// restore's plan objects, where its commits and trees are written).
+/// restore's plan objects, where its commits and trees are written). Raw
+/// stdout, not trimmed: Go's restoreRunner.git returns cmd.Output() as it is,
+/// and a blob read through this call is content, whitespace included.
 std::expected<std::string, IoError> service_git_output_at_objects(const FolderRecord &folder, std::string_view gitdir,
                                                                  const std::vector<std::string> &alternates,
                                                                  const std::string &object_dir,
@@ -140,8 +145,24 @@ std::expected<ServiceGitRun, IoError> service_git_output_status(const FolderReco
 /// DST when it is missing, as filepath.WalkDir needs.
 std::expected<void, IoError> copy_objects_to(std::string_view src, std::string_view dst);
 
+/// lockShadowObjects (folder_agent.go:865): <repo>.objects-lock held
+/// exclusively, released by the destructor. removeShadowRepo unlinks the file
+/// while holding it, so after the unbounded flock the locked inode is checked
+/// to be the one at the path, and the lock is taken again on the new file when
+/// it is not.
+struct ObjectsLock {
+    int fd = -1;
+    ~ObjectsLock() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    }
+};
+std::expected<ObjectsLock, IoError> lock_objects(const std::string &repo);
+
 /// keepPlanObjects: the plan's objects into the folder's shadow repository,
-/// under its objects lock. Nothing when the plan has no objects.
+/// under the shadow objects lock. Nothing when the plan has no objects.
 std::expected<void, IoError> keep_plan_objects(const FolderRecord &folder);
 /// run_git: git ARGV_AFTER with ENV as the whole environment and STDIN_BYTES
 /// on stdin, in a session of its own (R13), from /. What the tests call to

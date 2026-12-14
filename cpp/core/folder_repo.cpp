@@ -1295,7 +1295,10 @@ std::expected<std::string, IoError> service_git_output_at_objects(const FolderRe
                                     "folder " + folder.id + ": git " + joined + ": exit status " +
                                         std::to_string(ran.code) + ": " + trim_space(ran.err)));
     }
-    return trim_space(ran.out);
+    // Raw, as Go's restoreRunner.git returns cmd.Output(): a blob's own
+    // leading and trailing bytes are its content. The trim this returned used
+    // to eat them, so a restored file "A2\n" was written as "A2".
+    return ran.out;
 }
 
 std::expected<std::string, IoError> service_git_output_at(const FolderRecord &folder, std::string_view gitdir,
@@ -1329,6 +1332,27 @@ std::expected<void, IoError> copy_objects_to(std::string_view src, std::string_v
     return copy_objects(std::string(src), std::string(dst));
 }
 
+std::expected<ObjectsLock, IoError> lock_objects(const std::string &repo) {
+    const std::string path = repo + ".objects-lock";
+    for (;;) {
+        const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return std::unexpected(fail(errno, "lock " + path));
+        }
+        if (::flock(fd, LOCK_EX) != 0) {
+            const int e = errno;
+            ::close(fd);
+            return std::unexpected(fail(e, "lock " + path));
+        }
+        struct stat held {};
+        struct stat current {};
+        if (::fstat(fd, &held) == 0 && ::stat(path.c_str(), &current) == 0 && held.st_ino == current.st_ino) {
+            return ObjectsLock{fd};
+        }
+        ::close(fd);
+    }
+}
+
 std::expected<void, IoError> keep_plan_objects(const FolderRecord &folder) {
     const std::string src = join_path(join_path(folder.store, "rechain-plan"), "objects");
     if (!file_exists(src)) {
@@ -1337,22 +1361,15 @@ std::expected<void, IoError> keep_plan_objects(const FolderRecord &folder) {
     if (auto ensured = ensure_shadow_repo(folder); !ensured) {
         return ensured;
     }
-    // lockShadowObjects: flock of <repo>.objects-lock, held to the end of the
-    // copy (folder_agent.go:865). Keep it in this function's scope only.
-    const std::string lock_path = shadow_repo(folder) + ".objects-lock";
-    const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return std::unexpected(fail(errno, "lock " + lock_path));
+    // lockShadowObjects, held to the end of the copy and no longer: the
+    // retry loop is Go's, because removeShadowRepo unlinks the file under the
+    // lock and a copy still holding the unlinked inode's flock would not
+    // exclude a collector that re-created it.
+    auto lock = lock_objects(shadow_repo(folder));
+    if (!lock) {
+        return std::unexpected(lock.error());
     }
-    if (::flock(fd, LOCK_EX) != 0) {
-        const int e = errno;
-        ::close(fd);
-        return std::unexpected(fail(e, "lock " + lock_path));
-    }
-    auto copied = copy_objects(src, join_path(shadow_repo(folder), "objects"));
-    ::flock(fd, LOCK_UN);
-    ::close(fd);
-    return copied;
+    return copy_objects(src, join_path(shadow_repo(folder), "objects"));
 }
 
 std::expected<void, IoError> build_folder_repo(const FolderRecord &folder, std::string_view base) {

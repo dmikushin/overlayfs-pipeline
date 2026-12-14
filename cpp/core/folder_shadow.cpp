@@ -1120,36 +1120,9 @@ std::uint64_t dir_bytes(const std::string &root) {
     return total;
 }
 
-struct ObjectsLock {
-    int fd = -1;
-    ~ObjectsLock() {
-        if (fd >= 0) {
-            ::flock(fd, LOCK_UN);
-            ::close(fd);
-        }
-    }
-};
-
-std::expected<ObjectsLock, IoError> lock_objects(const std::string &repo) {
-    const std::string path = repo + ".objects-lock";
-    for (;;) {
-        const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd < 0) {
-            return std::unexpected(IoError(errno, "lock " + path));
-        }
-        if (::flock(fd, LOCK_EX) != 0) {
-            const int e = errno;
-            ::close(fd);
-            return std::unexpected(IoError(e));
-        }
-        struct stat held {};
-        struct stat current {};
-        if (::fstat(fd, &held) == 0 && ::stat(path.c_str(), &current) == 0 && held.st_ino == current.st_ino) {
-            return ObjectsLock{fd};
-        }
-        ::close(fd);
-    }
-}
+// lockShadowObjects is folder_repo.cpp's lock_objects: Go has one
+// lockShadowObjects (folder_agent.go:865), and keep_plan_objects takes the
+// same lock.
 
 std::expected<void, IoError> drop_keeps(const std::string &repo) {
     auto lock = lock_objects(repo);
