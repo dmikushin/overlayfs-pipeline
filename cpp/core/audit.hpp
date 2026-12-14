@@ -218,6 +218,10 @@ public:
     /// once per request (redactingHandler.WithAttrs).
     virtual void request_command_line(std::string_view key, const std::vector<std::string> &words,
                                       std::string_view ref, std::string_view request) = 0;
+    /// The id this process's argv file holds on every line: Go's requestID,
+    /// which in the daemon is the daemon's own invocation id (ops.go
+    /// setupLogging). Empty from a sink that writes no argv file.
+    virtual std::string request_argv_id() const = 0;
     /// daemon.go flushAudit.
     virtual void request_flush() = 0;
 };
@@ -252,6 +256,7 @@ public:
     void request_command_line(std::string_view key, const std::vector<std::string> &words,
                               std::string_view ref, std::string_view request) override;
     void request_flush() override { flush(); }
+    std::string request_argv_id() const override { return identity_.invocation; }
 
 private:
     struct Item {
@@ -311,5 +316,14 @@ private:
     bool flushed_ = false;
     std::thread thread_;
 };
+
+/// One line of the argv file (argv.go argvSink.write). NO_WORDS is a request
+/// line that could not be read, whose argv is a nil slice in Go and marshals
+/// as null. Exposed because a request's command line can reach that file
+/// twice (the server writes its carrier's peer_cmdline itself and the
+/// session rewrites the same group), and a test needs the very bytes the
+/// writer emits to tell the two back apart.
+std::string argv_line(const std::vector<std::string> &words, bool no_words, std::string_view key,
+                      std::string_view ref, std::string_view request);
 
 } // namespace ws

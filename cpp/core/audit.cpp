@@ -508,24 +508,6 @@ std::vector<std::string> fields_of(std::string_view text) {
     return words;
 }
 
-// One line of the argv file (argv.go argvSink.write): the full words, the
-// key they were redacted under, the ref, the request and the time.
-std::string argv_line(const std::vector<std::string> &words, std::string_view key, std::string_view ref,
-                      std::string_view request) {
-    std::string line = "{\"argv\":";
-    line += json_array(words, true);
-    line += ",\"key\":";
-    line += json_string(key, true);
-    line += ",\"ref\":";
-    line += json_string(ref, true);
-    line += ",\"request\":";
-    line += json_string(request, true);
-    line += ",\"time\":";
-    line += json_string(now_rfc3339(), true);
-    line += "}\n";
-    return line;
-}
-
 std::string encode_attr(const Attr &attr) {
     switch (attr.kind) {
     case Attr::Kind::String:
@@ -587,6 +569,26 @@ bool is_decisive(std::string_view line) {
 constexpr int kKeptLines = 64;
 
 } // namespace
+
+// One line of the argv file (argv.go argvSink.write): the full words, the
+// key they were redacted under, the ref, the request and the time. NO_WORDS
+// is a request line that could not be read, whose argv Go holds as a nil
+// slice: json.Marshal writes that as null, not as an empty list.
+std::string argv_line(const std::vector<std::string> &words, bool no_words, std::string_view key,
+                      std::string_view ref, std::string_view request) {
+    std::string line = "{\"argv\":";
+    line += no_words ? "null" : json_array(words, true);
+    line += ",\"key\":";
+    line += json_string(key, true);
+    line += ",\"ref\":";
+    line += json_string(ref, true);
+    line += ",\"request\":";
+    line += json_string(request, true);
+    line += ",\"time\":";
+    line += json_string(now_rfc3339(), true);
+    line += "}\n";
+    return line;
+}
 
 std::string format_rfc3339_nano(int year, int month, int day, int hour, int minute, int second,
                                 int nsec, int offset_seconds) {
@@ -1027,7 +1029,7 @@ void AuditSession::request_command_line(std::string_view key, const std::vector<
                                         std::string_view ref, std::string_view request) {
     Item item;
     item.argv = true;
-    item.line = argv_line(words, key, ref, request);
+    item.line = argv_line(words, false, key, ref, request);
     enqueue(std::move(item));
 }
 
@@ -1042,18 +1044,13 @@ void AuditSession::enqueue(Item item) {
 }
 
 void AuditSession::record(Level level, std::string_view message, std::vector<Attr> attrs) {
-    // Why an argv line names the request: the argv file is per go the file's
-    // reader (explain/logs -full-argv join an audit record's ref to it), and
-    // Go writes the id the environment gave THAT process (argv.go argvSink:
-    // requestID). A daemon has no request of its own; the record's "request"
-    // attribute names the one it serves, so that value is the file's.
-    std::string argv_request = identity_.request;
-    for (const Attr &attr : attrs) {
-        if (attr.key == "request" && attr.kind == Attr::Kind::String) {
-            argv_request = attr.text;
-            break;
-        }
-    }
+    // Why an argv line names the request: Go writes requestID, the id the
+    // environment gave THAT process (argv.go argvSink.write), on every line.
+    // In the daemon that is the daemon's own invocation id (ops.go
+    // setupLogging: with no request in the environment, requestID =
+    // invocation), not the id of the request it is serving; the records'
+    // "request" attribute names that one, so it is not what the file gets.
+    const std::string &argv_request = identity_.invocation;
     std::vector<Attr> rendered;
     rendered.reserve(attrs.size());
     for (Attr &attr : attrs) {
@@ -1069,7 +1066,7 @@ void AuditSession::record(Level level, std::string_view message, std::vector<Att
             const bool with_command = attr.key != "args";
             Item argv_item;
             argv_item.argv = true;
-            argv_item.line = argv_line(words, attr.key, ref, argv_request);
+            argv_item.line = argv_line(words, false, attr.key, ref, argv_request);
             enqueue(std::move(argv_item));
             // '\x01' marks text as an already-encoded JSON value (the redacted
             // group). A string attribute is quoted; this one must be inlined.

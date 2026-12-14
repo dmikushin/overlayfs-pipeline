@@ -456,30 +456,28 @@ std::vector<std::string> fields_of_text(std::string_view text) {
 // under a ref, and the argv file its full words (argv.go redactingHandler).
 // Go's With rewrites the carrier once, so its argv file gets ONE peer_cmdline
 // line per request (measured: three requests, three lines); this class does
-// the same here by writing that line and the ref down before any record, and
-// the AuditSession then sees the redacted group already made.
+// the same here by writing that line and the ref down before any record.
+// The sink's record() renders the encoded group as it stands, so the file
+// keeps that one line (a second rendering of the group would make a second
+// line under a second ref, which Go never writes).
 class RequestLog {
 public:
     // The carrier's command line (peer_cmdline) is rewritten once, here: its
     // full words go to the argv file under one ref, and every record carries
     // the redacted group, as Go's With does (measured: one argv line per
-    // request, not one per record). The session's own rewriting leaves a
-    // group that is already encoded alone.
-    RequestLog(std::vector<Attr> carrier, RequestAudit *sink) : sink_(sink) {
+    // request, not one per record). INVOCATION is the id the file names on
+    // every line (argv.go argvSink.write: requestID).
+    RequestLog(std::vector<Attr> carrier, RequestAudit *sink, std::string_view invocation) : sink_(sink) {
         for (Attr &attr : carrier) {
             if (attr.kind == Attr::Kind::String && (attr.key == "peer_cmdline" || attr.key == "caller_cmdline")) {
                 const std::vector<std::string> words = fields_of_text(attr.text);
                 const std::string ref = new_short_id();
                 if (sink_ != nullptr) {
-                    // The argv file names the request (argvSink.write: requestID);
-                    // the carrier's own "request" is that id for a daemon.
-                    std::string request;
-                    for (const Attr &other : carrier) {
-                        if (other.key == "request" && other.kind == Attr::Kind::String) {
-                            request = other.text;
-                        }
-                    }
-                    sink_->request_command_line(attr.key, words, ref, request);
+                    // The argv file names requestID, the id the environment
+                    // gave this process (argv.go argvSink.write): for the
+                    // daemon that is its own invocation id (ops.go
+                    // setupLogging), not the id of the request it serves.
+                    sink_->request_command_line(attr.key, words, ref, invocation);
                 }
                 attr = Attr::json(attr.key, redacted_argv_json(words, ref, true));
             }
@@ -579,6 +577,9 @@ public:
         if (inner_ != nullptr) {
             inner_->request_flush();
         }
+    }
+    std::string request_argv_id() const override {
+        return inner_ != nullptr ? inner_->request_argv_id() : std::string();
     }
 
 private:
@@ -743,10 +744,13 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // peer that has already exited reads as unreadable: it is named so).
     const std::string cmdline = peer_cmdline(peer.pid);
     const std::string request_id = options.request_id.empty() ? new_request_id() : options.request_id;
+    // The id the argv file names (argv.go argvSink.write: requestID): the
+    // daemon's own invocation id, the same on every line.
+    const std::string argv_id = sink != nullptr ? sink->request_argv_id() : std::string();
     RequestLog log({Attr::integer("peer_uid", peer.uid), Attr::integer("peer_pid", peer.pid),
                     Attr::str("peer_cmdline", cmdline), Attr::str("request", request_id),
                     Attr::integer("daemon_pid", sysx::get_pid())},
-                   sink);
+                   sink, argv_id);
     ReadResult read = read_request(fd, options.socket_path, options.request_timeout_seconds);
     // The watcher below reads this fd with no deadline. Clear the read timer
     // read_request armed, or a later byte from the client looks like a timeout.
@@ -765,13 +769,13 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         body.request = request_id;
         write_reply(fd, body, options.request_timeout_seconds);
     };
-    // Every refusal is in the audit log once, under the request's id, and
-    // flushed to it before the client gets its reply (daemon.go:1080-1090).
-    // The flush is bounded by the sink, so a hung log does not hold a slot
-    // past one bound. Only replies that follow a readable request line take
-    // this path: a request whose line could not be read is refused without a
-    // record (daemon.go reply runs with an empty req.Argv only for the
-    // start-gate refusal, which this server has no state for).
+    // Every error reply is a "client request refused" record in the audit log
+    // once, under the request's id, flushed to it before the client gets the
+    // reply (daemon.go:1113-1122: reply() records after setting r.Err, so a
+    // request whose line could not be read and one its schema refuses are
+    // recorded like any other; the argv file gets a null word list for the
+    // former, as Go's nil slice marshals). The flush is bounded by the sink,
+    // so a hung log does not hold a slot past one bound.
     auto reply_refused = [&](int code, std::string error, std::vector<Attr> extra) {
         std::vector<Attr> attrs{Attr::argv("argv", read.request.argv), Attr::integer("exit", code)};
         attrs.insert(attrs.end(), extra.begin(), extra.end());
@@ -783,19 +787,17 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         reply(Reply{code, std::move(error), {}});
     };
     if (!read.ok) {
-        reply(Reply{kExitUsage, read.error, {}});
+        // daemon.go handle: err from readRequest skips checkRequest and goes
+        // to reply(), whose error path records and flushes.
+        reply_refused(kExitUsage, read.error, {});
         return;
     }
     // The runtime gate and the store loss gate (daemon.go:1101-1189) refuse an
     // up of a project here, before it is admitted; this slice has neither, so
     // no reply on that path exists. The declared-mount check of an up
-    // (daemon.go:1193-1203) refuses with these two arguments and no record.
+    // (daemon.go:1193-1203) is checkRequest, whose refusal reply() records.
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
-        if (!read.request.argv.empty() && read.request.argv[0] == "up") {
-            reply(Reply{kExitUsage, why, {}});
-        } else {
-            reply_refused(kExitUsage, why, {});
-        }
+        reply_refused(kExitUsage, why, {});
         return;
     }
     const bool read_only = !read.request.argv.empty() && read_only_command(read.request.argv[0]);
