@@ -40,6 +40,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -96,7 +97,7 @@ std::string read_line(int fd, int seconds) {
             break;
         }
     }
-    return out.substr(0, out.find('\n'));
+    return out;
 }
 
 bool send_with_fds(int fd, const std::string &bytes, const std::vector<int> &rights) {
@@ -168,7 +169,7 @@ public:
             ::execv(argv[0], const_cast<char **>(argv));
             ::_exit(127);
         }
-        for (int i = 0; i < 200; ++i) {
+        for (int i = 0; i < 4000; ++i) {
             if (::access(ready.c_str(), R_OK) == 0) {
                 return true;
             }
@@ -181,9 +182,10 @@ public:
         return false;
     }
 
-    Reply request(const std::vector<std::string> &argv, bool until = false) {
+    // socket: a path to the same server through another name (a symlink).
+    Reply request(const std::vector<std::string> &argv, const std::string &socket = {}) {
         Reply reply;
-        const int fd = connect_sock(dir_ + "/s/control.sock");
+        const int fd = connect_sock(socket.empty() ? dir_ + "/s/control.sock" : socket);
         if (fd < 0) {
             reply.fail = "connect";
             return reply;
@@ -200,9 +202,10 @@ public:
             reply.fail = "sendmsg";
         } else {
             std::string wire;
-            const int seconds = until ? 60 : 20;
+            const int seconds = 20;
             for (int tries = 0; tries < seconds * 5 && wire.find('\n') == std::string::npos; ++tries) {
-                wire += read_line(fd, 1);
+                const std::string chunk = read_line(fd, 1);
+                wire += chunk.find('\n') == std::string::npos ? chunk : chunk.substr(0, chunk.find('\n'));
                 if (wire.empty()) {
                     // The server answers only when the start completes.
                     ::usleep(200000);
@@ -221,6 +224,11 @@ public:
         }
         reply.stdout_text = slurp(paths[1]);
         reply.stderr_text = slurp(paths[2]);
+        if (true) {
+            ::system(("echo DEBUG-FAIL; ls -la " + dir_ + " " + dir_ + "/s; cat " + dir_ + "/server.log; "
+                      "ps -o pid,ppid,stat,wchan:20,args -p " + std::to_string(pid_) + " $(pgrep -P " +
+                      std::to_string(pid_) + " || true)").c_str());
+        }
         return reply;
     }
 
@@ -285,6 +293,20 @@ std::string quota_header(const std::string &config) {
     return out.substr(at + 7, stop - at - 7);
 }
 
+// The config document probe6.py write_config writes for a fixture at DIR.
+std::string config_doc(const std::string &d, const std::string &user_quota) {
+    std::ostringstream doc;
+    doc << "{\"root\":\"" << d << "/root\",\"socket\":\"" << d << "/s/plugin.sock\",\"control\":\"" << d
+        << "/s/control.sock\",\"state\":\"" << d << "/state\",\"view\":\"" << d << "/view\",\"projects\":\"" << d
+        << "/projects\",\"log_file\":\"" << d << "/audit.jsonl\",\"user_quota\":\"" << user_quota
+        << "\",\"min_free_bytes\":0,\"max_backend_bytes\":0,\"project_paths\":[\"" << d
+        << "/src\"],\"log_max_bytes\":16777216,\"log_keep\":4,\"checkpoint_depth\":2,\"maintenance_every\":1,"
+           "\"maintenance_min_interval_seconds\":3600,\"lock_timeout_seconds\":5,\"publication_wait_seconds\":5,"
+           "\"max_clients\":8,\"sweep_timeout_seconds\":5,\"reap_interval_seconds\":3600,\"request_timeout_seconds\":5,"
+           "\"cleanup_timeout_seconds\":1}\n";
+    return doc.str();
+}
+
 // The probe fixture (probe6.py) after the snapshot, the stamp and the stored
 // project exist; the head file is left to the caller.
 std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota) {
@@ -300,16 +322,7 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
         ::chmod((d + "/" + sub).c_str(), mode);
     }
     const std::string config = d + "/config.json";
-    std::ostringstream doc;
-    doc << "{\"root\":\"" << d << "/root\",\"socket\":\"" << d << "/s/plugin.sock\",\"control\":\"" << d
-        << "/s/control.sock\",\"state\":\"" << d << "/state\",\"view\":\"" << d << "/view\",\"projects\":\"" << d
-        << "/projects\",\"log_file\":\"" << d << "/audit.jsonl\",\"user_quota\":\"" << user_quota
-        << "\",\"min_free_bytes\":0,\"max_backend_bytes\":0,\"project_paths\":[\"" << d
-        << "/src\"],\"log_max_bytes\":16777216,\"log_keep\":4,\"checkpoint_depth\":2,\"maintenance_every\":1,"
-           "\"maintenance_min_interval_seconds\":3600,\"lock_timeout_seconds\":5,\"publication_wait_seconds\":5,"
-           "\"max_clients\":8,\"sweep_timeout_seconds\":5,\"reap_interval_seconds\":3600,\"request_timeout_seconds\":5,"
-           "\"cleanup_timeout_seconds\":1}\n";
-    write_file(config, doc.str());
+    write_file(config, config_doc(d, user_quota));
     write_file(d + "/projects/alpha.json", stored_alpha(d));
     write_file(d + "/root/metadata.db",
                "{\"version\": 1, \"next\": 2, \"snaps\": [{\"id\": \"1\", \"name\": \"alpha.3.git-" +
@@ -321,6 +334,103 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
     set_mtime(d + "/state/maintenance.stamp", 1700000100);
     set_mtime(d + "/state/maintenance.deferred", 1700000200);
     return config;
+}
+
+// The pids whose parent is ROOT and which have not exited.
+std::vector<pid_t> children_of(pid_t root) {
+    std::vector<pid_t> out;
+    for (int pid = 1; pid < 1 << 22; ++pid) {
+        std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+        std::string line;
+        if (!std::getline(stat, line)) {
+            continue;
+        }
+        const auto close = line.rfind(')');
+        if (close == std::string::npos) {
+            continue;
+        }
+        std::istringstream rest(line.substr(close + 2));
+        std::string state;
+        long ppid = 0;
+        rest >> state >> ppid;
+        if (ppid == static_cast<long>(root)) {
+            out.push_back(static_cast<pid_t>(pid));
+        }
+    }
+    return out;
+}
+
+// reply_line sends one request over a fresh connection and returns the reply
+// line, or an empty string when the server has not answered within SECONDS.
+// The read buffer is one for the whole request: the connection stays open until
+// the reply line is in it.
+std::string reply_line(const std::string &socket, const std::string &line, int seconds,
+                       const std::string &stdio_dir = {}) {
+    const int fd = connect_sock(socket);
+    if (fd < 0) {
+        return {};
+    }
+    std::vector<int> rights;
+    for (const char *name : {"stdin", "stdout", "stderr"}) {
+        std::string path = "/dev/null";
+        int flags = O_RDWR | O_CLOEXEC;
+        if (!stdio_dir.empty()) {
+            // The fixture's files one request writes, as Server::request does.
+            path = stdio_dir + "/" + name;
+            flags = (name == std::string("stdin") ? 0 : O_CREAT) | O_TRUNC | O_RDWR | O_CLOEXEC;
+        }
+        rights.push_back(::open(path.c_str(), flags, 0600));
+    }
+    std::string wire;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    if (send_with_fds(fd, line, rights)) {
+        // A 1 s read deadline, given an already-expired deadline at once: the
+        // attempt still gets one read.
+        timeval tv {};
+        tv.tv_sec = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        char buf[4096];
+        for (bool first = true; first || (wire.find('\n') == std::string::npos && std::chrono::steady_clock::now() < deadline);
+             first = false) {
+            const ssize_t n = ::read(fd, buf, sizeof buf);
+            if (n > 0) {
+                wire.append(buf, static_cast<std::size_t>(n));
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ::usleep(20000);
+            } else {
+                break;
+            }
+        }
+    }
+    ::close(fd);
+    for (int file : rights) {
+        ::close(file);
+    }
+    return wire.substr(0, wire.find('\n'));
+}
+
+// start_peer_in_own_session runs the status in a child pid of its own SESSION,
+// which asks the server through SOCKET, and reports that child's status in
+// WHY. The child is waited for here, so nothing outlives this call.
+std::string start_peer_in_own_session(const std::string &socket) {
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        return "fork: " + std::string(std::strerror(errno));
+    }
+    if (pid == 0) {
+        ::setsid();
+        const std::string line = reply_line(socket, request_line({"status"}), 10);
+        auto parsed = ws::json::parse(line);
+        const bool ok = parsed && parsed->is_object() && parsed->field("exit") != nullptr &&
+                        parsed->field("exit")->integer() == 0;
+        ::_exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return {};
+    }
+    return "the peer in its own session got no exit code 0 (status " + std::to_string(status) + ")";
 }
 
 } // namespace
@@ -530,6 +640,107 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
     ASSERT_TRUE(facts->field("admission_space") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("admission_space")->str(), "ok");
     EXPECT_TRUE(facts->field("space_error") == nullptr) << reply.stdout_text;
+}
+
+// W7-A5 goal 2: the sequence after which status-json-required was reported as an
+// empty reply after ~40 s. It is probe6.py's: status, status and ps from one
+// peer; the config the live server was given rewritten in place to
+// user_quota=required; status -json, which must answer with space_error; status
+// again; and the same status sent by a peer in a session of its own, the case a
+// terminal's job control produces.
+//
+// The bound: no reply may take longer than kReplySeconds. probe6.py's reads time
+// out at 20 s and a late empty reply follows at ~40 s, so a request still
+// unanswered here is that hang, and this test then reports the server's stack
+// rather than only failing.
+constexpr int kReplySeconds = 10;
+
+// The server's stacks, all threads, through gdb -batch.
+std::string server_stacks(pid_t pid) {
+    int fds[2] = {-1, -1};
+    if (::pipe2(fds, O_CLOEXEC) != 0) {
+        return "gdb: pipe: " + std::string(std::strerror(errno));
+    }
+    const pid_t gdb = ::fork();
+    if (gdb == 0) {
+        ::dup2(fds[1], STDOUT_FILENO);
+        ::dup2(fds[1], STDERR_FILENO);
+        std::string target = std::to_string(pid);
+        char *const argv[] = {const_cast<char *>("gdb"),  const_cast<char *>("-batch"),
+                              const_cast<char *>("-nx"), const_cast<char *>("-p"),
+                              target.data(),              const_cast<char *>("-ex"),
+                              const_cast<char *>("thread apply all bt"), nullptr};
+        ::execvp(argv[0], argv);
+        ::_exit(127);
+    }
+    ::close(fds[1]);
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(fds[0], buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fds[0]);
+    ::waitpid(gdb, nullptr, 0);
+    return out;
+}
+
+TEST(StatusParity, NoHangOnTheProbe6RequestSequence) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string config = make_fixture(dir, "off");
+    Server server(dir.path());
+    ASSERT_TRUE(server.start(config)) << server.log() << "\n" << dir.path();
+    const std::string socket = dir.path() + "/s/control.sock";
+    const auto tool = [&](const std::vector<std::string> &argv, const std::string &what) {
+        const auto began = std::chrono::steady_clock::now();
+        const std::string line = reply_line(socket, request_line(argv), kReplySeconds, dir.path());
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
+        Reply reply;
+        auto parsed = ws::json::parse(line);
+        if (line.empty() || !parsed || !parsed->is_object() || parsed->field("exit") == nullptr) {
+            ADD_FAILURE() << what << ": " << (line.empty() ? "no reply line" : "reply not json: " + line)
+                          << " after " << took.count() << " ms\n" << server_stacks(server.pid());
+        } else {
+            reply.exit = static_cast<int>(parsed->field("exit")->integer());
+        }
+        EXPECT_LT(took.count(), static_cast<long long>(kReplySeconds) * 1000) << what;
+        // The fixture's stdout/stderr, read after the reply closed the
+        // connection: the request child wrote them before it exited.
+        reply.stdout_text = slurp(dir.path() + "/stdout");
+        reply.stderr_text = slurp(dir.path() + "/stderr");
+        return reply;
+    };
+
+    Reply reply = tool({"status"}, "status 1/3");
+    EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
+    reply = tool({"status"}, "status 2/3");
+    EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
+    reply = tool({"ps"}, "ps 3/3");
+    EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
+
+    // The peer in its own session: it writes /dev/null, over no fixture file.
+    EXPECT_EQ(start_peer_in_own_session(socket), std::string());
+
+    // probe6.py rewrites the config the C++ server was given in place
+    // (write_config) and takes its next reply at once.
+    write_file(config, config_doc(dir.path(), "required"));
+    reply = tool({"status", "-json"}, "status -json (user_quota=required)");
+    EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
+    auto facts = ws::json::parse(reply.stdout_text);
+    ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
+    ASSERT_TRUE(facts->field("space_error") != nullptr) << reply.stdout_text;
+    EXPECT_NE(facts->field("space_error")->str().find("(user_quota=required): "), std::string::npos) << reply.stdout_text;
+    reply = tool({"status"}, "status after the required reply");
+    EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
+    write_file(config, config_doc(dir.path(), "off"));
+
+    // No request child outlives its request: a running child of the server is
+    // one the handler never reaped.
+    EXPECT_TRUE(children_of(server.pid()).empty()) << "request children still running under the server";
 }
 
 // The config loader's refusal is one slog text record at level=ERROR naming
