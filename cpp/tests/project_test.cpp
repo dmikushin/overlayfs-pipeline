@@ -269,6 +269,23 @@ TEST(ProjectFile, DecodeErrorsBounded) {
     }
 }
 
+// The byte bound applies to a decode error too (project.go decodeError): ten
+// unknown keys of about 1000 bytes each are ten lines of the decoder's own
+// making, and the client's key lengths must not set the size of the refusal.
+TEST(ProjectFile, DecodeErrorsBytesBounded) {
+    ws::ProjectConfig cfg;
+    cfg.project_paths = {"/srv"};
+    std::string yml = "version: 1\nproject: p\n";
+    for (int i = 0; i < 10; ++i) {
+        yml += "unknown_" + std::to_string(i) + "_" + std::string(990, 'k') + ": x\n";
+    }
+    auto err = ws::parse_project_file(cfg, yml);
+    ASSERT_FALSE(err);
+    const std::string msg = err.error().to_string();
+    EXPECT_LT(msg.size(), 1024u) << "refusal is " << msg.size() << " bytes";
+    EXPECT_NE(msg.find("\n  and "), std::string::npos) << "refusal drops the count: " << msg.substr(0, 160);
+}
+
 TEST(ProjectUp, CollisionRefusalBounded) {
     ws::test::TempDir dir;
     auto cfg = config_of(dir.path());
