@@ -77,6 +77,34 @@ ChildRun request_child(const std::vector<std::string> &argv, const std::vector<s
     return run;
 }
 
+// The RECORDS of stderr -- the time= lines -- each with its volatile values
+// folded: time=<time>, invocation=<invocation>, pid=<pid> (the shape the Go
+// probe recorded). The id line is not a record and is not among them.
+std::vector<std::string> records_of(const std::string &stderr) {
+    std::vector<std::string> out;
+    for (std::size_t at = 0; at < stderr.size();) {
+        const std::size_t nl = stderr.find('\n', at);
+        const std::size_t end = nl == std::string::npos ? stderr.size() : nl;
+        std::string line = stderr.substr(at, end - at);
+        at = end + 1;
+        if (!line.starts_with("time=")) {
+            continue;
+        }
+        if (const std::size_t stop = line.find(' '); stop != std::string::npos) {
+            line.replace(0, stop, "time=<time>");
+        }
+        for (const char *name : {"invocation", "pid"}) {
+            const std::string key = std::string(name) + "=";
+            if (const std::size_t k = line.find(key); k != std::string::npos) {
+                const std::size_t stop = line.find(' ', k);
+                line.replace(k, (stop == std::string::npos ? line.size() : stop) - k, key + "<" + name + ">");
+            }
+        }
+        out.push_back(std::move(line));
+    }
+    return out;
+}
+
 std::vector<std::pair<std::string, std::string>> daemon_env() {
     return {{"BUILD_SNAPSHOTTER_REQUEST", "0123456789ab"}};
 }
@@ -174,6 +202,17 @@ TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
     const ChildRun run = request_child({"sweep", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
+    // The INFO records Go's sweep writes on stderr, in its order (gc.go:266,
+    // 347), measured for this request against Go's workspaced on this host
+    // (w8a5 probe f2_sweep.sh). The request's id is the record's request=.
+    const std::string request = "0123456789ab";
+    EXPECT_EQ(records_of(run.err),
+              (std::vector<std::string>{
+                  "level=INFO msg=\"sweep planned\" component=workspaced op=sweep request=" + request +
+                      " invocation=<invocation> pid=<pid> roots=rootname kept=1 eligible=2 apply=false",
+                  "level=INFO msg=\"sweep finished\" component=workspaced op=sweep request=" + request +
+                      " invocation=<invocation> pid=<pid> kept=1 eligible=2 removed=0 failed=0 leases_removed=0 apply=false"}))
+        << run.err;
     ws::SnapshotStore store = open_store(dir("root"));
     EXPECT_EQ(names_of(store), (std::vector<std::string>{"alpha", "beta", "rootname"}));
     store.close();
@@ -213,6 +252,22 @@ TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     const ChildRun run = request_child({"sweep", "-apply", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0 leases_removed=0 apply=true\n");
+    // Go's records for this command line (w8a5 probe f2_sweep.sh,
+    // operator-apply): the plan, each removal (gc.go:323, after the kill
+    // point) and the finish. leases_removed counts this tree's lease files,
+    // a store-level number the C++ store's own prune answers.
+    const std::string request = "0123456789ab";
+    const std::string tail = " invocation=<invocation> pid=<pid>";
+    const std::vector<std::string> records = records_of(run.err);
+    ASSERT_EQ(records.size(), 4u) << run.err;
+    EXPECT_EQ(records[0], "level=INFO msg=\"sweep planned\" component=workspaced op=sweep request=" + request +
+                              tail + " roots=rootname kept=1 eligible=2 apply=true");
+    EXPECT_EQ(records[1], "level=INFO msg=\"snapshot removed\" component=workspaced op=sweep request=" + request +
+                              tail + " snapshot=alpha kind=Committed parent=\"\"");
+    EXPECT_EQ(records[2], "level=INFO msg=\"snapshot removed\" component=workspaced op=sweep request=" + request +
+                              tail + " snapshot=beta kind=Committed parent=\"\"");
+    EXPECT_EQ(records[3].rfind("msg=\"sweep finished\"", 0), 14u) << records[3];
+    EXPECT_NE(records[3].find(" apply=true"), std::string::npos) << records[3];
     ws::SnapshotStore store = open_store(dir("root"));
     EXPECT_EQ(names_of(store), (std::vector<std::string>{"rootname"}));
     store.close();
@@ -226,8 +281,11 @@ TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
 // A flag the command does not take is Go's flag refusal and exit 2: the
 // flag package's own line, then the command's usage as it prints it ("Usage
 // of sweep:" and its three flags), then the error logged as it is (no
-// command prefix; main.go:350-354, 415). Recorded from Go on this host by
-// the w8a Go probe S5 (with-config) and S8-flag.
+// command prefix; main.go:350-354, 415). The refusal happens before
+// setupLogging (main.go:386), so there is no id line and the record carries
+// no op, request, invocation or pid: Go's own output on this host for the
+// same command (w8a5 probe f3_order.sh, the operator's form and the top of a
+// daemon request alike).
 TEST(ControlSweepGoValues, UnknownFlagIsExitTwo) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
@@ -235,7 +293,6 @@ TEST(ControlSweepGoValues, UnknownFlagIsExitTwo) {
     EXPECT_EQ(run.code, 2) << run.err;
     EXPECT_EQ(run.out, "") << run.out;
     const std::string wanted =
-        "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n"
         "flag provided but not defined: -verbose\n"
         "Usage of sweep:\n"
         "  -apply\n"
@@ -245,26 +302,21 @@ TEST(ControlSweepGoValues, UnknownFlagIsExitTwo) {
         "  -everything\n"
         "    \tallow a sweep with no roots at all\n";
     EXPECT_EQ(run.err.compare(0, wanted.size(), wanted), 0) << run.err;
-    // The line after it, without its volatile time, invocation and pid.
+    // The record after it, its time folded.
     ASSERT_GT(run.err.size(), wanted.size()) << run.err;
     std::string logged = run.err.substr(wanted.size());
-    logged.erase(0, logged.find(' ')); // the record's time=...
-    for (const char *key : {" invocation=", " pid="}) {
-        const std::size_t k = logged.find(key);
-        ASSERT_NE(k, std::string::npos) << logged;
-        logged.erase(k, logged.find(' ', k + 1) - k);
+    if (const std::size_t t = logged.find("time="); t == 0) {
+        logged.erase(0, logged.find(' '));
     }
-    EXPECT_EQ(logged,
-              " level=ERROR msg=\"flag provided but not defined: -verbose\" component=workspaced op=sweep "
-              "request=0123456789ab exit=2\n")
+    EXPECT_EQ(logged, "level=ERROR msg=\"flag provided but not defined: -verbose\" component=workspaced exit=2\n")
         << logged;
 }
 
 // -h and -help are flag.ErrHelp: the usage alone, once, and exit 0 (the
-// dispatch returns nil on ErrHelp, main.go:350-353). Go's own output on this
-// host for `sweep -h -config /nonexistent/config.json` (probe binary beside
-// it) is "Usage of sweep:" and its three flags on stderr, nothing on stdout,
-// exit 0: the config is never read.
+// dispatch returns nil on ErrHelp, main.go:350-353). The usage is printed
+// before setupLogging, so no id line precedes it: Go's own output on this
+// host for `sweep -h -config FILE` is the usage on stderr, nothing on
+// stdout, exit 0 (w8a5 probe f3_order.sh).
 TEST(ControlSweepGoValues, HelpPrintsTheUsageOnceAndExitsZero) {
     for (const char *flag : {"-h", "-help"}) {
         ws::test::TempDir dir;
@@ -273,7 +325,6 @@ TEST(ControlSweepGoValues, HelpPrintsTheUsageOnceAndExitsZero) {
         EXPECT_EQ(run.code, 0) << flag << ": " << run.err;
         EXPECT_EQ(run.out, "") << flag << run.out;
         EXPECT_EQ(run.err,
-                  "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n"
                   "Usage of sweep:\n"
                   "  -apply\n"
                   "    \tperform removals; without it only the plan is printed\n"
