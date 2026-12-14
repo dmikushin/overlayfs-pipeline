@@ -268,7 +268,10 @@ std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcS
     // leaseKey(base), and closes that file at once (gc.go:150-156): it is not
     // recorded, so it never protects base's own record.
     auto probe_base = [&](std::string_view base) -> GcLeaseFact {
-        const std::string path = join_path(lease_dir(cfg), gc_lease_key(base) + ".lease");
+        // gc.go:147-156 opens leasePath(cfg, base) and closes that file at
+        // once, storing nothing in plan.leases.
+        const std::string key = gc_lease_key(base);
+        const std::string path = join_path(lease_dir(cfg), key + ".lease");
         LeaseProbe probed = probe(path);
         if (probed.err != 0) {
             throw ProbeFailure{"probe lease of " + std::string(base) + ": " + IoError(probed.err).to_string()};
