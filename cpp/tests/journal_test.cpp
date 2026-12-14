@@ -360,10 +360,15 @@ TEST(Sweep, AtomicTempsOnlyOldGoShapedNamesInGoDirectories) {
     ws::RecoveryPass pass(layout);
     pass.run();
     EXPECT_FALSE(std::filesystem::exists(old_temp));
-    // finishPurges is a no-op in this slice: a purge journal survives the pass.
-    ASSERT_TRUE(ws::write_purge_journal(layout, "demo", {"/kept"}).has_value());
+    // finishPurges is wired (project.cpp): the pass rolls the journal forward,
+    // so the path and the journal are gone. The path is under projects, not a
+    // host path the journal happens to name.
+    const std::string kept = layout.projects + "/kept";
+    touch(kept);
+    ASSERT_TRUE(ws::write_purge_journal(layout, "demo", {kept}).has_value());
     pass.run();
-    EXPECT_TRUE(std::filesystem::exists(ws::purge_journal_path(layout, "demo")));
+    EXPECT_FALSE(std::filesystem::exists(kept));
+    EXPECT_FALSE(std::filesystem::exists(ws::purge_journal_path(layout, "demo")));
 }
 
 TEST(Sweep, IncomingRemovesOnlyOldRegularFiles) {
@@ -648,7 +653,7 @@ TEST(UpJournal, RecordPresentIsNotRolledBack) {
     touch(repo + "/HEAD");
     ws::finish_ups(layout, nullptr);
     EXPECT_TRUE(std::filesystem::exists(journal))
-        << "finishExistingUp is not in this slice; a record must keep the journal";
+        << "an unloadable record is Go's error path: finish_existing_up leaves the journal";
     EXPECT_TRUE(std::filesystem::exists(repo + "/HEAD"))
         << "finish_ups rolled back a project that has a record";
     expect_ups(ws::up_dir(layout), {"demo.json"});

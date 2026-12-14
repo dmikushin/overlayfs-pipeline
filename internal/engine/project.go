@@ -141,17 +141,20 @@ func (p *project) folderBuildPaths() []string {
 
 // maxProblems and problemsBudget bound the list of problems a refusal
 // carries: problems are listed until maxProblems are listed or the next one
-// would take the list past problemsBudget bytes as JSON (each '<' of a quoted
-// value is six bytes there), whichever comes first; the first is always
-// listed (cut to the budget if it alone exceeds it), then how many more
-// there are. The problems come from the client's file, so their number and
-// size must not set the size of what the client receives. A project-file or
-// up refusal reaches the client as the request process's log line on its
-// stderr (the reply carries only the exit code); that line quotes the
-// message no larger than JSON does, around an envelope of at most 260 bytes
-// (request id line, time, level, component, op, request, invocation, pid,
-// exit), so 260 + "project file: " + 730 + "; and NNNNN more" stays under
-// 1 KiB, and so does a JSON reply carrying the message.
+// would take the list past problemsBudget bytes, whichever comes first; the
+// first is always listed (cut to the budget if it alone exceeds it), then how
+// many more there are. The size counted is the one the client receives:
+// joinProblems counts each problem as its bytes inside a JSON string (each
+// '<' of a quoted value is six bytes there) plus the "; " before it;
+// decodeError counts the same for each line plus the two spaces it is
+// indented by, the header included. The problems come from the client's
+// file, so their number and size must not set the size of what the client
+// receives. A project-file or up refusal reaches the client as the request
+// process's log line on its stderr (the reply carries only the exit code);
+// that line quotes the message no larger than JSON does, around an envelope
+// of at most 260 bytes (request id line, time, level, component, op, request,
+// invocation, pid, exit), so 260 + "project file: " + 730 + "; and NNNNN
+// more" stays under 1 KiB, and so does a JSON reply carrying the message.
 const (
 	maxProblems    = 10
 	problemsBudget = 730
@@ -173,7 +176,7 @@ func joinProblems(problems []string) string {
 		} else if cost > problemsBudget {
 			// One problem may quote several clipped values (a path, a
 			// root, a pattern): the first is listed cut to the budget.
-			p = cutJSON(p, problemsBudget-len("...(cut)")) + "...(cut)"
+			p = cutProblem(p, problemsBudget)
 			cost = jsonSize(p)
 		}
 		b.WriteString(p)
@@ -184,6 +187,13 @@ func joinProblems(problems []string) string {
 		fmt.Fprintf(&b, "; and %d more", rest)
 	}
 	return b.String()
+}
+
+// cutProblem returns P as cutJSON to N, then "...(cut)": a problem that may
+// quote several clipped values (a path, a root, a pattern), listed whole
+// would fill the refusal by itself.
+func cutProblem(p string, n int) string {
+	return cutJSON(p, n-len("...(cut)")) + "...(cut)"
 }
 
 // cutJSON returns the longest prefix of s, cut on a rune boundary, whose
@@ -247,17 +257,69 @@ var reservedPrefixes = []string{"flat-", "build-", "ckpt-", "arch-", "rest-"}
 // unknownFieldNotType rewrites the decoder's "field NAME not found in type
 // PACKAGE.STRUCT" lines to "field NAME not found": the struct is the engine's
 // own (its package name is not the reader's business and has moved once), the
-// field is what the reader wrote and what they must fix.
-func unknownFieldNotType(err error) string {
-	const inType = " not found in type "
-	var out []string
-	for _, line := range strings.Split(err.Error(), "\n") {
-		if i := strings.Index(line, inType); i >= 0 {
-			line = line[:i] + " not found"
+// field is what the reader wrote and what they must fix. It also names the
+// repeated field of "line N: field NAME already set in type PACKAGE.STRUCT"
+// as "field NAME not found" — the two share the "field NAME ..." shape.
+func unknownFieldNotType(line string) string {
+	for _, suffix := range []string{" not found in type ", " already set in type "} {
+		if i := strings.Index(line, suffix); i >= 0 {
+			return line[:i] + " not found"
 		}
-		out = append(out, line)
 	}
-	return strings.Join(out, "\n")
+	return line
+}
+
+// decodeError joins the decoder's errors the way joinProblems joins a
+// schema refusal: at most maxProblems, each line as the decoder reported it,
+// then "and N more", the text measured as JSON with the header and every
+// line's two-space indent counted, so that a line the client's file made long
+// cannot set the size of the refusal. How many lines the decoder reports is
+// its business and unbounded (one per repeated key, N-1 of them, and a key is
+// as long as the client's file makes it). The shape is main's:
+// "yaml: unmarshal errors:" then each line on its own, indented by two spaces.
+func decodeError(err error) string {
+	text := err.Error()
+	const header = "yaml: unmarshal errors:"
+	if !strings.HasPrefix(text, header) {
+		return unknownFieldNotType(text)
+	}
+	var lines []string
+	for _, line := range strings.Split(text[len(header):], "\n") {
+		if line = strings.TrimPrefix(line, "  "); line != "" {
+			lines = append(lines, unknownFieldNotType(line))
+		}
+	}
+	if len(lines) == 0 {
+		return header
+	}
+	// The text is accumulated whole, header included, and measured as JSON:
+	// the header and every sep count against the budget as they are received.
+	var b strings.Builder
+	b.WriteString(header)
+	size, listed := jsonSize(header), 0
+	const sep = "\n  "
+	for _, line := range lines {
+		cost := jsonSize(sep) + jsonSize(line)
+		if listed == maxProblems || size+cost > problemsBudget {
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(line)
+		size += cost
+		listed++
+	}
+	if listed == 0 {
+		// The first line alone is over the budget: it is listed cut to it.
+		b.Reset()
+		b.WriteString(header)
+		b.WriteString(sep)
+		b.WriteString(cutProblem(lines[0], problemsBudget-jsonSize(header)-jsonSize(sep)))
+		listed = 1
+	}
+	if omitted := len(lines) - listed; omitted > 0 {
+		b.WriteString(sep + "and " + strconv.Itoa(omitted) + " more")
+	}
+	return b.String()
 }
 
 func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
@@ -269,7 +331,7 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		// found in type main.projectFile"): that type is engine-internal, its
 		// package moved once already, and a reader wants the field's name, not
 		// the struct's. The fragment goes, the field stays.
-		return nil, usageError{fmt.Errorf("project file: %w", errors.New(unknownFieldNotType(err)))}
+		return nil, usageError{fmt.Errorf("project file: %w", errors.New(decodeError(err)))}
 	}
 	var problems []string
 	if file.Version != 1 {

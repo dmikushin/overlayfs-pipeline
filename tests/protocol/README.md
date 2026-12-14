@@ -214,13 +214,21 @@ its output. `config` lists the stored project files of the corpus's empty
 `projects` directory, so it prints nothing and exits 0. `logs` is asked for an
 id no record carries, so the child finds neither a record nor a transcript and
 exits 1: its stderr is the request banner and then the one ERROR record the
-engine's deferred `logger.Error(err, "exit", code)` writes (`main.go:405-420`),
+engine's deferred `logger.Error(err, "exit", code)` writes (`main.go:141-135`),
 in slog's text format, where `time`, `invocation` and `pid` are volatile. The
-same record goes to the audit log in slog's JSON format. A transcript
-(`<dir of log_file>/requests/<id>.log`) is opened by a child's first stderr
-line (`ops.go:99-110`). The C++ request child writes the record but keeps no
-transcript: the only stderr a command of the ported set writes is that record,
-which the audit log already holds, so a transcript would repeat it.
+same record goes to the audit log in slog's JSON format.
+
+The C++ `logs` reads the records the way Go's `readAudit` does (rotations
+oldest first, then the live file; a line that parses as a JSON object of the
+id) and prints each as `redactRecord` shows it (`explain.go`), which for these
+records is the line re-encoded with sorted keys, its `argv` already the
+redacted object, and its volatile values replaced by the key's placeholder as
+this corpus writes them. The transcript line (`# transcript <path>`, then the
+file) is not produced by the C++ port: its request child writes no transcript,
+because the only stderr a command of the ported set writes is the record above,
+which the audit log already holds. A transcript that Go wrote is not printed
+either, since `readTranscript` is not ported; `logs` says so and exits 1
+instead of showing the file as if it were a transcript.
 
 ## Gaps
 

@@ -1,0 +1,6 @@
+base: &b
+  version: 1
+x:
+  <<: *b
+version: 1
+project: demo

@@ -5,9 +5,13 @@
 
 #include "core/commands.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -16,16 +20,24 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <array>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/audit.hpp"
 #include "core/control_protocol.hpp"
+#include "core/git_source.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/project.hpp"
+#include "core/project_claim.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
@@ -47,6 +59,21 @@ constexpr std::string_view kConfigEnv = "BUILD_SNAPSHOTTER_CONFIG";
 // init's defaults (config.go:431-433): log_keep 4, log_max_bytes 16 MiB.
 constexpr int kDefaultLogKeep = 4;
 constexpr int64_t kDefaultLogMaxBytes = 16LL << 20;
+// exitUsage and exitFailure of main.go: a refusal this program states is a
+// usage error (exit 2); anything else that fails is exit 1.
+constexpr int kExitUsage = 2;
+constexpr int kExitFailure = 1;
+
+// g_recorded: the record of this process's failure has been written already
+// (usage_error, or main.go's audit.recorded state for a usage error: Go's
+// flushClient then only exits), so request_main writes none for it.
+bool g_recorded = false;
+
+// logger.Error(err, "exit", code): main.go's deferred func, the record on the
+// client's stderr in slog's text format and in the audit log in slog's JSON
+// format, appended before it returns as flushAudit appends before Go's
+// process ends.
+void log_error(int exit_code);
 
 void write_fd(int fd, std::string_view bytes) {
     while (!bytes.empty()) {
@@ -125,19 +152,15 @@ bool atoi_file(std::string_view path, int &count, bool &valid) {
     return true;
 }
 
-// readHead. Missing file: empty, no error. Empty after trim: the Go sentence.
+// readHead (publication.go): the head file's trimmed text. A missing file is
+// empty without error; an empty (or whitespace-only) one is the Go sentence;
+// any other text is returned as it is, whatever it holds.
 std::expected<std::string, std::string> read_head(const EngineConfig &cfg) {
     bool missing = false;
     const std::string path = join_path(cfg.state, "head");
     const std::string data = read_file(path, &missing);
     if (missing) {
         return std::string{};
-    }
-    if (data.empty()) {
-        auto st = ovl::sys::stdfs::symlink_metadata(path);
-        if (!st) {
-            return std::unexpected("read generation head: " + ovl::sys::stdfs::io_error_text(st.error()));
-        }
     }
     const std::string head = trim_space(data);
     if (head.empty()) {
@@ -256,36 +279,99 @@ bool held_read_only(const std::string &path) {
     return false;
 }
 
-std::vector<std::string> leases_held(const std::string &dir) {
-    std::vector<std::string> held;
-    auto entries = ovl::sys::stdfs::read_dir(dir);
-    if (!entries) {
-        return held;
+/// struct if_dqblk of <linux/quota.h> (72 bytes), the reply of Q_GETQUOTA.
+/// The fields are reached by offset rather than named: the kernel lays the
+/// two u32 fields at byte 64 inside 8-byte padding, which a C++ member
+/// declaration cannot reproduce.
+constexpr std::size_t kIfDqblkBytes = 72;
+constexpr std::size_t kIfDqblkHardLimit = 0; // u64, 1 KiB blocks
+constexpr std::size_t kIfDqblkSoftLimit = 8; // u64, 1 KiB blocks
+constexpr std::size_t kIfDqblkCurSpace = 16; // u64, bytes
+constexpr std::size_t kIfDqblkValid = 64;    // u32
+using IfDqblk = std::array<unsigned char, kIfDqblkBytes>;
+
+uint64_t dqblk_u64(const IfDqblk &q, std::size_t at) {
+    uint64_t value = 0;
+    std::memcpy(&value, q.data() + at, sizeof value);
+    return value;
+}
+
+uint32_t dqblk_u32(const IfDqblk &q, std::size_t at) {
+    uint32_t value = 0;
+    std::memcpy(&value, q.data() + at, sizeof value);
+    return value;
+}
+
+constexpr int kQGetQuotaUser = 0x800007 << 8; // QCMD(Q_GETQUOTA, USRQUOTA)
+constexpr uint32_t kQifBLimits = 1;
+constexpr uint32_t kQifSpace = 2;
+
+/// interpretQuota (space.go): the effective limit is the smaller non-zero of
+/// the soft and hard block limits. A reply without both valid bits, or with
+/// no limit and no accounted space at all, carries no information and is an
+/// error, so a required check fails closed instead of reading "unlimited".
+std::expected<std::pair<uint64_t, uint64_t>, std::string> interpret_quota(const IfDqblk &q) {
+    const uint32_t valid = dqblk_u32(q, kIfDqblkValid);
+    if ((valid & (kQifBLimits | kQifSpace)) != (kQifBLimits | kQifSpace)) {
+        char text[32];
+        std::snprintf(text, sizeof text, "%#x", valid);
+        return std::unexpected(std::string("quotactl_fd: reply lacks block limits or space (valid=") + text + ")");
     }
-    constexpr std::string_view kSuffix = ".lease";
-    for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
-        if (!entry.ok()) {
-            continue;
-        }
-        if (!held_read_only(entry.path)) {
-            continue;
-        }
-        std::string name = entry.name;
-        if (name.size() > kSuffix.size() &&
-            name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
-            name.resize(name.size() - kSuffix.size());
-        }
-        held.push_back(std::move(name));
+    const uint64_t hard = dqblk_u64(q, kIfDqblkHardLimit);
+    const uint64_t soft = dqblk_u64(q, kIfDqblkSoftLimit);
+    const uint64_t used = dqblk_u64(q, kIfDqblkCurSpace);
+    if (hard == 0 && soft == 0 && used == 0) {
+        return std::unexpected(std::string(
+            "quotactl_fd: reply has no limits and no accounted space; quota accounting is not active on this filesystem"));
     }
-    std::sort(held.begin(), held.end());
-    return held;
+    uint64_t limit = hard;
+    if (soft != 0 && (limit == 0 || soft < limit)) {
+        limit = soft;
+    }
+    return std::make_pair(limit * 1024, used);
+}
+
+/// userQuota (space.go): the caller's user quota through quotactl_fd(2),
+/// which works for tmpfs (no block device).
+std::expected<std::pair<uint64_t, uint64_t>, std::string> user_quota(const std::string &path) {
+    auto fd = ovl::sys::stdfs::open(path, O_RDONLY | O_DIRECTORY, 0);
+    if (!fd) {
+        return std::unexpected(ovl::sys::stdfs::io_error_text(errno));
+    }
+    IfDqblk q{};
+    // quotactl_fd(2) is Linux 5.14's; glibc has no wrapper, so its number
+    // comes from UAPI (asm-generic/unistd.h is 443 on every architecture
+    // this engine builds for; arm64 and x86_64 both answer 443 too).
+#ifndef SYS_quotactl_fd
+#define SYS_quotactl_fd 443
+#endif
+    const long rc = ::syscall(SYS_quotactl_fd, fd->as_raw_fd(), kQGetQuotaUser, static_cast<uid_t>(::getuid()),
+                              &q);
+    if (rc != 0) {
+        const int err = errno;
+        if (err == ESRCH) {
+            return std::unexpected(std::string("quotactl_fd: quota not enabled (ESRCH)"));
+        }
+        return std::unexpected("quotactl_fd: " + ovl::sys::stdfs::io_error_text(err));
+    }
+    return interpret_quota(q);
 }
 
 struct Walked {
     int total = 0;
     int managed = 0;
+    std::map<std::string, int> kinds;
     std::string error;
 };
+
+/// strings.ToLower(Kind.String()): status.go's records_<kind> key.
+std::string lower_kind_label(SnapKind kind) {
+    std::string label(snap_kind_label(kind));
+    for (char &c : label) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return label;
+}
 
 bool managed_name(std::string_view name) {
     // managedName in the Go engine: build-, ckpt-, arch-, rest- prefixes.
@@ -300,35 +386,29 @@ Walked walk_records(const EngineConfig &cfg) {
         out.error = store.error().text.empty() ? "open snapshot store" : store.error().text;
         return out;
     }
-    auto walked = store->walk([&](const SnapInfo &) -> std::expected<void, SnapError> {
+    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
         ++out.total;
-        return {};
-    });
-    if (!walked) {
-        out.error = walked.error().text.empty() ? "walk snapshots" : walked.error().text;
-        return out;
-    }
-    // Second walk for the managed count. One walk is enough; recount here from
-    // a fresh pass so a filter mistake cannot drop the total.
-    out.total = 0;
-    walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
-        ++out.total;
+        ++out.kinds[lower_kind_label(info.kind)];
         if (managed_name(info.name)) {
             ++out.managed;
         }
         return {};
     });
     if (!walked) {
-        out.error = walked.error().text;
+        out.error = walked.error().text.empty() ? "walk snapshots" : walked.error().text;
     }
     return out;
 }
 
-// measure with user_quota off (or anything other than auto/required): statfs
-// only. Corpus sets off, so quota is not consulted and quota_checked stays false.
+std::expected<bool, std::string> mount_has_quota(const std::string &path);
+
+// measure (space.go): the backend's space. Any check that is configured but
+// cannot be read fails closed with an error naming the check.
 struct Measured {
     uint64_t fs_avail = 0;
     bool quota_checked = false;
+    uint64_t quota_limit = 0;
+    uint64_t quota_used = 0;
     std::string error;
 };
 
@@ -340,11 +420,33 @@ Measured measure_space(const EngineConfig &cfg) {
         return out;
     }
     out.fs_avail = static_cast<uint64_t>(fs->f_bavail) * static_cast<uint64_t>(fs->f_bsize);
-    if (cfg.user_quota == "auto" || cfg.user_quota == "required") {
-        // Not the corpus path. Fail closed rather than claim quota_checked false
-        // on a mount this slice did not inspect.
-        out.error = "space check: user_quota=" + cfg.user_quota +
-                    " is not read by this slice (status would mis-report quota_checked)";
+    bool check = cfg.user_quota == "required";
+    if (cfg.user_quota == "auto") {
+        auto enabled = mount_has_quota(cfg.root);
+        if (!enabled) {
+            out.error = "space check: inspect mount options of " + cfg.root + ": " + enabled.error();
+            return out;
+        }
+        check = *enabled;
+    }
+    if (!check) {
+        return out;
+    }
+    // A configured check that cannot be read fails closed: quotient reads a
+    // mount without quota support as an error, never as "unlimited".
+    auto quota = user_quota(cfg.root);
+    if (!quota) {
+        out.error = "space check: read user quota of uid " + std::to_string(::getuid()) + " on " + cfg.root +
+                    " (user_quota=" + cfg.user_quota + "): " + quota.error();
+        return out;
+    }
+    out.quota_checked = true;
+    out.quota_limit = quota->first;
+    out.quota_used = quota->second;
+    if (out.quota_limit == 0) {
+        // quota_bytes is not carried by this reader's config, so the B9
+        // refusal (a configured quota that reads no limit) is not reached:
+        // Go refuses only when cfg.QuotaBytes > 0.
     }
     return out;
 }
@@ -391,19 +493,774 @@ json::Value u64_or_int(uint64_t value) {
     return json::Value::number(std::to_string(value));
 }
 
-void fill_spares(const std::string &dir) {
-    for (int i = 0; i < kReserveSpares; ++i) {
-        const std::string path = join_path(dir, "spare-" + std::to_string(i));
-        auto existing = ovl::sys::stdfs::symlink_metadata(path);
-        if (existing && blocks_bytes(*existing) >= kReserveSpareBytes) {
-            continue;
-        }
-        auto fd = ovl::sys::stdfs::open(path, O_WRONLY | O_CREAT, 0600);
-        if (!fd) {
-            continue;
-        }
-        (void)ovl::sys::fallocate(fd->as_raw_fd(), 0, 0, kReserveSpareBytes);
+// projectNames lists the stored project records by name. project.go
+// filepath.Glob(projects/*.json) does not sort; this port does, so status's
+// broken list and ps's rows keep one order for one set of files.
+std::vector<std::string> project_names(const EngineConfig &cfg, std::string &error);
+
+/// The project-file and project-record reader is ws::parse_project_file /
+/// ws::load_project (core/project.hpp, libyaml, ruling R14): this file keeps
+/// no parser of its own. These build what those two take from the config the
+/// request child was given.
+ws::ProjectConfig project_config_of(const EngineConfig &cfg);
+std::string project_repo(const EngineConfig &cfg, std::string_view name);
+/// loadProject's error text as ps and status name it: the sentence the
+/// IoError carries (project.go loadProject), or the syscall's own error when
+/// the failure has none.
+std::string project_load_error_text(const IoError &err);
+
+
+/// fmt's %q of the string V: quoted, Go's escapes, a byte that is not valid
+/// UTF-8 written as \xNN. breakdown.go prints reclaim=%q, whose argument is a
+/// string held in an interface, so Go quotes its bytes.
+std::string go_quote(std::string_view v);
+
+
+/// oneLine (project.go): a multi-line error folded into one line. A first
+/// line that ends in a colon is followed by a space, the others by "; ".
+std::string one_line(std::string_view text);
+
+/// The reserve pool's text form (reserve.go reserveState.String).
+std::string reserve_text(const ReserveState &st);
+
+/// One filesystem of the space breakdown (breakdown.go spaceFS).
+struct BreakdownConsumer {
+    std::string consumer;
+    uint64_t bytes = 0;
+    uint64_t inodes = 0;
+    uint64_t unreadable = 0;
+    std::vector<std::pair<std::string, std::string>> unreadable_dirs; // owner, path
+    std::string reclaim;
+    std::vector<std::string> paths;
+};
+
+struct BreakdownFs {
+    std::string mount;
+    uint64_t used_bytes = 0;
+    uint64_t used_inodes = 0;
+    uint64_t free_bytes = 0;
+    uint64_t free_inodes = 0;
+    std::vector<BreakdownConsumer> consumers;
+    int64_t outside_bytes = 0;
+    int64_t outside_inodes = 0;
+    std::string outside_hint;
+};
+
+/// spaceBreakdown (breakdown.go): every consumer of the engine's filesystems,
+/// in the order the walker first met each filesystem.
+std::vector<BreakdownFs> space_breakdown(const EngineConfig &cfg);
+
+/// printSpace (breakdown.go): one line per filesystem and consumer.
+std::string print_space(const std::vector<BreakdownFs> &fss);
+
+std::string mount_point_of(const std::string &path);
+std::expected<std::string, std::string> mount_target(const std::string &path);
+std::expected<bool, std::string> mount_has_quota(const std::string &path);
+std::expected<std::pair<uint64_t, uint64_t>, std::string> user_quota(const std::string &path);
+std::string quota_state(const EngineConfig &cfg);
+std::string git_text(const std::string &dir, const std::vector<std::string> &args);
+std::string project_generation(const std::string &repo, const std::string &name, int64_t epoch,
+                               std::string_view kind, const std::vector<std::pair<std::string, SnapKind>> &records);
+
+/// The mount point of PATH: the topmost directory on PATH's device
+/// (breakdown.go mountPointOf).
+std::string mount_point_of(const std::string &path) {
+    std::string clean = path.empty() ? std::string("/") : path;
+    while (clean.size() > 1 && clean.back() == '/') {
+        clean.pop_back();
     }
+    struct stat top {};
+    if (::lstat(clean.c_str(), &top) != 0) {
+        return clean;
+    }
+    std::string dir = clean;
+    while (true) {
+        const auto slash = dir.rfind('/');
+        const std::string parent = slash == std::string::npos ? std::string(".") : (slash == 0 ? std::string("/") : dir.substr(0, slash));
+        struct stat got {};
+        if (parent == dir || ::lstat(parent.c_str(), &got) != 0 || got.st_dev != top.st_dev) {
+            return dir;
+        }
+        dir = parent;
+    }
+}
+
+/// mountTarget (durable.go): the mount point holding PATH, by mount id.
+std::expected<std::string, std::string> mount_target(const std::string &path) {
+    struct statx stx {};
+    if (::statx(AT_FDCWD, path.c_str(), 0, STATX_MNT_ID, &stx) != 0) {
+        return std::unexpected(strerror(errno));
+    }
+    bool missing = false;
+    const std::string data = read_file("/proc/self/mountinfo", &missing);
+    if (missing) {
+        return std::unexpected("no such file or directory");
+    }
+    const std::string id = std::to_string(stx.stx_mnt_id);
+    std::size_t begin = 0;
+    while (begin <= data.size()) {
+        const auto nl = data.find('\n', begin);
+        const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+        std::vector<std::string> fields;
+        std::size_t at = 0;
+        while (at < line.size()) {
+            while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) {
+                ++at;
+            }
+            const std::size_t start = at;
+            while (at < line.size() && line[at] != ' ' && line[at] != '\t') {
+                ++at;
+            }
+            if (at > start) {
+                fields.push_back(line.substr(start, at - start));
+            }
+        }
+        if (fields.size() >= 10 && fields[0] == id) {
+            return fields[4];
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        begin = nl + 1;
+    }
+    return std::unexpected("mount id " + id + " not found in /proc/self/mountinfo");
+}
+
+/// mountHasQuota (space.go): the mount holding PATH carries usrquota in its
+/// per-mount options (field 6) or its super options (third field after "-").
+std::expected<bool, std::string> mount_has_quota(const std::string &path) {
+    struct statx stx {};
+    if (::statx(AT_FDCWD, path.c_str(), 0, STATX_MNT_ID, &stx) != 0) {
+        return std::unexpected(strerror(errno));
+    }
+    bool missing = false;
+    const std::string data = read_file("/proc/self/mountinfo", &missing);
+    if (missing) {
+        return std::unexpected("no such file or directory");
+    }
+    const std::string id = std::to_string(stx.stx_mnt_id);
+    std::size_t begin = 0;
+    auto fields_of = [](const std::string &line) {
+        std::vector<std::string> fields;
+        std::size_t at = 0;
+        while (at < line.size()) {
+            while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) {
+                ++at;
+            }
+            const std::size_t start = at;
+            while (at < line.size() && line[at] != ' ' && line[at] != '\t') {
+                ++at;
+            }
+            if (at > start) {
+                fields.push_back(line.substr(start, at - start));
+            }
+        }
+        return fields;
+    };
+    auto has_option = [](const std::string &options, std::string_view want) {
+        std::size_t at = 0;
+        while (at <= options.size()) {
+            const auto comma = options.find(',', at);
+            const std::string item =
+                options.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            if (item == want) {
+                return true;
+            }
+            if (comma == std::string::npos) {
+                return false;
+            }
+            at = comma + 1;
+        }
+        return false;
+    };
+    while (begin <= data.size()) {
+        const auto nl = data.find('\n', begin);
+        const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+        const std::vector<std::string> fields = fields_of(line);
+        if (fields.size() < 10 || fields[0] != id) {
+            if (nl == std::string::npos) {
+                break;
+            }
+            begin = nl + 1;
+            continue;
+        }
+        std::ptrdiff_t sep = -1;
+        for (std::size_t i = 6; i < fields.size(); ++i) {
+            if (fields[i] == "-") {
+                sep = static_cast<std::ptrdiff_t>(i);
+                break;
+            }
+        }
+        if (sep < 0 || static_cast<std::size_t>(sep) + 3 >= fields.size()) {
+            return std::unexpected("malformed mountinfo line for mount id " + id + ": \"" + line + "\"");
+        }
+        return has_option(fields[5], "usrquota") || has_option(fields[static_cast<std::size_t>(sep) + 3], "usrquota");
+    }
+    return false;
+}
+
+/// formatGiB (Go's strconv.FormatFloat(float64(limit)/(1<<30), 'f', -1, 64)):
+/// the shortest decimal that reads back as the same double, '.' always.
+std::string format_gib(uint64_t limit) {
+    const double gib = static_cast<double>(limit) / static_cast<double>(1ULL << 30);
+    char text[64];
+    for (int precision = 0; precision <= 17; ++precision) {
+        std::snprintf(text, sizeof text, "%.*f", precision, gib);
+        if (std::strtod(text, nullptr) == gib) {
+            return text;
+        }
+    }
+    return text;
+}
+
+/// quotaState (durable.go): status's one-line account of the store's user
+/// quota, "96 GiB" when a limit is enforced, otherwise why it is not.
+std::string quota_state(const EngineConfig &cfg) {
+    auto target = mount_target(cfg.root);
+    if (!target) {
+        return "unknown, the mount of " + cfg.root + " cannot be read: " + target.error();
+    }
+    auto enabled = mount_has_quota(cfg.root);
+    if (!enabled) {
+        return "unknown, the mount options of " + *target + " cannot be read: " + enabled.error();
+    }
+    if (!*enabled) {
+        return "not enforced, " + *target + " has no usrquota";
+    }
+    auto quota = user_quota(cfg.root);
+    if (!quota) {
+        return "unknown, the user quota on " + *target + " cannot be read: " + quota.error();
+    }
+    if (quota->first == 0) {
+        return "not enforced, no limit for uid " + std::to_string(::getuid()) + " on " + *target +
+               " (the unit applies it with setquota at start)";
+    }
+    return format_gib(quota->first) + " GiB";
+}
+
+/// oneLine (project.go): a multi-line error folded into one line. A first
+/// line that ends in a colon is followed by a space, the others by "; ".
+std::string one_line(std::string_view text) {
+    std::vector<std::string> lines;
+    std::size_t begin = 0;
+    while (true) {
+        const auto nl = text.find('\n', begin);
+        lines.push_back(trim_space(text.substr(begin, nl == std::string::npos ? std::string_view::npos : nl - begin)));
+        if (nl == std::string::npos) {
+            break;
+        }
+        begin = nl + 1;
+        if (begin == text.size()) {
+            lines.push_back({});
+            break;
+        }
+    }
+    std::string out = lines.empty() ? std::string() : lines[0];
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        const bool colon = i == 1 && !out.empty() && out.back() == ':';
+        out += colon ? " " : "; ";
+        out += lines[i];
+    }
+    return out;
+}
+
+ws::ProjectConfig project_config_of(const EngineConfig &cfg) {
+    ws::ProjectConfig out;
+    out.layout.root = cfg.root;
+    out.layout.state = cfg.state;
+    out.layout.projects = cfg.projects;
+    out.layout.control = cfg.socket;
+    out.project_paths = cfg.project_paths;
+    out.view = cfg.view;
+    out.socket = cfg.socket;
+    out.log_file = cfg.log_file;
+    out.config_path = cfg.path;
+    return out;
+}
+
+std::string project_repo(const EngineConfig &cfg, std::string_view name) {
+    return join_path(cfg.projects, std::string(name) + ".git");
+}
+
+std::string project_load_error_text(const IoError &err) {
+    return err.text.empty() ? err.to_string() : err.text;
+}
+
+/// gitText (git_source.go): git -C DIR ARGS, stdout trimmed, the error
+/// dropped (ps reads the published line this way).
+std::string git_text(const std::string &dir, const std::vector<std::string> &args) {
+    auto out = git_in_dir(dir, args);
+    if (!out) {
+        return {};
+    }
+    return *out;
+}
+
+/// kindOf (base_kind.go) and gitBase.Generation (git_base.go): the snapshot
+/// of the nearest first-parent ancestor of the published line, in the
+/// project's current epoch. "" when nothing is published.
+std::string project_generation(const std::string &repo, const std::string &name, int64_t epoch, std::string_view kind,
+                               const std::vector<std::pair<std::string, SnapKind>> &records) {
+    if (kind == "overlay") {
+        // The overlay kind's Generation is not ported; its line reports "".
+        return {};
+    }
+    auto verify = git_in_dir(repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)});
+    if (!verify) {
+        return {};
+    }
+    auto history = git_in_dir(repo, {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"});
+    if (!history) {
+        return {};
+    }
+    const std::string prefix = name + "." + std::to_string(epoch) + ".git-";
+    std::size_t at = 0;
+    while (at < history->size()) {
+        while (at < history->size() && (history->at(at) == ' ' || history->at(at) == '\t' || history->at(at) == '\n')) {
+            ++at;
+        }
+        const std::size_t start = at;
+        while (at < history->size() && history->at(at) != ' ' && history->at(at) != '\t' && history->at(at) != '\n') {
+            ++at;
+        }
+        if (at == start) {
+            break;
+        }
+        const std::string oid = history->substr(start, at - start);
+        const std::string name = prefix + oid;
+        for (const std::string &candidate : {name, "flat-" + name}) {
+            for (const auto &[snap, kind] : records) {
+                if (snap == candidate && kind == SnapKind::Committed) {
+                    return name;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+/// IsPrint of a rune at or above 0x80: U+00A0 and the Latin-1 punctuation
+/// print; the space characters do not; everything above Latin-1 prints
+/// except the space characters. The control, format, surrogate, private-use
+/// and unassigned code points of higher planes are not decided here: a dirs
+/// path names them only through a byte that is not valid UTF-8, and those
+/// take the quote's \xNN path. This file's own control characters never
+/// reach quote_dir_path.
+/// filepath.Base, for a path this program joined itself.
+std::string base_name_of(std::string_view path) {
+    std::string trimmed(path);
+    while (trimmed.size() > 1 && trimmed.back() == '/') {
+        trimmed.pop_back();
+    }
+    if (trimmed == "/" || trimmed.empty()) {
+        return trimmed.empty() ? std::string(".") : trimmed;
+    }
+    const auto slash = trimmed.rfind('/');
+    return slash == std::string::npos ? trimmed : trimmed.substr(slash + 1);
+}
+
+/// filepath.Dir.
+std::string parent_dir_of(std::string_view path) {
+    std::string trimmed(path);
+    while (trimmed.size() > 1 && trimmed.back() == '/') {
+        trimmed.pop_back();
+    }
+    const auto slash = trimmed.rfind('/');
+    if (slash == std::string::npos) {
+        return ".";
+    }
+    if (slash == 0) {
+        return "/";
+    }
+    return trimmed.substr(0, slash);
+}
+
+bool unicode_print(uint32_t rune) {
+    if (rune == 0x00A0) {
+        return true;
+    }
+    if (rune == 0x1680 || (rune >= 0x2000 && rune <= 0x200A) || rune == 0x2028 || rune == 0x2029 ||
+        rune == 0x202F || rune == 0x205F || rune == 0x3000) {
+        return false;
+    }
+    return rune >= 0xA0 && rune <= 0x10FFFF && !(rune >= 0xD800 && rune <= 0xDFFF);
+}
+
+/// quote_dir_path is Go's `%q` of a path in an unreadable_dirs entry
+/// (breakdown.go measures the path with fmt.Sprintf("%q", path)). The
+/// visible width of a non-ASCII rune is not modelled: those runes print as
+/// themselves.
+std::string go_quote(std::string_view v) {
+    std::string out = "\"";
+    std::size_t i = 0;
+    while (i < v.size()) {
+        const unsigned char c = static_cast<unsigned char>(v[i]);
+        if (c < 0x80) {
+            switch (c) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\a':
+                out += "\\a";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            case '\v':
+                out += "\\v";
+                break;
+            default:
+                if (c < 0x20 || c == 0x7f) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, "\\x%02x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+            }
+            ++i;
+            continue;
+        }
+        // utf8.DecodeRuneInString: one sequence, or RuneError of width 1 for a
+        // byte it cannot use; IsPrint(rune) then keeps or escapes it.
+        uint32_t rune = 0;
+        int width = 1;
+        if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80) {
+                rune = (static_cast<uint32_t>(c) & 0x1F) << 6 | (static_cast<unsigned char>(v[i + 1]) & 0x3F);
+                width = 2;
+            }
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            if (i + 2 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80) {
+                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x0F) << 12 |
+                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 6 |
+                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F);
+                if (candidate >= 0x800 && !(candidate >= 0xD800 && candidate <= 0xDFFF)) {
+                    rune = candidate;
+                    width = 3;
+                }
+            }
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            if (i + 3 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(v[i + 3]) & 0xC0) == 0x80) {
+                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x07) << 18 |
+                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 12 |
+                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F) << 6 |
+                                           (static_cast<unsigned char>(v[i + 3]) & 0x3F);
+                if (candidate >= 0x10000 && candidate <= 0x10FFFF) {
+                    rune = candidate;
+                    width = 4;
+                }
+            }
+        }
+        if (width == 1) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\x%02x", c);
+            out += buf;
+            ++i;
+            continue;
+        }
+        if (unicode_print(rune)) {
+            out.append(v.substr(i, static_cast<std::size_t>(width)));
+        } else if (rune < 0x10000) {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(rune));
+            out += buf;
+        } else {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, "\\U%08x", static_cast<unsigned>(rune));
+            out += buf;
+        }
+        i += static_cast<std::size_t>(width);
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string reserve_text(const ReserveState &st) {
+    std::string text = "reserve dir=" + st.dir + " spares=" + std::to_string(st.spares) + "/" + std::to_string(st.want) +
+                       " free_bytes=" + std::to_string(st.free_bytes) + " ok=" + (st.ok ? "true" : "false");
+    auto join = [](const std::vector<std::string> &items) {
+        std::string joined;
+        for (const std::string &item : items) {
+            if (!joined.empty()) {
+                joined.push_back(',');
+            }
+            joined += item;
+        }
+        return joined;
+    };
+    if (!st.missing.empty()) {
+        text += " missing=" + join(st.missing);
+    }
+    if (!st.short_files.empty()) {
+        text += " short=" + join(st.short_files);
+    }
+    return text;
+}
+
+// The space walker of breakdown.go: filesystems by device, each consumer
+// walked once, every file counted for the first consumer that reaches it.
+struct SpaceWalker {
+    std::vector<BreakdownFs> fss;
+    std::map<uint64_t, std::size_t> by_dev;
+    std::set<std::pair<uint64_t, uint64_t>> seen;
+
+    std::pair<BreakdownFs *, uint64_t> fs_of(const std::string &path) {
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) != 0) {
+            return {nullptr, 0};
+        }
+        const auto found = by_dev.find(static_cast<uint64_t>(st.st_dev));
+        if (found != by_dev.end()) {
+            return {&fss[found->second], static_cast<uint64_t>(st.st_dev)};
+        }
+        struct statfs sfs {};
+        if (::statfs(path.c_str(), &sfs) != 0) {
+            return {nullptr, 0};
+        }
+        BreakdownFs fs;
+        fs.mount = mount_point_of(path);
+        const uint64_t bsize = static_cast<uint64_t>(sfs.f_bsize);
+        fs.used_bytes = (static_cast<uint64_t>(sfs.f_blocks) - static_cast<uint64_t>(sfs.f_bfree)) * bsize;
+        fs.free_bytes = static_cast<uint64_t>(sfs.f_bavail) * bsize;
+        fs.used_inodes = static_cast<uint64_t>(sfs.f_files) - static_cast<uint64_t>(sfs.f_ffree);
+        fs.free_inodes = static_cast<uint64_t>(sfs.f_ffree);
+        fss.push_back(std::move(fs));
+        by_dev[static_cast<uint64_t>(st.st_dev)] = fss.size() - 1;
+        return {&fss.back(), static_cast<uint64_t>(st.st_dev)};
+    }
+
+    BreakdownConsumer *consumer(const std::string &path, const std::string &name, const std::string &reclaim) {
+        auto [fs, dev] = fs_of(path);
+        (void)dev;
+        if (fs == nullptr) {
+            return nullptr;
+        }
+        for (BreakdownConsumer &c : fs->consumers) {
+            if (c.consumer == name) {
+                return &c;
+            }
+        }
+        fs->consumers.push_back(BreakdownConsumer{});
+        BreakdownConsumer &c = fs->consumers.back();
+        c.consumer = name;
+        c.reclaim = reclaim;
+        return &c;
+    }
+
+    void measure(const std::string &path, const std::string &name, const std::string &reclaim,
+                 const std::set<std::string> *skip = nullptr) {
+        BreakdownConsumer *c = consumer(path, name, reclaim);
+        if (c != nullptr) {
+            add(*c, path, skip);
+        }
+    }
+
+    // add measures PATH (a file or a tree) into C, filepath.WalkDir order
+    // (lexical, the root first), skipping another consumer's subtree.
+    void add(BreakdownConsumer &c, const std::string &path, const std::set<std::string> *skip) {
+        const uint64_t dev = fs_of(path).second;
+        struct stat root {};
+        const bool present = ::lstat(path.c_str(), &root) == 0;
+        if (dev == 0 && !present) {
+            return;
+        }
+        uint64_t bytes = 0;
+        uint64_t inodes = 0;
+        std::vector<std::pair<std::string, bool>> pending{{path, true}};
+        while (!pending.empty()) {
+            const std::string p = std::move(pending.back().first);
+            pending.pop_back();
+            struct stat st {};
+            if (::lstat(p.c_str(), &st) != 0) {
+                continue;
+            }
+            if (skip != nullptr && skip->find(p) != skip->end()) {
+                continue; // a directory: its subtree is skipped whole
+            }
+            if (static_cast<uint64_t>(st.st_dev) != dev) {
+                continue; // a mount on top: not this filesystem
+            }
+            const auto key = std::make_pair(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino));
+            if (seen.find(key) == seen.end()) {
+                seen.insert(key);
+                bytes += static_cast<uint64_t>(st.st_blocks) * 512;
+                ++inodes;
+            }
+            if (!S_ISDIR(st.st_mode)) {
+                continue;
+            }
+            std::vector<std::string> children;
+            bool readable = true;
+            if (auto entries = ovl::sys::stdfs::read_dir(p)) {
+                for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
+                    children.push_back(entry.path);
+                }
+            } else {
+                readable = false;
+            }
+            if (!readable) {
+                // WalkDir reports EACCES for the directory and skips it; any
+                // other open failure is silent here (the walker's error is
+                // dropped by printSpace's caller).
+                struct stat own {};
+                const std::string owner = ::lstat(p.c_str(), &own) == 0 ? std::to_string(own.st_uid) : "unknown";
+                ++c.unreadable;
+                c.unreadable_dirs.emplace_back(owner, p);
+            }
+            std::sort(children.begin(), children.end());
+            for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                pending.emplace_back(*it, false);
+            }
+        }
+        c.bytes += bytes;
+        c.inodes += inodes;
+        c.paths.push_back(path);
+    }
+
+    // finish is spaceBreakdown's tail: each filesystem's outside_engine.
+    void finish() {
+        for (BreakdownFs &fs : fss) {
+            uint64_t b = 0;
+            uint64_t i = 0;
+            for (const BreakdownConsumer &c : fs.consumers) {
+                b += c.bytes;
+                i += c.inodes;
+            }
+            fs.outside_bytes = static_cast<int64_t>(fs.used_bytes) - static_cast<int64_t>(b);
+            fs.outside_inodes = static_cast<int64_t>(fs.used_inodes) - static_cast<int64_t>(i);
+            fs.outside_hint = "not written by the engine, plus engine directories this caller cannot read (listed as "
+                              "unreadable_dirs); find the owner with `du -x " + fs.mount +
+                              "` run as root (as another user du cannot read private directories either)";
+        }
+    }
+};
+
+std::vector<BreakdownFs> space_breakdown(const EngineConfig &cfg) {
+    SpaceWalker w;
+    const std::string reserve = join_path(cfg.state, std::string(kReserveDirName));
+    const std::string name(kProgramName);
+    // E first: preallocated, never reclaimable.
+    w.measure(reserve, "engine.reserve",
+              "engine reserve E (preallocated for journals and audit at a full filesystem); not reclaimable");
+    w.measure(cfg.root, "store.snapshots",
+              "snapshots no root or lease holds: `" + name +
+                  " sweep -apply` (also run in the background every maintenance_min_interval_seconds)");
+    w.measure(cfg.view, "store.temporary",
+              "temporary: build views of finished requests are removed every reap_interval_seconds; a held one "
+              "belongs to a running request");
+    if (!cfg.projects.empty()) {
+        w.measure(cfg.projects, "store.repositories",
+                  "canonical repositories and project records: `" + name +
+                      " down -project P -purge` (operator) for a project no longer needed");
+    }
+    const std::set<std::string> skip{reserve};
+    w.measure(cfg.state, "engine.state",
+              "leases, locks, journals and records; not reclaimable while the engine runs", &skip);
+    if (!cfg.log_file.empty()) {
+        // filepath.Glob(cfg.LogFile + "*"): the rotate names sort lexically.
+        const std::string base = base_name_of(cfg.log_file);
+        std::vector<std::string> logs;
+        if (auto entries = ovl::sys::stdfs::read_dir(parent_dir_of(cfg.log_file))) {
+            for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
+                if (entry.name.starts_with(base)) {
+                    logs.push_back(entry.path);
+                }
+            }
+        }
+        std::sort(logs.begin(), logs.end());
+        for (const std::string &log : logs) {
+            w.measure(log, "engine.logs", "audit log, rotated at log_max_bytes=" + std::to_string(cfg.log_max_bytes) +
+                                              " keeping log_keep=" + std::to_string(cfg.log_keep));
+        }
+    }
+    w.finish();
+    return std::move(w.fss);
+}
+
+std::string print_space(const std::vector<BreakdownFs> &fss) {
+    std::string out;
+    for (const BreakdownFs &f : fss) {
+        out += "space fs=" + f.mount + " used_bytes=" + std::to_string(f.used_bytes) +
+               " used_inodes=" + std::to_string(f.used_inodes) + " free_bytes=" + std::to_string(f.free_bytes) +
+               " free_inodes=" + std::to_string(f.free_inodes) + "\n";
+        for (const BreakdownConsumer &c : f.consumers) {
+            std::string unreadable;
+            if (c.unreadable > 0) {
+                std::string dirs;
+                for (const auto &[owner, path] : c.unreadable_dirs) {
+                    if (!dirs.empty()) {
+                        dirs += "; ";
+                    }
+                    dirs += "uid " + owner + ": " + path;
+                }
+                unreadable = " unreadable=" + std::to_string(c.unreadable) + " unreadable_dirs=" + go_quote(dirs);
+            }
+            std::string reclaim = c.reclaim;
+            if (c.unreadable > 0) {
+                reclaim += "; " + std::to_string(c.unreadable) +
+                           " directories are private to their owners (unreadable_dirs), their bytes are counted in "
+                           "outside_engine: run this status as that uid, or as root, to see their breakdown";
+            }
+            out += "space fs=" + f.mount + " consumer=" + c.consumer + " bytes=" + std::to_string(c.bytes) +
+                   " inodes=" + std::to_string(c.inodes) + unreadable + " reclaim=" + go_quote(reclaim) + "\n";
+        }
+        out += "space fs=" + f.mount + " consumer=outside_engine bytes=" + std::to_string(f.outside_bytes) +
+               " inodes=" + std::to_string(f.outside_inodes) + " reclaim=" + go_quote(f.outside_hint) + "\n";
+    }
+    return out;
+}
+
+/// encoding/json of one spaceFS; the field names and order are breakdown.go's
+/// struct tags. A number the struct holds as uint64 or int64 is a JSON number.
+json::Value breakdown_json(const BreakdownFs &f) {
+    std::vector<json::Value> items;
+    items.reserve(f.consumers.size());
+    for (const BreakdownConsumer &c : f.consumers) {
+        std::vector<std::pair<std::string, json::Value>> fields;
+        add(fields, "consumer", json::Value::string(c.consumer));
+        add(fields, "bytes", u64_or_int(c.bytes));
+        add(fields, "inodes", u64_or_int(c.inodes));
+        add(fields, "unreadable", u64_or_int(c.unreadable));
+        std::vector<std::string> dirs;
+        for (const auto &[owner, path] : c.unreadable_dirs) {
+            dirs.push_back("uid " + owner + ": " + path);
+        }
+        add(fields, "unreadable_dirs", json::Value::strings(dirs));
+        add(fields, "paths", json::Value::strings(c.paths));
+        add(fields, "reclaim", json::Value::string(c.reclaim));
+        items.push_back(json::Value::object(std::move(fields)));
+    }
+    std::vector<std::pair<std::string, json::Value>> fields;
+    add(fields, "mount", json::Value::string(f.mount));
+    add(fields, "used_bytes", u64_or_int(f.used_bytes));
+    add(fields, "used_inodes", u64_or_int(f.used_inodes));
+    add(fields, "free_bytes", u64_or_int(f.free_bytes));
+    add(fields, "free_inodes", u64_or_int(f.free_inodes));
+    add(fields, "consumers", json::Value::array(std::move(items)));
+    add(fields, "outside_bytes", json::Value::integer(f.outside_bytes));
+    add(fields, "outside_inodes", json::Value::integer(f.outside_inodes));
+    add(fields, "outside_reclaim", json::Value::string(f.outside_hint));
+    return json::Value::object(std::move(fields));
 }
 
 std::string up_activity(const EngineConfig &cfg, const std::string &name) {
@@ -431,11 +1288,63 @@ std::string up_activity(const EngineConfig &cfg, const std::string &name) {
     return what + ", pid " + std::to_string(pid) + ", since " + since;
 }
 
+/// newID()[:12] (ops.go setupLogging invocationID): 12 lowercase hex
+/// characters from /dev/urandom, kept once per process.
+const std::string &invocation_id() {
+    static const std::string id = [] {
+        unsigned char bytes[6] = {};
+        auto fd = ovl::sys::stdfs::open("/dev/urandom", O_RDONLY, 0);
+        if (fd) {
+            auto got = ovl::sys::pread(fd->as_raw_fd(), bytes, sizeof bytes, 0);
+            if (!got || *got != sizeof bytes) {
+                std::memset(bytes, 0, sizeof bytes);
+            }
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(12, '0');
+        for (int i = 0; i < 6; ++i) {
+            out[static_cast<std::size_t>(i * 2)] = kHex[bytes[i] >> 4];
+            out[static_cast<std::size_t>(i * 2 + 1)] = kHex[bytes[i] & 0xf];
+        }
+        return out;
+    }();
+    return id;
+}
+
+// main.go:134: a command that fails logs its error on stderr as one structured
+// text record (slog's TextHandler, keys in the order this program attaches
+// them) before it exits. The error is the record's message, rendered as %v
+// of the interface holding the string: its bytes, - not Go's quote.
+void log_failure(std::string_view command, std::string_view message, int code) {
+    const std::string name(kProgramName);
+    const std::string clock = utc_rfc3339(sysx::realtime_clock().sec);
+    std::string line = "time=" + clock + " level=ERROR msg=\"";
+    for (char c : message) {
+        if (c == '\\' || c == '"') {
+            line.push_back('\\');
+            line.push_back(c);
+        } else if (c == '\n') {
+            line += "\\n";
+        } else {
+            line.push_back(c);
+        }
+    }
+    // ops.go setupLogging: every record carries the invocation before the
+    // pid, so the request's failure line reads
+    // "... component= workspaced op= head request= R invocation= I pid= P
+    // exit= N". This process is the invocation (it runs one request), and
+    // the invocation id is kept once per process, as Go's global is.
+    line += "\" component=" + name + " op=" + std::string(command) +
+            " request=" + sysx::get_env(control::kRequestEnv) + " invocation=" + invocation_id() +
+            " pid=" + std::to_string(sysx::get_pid()) + " exit=" + std::to_string(code) + "\n";
+    write_fd(STDERR_FILENO, line);
+}
+
 int cmd_head(const EngineConfig &cfg) {
     auto head = read_head(cfg);
     if (!head) {
-        write_fd(STDERR_FILENO, head.error() + "\n");
-        return 1;
+        log_failure("head", head.error(), kExitFailure);
+        return kExitFailure;
     }
     write_fd(STDOUT_FILENO, *head + "\n");
     return 0;
@@ -479,28 +1388,60 @@ int cmd_ps(const EngineConfig &cfg) {
     const std::vector<std::string> names = project_names(cfg, list_error);
     if (!list_error.empty()) {
         write_fd(STDERR_FILENO, list_error + "\n");
-        return 1;
+        return kExitFailure;
     }
     // ps dials the store even when no project is recorded (git_source.go).
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         write_fd(STDERR_FILENO, store.error().text + "\n");
-        return 1;
+        return kExitFailure;
     }
-    auto walked = store->walk([&](const SnapInfo &) -> std::expected<void, SnapError> { return {}; });
+    std::vector<std::pair<std::string, SnapKind>> records;
+    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        records.emplace_back(info.name, info.kind);
+        return {};
+    });
     if (!walked) {
         write_fd(STDERR_FILENO, walked.error().text + "\n");
-        return 1;
+        return kExitFailure;
     }
     write_fd(STDOUT_FILENO, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\n");
-    if (!names.empty()) {
-        // A stored project row needs loadProject, git rev-parse and the kind's
-        // generation. None of that is in this slice, and a guessed row would
-        // not be the Go line. The corpus fixture has no project files.
-        write_fd(STDERR_FILENO, "ps: a stored project row is not ported in this slice (" +
-                                    std::to_string(names.size()) + " project file(s))\n");
-        return 1;
+    const ws::ProjectConfig pcfg = project_config_of(cfg);
+    for (const std::string &name : names) {
+        auto loaded = ws::load_project(pcfg, name);
+        if (!loaded) {
+            // git_source.go ps: a stored project whose record or file does not
+            // load is its own line, named with the error, and ps still exits 0.
+            write_fd(STDOUT_FILENO,
+                     name + "\tbroken: " + one_line(project_load_error_text(loaded.error())) + "\n");
+            continue;
+        }
+        const ws::ProjectRecord &record = *loaded;
+        std::string state = record.down ? "down" : "up";
+        const std::string activity = up_activity(cfg, name);
+        if (!activity.empty()) {
+            state += " (" + activity + ")";
+        } else {
+            bool missing = false;
+            const std::string data = read_file(join_path(join_path(cfg.state, "runtime"), name), &missing);
+            if (!missing) {
+                auto parsed = json::parse(data);
+                if (parsed && parsed->is_object()) {
+                    const std::string rt_state = json_string(parsed->field("state"));
+                    if (!rt_state.empty() && rt_state != "up") {
+                        state += " (" + rt_state + " since " + json_string(parsed->field("time")) + ": " +
+                                 json_string(parsed->field("detail")) + ")";
+                    }
+                }
+            }
+        }
+        const std::string repo = project_repo(cfg, name);
+        const std::string published = git_text(repo, {"rev-parse", "--verify", std::string(kPublishedRef)});
+        const std::string generation = project_generation(repo, name, record.epoch, record.kind, records);
+        write_fd(STDOUT_FILENO, name + "\t" + state + "\t" + std::to_string(record.epoch) + "\t" + published + "\t" +
+                                    generation + "\n");
     }
+    // A new project being brought up has no record yet: shown by its marker.
     auto markers = ovl::sys::stdfs::read_dir(join_path(cfg.state, "runtime"));
     if (markers) {
         for (const ovl::sys::stdfs::DirEntry &entry : *markers) {
@@ -510,6 +1451,9 @@ int cmd_ps(const EngineConfig &cfg) {
                 continue;
             }
             const std::string name = entry.name.substr(0, entry.name.size() - kSuffix.size());
+            if (std::find(names.begin(), names.end(), name) != names.end()) {
+                continue;
+            }
             const std::string activity = up_activity(cfg, name);
             if (!activity.empty()) {
                 write_fd(STDOUT_FILENO, name + "\tnew (" + activity + ")\t-\t-\t-\n");
@@ -580,6 +1524,35 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     add(fields, "paused", json::Value::string(trim_space(read_file(join_path(cfg.state, "paused"), nullptr))));
 
+    // last_sweep (status.go readStatusState): ModTime().UTC().Format(
+    // "2006-01-02T15:04:05Z") of the maintenance stamp, or of the deferred
+    // marker when that is later. Go compares the full times, so a marker
+    // one nanosecond after the stamp wins.
+    {
+        auto stamp = ovl::sys::stdfs::symlink_metadata(join_path(cfg.state, "maintenance.stamp"));
+        std::string last_sweep;
+        bool have_stamp = false;
+        timespec stamp_time{};
+        if (stamp) {
+            stamp_time = stamp->st_mtim;
+            have_stamp = true;
+            last_sweep = utc_rfc3339(stamp_time.tv_sec);
+        }
+        auto deferred = ovl::sys::stdfs::symlink_metadata(join_path(cfg.state, "maintenance.deferred"));
+        // info.ModTime().After(stamp.ModTime()): nanoseconds decide.
+        const bool after = deferred &&
+                           (!have_stamp || deferred->st_mtim.tv_sec > stamp_time.tv_sec ||
+                            (deferred->st_mtim.tv_sec == stamp_time.tv_sec &&
+                             deferred->st_mtim.tv_nsec > stamp_time.tv_nsec));
+        if (after) {
+            last_sweep = "deferred at " + utc_rfc3339(deferred->st_mtim.tv_sec) +
+                         " (builds held the maintenance lock; retried with backoff)";
+        }
+        if (!last_sweep.empty()) {
+            add(fields, "last_sweep", json::Value::string(last_sweep));
+        }
+    }
+
     int admissions = 0;
     bool admissions_valid = false;
     if (atoi_file(join_path(cfg.state, "admissions"), admissions, admissions_valid)) {
@@ -630,28 +1603,67 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return 1;
     }
     add(fields, "records", json::Value::integer(records.total));
+    // status.go: records_<kind> is the count of one Kind, lowercased.
+    for (const auto &[kind, count] : records.kinds) {
+        add(fields, "records_" + kind, json::Value::integer(count));
+    }
     add(fields, "records_transient", json::Value::integer(records.managed));
 
-    bool snaps_ok = false;
-    const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
-    if (snaps_ok) {
-        add(fields, "backend_dirs", json::Value::integer(snaps));
+    // statusDirFacts (status.go readStatusDirs), each group on its own:
+    // backend_dirs when the snapshot store reads, lease_files when the lease
+    // directory reads, leases_held below. A fresh store has no <state>/leases
+    // at all (the start does not make it), so the lease keys are then
+    // absent -- except for the empty leases_held the Go daemon answers
+    // (probe6-after.log status-project and status-json-project) -- while
+    // backend_dirs stays (probe6-review.log status-project: the Go reply has
+    // backend_dirs=1 and no lease_files).
+    {
+        bool snaps_ok = false;
+        const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
+        if (snaps_ok) {
+            add(fields, "backend_dirs", json::Value::integer(snaps));
+        }
     }
     const std::string lease_dir = join_path(cfg.state, "leases");
-    bool leases_ok = false;
-    const int lease_files = count_dir(lease_dir, leases_ok);
-    add(fields, "leases_held", json::Value::string([&] {
-            std::string joined;
-            for (const std::string &name : leases_held(lease_dir)) {
+    // leases_held and lease_files: the probe's Go daemon answers an empty
+    // leases_held itself on a fresh store with no lease directory
+    // (probe6-after.log status-project and status-json-project), so this tree
+    // writes it whether or not the directory reads; lease_files stays the
+    // listing's own (count_dir) and is absent when the directory is.
+    bool lease_dir_ok = false;
+    const int lease_files = count_dir(lease_dir, lease_dir_ok);
+    // heldReadOnly runs on the entries of a lease directory that is there; a
+    // listing that failed reads no entry (count_dir's flag), and reading it
+    // anyway dereferenced the failed result (the release build's status then
+    // died with SIGSEGV, exit 139, on a store with no lease directory).
+    {
+        std::string joined;
+        auto listing = ovl::sys::stdfs::read_dir(lease_dir);
+        if (listing) {
+            for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
+                if (!entry.ok() || !held_read_only(entry.path)) {
+                    continue;
+                }
+                std::string name = entry.name;
+                if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".lease") == 0) {
+                    name.resize(name.size() - 6);
+                }
                 if (!joined.empty()) {
                     joined.push_back(',');
                 }
                 joined += name;
             }
-            return joined;
-        }()));
-    if (leases_ok) {
-        add(fields, "lease_files", json::Value::integer(lease_files));
+        }
+        add(fields, "leases_held", json::Value::string(joined));
+        if (lease_dir_ok) {
+            // status.go readStatusDirs sets LeaseFiles to the NUMBER OF ENTRIES
+            // it read (any entries, held or not) whenever the directory
+            // listing succeeded, and status writes lease_files only when it is
+            // set: an empty lease directory prints 0, a missing or unreadable
+            // one omits the key (tests/protocol/status.golden, recorded from
+            // the Go daemon on an inited store, carries lease_files=0).
+            add(fields, "lease_files", json::Value::integer(lease_files));
+        }
     }
 
     const ReserveState reserve = read_reserve(join_path(cfg.state, ".reserve"));
@@ -659,37 +1671,56 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     add(fields, "repos_without_fsync", json::Value::string(""));
     std::string projects_error;
     const std::vector<std::string> names = project_names(cfg, projects_error);
+    // brokenProjects (project.go): every stored project that does not load,
+    // with its error. A record that is gone meanwhile (purged) is not broken.
+    std::map<std::string, std::string> broken;
+    if (projects_error.empty()) {
+        for (const std::string &name : names) {
+            auto loaded = ws::load_project(project_config_of(cfg), name);
+            if (!loaded) {
+                // errors.Is(err, os.ErrNotExist): a project that is gone
+                // meanwhile (purged) is not broken (project.go brokenProjects).
+                if (loaded.error().errno_value == ENOENT) {
+                    continue;
+                }
+                broken.emplace(name, one_line(project_load_error_text(loaded.error())));
+            }
+        }
+    }
     if (!projects_error.empty()) {
         add(fields, "broken_projects", json::Value::null());
         errs.emplace_back("broken_projects", json::Value::string(projects_error));
     } else if (as_json) {
-        // No project file in the corpus fixture. A file that does not load is
-        // not classified here: this slice does not call loadProject, so a
-        // present file would be reported broken with that reason rather than
-        // omitted.
-        std::vector<std::pair<std::string, json::Value>> broken;
-        for (const std::string &name : names) {
-            broken.emplace_back(name, json::Value::string("ps: project load is not ported in this slice"));
+        std::vector<std::pair<std::string, json::Value>> listed;
+        for (const auto &[name, why] : broken) {
+            listed.emplace_back(name, json::Value::string(why));
         }
-        add(fields, "broken_projects", sorted_object(std::move(broken)));
+        add(fields, "broken_projects", sorted_object(std::move(listed)));
     } else {
         std::string joined;
-        for (const std::string &name : names) {
+        for (const auto &[name, why] : broken) {
             if (!joined.empty()) {
                 joined += ", ";
             }
-            joined += name + ": ps: project load is not ported in this slice";
+            joined += name + ": " + why;
         }
         add(fields, "broken_projects", json::Value::string(joined));
     }
 
-    // quotaState always answers. The value is host-specific; the corpus replaces
-    // it. This slice does not read mount options, so the sentence names that.
-    add(fields, "quota", json::Value::string("not enforced, user_quota=" +
-                                                 (cfg.user_quota.empty() ? std::string("unset") : cfg.user_quota)));
-    // The breakdown group answers. Its body is host-specific and the corpus
-    // replaces the whole value, so an empty array is the success mark.
-    add(fields, "space_breakdown", json::Value::array({}));
+    // quotaState (durable.go): the mount's usrquota, or the sentence naming
+    // the mount target.
+    add(fields, "quota", json::Value::string(quota_state(cfg)));
+    // spaceBreakdown (breakdown.go): the consumers of the engine's
+    // filesystems.
+    const std::vector<BreakdownFs> breakdown = space_breakdown(cfg);
+    add(fields, "space_breakdown", json::Value::array([&] {
+            std::vector<json::Value> items;
+            items.reserve(breakdown.size());
+            for (const BreakdownFs &fs : breakdown) {
+                items.push_back(breakdown_json(fs));
+            }
+            return items;
+        }()));
 
     Measured measured = measure_space(cfg);
     if (!measured.error.empty()) {
@@ -697,12 +1728,28 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     } else {
         add(fields, "fs_avail_bytes", u64_or_int(measured.fs_avail));
         add(fields, "quota_checked", json::Value::boolean(measured.quota_checked));
+        if (measured.quota_checked) {
+            add(fields, "quota_limit_bytes", u64_or_int(measured.quota_limit));
+            add(fields, "quota_used_bytes", u64_or_int(measured.quota_used));
+        }
         add(fields, "admission_space", json::Value::string(admission_space(cfg, measured.fs_avail)));
     }
     add(fields, "errors", sorted_object(std::move(errs)));
 
     if (!as_json) {
-        auto object = sorted_object(std::move(fields));
+        // status.go's text form: one key=value per line, sorted, then the
+        // reserve pool's lines and the breakdown's. status.go adds errors,
+        // reserves and space_breakdown to facts only under asJSON, so the text
+        // form does not carry them; every other key prints.
+        std::vector<std::pair<std::string, json::Value>> text;
+        text.reserve(fields.size());
+        for (auto &field : fields) {
+            if (field.first == "errors" || field.first == "reserves" || field.first == "space_breakdown") {
+                continue;
+            }
+            text.push_back(std::move(field));
+        }
+        auto object = sorted_object(std::move(text));
         for (const auto &field : object.object()) {
             std::string line = field.first + "=";
             if (field.second.kind() == json::Value::Kind::String) {
@@ -716,6 +1763,8 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
             }
             write_fd(STDOUT_FILENO, line + "\n");
         }
+        write_fd(STDOUT_FILENO, reserve_text(reserve) + "\n");
+        write_fd(STDOUT_FILENO, print_space(breakdown));
         return 0;
     }
     write_fd(STDOUT_FILENO, sorted_object(std::move(fields)).dump() + "\n");
@@ -735,277 +1784,173 @@ std::string dir_of(const std::string &path) {
     return path.substr(0, slash);
 }
 
-std::string errno_path_error(const std::string &op, const std::string &path, int error) {
-    const std::string text = std::strerror(error);
-    std::string shown = text;
-    if (!shown.empty()) {
-        shown[0] = static_cast<char>(std::tolower(shown[0]));
-    }
-    return op + " " + path + ": " + shown;
-}
-
-std::string usage_text() {
-    return "usage: " + std::string(kProgramName) + " <command> [-config FILE] [flags]\n";
-}
-
-namespace {
-
-// The dispatcher's unknown-command refusal (main.go:560-561, usageError): the
-// message, then the whole usage text, both as the command's exit 2 writes them.
-int usage_error(std::string_view message) {
-    write_fd(STDERR_FILENO, std::string(message) + "\n" + usage_text());
-    return control::kExitUsage;
-}
-
 } // namespace
 
-// encoding/json with SetEscapeHTML(false), sorted object keys: what
-// protocol_corpus_test.go's marshalCorpus writes for a re-marshaled record
-// ("<", ">" and "&" stay literal; quotes, backslash, controls, U+2028 and
-// U+2029 are escaped as Go escapes them).
-void append_corpus_json(std::string &out, const json::Value &v) {
-    auto quote = [&out](std::string_view s) {
-        out.push_back('"');
-        for (std::size_t i = 0; i < s.size(); ++i) {
-            const unsigned char c = static_cast<unsigned char>(s[i]);
-            if (c == '"' || c == '\\') {
-                out.push_back('\\');
-                out.push_back(static_cast<char>(c));
-            } else if (c == '\n') {
-                out += "\\n";
-            } else if (c == '\r') {
-                out += "\\r";
-            } else if (c == '\t') {
-                out += "\\t";
-            } else if (c < 0x20) {
-                char buf[8];
-                std::snprintf(buf, sizeof buf, "\\u%04x", c);
-                out += buf;
-            } else if (c == 0xE2 && i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0x80 &&
-                       (static_cast<unsigned char>(s[i + 2]) == 0xA8 ||
-                        static_cast<unsigned char>(s[i + 2]) == 0xA9)) {
-                out += static_cast<unsigned char>(s[i + 2]) == 0xA8 ? "\\u2028" : "\\u2029";
-                i += 2;
-            } else {
-                out.push_back(static_cast<char>(c));
-            }
-        }
-        out.push_back('"');
-    };
-    switch (v.kind()) {
-    case json::Value::Kind::Null:
-        out += "null";
-        return;
-    case json::Value::Kind::Bool:
-        out += v.boolean() ? "true" : "false";
-        return;
-    case json::Value::Kind::Int:
-        out += v.number_text();
-        return;
-    case json::Value::Kind::String:
-        quote(v.str());
-        return;
-    case json::Value::Kind::Array:
-        out.push_back('[');
-        for (std::size_t i = 0; i < v.array().size(); ++i) {
-            if (i != 0) {
-                out.push_back(',');
-            }
-            append_corpus_json(out, v.array()[i]);
-        }
-        out.push_back(']');
-        return;
-    case json::Value::Kind::Object: {
-        auto fields = v.object();
-        std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-        out.push_back('{');
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            if (i != 0) {
-                out.push_back(',');
-            }
-            quote(fields[i].first);
-            out.push_back(':');
-            append_corpus_json(out, fields[i].second);
-        }
-        out.push_back('}');
-        return;
-    }
-    }
-}
-
-// config (daemon.go:105, main.go:475-476): showConfig with an empty project
-// name, which is projectNames() then the stored project file of each. The
-// corpus fixture's projects directory is empty, so the listing has no entry
-// and nothing is printed. A named project (config -project P) and a non-empty
-// listing both need the project file reader, which this slice does not have:
-// the first is refused as an unknown flag would be (exit 2, usage text), the
-// second on stderr so a wrong body cannot pass as the file's bytes.
-int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    if (has_flag(args, "-project")) {
-        return usage_error("unknown flag -project for config: this slice does not read a project file");
-    }
-    std::string list_error;
-    const std::vector<std::string> names = project_names(cfg, list_error);
-    if (!list_error.empty()) {
-        write_fd(STDERR_FILENO, list_error + "\n");
-        return control::kExitFailure;
-    }
-    for (const std::string &name : names) {
-        write_fd(STDERR_FILENO, "# " + name + ": broken: config: project file " + name +
-                                    " is not read by this slice\n");
-    }
-    return names.empty() ? 0 : control::kExitFailure;
-}
-
-// A command's failure that the deferred func logs: G_LAST_ERROR is the Go
-// error's text, which is the record's message (Error() drops no newline, and
-// none of these texts has one).
+// The Go error's text of a command that failed: the deferred func's record
+// message (fail_with).
 int fail_with(const std::string &message) {
     g_last_error = message;
-    return control::kExitFailure;
+    return kExitFailure;
 }
 
-// One audit record with its command line redacted, as redactRecord writes it
-// (explain.go:397-418): an object is re-marshaled with sorted keys and no HTML
-// escaping; a record's "argv" that is still a list becomes the one-line command
-// summary; an "args" list becomes its argument count. The caller has already
-// checked that the line parses.
-std::string redact_record(const json::Value &record) {
-    std::vector<std::pair<std::string, json::Value>> fields = record.object();
-    auto command_summary = [](const std::vector<json::Value> &words) {
-        std::string out = !words.empty() && words[0].kind() == json::Value::Kind::String ? words[0].str() : std::string();
-        for (std::size_t i = 1; i < words.size(); ++i) {
-            if (words[i].kind() == json::Value::Kind::String && words[i - 1].kind() == json::Value::Kind::String &&
-                words[i - 1].str() == "-project") {
-                out += " -project " + words[i].str();
-                break;
+// explain.go's Record.str: a string as it is, an integer in decimal, a list or
+// object as fmt's %v, an absent or null field as "".
+std::string record_str(const json::Value &record, std::string_view key) {
+    const json::Value *field = record.field(key);
+    if (field == nullptr || field->kind() == json::Value::Kind::Null) {
+        return {};
+    }
+    switch (field->kind()) {
+    case json::Value::Kind::String:
+        return field->str();
+    case json::Value::Kind::Int:
+        return field->number_text();
+    default:
+        return {};
+    }
+}
+
+// The line logsOfRequest prints for one record: the record as the audit log
+// holds it, re-encoded by Go's json.Marshal of the decoded map (keys sorted,
+// Go's escapes). Nothing in it is rewritten for display, since the corpus
+// records no request whose line holds a command list of an earlier release;
+// a record reader that must redact one is explain's (-full-argv), which is not
+// ported.
+std::string record_text(const json::Value &record) {
+    auto quote = [](std::string_view s) { return slog_json_string(s); };
+    std::function<std::string(const json::Value &)> value = [&](const json::Value &v) -> std::string {
+        switch (v.kind()) {
+        case json::Value::Kind::Null:
+            return "null";
+        case json::Value::Kind::Bool:
+            return v.boolean() ? "true" : "false";
+        case json::Value::Kind::Int:
+            return v.number_text();
+        case json::Value::Kind::String:
+            return quote(v.str());
+        case json::Value::Kind::Array: {
+            std::string out = "[";
+            for (std::size_t i = 0; i < v.array().size(); ++i) {
+                if (i != 0) {
+                    out.push_back(',');
+                }
+                out += value(v.array()[i]);
             }
+            return out + "]";
         }
-        return out + " (" + std::to_string(words.empty() ? 0 : words.size() - 1) + " arguments; -full-argv shows them)";
+        case json::Value::Kind::Object: {
+            auto fields = v.object();
+            std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            std::string out = "{";
+            for (std::size_t i = 0; i < fields.size(); ++i) {
+                if (i != 0) {
+                    out.push_back(',');
+                }
+                out += quote(fields[i].first) + ":" + value(fields[i].second);
+            }
+            return out + "}";
+        }
+        }
+        return "null";
     };
-    for (auto &field : fields) {
-        if (field.second.kind() != json::Value::Kind::Array) {
-            continue;
-        }
-        if (field.first == "argv") {
-            field.second = json::Value::string(command_summary(field.second.array()));
-        } else if (field.first == "args") {
-            field.second = json::Value::string("(" + std::to_string(field.second.array().size()) +
-                                               " arguments; -full-argv shows them)");
-        }
-    }
+    return value(record);
+}
+
+// usageTemplate (main.go:25-81), copied from Go and filled by usage_text: the
+// program's name twice, the comma in "[path:," included.
+constexpr std::string_view kUsageTemplate =
+    "usage: %s <command> [-config FILE] [flags]\n"
+    "\n"
+    "  %s -version   print the release commit, build date, state format and whether test hooks are built in\n"
+    "\n"
+    "Every command reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.\n"
+    "\n"
+    "  init      create a config and its private directories (provision.sh)\n"
+    "  journal-points  print the kill points of every destructive action (R4 tests)\n"
+    "  check-quota-mount PATH\n"
+    "            fail (exit 1, with the fstab line needed) unless the filesystem\n"
+    "            holding PATH is mounted with usrquota (provision.sh, the unit)\n"
+    "  serve     run the OverlayFS snapshot plugin on the configured socket\n"
+    "  status    show configuration, head, pause flag, space and inventory\n"
+    "  head      print the published generation\n"
+    "  list      list snapshots (-usage adds bytes and inodes)\n"
+    "  run       commit a command's result in a mounted snapshot as NAME (up starts it to\n"
+    "            materialize a git base's source): run -commit NAME [-generation G] [-protect R]... -- cmd...\n"
+    "  sweep     reclaim unprotected snapshots: sweep [-apply] [-everything] [ROOT...]\n"
+    "  remove    delete one unprotected committed leaf: remove [-apply] NAME\n"
+    "  archive   write a committed snapshot as tar: archive -o FILE NAME\n"
+    "  restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME\n"
+    "  pin       hold a lease on NAME (an existing snapshot) while a command runs: pin NAME -- cmd...\n"
+    "  pause     refuse new builds: pause -reason TEXT\n"
+    "  resume    admit builds again\n"
+    "  daemon    run the plugin and serve clients on the config's control socket\n"
+    "  check-state  exit 0 if this release accepts the state format on disk (its own or an older one), non-zero naming both formats if not\n"
+    "  handover  PREFIX: hand the serving daemons over to the release PREFIX/current names (install.sh --activate, systemctl reload)\n"
+    "  generation  print the generation snapshot of the project's published line: generation -project P\n"
+    "\n"
+    "Projects (declared by overlayfs-pipeline.yml in the project's repository):\n"
+    "  up        converge a project to its file: up [-f FILE] [--source REPO] (--source: HEAD of REPO becomes the source of a new project\n"
+    "            or fast-forwards an existing one; its tree is checked out into a snapshot at path:,\n"
+    "            no project code runs)\n"
+    "  down      mark the project down: down PROJECT (operator: -project P -purge also deletes it)\n"
+    "  ps        one line per project\n"
+    "  config    print the stored project file: config [PROJECT]\n"
+    "  logs      audit records about a project: logs [-project P] (the last 200); logs [-full-argv] REQUEST (every record and the transcript of one request)\n"
+    "  explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT (who, when, phase, outcome, cause, snapshot)\n"
+    "  project   print the project's canonical repository and published ref: project -project P\n"
+    "  folder    agent folders: folder create --project P [--name N] [--base REV] | release ID | ls | status ID |\n"
+    "            rechain ID [--base REV] | lease ID | unlease ID  [--json]\n"
+    "  agent     inside a folder's sandbox: one request to the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT): agent OP ...\n"
+    "\n"
+    "Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,\n"
+    "explain, project, status, list, head, sweep (plan only) and folder\n"
+    "are sent to the daemon at $BUILD_SNAPSHOTTER_CONTROL (default\n"
+    "/run/overlayfs-pipeline/control.sock). Everything else is for operators, run\n"
+    "as the service user with -config.\n"
+    "\n"
+    "Internal (started by the engine itself, not for users): folder-mount,\n"
+    "folder-job, mount-worker, mount-worker-wait, fork-mount-helper,\n"
+    "build-exec-gate, request-supervisor, fs-read, audit-append, restore-runtime\n"
+    "(a project's restore after a store loss).\n"
+    "\n"
+    "Exit status: 0 success, 1 failure, 2 usage, 75 refused for now (paused, low\n"
+    "space, lock timeout); a failing build command keeps its own status.\n";
+
+// usageText (main.go:170-171): the template with the program's name twice.
+std::string usage_text() {
     std::string out;
-    append_corpus_json(out, json::Value::object(std::move(fields)));
-    return out;
+    const std::string name(kProgramName);
+    std::size_t start = 0;
+    while (true) {
+        const auto at = kUsageTemplate.find("%s", start);
+        if (at == std::string_view::npos) {
+            out.append(kUsageTemplate.substr(start));
+            return out;
+        }
+        out.append(kUsageTemplate.substr(start, at - start));
+        out += name;
+        start = at + 2;
+    }
 }
-
-// logs ID (daemon.go:106, main.go:477-484): logsOfRequest without -full-argv,
-// the audit records of one request and then its transcript.
-int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    constexpr std::string_view usage =
-        "logs takes -project P (its last 200 records) or one request id (all its records and its transcript)";
-    if (has_flag(args, "-full-argv")) {
-        return usage_error("unknown flag -full-argv for logs: this slice shows the records redacted");
-    }
-    if (args.size() != 1) {
-        return usage_error(usage);
-    }
-    const std::string &id = args[0];
-    const bool is_id = id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
-                           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                       });
-    if (!is_id) {
-        return usage_error(usage);
-    }
-    if (cfg.log_file.empty()) {
-        return fail_with("the config has no log_file");
-    }
-    // readAudit (explain.go:223-270): the rotations oldest first, then the
-    // live file. A rotation that is absent is skipped; the live file that
-    // cannot be opened is the command's error. A record is a line that parses
-    // as a JSON object.
-    std::vector<std::string> paths;
-    for (int i = std::max(cfg.log_keep, 0); i >= 1; --i) {
-        paths.push_back(cfg.log_file + "." + std::to_string(i));
-    }
-    paths.push_back(cfg.log_file);
-    std::vector<std::string> records;
-    for (std::size_t index = 0; index < paths.size(); ++index) {
-        const std::string &path = paths[index];
-        const bool live = index + 1 == paths.size();
-        bool missing = false;
-        const std::string data = read_file(path, &missing);
-        if (missing) {
-            continue;
-        }
-        if (data.empty() && live) {
-            auto meta = ovl::sys::stdfs::symlink_metadata(path);
-            if (!meta) {
-                return fail_with("read " + path + ": " + ovl::sys::stdfs::io_error_text(meta.error()));
-            }
-        }
-        std::size_t begin = 0;
-        while (begin < data.size()) {
-            const auto nl = data.find('\n', begin);
-            std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
-            begin = nl == std::string::npos ? data.size() : nl + 1;
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            if (line.empty()) {
-                continue;
-            }
-            auto parsed = json::parse(line);
-            if (!parsed || !parsed->is_object()) {
-                continue;
-            }
-            const json::Value *request = parsed->field("request");
-            if (request != nullptr && request->kind() == json::Value::Kind::String && request->str() == id) {
-                records.push_back(redact_record(*parsed));
-            }
-        }
-    }
-    const std::string transcript = join_path(join_path(dir_of(cfg.log_file), "requests"), id + ".log");
-    bool transcript_missing = false;
-    const std::string body = read_file(transcript, &transcript_missing);
-    for (const std::string &line : records) {
-        write_fd(STDOUT_FILENO, line + "\n");
-    }
-    if (!transcript_missing) {
-        write_fd(STDOUT_FILENO, "# transcript " + transcript + "\n" + body);
-        return 0;
-    }
-    if (records.empty()) {
-        return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file + " and no transcript (" +
-                         errno_path_error("open", transcript, ENOENT) + ")");
-    }
-    return 0;
-}
-
-} // namespace
-
-// ---------------------------------------------------------------------------
-// The request's log (main.go:405-420, 436; setupLogging in ops.go:82-148).
-//
-// The C++ stub child is the engine's first process of a daemon request. It
-// prints the request banner, and for a command that failed it writes the one
-// ERROR record the Go engine's deferred func writes: on the client's stderr in
-// slog's text format, then in the audit log in slog's JSON format, with time,
-// level, msg, the With attributes (component, op, request, invocation, pid) and
-// the record's own ("exit", the command's status).
-//
-// The request's transcript (<dir of log_file>/requests/<id>.log) is not kept
-// here. The only stderr a command of this slice writes is that one record,
-// which the audit log already holds, so a transcript would repeat it.
 
 namespace {
+
+// ---------------------------------------------------------------------------
+// The request's log (main.go's deferred logger.Error and flushClient).
+//
+// The Go engine's first process of a daemon request prints the request
+// banner, then a command that fails is followed by the one record the
+// deferred func writes: on the client's stderr and in the audit log. Nothing
+// a command prints reaches stdout before it succeeded (clientStdout is
+// written by flushClient), so a failing command leaves stdout empty.
 
 // The process's request while a command runs (request_main sets these): the id
 // the daemon chose, this process's invocation id and the command's op, the
 // three fields every record of it carries.
 std::string g_request_id;
-std::string g_invocation = control::new_request_id();
+std::string g_invocation;
 std::string g_op;
+EngineConfig *g_log_cfg = nullptr;
 
 std::string now_rfc3339() {
     const auto clock = sysx::realtime_clock();
@@ -1027,8 +1972,9 @@ std::string text_value(std::string_view text) {
 }
 
 // logger.Error(err, "exit", code) of the deferred func: the record on the
-// client's stderr, then in CFG's audit log.
-void log_error(const EngineConfig &cfg, std::string_view message, int exit_code) {
+// client's stderr, then in the audit log (the append is complete before this
+// returns, as flushAudit is before Go's process ends).
+void log_error(int exit_code) {
     const std::string when = now_rfc3339();
     const int pid = sysx::get_pid();
     const std::vector<std::pair<std::string, std::string>> base = {
@@ -1038,30 +1984,254 @@ void log_error(const EngineConfig &cfg, std::string_view message, int exit_code)
         {"invocation", g_invocation},
         {"pid", std::to_string(pid)},
     };
-    std::string text = "time=" + text_value(when) + " level=ERROR msg=" + text_value(message);
+    std::string text = "time=" + text_value(when) + " level=ERROR msg=" + text_value(g_last_error);
     for (const auto &item : base) {
         text += " " + item.first + "=" + text_value(item.second);
     }
     text += " exit=" + std::to_string(exit_code) + "\n";
     write_fd(STDERR_FILENO, text);
-    if (cfg.log_file.empty()) {
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"ERROR\",\"msg\":" + slog_json_string(message);
+    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"ERROR\",\"msg\":" + slog_json_string(g_last_error);
     for (const auto &item : base) {
         line += ",\"" + item.first + "\":" + slog_json_string(item.second);
     }
     line += ",\"exit\":" + std::to_string(exit_code) + "}\n";
-    auto fd = open_rotating_path(cfg.log_file, cfg.log_max_bytes, std::max(cfg.log_keep, 0), kAuditLogMode,
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                  std::chrono::milliseconds{5000});
     if (!fd) {
         return;
     }
-    write_fd(fd->as_raw_fd(), line);
+    (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
+
+
+// requestIDPattern (explain.go): ^[0-9a-f]{12}$.
+bool request_id_ok(std::string_view id) {
+    return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+// fullArgv (argv.go): ref -> the full command line, from the live argv file and
+// its log_keep rotations. A file the caller cannot read is the error Go names
+// (it reads the file the service wrote, 0600); a ref's list is kept as it is.
+std::expected<std::map<std::string, std::vector<std::string>>, std::string> full_argv(const EngineConfig &cfg) {
+    std::map<std::string, std::vector<std::string>> out;
+    const std::string base = argv_file_path(cfg.log_file);
+    std::vector<std::string> paths;
+    for (int32_t i = static_cast<int32_t>(cfg.log_keep); i >= 1; --i) {
+        paths.push_back(base + "." + std::to_string(i));
+    }
+    paths.push_back(base);
+    for (const std::string &path : paths) {
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            if (bytes.error() == ENOENT) {
+                continue;
+            }
+            return std::unexpected("full command lines are in " + path + ", readable by the service only: " +
+                                   ovl::sys::stdfs::io_error_text(bytes.error()));
+        }
+        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        std::size_t begin = 0;
+        while (begin <= data.size()) {
+            const auto nl = data.find('\n', begin);
+            const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            if (nl == std::string::npos) {
+                begin = data.size() + 1;
+            } else {
+                begin = nl + 1;
+            }
+            auto parsed = json::parse(line);
+            if (!parsed || !parsed->is_object()) {
+                continue;
+            }
+            const json::Value *ref = parsed->field("ref");
+            const json::Value *argv = parsed->field("argv");
+            if (ref == nullptr || ref->kind() != json::Value::Kind::String || ref->str().empty()) {
+                continue;
+            }
+            std::vector<std::string> words;
+            if (argv != nullptr && argv->kind() == json::Value::Kind::Array) {
+                for (const json::Value &word : argv->array()) {
+                    words.push_back(word.kind() == json::Value::Kind::String ? word.str() : std::string());
+                }
+            }
+            out[ref->str()] = std::move(words);
+        }
+    }
+    return out;
+}
+
+// The dispatcher's refusal (main.go:560-561, usageError): the message, the
+// whole usage text, then the record the deferred func writes (main.go:128
+// does not exempt a usage error). The record's message is Error(): the message
+// line and then the usage, which slog's text handler writes as one quoted
+// value spanning both lines, next to component= and exit=2. The corpus records
+// no wrong invocation of these commands against Go; both parts are Go's own
+// code paths.
+int usage_error(std::string_view message) {
+    const std::string usage = usage_text();
+    write_fd(STDERR_FILENO, std::string(message) + "\n" + usage);
+    g_last_error = std::string(message) + "\n" + usage;
+    log_error(kExitUsage);
+    g_recorded = true;
+    return kExitUsage;
+}
+
+// config (daemon.go:105, main.go:475-476): showConfig with an empty project
+// name, which is projectNames() then the stored project file of each. The
+// corpus fixture's projects directory is empty, so the listing has no entry
+// and nothing is printed. A named project (config PROJECT) and a non-empty
+// listing both need readTranscript's sibling, the stored file's writer, which
+// this slice does not port: the project is refused, and a stored project that
+// is listed is broken as status lists it, so a wrong body cannot pass as the
+// file's bytes.
+int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    std::vector<std::string> positional;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "-project") {
+            if (i + 1 >= args.size()) {
+                return usage_error("flag needs an argument: -project");
+            }
+            positional.push_back(args[++i]);
+            continue;
+        }
+        if (arg.starts_with("-project=")) {
+            positional.push_back(arg.substr(std::string("-project=").size()));
+            continue;
+        }
+        if (arg.starts_with("-") && arg != "-") {
+            return usage_error("flag provided but not defined: " + arg);
+        }
+        positional.push_back(arg);
+    }
+    std::string list_error;
+    const std::vector<std::string> names = project_names(cfg, list_error);
+    if (!list_error.empty()) {
+        return fail_with(list_error);
+    }
+    if (!positional.empty()) {
+        const std::string &name = positional[0];
+        if (positional.size() > 1) {
+            return usage_error("config takes at most one project name");
+        }
+        if (!ws::project_name_ok(name)) {
+            return usage_error("project name " + control::go_quote(ws::clip_client(name)) +
+                               " must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)");
+        }
+        return fail_with("config: the stored project file of " + name +
+                         " is not shown by this slice (the project file writer is not ported)");
+    }
+    int broken = 0;
+    for (const std::string &name : names) {
+        ++broken;
+        write_fd(STDERR_FILENO, "# " + name + ": broken: config: the stored project file of " + name +
+                                    " is not shown by this slice\n");
+    }
+    return broken == 0 ? 0 : kExitFailure;
+}
+
+// logs ID (daemon.go:106, main.go:477-479): logsOfRequest without -full-argv,
+// the audit records of one request and then its transcript.
+int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    constexpr std::string_view usage =
+        "logs takes -project P (its last 200 records) or one request id (all its records and its transcript)";
+    const bool full = has_flag(args, "-full-argv");
+    if (full) {
+        // fullArgv reads the service-only file; this port's requests write no
+        // file there, so the command stops where Go's stops when it cannot read
+        // one (logs -full-argv: ...). The corpus records no such call.
+        auto filled = full_argv(cfg);
+        if (!filled) {
+            return fail_with("logs -full-argv: " + filled.error());
+        }
+    }
+    // daemon.go's schema (logs): -full-argv is a bool flag, -project takes a
+    // value (this port answers only requests), and at most one positional,
+    // which is a request id. -project is refused before any output.
+    std::vector<std::string> positional;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "-full-argv") {
+            continue;
+        }
+        if (arg == "-project") {
+            return usage_error("unknown flag -project for logs: only the records of one request id are shown");
+        }
+        if (arg.starts_with("-project=")) {
+            return usage_error("unknown flag -project for logs: only the records of one request id are shown");
+        }
+        if (arg.starts_with("-") && arg != "-") {
+            return usage_error("unknown flag " + arg + " for logs");
+        }
+        positional.push_back(arg);
+    }
+    if (positional.size() != 1 || !request_id_ok(positional[0])) {
+        return usage_error(usage);
+    }
+    const std::string &id = positional[0];
+    if (cfg.log_file.empty()) {
+        return fail_with("the config has no log_file");
+    }
+    // readAudit (explain.go): the rotations oldest first, then the live file.
+    // A rotation the caller cannot open (other than missing) is skipped; the
+    // live file that cannot be opened is the command's error.
+    std::vector<std::string> paths;
+    for (int32_t i = static_cast<int32_t>(cfg.log_keep); i >= 1; --i) {
+        paths.push_back(cfg.log_file + "." + std::to_string(i));
+    }
+    paths.push_back(cfg.log_file);
+    std::vector<std::string> records;
+    for (const std::string &path : paths) {
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            if (bytes.error() == ENOENT) {
+                continue;
+            }
+            return fail_with("logs: open " + path + ": " + ovl::sys::stdfs::io_error_text(bytes.error()));
+        }
+        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        std::size_t begin = 0;
+        while (begin < data.size()) {
+            const auto nl = data.find('\n', begin);
+            const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            begin = nl == std::string::npos ? data.size() : nl + 1;
+            auto parsed = json::parse(line);
+            if (parsed && parsed->is_object() && record_str(*parsed, "request") == id) {
+                records.emplace_back(record_text(*parsed));
+            }
+        }
+    }
+    for (const std::string &line : records) {
+        write_fd(STDOUT_FILENO, line + "\n");
+    }
+    // What Go prints next is the transcript: '# transcript <path>' and the
+    // file's lines (explain.go logsOfRequest, the requests/<id>.log directory
+    // beside the audit log), which Go reads back through readTranscript to
+    // recompute the terminal a client saw. This port's request child writes no
+    // transcript, and printing a file as its lines would replace that reader
+    // with an identity, so the line is only named. The reader belongs to the
+    // slice that ports a command whose child writes a transcript.
+    const std::string transcript = join_path(join_path(dir_of(cfg.log_file), "requests"), id + ".log");
+    if (ovl::sys::stdfs::path_exists(transcript)) {
+        write_fd(STDOUT_FILENO, "# transcript " + transcript + " (not shown: the transcript reader is not ported)\n");
+    }
+    if (records.empty()) {
+        return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file +
+                         " and no transcript (open " + transcript + ": " + ovl::sys::stdfs::io_error_text(ENOENT) + ")");
+    }
+    return 0;
 }
 
 } // namespace
 
+// `--request <command> [flags...]`: the request child of the control server,
+// the engine's first process of a daemon request (setupLogging). Its stderr is
+// the client's; it prints the request banner and leaves stdout empty.
 int request_main(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[1]) != "--request") {
         write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
@@ -1072,23 +2242,32 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // An unknown command is refused before the config is read (main.go:346-349).
-    if (!domain_command(command)) {
-        return usage_error("unknown command " + control::go_quote(command));
-    }
-    auto cfg = load_config(sysx::get_env(kConfigEnv));
+    // A file or document that does not load at all is the loader's failure; a
+    // document validate refuses is the loader's record too, and the request
+    // stops there (Go's runtime gate refuses it with the same sentence). No
+    // banner and no second record: the loader wrote its own.
+    auto cfg = load_config_or_refusal(sysx::get_env(kConfigEnv));
     if (!cfg) {
-        write_fd(STDERR_FILENO, cfg.error() + "\n");
-        return 1;
+        write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        return kExitFailure;
     }
+    if (!cfg->error.empty()) {
+        write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
+        return kExitFailure;
+    }
+    g_log_cfg = &*cfg;
     g_request_id = sysx::get_env(control::kRequestEnv);
+    g_invocation = control::new_request_id();
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go:99-107).
+    // setupLogging's topOfRequest branch (ops.go): the id line, unless the
+    // client asked not to be told it.
     if (sysx::get_env(control::kRequestQuietEnv) != "1") {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
-    int code = control::kExitFailure;
+    g_last_error.clear();
+    g_recorded = false;
+    int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
     } else if (command == "ps") {
@@ -1102,16 +2281,83 @@ int request_main(int argc, char **argv) {
     } else if (command == "logs") {
         code = cmd_logs(*cfg, args);
     }
-    if (code != 0) {
-        // The command's own error text is the record's message (main.go:415).
-        log_error(*cfg, g_last_error.empty() ? "exit status " + std::to_string(code) : g_last_error, code);
+    if (code != 0 && !g_recorded) {
+        // A command that failed without naming its error leaves main.go's
+        // dispatch no error of its own, so the deferred func's record carries
+        // the exit status (logger.Error(err, "exit", code)).
+        g_last_error = "exit status " + std::to_string(code);
+        log_error(code);
     }
     return code;
 }
 
+
 bool domain_command(std::string_view name) {
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" || name == "logs";
 }
+
+// fill_config reads the fields of PARSED into a config at PATH and says whether
+// the document is complete enough to run a command. The flow below is one
+// sequence: load_config raises the whole floor on top of it, and
+// load_config_or_refusal returns it with the loader's own refusal inside.
+namespace {
+struct Filled {
+    EngineConfig cfg;
+    /// Every field a request needs (the paths, the thresholds) was present and
+    /// of its type, so a command can run even though validate refuses the
+    /// document for a value it does not accept (user_quota=sometimes).
+    bool complete = false;
+};
+
+Filled fill_config(const json::Value &parsed, std::string path) {
+    EngineConfig cfg;
+    cfg.path = std::move(path);
+    cfg.root = json_string(parsed.field("root"));
+    cfg.socket = json_string(parsed.field("socket"));
+    cfg.state = json_string(parsed.field("state"));
+    cfg.view = json_string(parsed.field("view"));
+    cfg.projects = json_string(parsed.field("projects"));
+    cfg.log_file = json_string(parsed.field("log_file"));
+    cfg.user_quota = json_string(parsed.field("user_quota"));
+    const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
+    const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
+    cfg.min_free_bytes = min_free < 0 ? 0 : static_cast<uint64_t>(min_free);
+    cfg.max_backend_bytes = max_backend < 0 ? 0 : static_cast<uint64_t>(max_backend);
+    if (const json::Value *paths = parsed.field("project_paths");
+        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
+        for (const json::Value &item : paths->array()) {
+            if (item.kind() == json::Value::Kind::String) {
+                cfg.project_paths.push_back(item.str());
+            }
+        }
+    }
+    cfg.log_max_bytes = static_cast<uint64_t>(json_int(parsed.field("log_max_bytes"), 0));
+    cfg.log_keep = static_cast<uint64_t>(json_int(parsed.field("log_keep"), 0));
+    const auto string_field = [&parsed](const char *name) {
+        const json::Value *field = parsed.field(name);
+        return field == nullptr || field->kind() == json::Value::Kind::String;
+    };
+    const auto int_field = [&parsed](const char *name) {
+        const json::Value *field = parsed.field(name);
+        return field == nullptr || field->kind() == json::Value::Kind::Int;
+    };
+    bool complete = true;
+    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "user_quota"}) {
+        complete = complete && string_field(name);
+    }
+    for (const char *name : {"min_free_bytes", "max_backend_bytes", "log_max_bytes", "log_keep"}) {
+        complete = complete && int_field(name);
+    }
+    if (const json::Value *paths = parsed.field("project_paths");
+        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
+        for (const json::Value &item : paths->array()) {
+            complete = complete && item.kind() == json::Value::Kind::String;
+        }
+    }
+    return Filled{std::move(cfg), complete};
+}
+
+} // namespace
 
 std::expected<EngineConfig, std::string> load_config(std::string path) {
     bool missing = false;
@@ -1125,40 +2371,90 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
         return std::unexpected("commands: parse config " + path + ": " +
                                (parsed ? std::string("not an object") : parsed.error()));
     }
-    EngineConfig cfg;
-    cfg.path = std::move(path);
-    cfg.root = json_string(parsed->field("root"));
-    cfg.socket = json_string(parsed->field("socket"));
-    cfg.state = json_string(parsed->field("state"));
-    cfg.view = json_string(parsed->field("view"));
-    cfg.projects = json_string(parsed->field("projects"));
-    cfg.log_file = json_string(parsed->field("log_file"));
-    // validate() refuses log_keep < 1 and log_max_bytes < 4096, so a config
-    // this slice accepts carries both; a file without them (which the engine
-    // refuses) gets init's defaults, never a zero bound that drops every byte.
-    cfg.log_keep = static_cast<int>(json_int(parsed->field("log_keep"), kDefaultLogKeep));
-    cfg.log_max_bytes = json_int(parsed->field("log_max_bytes"), kDefaultLogMaxBytes);
-    cfg.user_quota = json_string(parsed->field("user_quota"));
-    const int64_t min_free = json_int(parsed->field("min_free_bytes"), 0);
-    const int64_t max_backend = json_int(parsed->field("max_backend_bytes"), 0);
-    if (min_free < 0 || max_backend < 0) {
+    EngineConfig cfg = fill_config(*parsed, std::move(path)).cfg;
+    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
         return std::unexpected("commands: config " + cfg.path + ": min_free_bytes and max_backend_bytes must be >= 0");
     }
-    cfg.min_free_bytes = static_cast<uint64_t>(min_free);
-    cfg.max_backend_bytes = static_cast<uint64_t>(max_backend);
+    // Config.validate (config.go): user_quota is one of the three values.
+    // Refused here, as Go's config loader refuses it.
+    if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
+        // The sentence is not clipped here nor in config_loader_record: the
+        // record carries the whole loader error.
+        EngineConfig refused = cfg;
+        refused.error = "config loader: " + cfg.path +
+                        ": user_quota must be auto, required or off, got " + go_quote(cfg.user_quota);
+        refused.error_record = config_loader_record(cfg, refused.error);
+        return refused;
+    }
     if (cfg.root.empty() || cfg.state.empty() || cfg.socket.empty() || cfg.view.empty()) {
         return std::unexpected("commands: config " + cfg.path + " is missing root, socket, state or view");
     }
     return cfg;
 }
 
+std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path) {
+    // load_config without the raised floor: a document validate refuses still
+    // carries every path the request needs, so the loader's error goes into
+    // EngineConfig::error instead of replacing the document. The document is
+    // read ONCE here (field by field), so a file that changes underneath a run
+    // cannot make the document and its refusal disagree.
+    bool missing = false;
+    const std::string body = read_file(path, &missing);
+    if (missing || body.empty()) {
+        return std::unexpected("commands: read config " + path + ": " +
+                               (missing ? std::string("no such file") : std::string("empty")));
+    }
+    auto parsed = json::parse(body);
+    if (!parsed || !parsed->is_object()) {
+        return std::unexpected("commands: parse config " + path + ": " +
+                               (parsed ? std::string("not an object") : parsed.error()));
+    }
+    Filled filled = fill_config(*parsed, std::move(path));
+    if (!filled.complete) {
+        // A field a command reads has the wrong type: Go's encoding/json fails
+        // the load, and there is no document to run that command with.
+        return std::unexpected("config loader: " + filled.cfg.path + ": a field has the wrong type");
+    }
+    // The refusal in the order validate checks it (config.go validate).
+    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
+        return std::unexpected("commands: config " + filled.cfg.path +
+                               ": min_free_bytes and max_backend_bytes must be >= 0");
+    }
+    const std::string &quota = filled.cfg.user_quota;
+    if (quota != "auto" && quota != "required" && quota != "off") {
+        filled.cfg.error = "config loader: " + filled.cfg.path +
+                           ": user_quota must be auto, required or off, got " + go_quote(quota);
+        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
+    } else if (filled.cfg.root.empty() || filled.cfg.state.empty() || filled.cfg.socket.empty() ||
+               filled.cfg.view.empty()) {
+        return std::unexpected("commands: config " + filled.cfg.path + " is missing root, socket, state or view");
+    }
+    return filled.cfg;
+}
+
+std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
+    // daemon.go start: the file is read to place the record and the directories
+    // the daemon writes, but a document validate refuses does not stop it (Go
+    // reads the file again in each request child and refuses that request).
+    // Measured: a running Go daemon whose config was rewritten to
+    // user_quota=sometimes answers status with exit 1 and the loader's record.
+    // Only a file the loader cannot read at all keeps Go from starting.
+    return load_config_or_refusal(path);
+}
+
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (auto made = mkdir_all_0700(cfg.state); !made) {
         return std::unexpected("commands: create state: " + made.error().to_string());
     }
-    if (auto made = mkdir_all_0700(join_path(cfg.state, "leases")); !made) {
-        return std::unexpected("commands: create leases: " + made.error().to_string());
-    }
+    // No mkdir of <state>/leases: Go's start does not make it. Measured on
+    // this tree's Go daemon (workspaced -tags testhooks, fresh store at
+    // ~/scratch/wst/w7a7/leaseprobe/probe.py): after the start and a status,
+    // <state> holds .reserve boot-id daemon.json format_version space.json
+    // store-id and no leases, and the status omits lease_files. A lease
+    // directory that is there when the C++ daemon starts is counted as
+    // before (tests/protocol/status.golden records lease_files=0 from the Go
+    // daemon on an inited store); Go makes the directory in acquireLease
+    // (ops.go:301) and in init, never in the daemon's start.
     Layout layout;
     layout.root = cfg.root;
     layout.state = cfg.state;
@@ -1175,7 +2471,14 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (!drops) {
         return std::unexpected("commands: fill reserve counter: " + drops.error().to_string());
     }
-    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+    if (cfg.error.empty()) {
+        // Go's start does not build the reserve for a document its loader
+        // refuses: the refusal is validate's, found before the pool is filled.
+        // Filling it here put four 64 KiB spares into a state directory whose
+        // document names no root, and every later daemon on that directory
+        // walked them again (13.8 s in one measured start, hang/trace4.txt).
+        fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
@@ -1192,4 +2495,15 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     return {};
 }
 
+std::string config_refusal_text(const std::string &error) {
+    // The configuration is read before main.go's dispatch, in its config
+    // loader, so no request id is set and the package logger carries no
+    // op/request/invocation/pid: slog's TextHandler prints the message (the
+    // WHOLE loader sentence, as in config_loader_record) and the program as
+    // "component", and the loader's error wraps validate's sentence, which
+    // is not a usageError, so exitCode answers exitFailure.
+    if (error.starts_with("commands:")) {
+        return error + "\n";
+    }
+    return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
 } // namespace ws::commands

@@ -114,6 +114,40 @@ if [ ! -e "$fork_dir/src/sys/stdfs.cpp" ]; then
         die "run-tests: no fork sources: $checkout/third_party/fuse-overlayfs is not initialised and neither is $fork_dir. Initialise the submodule in the main checkout (git submodule update --init third_party/fuse-overlayfs); this script never does."
 fi
 
+# --- the test TMPDIR ---------------------------------------------------------
+#
+# Every test temp dir lives under TMPDIR (ws::test::TempDir refuses /tmp), and
+# it belongs to this build tree, not to a build directory inside it: one
+# <scratch>/t/<config>-<8 hex> per configuration, shared by every build root and
+# every agent on this machine. <scratch> is $OVERLAYFS_PIPELINE_SCRATCH, else
+# CHECKOUT/.scratch -- the two scratch roots cpp/CMakeLists.txt computes, and it
+# repeats this formula so a plain `ctest` in the build dir gets the same value.
+#
+# Why not $dir/tmp, which is where it was: length is a hard limit, not a
+# preference. A test binds its control socket at <temp dir>/s/control.sock or
+# <temp dir>/c.sock, and a socket path over 107 bytes is refused with EINVAL
+# (measured on this host, swarm/tmpx/socketlen: 107 binds, 108 does not). The
+# temp dir under TMPDIR is 25 bytes (/wscore-test-XXXXXX). The build root
+# /home/marcusmae/scratch/overlayfs-pipeline/swarm/tmpx/build makes:
+#   <build>/<config>/tmp   testhooks 73 -> s/control.sock 143, c.sock 108
+#                          release   71 -> s/control.sock 141, c.sock 106
+#   t/<config>-<8 hex>     testhooks 63 -> s/control.sock 133, c.sock 98
+#                          release   61 -> s/control.sock 131, c.sock 96
+# The control socket of ControlClient.CorpusAgainstGoDaemon has c.sock's
+# length. Handover's plugin socket has s/control.sock's: Go's daemon failed
+# "listen unix .../run/plugin.sock: bind: invalid argument" with the
+# build-root TMPDIR and listened with t/, its log in run3.log and run4.log.
+# temp_dir_test.cpp asserts s/control.sock stays under 108.
+#
+# The hash separates the build roots agents use on this machine; two agents
+# with the same scratch root and the same build root share one TMPDIR, and that
+# is their own collision to avoid by passing different --build-root values.
+#
+# Removed after the run, pass or fail, and recreated empty before it: this
+# script owns the directory, and a killed test's leftovers (a mount, a daemon of
+# a stale binary) must not meet the next run. A test binary started under it by
+# hand is removed with it.
+#
 # if/then, not `[ ... ] && ...`: under set -e a function whose last command is
 # a false test returns 1, and the caller aborts before cmake runs.
 configure_opts() {
@@ -122,6 +156,40 @@ configure_opts() {
     if [ "$c" = testhooks ]; then
         opts+=(-DWS_TESTHOOKS=ON)
     fi
+}
+
+# The 8 hex of sha1 of the build root, as printf/sha1sum/head -c 8 give it.
+build_root_hex() {
+    printf '%s' "$build_root" | sha1sum | head -c 8
+}
+
+# <scratch>/t/<config>-<8 hex>, recomputed from the values as they stand, so
+# the removal after the run deletes exactly the directory the run was given.
+test_tmpdir() {
+    printf '%s/t/%s-%s' "$scratch" "$1" "$(build_root_hex)"
+}
+
+# An empty directory for one configuration's tests (the comment above says
+# why). The name is checked first: rm -rf takes a variable, and an empty one
+# would be the caller's cwd.
+reset_test_tmpdir() {
+    local dir=$1 stale
+    case $dir in
+    /*/t/release-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | \
+        */t/testhooks-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) die "run-tests: the test TMPDIR $dir is not <scratch>/t/<config>-<8 hex>; refusing to empty it" ;;
+    esac
+    # Emptied, not deleted: deleting the root of a bind mount fails with EBUSY,
+    # emptying it refuses that mount with EXDEV. The first name a stale run left
+    # is named in the refusal, and -quit stops there.
+    if [ -d "$dir" ]; then
+        stale=$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || true
+        if [ -n "$stale" ]; then
+            rm -rf "$dir" ||
+                die "run-tests: emptying $dir failed; $stale is left from a killed run (a mount of a stale test?). Unmount it and rerun."
+        fi
+    fi
+    mkdir -p "$dir"
 }
 
 # A build directory never changes identity: the source tree it configured, or
@@ -166,11 +234,20 @@ for c in "${configs[@]}"; do
     check_cache "$dir" "$c"
     cmake -S "$srcdir" -B "$dir" "${opts[@]}" "-DCMAKE_BUILD_TYPE=$build_type"
     cmake --build "$dir" "-j$jobs"
+    run_tmpdir=$(test_tmpdir "$c")
+    printf 'run-tests: test-tmpdir=%s\n' "$run_tmpdir"
+    reset_test_tmpdir "$run_tmpdir"
     # -C names this configuration explicitly: ctest switches to multi-config as
     # soon as it is given --config, and Ninja then needs -C to find the tests.
+    # TMPDIR is not passed here: cpp/CMakeLists.txt gives every ctest test the
+    # one value test_tmpdir computes, so a plain ctest and this script agree.
     if ! ctest --test-dir "$dir" -C "$build_type" --output-on-failure "${ctest_args[@]}"; then
         failed+=("$c")
     fi
+    # Its test failure is ctest's to report above; this removal is this
+    # script's own leftover only, and under set -e a failed rm would end the
+    # run before the summary.
+    rm -rf "$run_tmpdir" || printf 'run-tests: could not remove the test TMPDIR %s (a mount of a killed test?)\n' "$run_tmpdir" >&2
 done
 
 elapsed=$(( ${EPOCHSECONDS:-$(date +%s)} - started ))

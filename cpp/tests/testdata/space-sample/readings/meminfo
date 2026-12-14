@@ -1,0 +1,13 @@
+MemTotal:       16311320 kB
+MemFree:         1234567 kB
+MemAvailable:    9876543 kB
+Buffers:          123456 kB
+Cached:          4567890 kB
+SwapCached:            0 kB
+Active:          5678901 kB
+Inactive:        2345678 kB
+SwapTotal:       8388604 kB
+SwapFree:        7340032 kB
+Zswap:                 0 kB
+Dirty:              1024 kB
+AnonPages:       3456789 kB

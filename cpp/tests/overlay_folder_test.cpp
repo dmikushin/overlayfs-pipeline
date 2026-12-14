@@ -19,6 +19,8 @@
 #include <unistd.h>
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -522,6 +524,181 @@ TEST(FolderTick, ReapsACleanIdleGitFolderAndNotAnOverlay) {
     EXPECT_EQ(reaped->text["reap"], "removed");
     auto gone = ws::load_folder(layout, "g");
     EXPECT_FALSE(gone);
+}
+
+// idle_hours is Go's float64 in the printed map and in slog's audit line, so
+// its text is encoding/json's. cpp/tests/goldens/idle_reap_probe.go recorded
+// what go1.27.1 writes for each value; std::to_string wrote 25.000000 where Go
+// writes 25, and 24.999999 where Go writes 24.99999999972222.
+TEST(FolderTick, IdleHoursIsEncodingJsonText) {
+    const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/idle-reap.golden");
+    ASSERT_FALSE(golden.empty()) << "missing idle-reap.golden";
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    ws::LifecycleWorld world = world_of(layout);
+    ws::FolderRecord git;
+    git.id = "g";
+    git.project = "p";
+    git.kind = "git";
+    git.store = layout.root + "/folders/g";
+    git.git = ws::FolderGit{};
+    git.git->repo = dir.path() + "/no-repo";
+    git.git->shadow = ws::FolderShadow{};
+    git.git->shadow->clean = true;
+    git.git->shadow->stamp = INT64_C(0x7fffffffffffffff);
+    std::filesystem::create_directories(git.store + "/upper");
+    write_file(git.store + "/upper/f", "a\n");
+    ASSERT_TRUE(ws::save_folder(layout, git));
+    const std::int64_t stamp = ws::folder_stamp(git);
+    int checked = 0;
+    int slog_checked = 0;
+    std::size_t start = 0;
+    while (start < golden.size()) {
+        std::size_t end = golden.find('\n', start);
+        if (end == std::string::npos) {
+            end = golden.size();
+        }
+        const std::string line = golden.substr(start, end - start);
+        start = end + 1;
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        const auto sp1 = line.find(' ');
+        const auto sp2 = line.find(' ', sp1 + 1);
+        ASSERT_NE(sp2, std::string::npos) << line;
+        const std::string kind = line.substr(0, sp1);
+        const std::uint64_t bits = std::stoull(line.substr(sp1 + 1, sp2 - sp1 - 1), nullptr, 16);
+        const std::string want = line.substr(sp2 + 1);
+        SCOPED_TRACE(line);
+        if (kind == "slog") {
+            // The audit line holds idle_hours as KindFloat, and the session
+            // renders KindFloat with json_float_text (audit.cpp encode_attr);
+            // JsonParityMatchesGoProbe pins that text against json.Marshal.
+            const std::string got = ws::json_float_text(std::bit_cast<double>(bits));
+            if (want.starts_with("\"!ERROR")) {
+                // Measured difference, not equal to Go: Go 1.27 names the value
+                // ("+Inf", "-Inf", "NaN"), json_float_text writes the shared
+                // text without it. Not this slice's to change; named here so
+                // the golden shows it.
+                EXPECT_EQ(got, "\"!ERROR:json: unsupported value\"") << "Go writes " << want;
+            } else {
+                EXPECT_EQ(got, want);
+            }
+            ++slog_checked;
+            continue;
+        }
+        if (kind == "roundtrip") {
+            // The printed line holds the idle after stamp + idle*3.6e12 ns, so
+            // this row is what entry_json writes for that start value.
+            if (want.starts_with("refused")) {
+                continue; // Go's map marshal would fail; the slog rows carry the text
+            }
+            const double idle = std::bit_cast<double>(bits);
+            SCOPED_TRACE(line);
+            if (idle == 0) {
+                continue; // 0 and -0 both land on a zero stamp, which prints "0" (the slog rows checked -0)
+            }
+            // idle_hours divides by 3600.0 * 1000000000.0, and 3.6e12 is a
+            // different double: the stamp must use the implementation's.
+            const std::int64_t now = stamp + static_cast<std::int64_t>(idle * 3600.0 * 1000000000.0);
+            // hours 0 is never reap: the entry prints idle, no reaper runs.
+            // idle_hours is the entry's last key, so its JSON text ends at "}".
+            const ws::TickReport report = ws::folder_tick(world, "g", false, 0, now);
+            const std::string field = "\"idle_hours\":" + want + "}";
+            EXPECT_NE(report.printed.find(field), std::string::npos) << "want " << field << " in " << report.printed;
+            EXPECT_EQ(report.printed.find("\"idle_hours\":\""), std::string::npos)
+                << "a quoted idle_hours is a string, not Go's number: " << report.printed;
+            ++checked;
+            continue;
+        }
+        ASSERT_EQ(kind, "json") << line;
+        if (want.starts_with("refused")) {
+            // encoding/json refuses Inf and NaN; json_float_text writes slog's
+            // refusal text for them, so folderTick's map marshal would fail in
+            // Go and the folder's entry carries no number here either.
+            EXPECT_NE(ws::json_float_text(std::bit_cast<double>(bits)).find("!ERROR"), std::string::npos) << line;
+            continue;
+        }
+    }
+    // Nonzero roundtrip rows are printed; the zero ones (0 and -0) land on a
+    // zero stamp and the slog rows carry their text. Counted from the golden so
+    // a new row updates one place.
+    int roundtrip_rows = 0;
+    for (std::size_t at = golden.find("\nroundtrip "); at != std::string::npos;
+         at = golden.find("\nroundtrip ", at + 1)) {
+        const auto sp = golden.find(' ', at + 1 + std::string("roundtrip ").size());
+        const std::uint64_t bits =
+            std::stoull(golden.substr(at + std::string("\nroundtrip ").size(), sp - (at + std::string("\nroundtrip ").size())),
+                        nullptr, 16);
+        if (bits != 0 && bits != 0x8000000000000000ULL) {
+            ++roundtrip_rows;
+        }
+    }
+    EXPECT_GT(roundtrip_rows, 0);
+    EXPECT_EQ(checked, roundtrip_rows);
+    EXPECT_EQ(slog_checked, 17);
+}
+
+// folderTickAfter's lease line: the folder is kept while a live lease holds it,
+// and the audit sink hears "leased by ..." with Go's attributes and no project
+// (folderReap's lines have one).
+struct TickLeaseSink final : ws::AuditRecordSink {
+    std::vector<std::pair<std::string, std::vector<ws::Attr>>> calls;
+    void record(ws::Level, std::string_view message, std::vector<ws::Attr> attrs) override {
+        calls.emplace_back(std::string(message), std::move(attrs));
+    }
+};
+
+TEST(FolderTick, LeaseKeepIsAudited) {
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    ws::LifecycleWorld world = world_of(layout);
+    TickLeaseSink sink;
+    world.audit = &sink;
+    ws::FolderRecord git;
+    git.id = "g";
+    git.project = "p";
+    git.kind = "git";
+    git.store = layout.root + "/folders/g";
+    git.git = ws::FolderGit{};
+    git.git->repo = dir.path() + "/no-repo";
+    git.git->shadow = ws::FolderShadow{};
+    git.git->shadow->clean = true;
+    git.git->shadow->stamp = INT64_C(0x7fffffffffffffff);
+    git.lease = ws::FolderLease{};
+    git.lease->pid = ::getpid();
+    git.lease->start = proc_start_of("/proc/self/stat");
+    git.lease->uid = ::getuid();
+    git.lease->label = "agent";
+    git.lease->at = "now";
+    const ws::sysx::Realtime wall = ws::sysx::realtime_clock();
+    git.lease->renewed = wall.sec * 1000000000LL + wall.nsec;
+    std::filesystem::create_directories(git.store + "/upper");
+    ASSERT_TRUE(ws::save_folder(layout, git));
+    const std::int64_t idle_now = ws::folder_stamp(git) + 25LL * 3'600'000'000'000LL;
+    auto leased = ws::folder_tick_one(world, "g", 24, idle_now);
+    ASSERT_TRUE(leased) << leased.error().to_string();
+    ASSERT_EQ(leased->text.count("reap"), 1u);
+    ASSERT_EQ(sink.calls.size(), 1u);
+    EXPECT_EQ(sink.calls[0].first, "folder reaper: idle folder kept");
+    const std::vector<ws::Attr> &attrs = sink.calls[0].second;
+    // Go's lease line (folder_shadow.go:563) carries no shadow, even with one recorded.
+    ASSERT_EQ(attrs.size(), 4u);
+    EXPECT_EQ(attrs[0].key, "folder");
+    EXPECT_EQ(attrs[0].text, "g");
+    EXPECT_EQ(attrs[1].key, "idle_hours");
+    EXPECT_EQ(attrs[1].kind, ws::Attr::Kind::Float);
+    EXPECT_GT(attrs[1].f, 24.0);
+    EXPECT_EQ(attrs[2].key, "idle_reap_hours");
+    EXPECT_EQ(attrs[2].kind, ws::Attr::Kind::Float);
+    EXPECT_EQ(attrs[2].f, 24.0);
+    EXPECT_EQ(attrs[3].key, "reason");
+    EXPECT_EQ(attrs[3].text, "leased by " + leased->text["lease"]);
+    // A fresh folder is not kept and writes nothing.
+    auto fresh = ws::folder_tick_one(world, "g", 24, ws::folder_stamp(git));
+    ASSERT_TRUE(fresh) << fresh.error().to_string();
+    EXPECT_EQ(fresh->text.count("reap"), 0u);
+    EXPECT_EQ(sink.calls.size(), 1u);
 }
 
 TEST(FolderTick, BusyPendingAndRecordedLoss) {

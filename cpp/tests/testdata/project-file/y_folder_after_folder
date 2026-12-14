@@ -1,0 +1,6 @@
+version: 1
+project: demo
+folder:
+  max_upper_bytes: 1G
+folder:
+  trash_max_bytes: 1G

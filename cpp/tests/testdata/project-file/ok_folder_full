@@ -1,0 +1,12 @@
+version: 1
+project: demo
+folder:
+  max_upper_bytes: 64G
+  trash_max_bytes: 1GiB
+  build_dirs:
+    - build
+    - out/obj
+  ignored_work:
+    - '*.o'
+  idle_reap_hours: 24
+  lease_idle_seconds: 300

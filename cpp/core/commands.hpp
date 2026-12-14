@@ -4,9 +4,9 @@
 // ruling R8): status, ps, list, head, config, logs. The Go sources are
 // status.go, git_source.go ps, gc.go list, publication.go readHead,
 // daemon.go's dispatch of config and logs (main.go:475-484), explain.go
-// logsOfRequest, and the request banner plus the final audit record in
-// ops.go setupLogging / main.go's deferred logger.Error. Other commands stay
-// the stub child.
+// logsOfRequest and readAudit, and the request banner plus the failure record
+// in ops.go setupLogging / main.go's deferred logger.Error. Other commands
+// stay the stub child.
 
 #pragma once
 
@@ -15,6 +15,7 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ws::commands {
 
@@ -32,8 +33,25 @@ struct EngineConfig {
     std::string user_quota;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
-    int log_keep = 0;
-    int64_t log_max_bytes = 0;
+    /// log_max_bytes truncates the audit log and one request transcript (Go's
+    /// LogMaxBytes); log_keep is how many rotated logs (and, multiplied by
+    /// log_max_bytes, the budget of the request transcripts) the reader walks
+    /// (Go's LogKeep).
+    uint64_t log_max_bytes = 0;
+    uint64_t log_keep = 0;
+    /// project_paths (Go's Config ProjectPaths): the directories a project
+    /// file's path must lie under.
+    std::vector<std::string> project_paths;
+    /// error is the loader's own refusal (Go's "config loader: <path>: ...")
+    /// when the document the daemon was given is not acceptable. Go reads the
+    /// file inside every request child, so its daemon keeps serving and each
+    /// request answers exit 75 with this text; this program refuses to serve
+    /// that document and says so. Empty when the document loaded.
+    std::string error;
+    /// error_record is stderr's text when `error` is the config loader's own
+    /// record (slog text with time=, level=ERROR, msg=, component=, exit=);
+    /// what the request child prints verbatim instead of wrapping it again.
+    std::string error_record;
 };
 
 /// status, ps, list, head, config, logs. The request child runs these; every
@@ -42,6 +60,12 @@ bool domain_command(std::string_view name);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+
+/// load_config without the raised floor, for a caller that must not lose the
+/// document: a file that does not parse, and a document validate refuses,
+/// become EngineConfig::error with the other fields still read; only a file
+/// that cannot be read is an error.
+std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path);
 
 /// What the Go daemon writes before it serves: daemon.json, the reserve pool
 /// (fillReserve: counter and four spares), an empty snapshot store, the lease
@@ -53,5 +77,21 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.
 int request_main(int argc, char **argv);
+
+/// The config loader's refusal as this program states it: one slog text record
+/// at level=ERROR with the WHOLE sentence (Go's loader error reaches
+/// main.go:134's logger.Error unclipped), the program as "component" and
+/// exit=1, since Go's loader logs through the package logger before dispatch
+/// runs; a sentence this program wrote itself (prefix "commands:") keeps its
+/// plain line. Called by the request child and by the server's own start.
+std::string config_refusal_text(const std::string &error);
+
+/// load_serving_config reads the daemon's document at PATH the way the Go
+/// daemon's start does: a document that does not parse, or that validate
+/// refuses, does not stop the daemon (Go reads the file again in every
+/// request and refuses the request instead). Only a file that cannot be read
+/// at all is returned as an error; otherwise the config carries the loader's
+/// refusal in `error` and every request answers exit 1 with the record.
+std::expected<EngineConfig, std::string> load_serving_config(const std::string &path);
 
 } // namespace ws::commands

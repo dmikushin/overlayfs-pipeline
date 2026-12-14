@@ -1,0 +1,63 @@
+go float "3.25"       -> 3.25 err=false
+go float "25.5"       -> 25.5 err=false
+go float "0.00"       -> 0 err=false
+go float "1e3"        -> 1000 err=false
+go float "1E-3"       -> 0.001 err=false
+go float "+2.5"       -> 2.5 err=false
+go float "-0.5"       -> -0.5 err=false
+go float "0x1p-2"     -> 0.25 err=false
+go float "0x1.8p1"    -> 3 err=false
+go float ".5"         -> 0.5 err=false
+go float "5."         -> 5 err=false
+go float "inf"        -> +Inf err=false
+go float "Inf"        -> +Inf err=false
+go float "+Inf"       -> +Inf err=false
+go float "INF"        -> +Inf err=false
+go float "-Inf"       -> -Inf err=false
+go float "infinity"   -> +Inf err=false
+go float "Infinity"   -> +Inf err=false
+go float "+Infinity"  -> +Inf err=false
+go float "nan"        -> NaN err=false
+go float "NaN"        -> NaN err=false
+go float "1_000.5"    -> 1000.5 err=false
+go float "1,5"        -> 0 err=true
+go float ""           -> 0 err=true
+go float "."          -> 0 err=true
+go float "e3"         -> 0 err=true
+go float "1e"         -> 0 err=true
+go float "0.00avg60"  -> 0 err=true
+go float "12.5x"      -> 0 err=true
+go space 0x0020 true
+go space 0x0009 true
+go space 0x000a true
+go space 0x000b true
+go space 0x000c true
+go space 0x000d true
+go space 0x0085 true
+go space 0x00a0 true
+go space 0x1680 true
+go space 0x2000 true
+go space 0x200a true
+go space 0x2028 true
+go space 0x2029 true
+go space 0x202f true
+go space 0x205f true
+go space 0x3000 true
+go space 0x180e false
+go space 0x200b false
+go uint " 17179869184\n" -> 17179869184 err=false
+go uint "max\n"          -> 0 err=true
+go uint "17179869184 "   -> 17179869184 err=false
+go uint "\n5\n"          -> 5 err=false
+go uint "0x10\n"         -> 0 err=true
+go uint "+5\n"           -> 0 err=true
+go uint "-5\n"           -> 0 err=true
+go uint "5 6\n"          -> 0 err=true
+go atoi "2500"     -> 2500 err=false
+go atoi "007"      -> 7 err=false
+go atoi "+7"       -> 7 err=false
+go atoi "-7"       -> -7 err=false
+go atoi "0x10"     -> 0 err=true
+go atoi " 42 "     -> 42 err=false
+go atoi "42.0"     -> 0 err=true
+go atoi ""         -> 0 err=true
