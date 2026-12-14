@@ -125,16 +125,19 @@ fi
 #
 # Why not $dir/tmp, which is where it was: length is a hard limit, not a
 # preference. A test binds its control socket at <temp dir>/s/control.sock or
-# <temp dir>/c.sock, and sockaddr_un.sun_path holds 107 bytes. Under a build
-# root of 59 characters (swarm/tmpx/build) testhooks' TMPDIR was 50 characters
-# and its socket paths came out 107 characters long, the length bind refuses
-# with EINVAL; release's came out 105 and passed. Measured with those build
-# roots, sunk into a 48-character scratch root:
-#   build/<config>/tmp      50-byte TMPDIR -> s/control.sock 107 (refused), 99
-#   t/testhooks-<8 hex>     TMPDIR 62      -> s/control.sock 97, c.sock 89
-#   t/release-<8 hex>       TMPDIR 59      -> s/control.sock 94, c.sock 86
-# /wscore-test-XXXXXX is 24 bytes and the longest suffix a test adds is
-# /s/control.sock, 16; temp_dir_test.cpp asserts the result stays under 108.
+# <temp dir>/c.sock, and a socket path over 107 bytes is refused with EINVAL
+# (measured on this host, swarm/tmpx/socketlen: 107 binds, 108 does not). The
+# temp dir under TMPDIR is 25 bytes (/wscore-test-XXXXXX). The build root
+# /home/marcusmae/scratch/overlayfs-pipeline/swarm/tmpx/build makes:
+#   <build>/<config>/tmp   testhooks 73 -> s/control.sock 143, c.sock 108
+#                          release   71 -> s/control.sock 141, c.sock 106
+#   t/<config>-<8 hex>     testhooks 63 -> s/control.sock 133, c.sock 98
+#                          release   61 -> s/control.sock 131, c.sock 96
+# The control socket of ControlClient.CorpusAgainstGoDaemon has c.sock's
+# length. Handover's plugin socket has s/control.sock's: Go's daemon failed
+# "listen unix .../run/plugin.sock: bind: invalid argument" with the
+# build-root TMPDIR and listened with t/, its log in run3.log and run4.log.
+# temp_dir_test.cpp asserts s/control.sock stays under 108.
 #
 # The hash separates the build roots agents use on this machine; two agents
 # with the same scratch root and the same build root share one TMPDIR, and that
