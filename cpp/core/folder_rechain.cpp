@@ -1025,43 +1025,6 @@ std::expected<RechainReport, IoError> rechain_apply(const Runner &runner, const 
                           std::move(dropped), std::move(*touched), bytes);
 }
 
-FolderGit git_from(const json::Value &value) {
-    FolderGit git;
-    auto str = [&](const char *key) {
-        const json::Value *field = value.field(key);
-        return field && field->kind() == json::Value::Kind::String ? field->str() : std::string();
-    };
-    git.base = str("base");
-    git.gen_commit = str("gen_commit");
-    git.head = str("head");
-    git.repo = str("repo");
-    git.empty_hooks = str("empty_hooks");
-    git.canonical = str("canonical");
-    if (const json::Value *n = value.field("rechains")) {
-        git.rechains = n->integer();
-    }
-    if (const json::Value *conflicts = value.field("conflicts")) {
-        for (const json::Value &item : conflicts->array()) {
-            git.conflicts.push_back(item.str());
-        }
-    }
-    if (const json::Value *cleaned = value.field("cleaned")) {
-        FolderCleaned item;
-        item.base = cleaned->field("base") ? cleaned->field("base")->str() : "";
-        item.files = cleaned->field("files") ? cleaned->field("files")->integer() : 0;
-        item.bytes = cleaned->field("bytes") ? cleaned->field("bytes")->integer() : 0;
-        git.cleaned = item;
-    }
-    if (const json::Value *waiting = value.field("waiting_rechain")) {
-        FolderWaiting item;
-        item.at = waiting->field("at") ? waiting->field("at")->str() : "";
-        item.reason = waiting->field("reason") ? waiting->field("reason")->str() : "";
-        item.base = waiting->field("base") ? waiting->field("base")->str() : "";
-        git.waiting_rechain = item;
-    }
-    return git;
-}
-
 std::expected<ovl::sys::UniqueFd, IoError> lock_folder(const Layout &layout, std::string_view id) {
     const std::string dir = join_path(layout.state, "locks");
     auto made = ovl::sys::stdfs::create_dir_all(dir);
@@ -1414,48 +1377,16 @@ std::expected<void, IoError> save_folder_record(const Layout &layout, const Fold
 }
 
 std::expected<FolderRecord, IoError> load_folder_record(const Layout &layout, std::string_view id) {
-    auto text = read_bytes(folder_record_path(layout, id));
+    // parse_folder_record_json is loadFolder's json.Unmarshal: the whole
+    // struct, pending, lost, restored and lease included. This loader read a
+    // hand-listed subset and dropped those four, so a record written with a
+    // pending job (a restore after a store loss) read back with none.
+    const std::string path = folder_record_path(layout, id);
+    auto text = read_bytes(path);
     if (!text) {
         return std::unexpected(text.error());
     }
-    auto parsed = json::parse(*text);
-    if (!parsed) {
-        return std::unexpected(fail(EINVAL, parsed.error()));
-    }
-    FolderRecord record;
-    auto str = [&](const char *key) {
-        const json::Value *field = parsed->field(key);
-        return field && field->kind() == json::Value::Kind::String ? field->str() : std::string();
-    };
-    record.id = str("id");
-    record.project = str("project");
-    record.owner_uid = parsed->field("owner_uid") ? parsed->field("owner_uid")->integer() : 0;
-    record.owner_gid = parsed->field("owner_gid") ? parsed->field("owner_gid")->integer() : 0;
-    record.kind = str("kind");
-    record.generation = str("generation");
-    if (const json::Value *lowers = parsed->field("lowers")) {
-        for (const json::Value &item : lowers->array()) {
-            record.lowers.push_back(item.str());
-        }
-    }
-    record.view = str("view");
-    record.views = parsed->field("views") ? parsed->field("views")->integer() : 0;
-    record.mount = str("mount");
-    record.store = str("store");
-    if (const json::Value *dirs = parsed->field("build_dirs")) {
-        for (const json::Value &item : dirs->array()) {
-            record.build_dirs.push_back(item.str());
-        }
-    }
-    if (const json::Value *work = parsed->field("ignored_work")) {
-        for (const json::Value &item : work->array()) {
-            record.ignored_work.push_back(item.str());
-        }
-    }
-    if (const json::Value *git = parsed->field("git")) {
-        record.git = git_from(*git);
-    }
-    return record;
+    return parse_folder_record_json(*text, path);
 }
 
 std::expected<RechainRun, IoError> run_rechain(const FolderRecord &record, const std::string &fuse, std::string_view mode,

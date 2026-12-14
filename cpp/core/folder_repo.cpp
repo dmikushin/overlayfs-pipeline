@@ -17,6 +17,7 @@
 #include "sys/stdfs.hpp"
 #include "sys/xattr.hpp"
 
+#include <cstdio>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <sys/file.h>
@@ -1241,6 +1242,60 @@ std::expected<ServiceGitRun, IoError> service_git_output_status(const FolderReco
                           trim_space(ran.err)));
     }
     return ServiceGitRun{ran.code, ran.out, ran.err};
+}
+
+std::expected<ServiceGitRun, IoError> service_git_output_status_at_objects(const FolderRecord &folder,
+                                                                          std::string_view gitdir,
+                                                                          const std::vector<std::string> &alternates,
+                                                                          const std::string &object_dir,
+                                                                          const std::vector<std::string> &args) {
+    // service_git_output_status with Go's gitEnv object directory: git writes
+    // what the run makes there, and reads it there too.
+    auto env = folder_git_env(gitdir, alternates);
+    env.push_back("GIT_NO_LAZY_FETCH=1");
+    env.push_back("GIT_NO_REPLACE_OBJECTS=1");
+    env.push_back("GIT_OBJECT_DIRECTORY=" + object_dir);
+    const auto ran = run_git(service_git_argv(folder, args), env, {});
+    if (ran.code < 0) {
+        std::string joined;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (i != 0) {
+                joined.push_back(' ');
+            }
+            joined.append(args[i]);
+        }
+        return std::unexpected(
+            fail(EIO, "folder " + folder.id + ": git " + joined + ": exit status " + std::to_string(ran.code) + ": " +
+                          trim_space(ran.err)));
+    }
+    return ServiceGitRun{ran.code, ran.out, ran.err};
+}
+
+std::expected<std::string, IoError> service_git_output_at_objects(const FolderRecord &folder, std::string_view gitdir,
+                                                                 const std::vector<std::string> &alternates,
+                                                                 const std::string &object_dir,
+                                                                 const std::vector<std::string> &args) {
+    auto env = folder_git_env(gitdir, alternates);
+    env.push_back("GIT_NO_LAZY_FETCH=1");
+    env.push_back("GIT_NO_REPLACE_OBJECTS=1");
+    // Go's gitEnv: GIT_OBJECT_DIRECTORY is where git WRITES what the run makes
+    // (the plan's commits and trees). An alternate alone only lets git READ
+    // there, so the plan's objects stayed outside every store the view names.
+    env.push_back("GIT_OBJECT_DIRECTORY=" + object_dir);
+    const auto ran = run_git(service_git_argv(folder, args), env, {});
+    if (ran.code != 0) {
+        std::string joined;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (i != 0) {
+                joined.push_back(' ');
+            }
+            joined.append(args[i]);
+        }
+        return std::unexpected(fail(ran.code < 0 ? EIO : ran.code,
+                                    "folder " + folder.id + ": git " + joined + ": exit status " +
+                                        std::to_string(ran.code) + ": " + trim_space(ran.err)));
+    }
+    return trim_space(ran.out);
 }
 
 std::expected<std::string, IoError> service_git_output_at(const FolderRecord &folder, std::string_view gitdir,

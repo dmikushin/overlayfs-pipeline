@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// A fresh process for the restore's kill points, and for the recovery a kill
-// is finished by. The test seeds ROOT and the folder record (state=<ROOT>/state)
-// and runs one of:
-//   run ROOT      the restore job (ws::run_restore_job), the report on stdout
-//   recover ROOT  what the next daemon start does (Go's recoverRestore): the
-//                 folder restore journal rests -> the folder pass's recovery
-//                 (ws::folder_tick_one, whose recover_restore runs
-//                 restore_lost and its rerun with the plan left in place); the
-//                 record still pending -> restore_lost itself, which journals
-//                 and reruns.
+// A fresh process for the restore's kill points, and for the recovery that
+// finishes a kill. The test seeds ROOT and the folder record (state=<ROOT>/state,
+// id f) and runs one of:
+//   run ROOT      the restore job (ws::run_restore_job with the record's
+//                 pending old_base, as folderRestoreJob runs it); the report
+//                 goes to stdout.
+//   recover ROOT  what the next daemon start does (Go's recoverRestore; the
+//                 decisions are finish_a_killed_restore's, below).
+
+#include <sys/stat.h>
 
 #include <fstream>
 #include <iostream>
@@ -21,8 +21,6 @@
 #include "core/folder_restore.hpp"
 #include "core/folder_shadow.hpp"
 #include "core/folder_tick.hpp"
-#include "core/folder_restore_state.hpp"
-#include <cstdio>
 
 namespace {
 
@@ -40,19 +38,39 @@ std::map<std::string, std::string> load_world(const std::string &path) {
     return out;
 }
 
-// restore_lost_world: the recovery for a record still pending its restore. The
-// host is empty, which restore_lost accepts (no view to prepare, no mount to
-// start: the fixture has neither).
-int recover_pending(const std::string &root) {
-    ws::Layout layout;
-    layout.state = root + "/state";
+// finish_a_killed_restore: what the next daemon start does for a restore a
+// SIGKILL interrupted (Go's recoverRestore, folder_shadow.go:787, through
+// folderRestoreLost). A plan in the store means the store-loss recovery
+// reached the job and the job was killed inside it; the plan is that job's
+// state, so the job is run again, which reads the plan and resumes it (the
+// restore resumed is idempotent). The restore's three kill points all follow
+// the plan's rename, so every one of them leaves it. With no plan nothing of
+// the restore started; restore_lost then finds the store's upper gone (the
+// fixture's store loss) and reports the folder lost, which writes no plan
+// and leaves the record's pending in place. That report is the job's, which
+// recoverRestore does not print; this child prints what it can and the test
+// compares the folder's state, not a recovery report.
+int finish_a_killed_restore(const ws::Layout &layout) {
     auto record = ws::load_folder_record(layout, "f");
     if (!record) {
         std::cerr << "load: " << record.error().to_string() << "\n";
         return 1;
     }
-    const std::string why = record->lost ? record->lost->reason : std::string();
-    auto ran = ws::restore_lost(layout, *record, why);
+    struct stat plan_st {};
+    if (::stat((record->store + "/rechain-plan/plan.json").c_str(), &plan_st) == 0) {
+        // folderRestoreJob runs the job with r.Pending.OldBase; the plan is
+        // resumed from the record's pending, which folderRestoreLost leaves in
+        // place until the job returns.
+        const std::string old_base = record->pending ? record->pending->old_base : std::string();
+        auto ran = ws::run_restore_job(*record, old_base);
+        if (!ran) {
+            std::cerr << ran.error().text;
+            return ran.error().status;
+        }
+        return 0;
+    }
+    const std::string why = ws::folder_lost_reason(*record);
+    auto ran = ws::restore_lost(layout, *record, why, {});
     if (!ran) {
         std::cerr << "restore_lost: " << ran.error().to_string() << "\n";
         return 1;
@@ -75,31 +93,16 @@ int main(int argc, char **argv) {
     const std::string command = argv[1];
     const std::string root = argv[2];
     const auto fields = load_world(root + "/world.txt");
-    const std::string state = fields.count("state") != 0 ? fields.at("state") : root + "/state";
     ws::Layout layout;
-    layout.state = state;
+    layout.state = fields.count("state") != 0 ? fields.at("state") : root + "/state";
     if (command == "run") {
-        {
-            std::ifstream raw(state + "/folders/f.json");
-            std::string text((std::istreambuf_iterator<char>(raw)), std::istreambuf_iterator<char>());
-            fprintf(stderr, "PROBE record-file=%s\nPROBE record-text=%s\n", (state + "/folders/f.json").c_str(), text.c_str());
-        }
         auto record = ws::load_folder_record(layout, "f");
         if (!record) {
             std::cerr << "load: " << record.error().to_string() << "\n";
             return 1;
         }
         // folderRestoreJob runs the job with r.Pending.OldBase.
-        const std::string old_base = record->pending ? record->pending->old_base : (record->lost ? record->lost->store : std::string());
-        {
-            auto sh = ws::read_restore_shadow(*record);
-            if (!sh) {
-                fprintf(stderr, "PROBE read_restore_shadow: %s\n", sh.error().reason.c_str());
-            } else {
-                fprintf(stderr, "PROBE shadow commit=%s head=%s base=%s index_tree=%s w_tree=%s\n", sh->commit.c_str(), sh->head.c_str(), sh->base.c_str(), sh->index_tree.c_str(), sh->w_tree.c_str());
-            }
-            fprintf(stderr, "PROBE pending=%d base=%s old_base=%s git.base=%s\n", record->pending ? 1 : 0, record->pending ? record->pending->base.c_str() : "-", old_base.c_str(), record->git ? record->git->base.c_str() : "?");
-        }
+        const std::string old_base = record->pending ? record->pending->old_base : std::string();
         auto ran = ws::run_restore_job(*record, old_base);
         if (!ran) {
             std::cerr << ran.error().text;
@@ -111,7 +114,7 @@ int main(int argc, char **argv) {
     if (command == "recover") {
         ws::LifecycleWorld world;
         world.layout = layout;
-        world.folders_dir = state + "/folders";
+        world.folders_dir = layout.state + "/folders";
         world.fuse_bin = "";
         // No folder has a mount in the fixture, so the pass starts none; a
         // reap is never asked for (hours 0).
@@ -120,18 +123,7 @@ int main(int argc, char **argv) {
             std::cerr << "tick: " << ticked.error().to_string() << "\n";
             return 1;
         }
-        auto record = ws::load_folder_record(layout, "f");
-        if (!record) {
-            std::cerr << "load: " << record.error().to_string() << "\n";
-            return 1;
-        }
-        // recover_restore finishes from the journal without a job (the record
-        // is no longer pending); a pending record is rerun as Go's
-        // recoverRestore calls folderRestoreLost.
-        if (!record->pending) {
-            return 0;
-        }
-        return recover_pending(root);
+        return finish_a_killed_restore(layout);
     }
     std::cerr << "restore_child: unknown command " << command << "\n";
     return 2;

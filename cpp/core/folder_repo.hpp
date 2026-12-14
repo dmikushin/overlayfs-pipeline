@@ -102,8 +102,15 @@ std::expected<std::string, IoError> service_git_output(const FolderRecord &folde
                                                       const std::vector<std::string> &args);
 
 /// The same run with the folder's alternates replaced by ALTERNATES (the
-/// environment Go's folderGitEnv builds; restore_alternates names the plan's
-/// object store first). Trimmed stdout, the error text above.
+/// environment Go's folderGitEnv builds). Trimmed stdout, the error text
+/// above.
+/// service_git_output_at with an object directory (Go's gitEnv obj: the
+/// restore's plan objects, where its commits and trees are written).
+std::expected<std::string, IoError> service_git_output_at_objects(const FolderRecord &folder, std::string_view gitdir,
+                                                                 const std::vector<std::string> &alternates,
+                                                                 const std::string &object_dir,
+                                                                 const std::vector<std::string> &args);
+
 std::expected<std::string, IoError> service_git_output_at(const FolderRecord &folder,
                                                          std::string_view gitdir,
                                                          const std::vector<std::string> &alternates,
@@ -117,6 +124,13 @@ struct ServiceGitRun {
     std::string out;
     std::string err;
 };
+/// service_git_output_status with an object directory (GIT_OBJECT_DIRECTORY).
+std::expected<ServiceGitRun, IoError> service_git_output_status_at_objects(const FolderRecord &folder,
+                                                                          std::string_view gitdir,
+                                                                          const std::vector<std::string> &alternates,
+                                                                          const std::string &object_dir,
+                                                                          const std::vector<std::string> &args);
+
 std::expected<ServiceGitRun, IoError> service_git_output_status(const FolderRecord &folder,
                                                                std::string_view gitdir,
                                                                const std::vector<std::string> &alternates,

@@ -49,10 +49,17 @@ struct RestoreFailure {
     std::string write_refusal;
 };
 
-/// The restore's git alternates: the plan's private object store when OBJ is
-/// not empty, then the folder's git view, the shadow repository and the
-/// folder's own (restoreRunner.gitEnv, folder_restore_go.go:138-152).
-std::vector<std::string> restore_alternates(const FolderRecord &folder, const std::string &obj);
+/// The restore's git alternates: the folder's git view, the shadow repository
+/// and the folder's own, then the folder's canonical objects
+/// (restoreRunner.gitEnv, folder_restore_go.go:138-152). The plan's object
+/// store is not among them: it is the run's GIT_OBJECT_DIRECTORY (git,
+/// folder_restore.cpp), where git writes and reads the plan's commits and
+/// trees.
+std::vector<std::string> restore_alternates(const FolderRecord &folder);
+
+/// The restore's git view (buildFolderGitView), reached by the tests through
+/// the same function the restore's runs build it with.
+std::expected<std::string, IoError> build_restore_git_view(const FolderRecord &folder);
 
 /// planRestore: steps 1-4 into <plan>.tmp, renamed whole into the plan
 /// directory. RESTORE mounts no view: the state is the record's. OLD_BASE is

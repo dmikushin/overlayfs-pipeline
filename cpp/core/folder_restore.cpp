@@ -69,7 +69,8 @@ std::string git_line(std::string out) { return trim_space(out); }
 
 std::expected<std::string, RestoreFailure> git(const FolderRecord &folder, const std::string &obj,
                                                const std::vector<std::string> &args) {
-    auto ran = service_git_output_at(folder, git_view_of(folder), restore_alternates(folder, obj), args);
+    auto ran = obj.empty() ? service_git_output_at(folder, git_view_of(folder), restore_alternates(folder), args)
+                           : service_git_output_at_objects(folder, git_view_of(folder), restore_alternates(folder), obj, args);
     if (!ran) {
         return std::unexpected(failure(kGoFailure, ran.error().to_string()));
     }
@@ -91,9 +92,14 @@ std::vector<std::string> sorted_union(std::vector<std::string> left, const std::
 std::expected<std::pair<std::string, std::vector<std::string>>, RestoreFailure>
 merge(const FolderRecord &folder, const std::string &obj, const std::string &base, const std::string &ours,
       const std::string &theirs) {
-    auto ran = service_git_output_status(
-        folder, git_view_of(folder), restore_alternates(folder, obj),
-        {"merge-tree", "--write-tree", "--name-only", "--merge-base=" + base, ours, theirs});
+    // merge-tree --write-tree writes the merged tree, so it runs where every
+    // plan run does: with the plan's objects as the object directory.
+    auto ran = obj.empty() ? service_git_output_status(
+                                 folder, git_view_of(folder), restore_alternates(folder),
+                                 {"merge-tree", "--write-tree", "--name-only", "--merge-base=" + base, ours, theirs})
+                           : service_git_output_status_at_objects(
+                                 folder, git_view_of(folder), restore_alternates(folder), obj,
+                                 {"merge-tree", "--write-tree", "--name-only", "--merge-base=" + base, ours, theirs});
     if (!ran) {
         return std::unexpected(failure(kGoFailure, ran.error().to_string()));
     }
@@ -201,25 +207,23 @@ std::expected<void, IoError> empty_dir(const std::string &dir) {
 
 } // namespace
 
-std::vector<std::string> restore_alternates(const FolderRecord &folder, const std::string &obj) {
-    // The folder's own repository is named too. A resumed plan's commits are
-    // in it (the first run's sync back copied them) and in no other store the
-    // view names, so without this line git resolves HEAD in the view to
-    // nothing, and the first copyObjects has nothing to copy: the sync back
-    // then writes a HEAD the folder's repository cannot resolve, and the
-    // last step (update-ref) fails. Go names only the view and the shadow
-    // repository here; measured: with the folder's repository absent from the
-    // list, a rerun fails on update-ref, and with it present a rerun succeeds
-    // and the folder's HEAD is valid.
+std::vector<std::string> restore_alternates(const FolderRecord &folder) {
+    // The plan's object directory is not an alternate: it is the run's
+    // GIT_OBJECT_DIRECTORY (git, below), where git writes the plan's commits
+    // and trees and therefore also reads them. As a read-only alternate it
+    // made the plan store empty, and nothing outside ever had those objects.
+    // The folder's own repository stays: it resolves a resumed plan's writes
+    // before the first run synced them away into the view and itself.
     std::vector<std::string> alternates = {join_path(git_view_of(folder), "objects"),
                                            join_path(shadow_repo(folder), "objects"),
                                            join_path(folder.git->repo, "objects")};
     const auto more = folder_alternates(folder);
     alternates.insert(alternates.end(), more.begin(), more.end());
-    if (!obj.empty()) {
-        alternates.insert(alternates.begin(), obj);
-    }
     return alternates;
+}
+
+std::expected<std::string, IoError> build_restore_git_view(const FolderRecord &folder) {
+    return build_folder_git_view(folder);
 }
 
 std::expected<RestorePlan, RestoreFailure> plan_restore(const FolderRecord &folder, std::string_view old_base,
@@ -244,6 +248,12 @@ std::expected<RestorePlan, RestoreFailure> plan_restore(const FolderRecord &fold
     const std::string i_tree = shadow.index_tree;
     const std::string w_tree = shadow.w_tree;
     const std::string base = folder.pending ? folder.pending->base : std::string();
+    // rev-parse reads a name that starts with a dash as an option (Go's own
+    // call never carries one: a record's head is a commit id), so a head read
+    // as "" is refused here rather than passed on.
+    if (head.empty()) {
+        return std::unexpected(failure(kGoFailure, "the shadow record names no head"));
+    }
     auto head_tree = git(folder, obj, {"rev-parse", head + "^{tree}"});
     if (!head_tree) {
         return std::unexpected(head_tree.error());
@@ -299,6 +309,9 @@ std::expected<RestorePlan, RestoreFailure> plan_restore(const FolderRecord &fold
     plan.head_conflicts = m_tree->second;
     plan.conflicts = sorted_union(t_merge->second, m_tree->second);
     // What the empty upper must receive: the new base's tree under T.
+    if (base.empty()) {
+        return std::unexpected(failure(kGoFailure, "the folder has no pending base"));
+    }
     auto base_tree = git(folder, obj, {"rev-parse", base + "^{tree}"});
     if (!base_tree) {
         return std::unexpected(base_tree.error());
@@ -311,9 +324,12 @@ std::expected<RestorePlan, RestoreFailure> plan_restore(const FolderRecord &fold
     // record's trailing NUL-free text, but not a mode or a blob name. The
     // diff's paths cannot hold a newline before its NUL, so TrimSpace is the
     // empty-output check alone.
-    auto ran_diff = service_git_output_at(folder, git_view_of(folder), restore_alternates(folder, obj),
-                                          service_git_argv(folder, {"diff-tree", "-r", "-z", "--no-renames", *base_tree,
-                                                                    plan.t_tree}));
+    // The plan's objects are the run's GIT_OBJECT_DIRECTORY, the same as
+    // every other plan run (merge-tree wrote t_tree there): as a read-only
+    // alternate this call could not see it.
+    auto ran_diff = service_git_output_at_objects(
+        folder, git_view_of(folder), restore_alternates(folder), obj,
+        service_git_argv(folder, {"diff-tree", "-r", "-z", "--no-renames", *base_tree, plan.t_tree}));
     if (!ran_diff) {
         return std::unexpected(failure(kGoFailure, ran_diff.error().to_string()));
     }
@@ -401,8 +417,11 @@ std::expected<RestoreReport, RestoreFailure> apply_restore(const FolderRecord &f
             put = overlay_put(upper, folder.lowers, entry.path, "absent", {}, 0, was_link);
             report.deleted.push_back(entry.path);
         } else {
-            auto blob = service_git_output_at(folder, git_view_of(folder), restore_alternates(folder, obj),
-                                              service_git_argv(folder, {"cat-file", "blob", entry.blob}));
+            // The plan's objects as the run's object directory, as every plan
+            // and apply run has them (gitEnv): the blob is read where it was
+            // written.
+            auto blob = service_git_output_at_objects(folder, git_view_of(folder), restore_alternates(folder), obj,
+                                                      service_git_argv(folder, {"cat-file", "blob", entry.blob}));
             if (!blob) {
                 return std::unexpected(failure(kGoFailure, blob.error().to_string()));
             }
