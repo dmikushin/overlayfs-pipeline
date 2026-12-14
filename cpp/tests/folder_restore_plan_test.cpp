@@ -2,8 +2,8 @@
 //
 // plan.json against Go's own output: restorePlan's Marshal, measured on this
 // host (go1.27.1, probes 2026-12-13: internal/engine/z_probe_w4i2plan_test.go
-// in this worktree, deleted after the measurement, whose output is kept at
-// /home/marcusmae/scratch/overlayfs-pipeline/swarm/w4i2/probe/w4i2-plan-probe.log):
+// in this worktree, deleted after the measurement, whose output the slice's
+// w4i2-plan-probe.log keeps):
 // field order as declared in folder_restore_go.go, no
 // spaces, a map's keys sorted, a nil map or slice as null, no trailing
 // newline (os.WriteFile writes exactly the Marshal bytes).
