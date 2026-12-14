@@ -1643,7 +1643,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     // its failure, so its keys are written together or not at all.
     bool lease_dir_ok = false;
     const std::string lease_dir = join_path(cfg.state, "leases");
-    count_dir(lease_dir, lease_dir_ok);
+    const int lease_files = count_dir(lease_dir, lease_dir_ok);
     if (lease_dir_ok) {
         bool snaps_ok = false;
         const int snaps = count_dir(join_path(cfg.root, "snapshots"), snaps_ok);
@@ -1665,10 +1665,13 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
             joined += name;
         }
         add(fields, "leases_held", json::Value::string(joined));
-        // No lease_files key: status.go adds it only when dirs.LeaseFiles is
-        // set, which needs os.ReadDir of the lease directory to succeed; on
-        // this fixture the Go daemon prints no such key, and neither does the
-        // recorded corpus golden tests/protocol/status.golden.
+        // status.go readStatusDirs sets LeaseFiles to the NUMBER OF ENTRIES it
+        // read (any entries, held or not) whenever the directory listing
+        // succeeded, and status writes lease_files only when it is set: an
+        // empty lease directory prints 0, an unreadable one omits the key. The
+        // corpus golden tests/protocol/status.golden, recorded from the Go
+        // daemon, carries lease_files=0 for exactly that fixture.
+        add(fields, "lease_files", json::Value::integer(lease_files));
     }
 
     const ReserveState reserve = read_reserve(join_path(cfg.state, ".reserve"));
@@ -1878,33 +1881,39 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
 std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path) {
     // load_config without the raised floor: a document validate refuses still
     // carries every path the request needs, so the loader's error goes into
-    // EngineConfig::error instead of replacing the document.
-    // A copy of PATH, owned here: load_config takes it by value and returns it
-    // inside the error, so the caller's PATH can be gone once that call returns
-    // (a reference into the moved-from argument read back as an empty string,
-    // which the sanitizer build reports as a stack use-after-scope).
-    std::string owned = path;
-    auto loaded = load_config(owned);
-    if (loaded) {
-        return loaded;
-    }
-    const std::string error = loaded.error();
-    if (error.starts_with("commands: ")) {
-        return std::unexpected(error);
-    }
+    // EngineConfig::error instead of replacing the document. The document is
+    // read ONCE here (field by field), so a file that changes underneath a run
+    // cannot make the document and its refusal disagree.
     bool missing = false;
-    const std::string body = read_file(owned, &missing);
+    const std::string body = read_file(path, &missing);
+    if (missing || body.empty()) {
+        return std::unexpected("commands: read config " + path + ": " +
+                               (missing ? std::string("no such file") : std::string("empty")));
+    }
     auto parsed = json::parse(body);
     if (!parsed || !parsed->is_object()) {
-        return std::unexpected(error);
+        return std::unexpected("commands: parse config " + path + ": " +
+                               (parsed ? std::string("not an object") : parsed.error()));
     }
-    Filled filled = fill_config(*parsed, std::move(owned));
+    Filled filled = fill_config(*parsed, std::move(path));
     if (!filled.complete) {
-        // A document whose fields are not what a command reads is Go's
-        // encoding/json failure: there is nothing to run with.
-        return std::unexpected(error);
+        // A field a command reads has the wrong type: Go's encoding/json fails
+        // the load, and there is no document to run that command with.
+        return std::unexpected("config loader: " + filled.cfg.path + ": a field has the wrong type");
     }
-    filled.cfg.error = error;
+    // The refusal in the order validate checks it (config.go validate).
+    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
+        return std::unexpected("commands: config " + filled.cfg.path +
+                               ": min_free_bytes and max_backend_bytes must be >= 0");
+    }
+    const std::string &quota = filled.cfg.user_quota;
+    if (quota != "auto" && quota != "required" && quota != "off") {
+        filled.cfg.error = "config loader: " + filled.cfg.path +
+                           ": user_quota must be auto, required or off, got " + go_quote(quota);
+    } else if (filled.cfg.root.empty() || filled.cfg.state.empty() || filled.cfg.socket.empty() ||
+               filled.cfg.view.empty()) {
+        return std::unexpected("commands: config " + filled.cfg.path + " is missing root, socket, state or view");
+    }
     return filled.cfg;
 }
 

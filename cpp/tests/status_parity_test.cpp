@@ -225,14 +225,17 @@ public:
         }
         std::vector<std::string> paths;
         std::vector<int> rights;
+        ++requests_;
         for (const char *name : {"stdin", "stdout", "stderr"}) {
             if (!stdin_stdout_stderr.empty()) {
+                // The file grows behind any output already in it: the read
+                // below starts at its start, and a reply's lines come last.
                 rights.push_back(::open(stdin_stdout_stderr.c_str(), O_RDWR | O_CLOEXEC));
                 continue;
             }
             // One set of files per request, numbered: a test asks twice and
             // reads each reply's output back with those files.
-            const std::string path = dir_ + "/" + std::to_string(++requests_) + "-" + name;
+            const std::string path = dir_ + "/" + std::to_string(requests_) + "-" + name;
             paths.push_back(path);
             rights.push_back(::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
         }
@@ -264,6 +267,14 @@ public:
         if (paths.size() == 3) {
             reply.stdout_text = slurp(paths[1]);
             reply.stderr_text = slurp(paths[2]);
+        } else if (!stdin_stdout_stderr.empty()) {
+            // One shared file: the reply is the LAST line, so what came before
+            // it in the file is dropped. Read only after the connection closed,
+            // which the server does after both its reply and its shutdown.
+            const std::string all = slurp(stdin_stdout_stderr);
+            const auto last = all.rfind('\n', all.size() >= 2 ? all.size() - 2 : 0);
+            reply.stdout_text = all.substr(last == std::string::npos ? 0 : last + 1);
+            reply.stderr_text = all;
         }
         return reply;
     }
@@ -481,7 +492,9 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     EXPECT_EQ(text.find("errors="), std::string::npos) << text;
     EXPECT_EQ(text.find("reserves="), std::string::npos) << text;
     EXPECT_EQ(text.find("space_breakdown="), std::string::npos) << text;
-    EXPECT_EQ(text.find("lease_files="), std::string::npos) << text;
+    // Test 1 includes the dirs group: an empty lease directory counts 0
+    // (Go's status.golden for this fixture).
+    EXPECT_NE(text.find("\nlease_files=0\n"), std::string::npos) << text;
     // The facts Go prints for this fixture, verbatim (recorded reply).
     EXPECT_NE(text.find("\nbackend_dirs=1\n"), std::string::npos) << text;
     const std::string quota = quota_header(config);
@@ -503,13 +516,17 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     // the probe fixture is the same shape (probe6.py status-project):
     //   broken_projects=alpha: stored file of project alpha: project file: path
     //   "<tmpdir>/src/alpha...(21 more bytes)" overlaps the pipeline's directory <tmpdir>
-    // The fixture's path is longer than the clip, so its first 64 bytes are
-    // what shows, and the count is what the path has beyond them.
+    // The asserted value is the clip's OWN shape, cut at 64 bytes of THIS
+    // fixture's path: a short TMPDIR leaves the path under the clip and no
+    // count, a long one adds "...(N more bytes)". Either is Go's clipClient on
+    // that path, so the expectation is computed the same way.
     const std::string long_path = dir.path() + "/src/alpha";
-    ASSERT_GT(long_path.size(), 64u);
-    EXPECT_NE(text.find("\nbroken_projects=alpha: stored file of project alpha: project file: path \"" +
-                        long_path.substr(0, 64) + "...(" + std::to_string(long_path.size() - 64) +
-                        " more bytes)\" overlaps the pipeline's directory " + dir.path() + "\n"),
+    const std::string clipped = long_path.size() <= 64
+                                    ? long_path
+                                    : long_path.substr(0, 64) + "...(" + std::to_string(long_path.size() - 64) +
+                                          " more bytes)";
+    EXPECT_NE(text.find("\nbroken_projects=alpha: stored file of project alpha: project file: path \"" + clipped +
+                        "\" overlaps the pipeline's directory " + dir.path() + "\n"),
               std::string::npos)
         << text;
 
@@ -548,9 +565,6 @@ TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     write_file(dir.path() + "/state/head", "not a snapshot\n");
-    // Ready first: the ready file is what the next Server in this process waits
-    // for, and a Server built after this one would find it in place while this
-    // one's test writes its own.
     Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
@@ -599,16 +613,19 @@ TEST(StatusParity, JsonHeadErrorForAnEmptyAndABadHead) {
     EXPECT_EQ(facts->field("head")->str(), "not a snapshot");
 }
 
-// status -json's directory group: backend_dirs and leases_held, and no
-// lease_files key (W7-A4 divergence 2; the recorded golden
-// tests/protocol/status.golden records none either).
-TEST(StatusParity, JsonDirsGroupCarriesNoLeaseFilesKey) {
+// status -json's dirs group: backend_dirs, leases_held and lease_files. Go
+// (status.go readStatusDirs) sets lease_files to the NUMBER OF ENTRIES of the
+// lease directory whenever it could read it, held or not; status writes the
+// key only when it is set. An unreadable directory therefore omits both
+// leases_held and lease_files, which status.go's statusDirFacts cannot have
+// without one another.
+TEST(StatusParity, JsonDirsGroupCountsTheLeaseDirectory) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
-    const Reply reply = server.request({"status", "-json"});
+    Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
@@ -616,7 +633,21 @@ TEST(StatusParity, JsonDirsGroupCarriesNoLeaseFilesKey) {
     EXPECT_EQ(facts->field("backend_dirs")->integer(), 1);
     ASSERT_TRUE(facts->field("leases_held") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("leases_held")->str(), "");
-    EXPECT_TRUE(facts->field("lease_files") == nullptr) << reply.stdout_text;
+    // A fixture lease directory is empty: Go's reply for an empty one carries
+    // lease_files=0 (tests/protocol/status.golden, recorded from the daemon).
+    ASSERT_TRUE(facts->field("lease_files") != nullptr) << reply.stdout_text;
+    EXPECT_EQ(facts->field("lease_files")->integer(), 0);
+
+    // One entry, not held (the lock is free): counted, not named.
+    const int held = ::open((dir.path() + "/state/leases/alpha.lease").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    ASSERT_GE(held, 0);
+    ::close(held);
+    reply = server.request({"status", "-json"});
+    facts = ws::json::parse(reply.stdout_text);
+    ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
+    ASSERT_TRUE(facts->field("lease_files") != nullptr) << reply.stdout_text;
+    EXPECT_EQ(facts->field("lease_files")->integer(), 1) << reply.stdout_text;
+    EXPECT_EQ(facts->field("leases_held")->str(), "") << reply.stdout_text;
 }
 
 // status -json's last_sweep: the maintenance stamp, and the deferred marker
@@ -779,10 +810,14 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     const std::string err = slurp(server.stderr_of(1));
     const std::string sentence = "config loader: " + config +
                                  ": user_quota must be auto, required or off, got \"sometimes\"";
-    ASSERT_GT(sentence.size(), 64u);
-    // cutUTF8 on an ASCII path is the first 64 bytes.
-    const std::string want = " level=ERROR msg=\"" + sentence.substr(0, 64) + "...(" +
-                             std::to_string(sentence.size() - 64) + " more bytes)\" component=workspaced exit=1\n";
+    // clipClient's own shape on THIS path: whole below 64 bytes, cut on a rune
+    // boundary with the remainder counted above it (cutUTF8; the path is ASCII,
+    // so the cut is the first 64 bytes).
+    const std::string clipped = sentence.size() <= 64
+                                    ? sentence
+                                    : sentence.substr(0, 64) + "...(" + std::to_string(sentence.size() - 64) +
+                                          " more bytes)";
+    const std::string want = " level=ERROR msg=\"" + clipped + "\" component=workspaced exit=1\n";
     EXPECT_EQ(err.rfind("time=", 0), 0u) << err;
     EXPECT_NE(err.find(want), std::string::npos) << err;
     // One record, and it is the loader's: no request banner, no op/request.
@@ -822,10 +857,12 @@ TEST(StatusParity, PsNamesABrokenStoredProject) {
     // the path it names (project.go pathProblems), so the row shows its first
     // 64 bytes and the count beyond them (probe6.py ps-project: the same).
     const std::string long_path = d + "/src/alpha";
-    ASSERT_GT(long_path.size(), 64u);
-    EXPECT_NE(out.find("alpha\tbroken: stored file of project alpha: project file: path \"" + long_path.substr(0, 64) +
-                       "...(" + std::to_string(long_path.size() - 64) +
-                       " more bytes)\" overlaps the pipeline's directory " + d + "\n"),
+    const std::string clipped = long_path.size() <= 64
+                                    ? long_path
+                                    : long_path.substr(0, 64) + "...(" + std::to_string(long_path.size() - 64) +
+                                          " more bytes)";
+    EXPECT_NE(out.find("alpha\tbroken: stored file of project alpha: project file: path \"" + clipped +
+                       "\" overlaps the pipeline's directory " + d + "\n"),
               std::string::npos)
         << out;
     EXPECT_NE(out.find("beta\tbroken: stored file of project beta: project file: "), std::string::npos) << out;
