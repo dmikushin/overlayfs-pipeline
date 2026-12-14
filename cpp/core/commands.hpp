@@ -45,6 +45,10 @@ struct EngineConfig {
     /// request answers exit 75 with this text; this program refuses to serve
     /// that document and says so. Empty when the document loaded.
     std::string error;
+    /// error_record is stderr's text when `error` is the config loader's own
+    /// record (slog text with time=, level=ERROR, msg=, component=, exit=);
+    /// what the request child prints verbatim instead of wrapping it again.
+    std::string error_record;
 };
 
 /// status, ps, list, head. The request child runs these; every other command

@@ -1339,6 +1339,16 @@ std::string slog_text(std::string_view message, const std::vector<std::pair<std:
     return line;
 }
 
+// config_loader_record is the config loader's own stderr record: slog's text
+// handler at level=ERROR, the message clipped by clipClient, the program as
+// "component" and exit=1 (Go's loader logs through the package logger before
+// dispatch runs, so there is no op, request or invocation).
+std::string config_loader_record(const EngineConfig &cfg, std::string_view sentence) {
+    (void)cfg;
+    return slog_text(ws::clip_client(sentence),
+                     {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+}
+
 // main.go:134: a command that fails logs its error on stderr as one structured
 // text record (slog's TextHandler, keys in the order this program attaches
 // them) before it exits. The error is the record's message, rendered as %v
@@ -1869,8 +1879,11 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
     if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
         // The sentence is not clipped here: config_refusal_text clips the whole
         // loader error once, as clipClient does around the logger's message.
-        return std::unexpected("config loader: " + cfg.path + ": user_quota must be auto, required or off, got " +
-                               go_quote(cfg.user_quota));
+        EngineConfig refused = cfg;
+        refused.error = "config loader: " + cfg.path +
+                        ": user_quota must be auto, required or off, got " + go_quote(cfg.user_quota);
+        refused.error_record = config_loader_record(cfg, refused.error);
+        return refused;
     }
     if (cfg.root.empty() || cfg.state.empty() || cfg.socket.empty() || cfg.view.empty()) {
         return std::unexpected("commands: config " + cfg.path + " is missing root, socket, state or view");
@@ -1910,6 +1923,7 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
     if (quota != "auto" && quota != "required" && quota != "off") {
         filled.cfg.error = "config loader: " + filled.cfg.path +
                            ": user_quota must be auto, required or off, got " + go_quote(quota);
+        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
     } else if (filled.cfg.root.empty() || filled.cfg.state.empty() || filled.cfg.socket.empty() ||
                filled.cfg.view.empty()) {
         return std::unexpected("commands: config " + filled.cfg.path + " is missing root, socket, state or view");
@@ -2013,8 +2027,16 @@ int request_main(int argc, char **argv) {
     // a document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence).
     auto cfg = load_config_or_refusal(config_path);
-    if (!cfg || !cfg->error.empty()) {
-        write_fd(STDERR_FILENO, config_refusal_text(cfg.error()));
+    if (!cfg) {
+        // Only a file the loader cannot read at all: its error is already the
+        // record (config_refusal_text), or this program's own line.
+        write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        return kExitFailure;
+    }
+    if (!cfg->error.empty()) {
+        // A document validate refuses: the loader's record, printed once, and
+        // the command does not run (Go's runtime gate refuses it the same way).
+        write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
         return kExitFailure;
     }
     if (sysx::get_env(control::kRequestQuietEnv) != "1") {
