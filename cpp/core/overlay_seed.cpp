@@ -27,9 +27,12 @@
 // sandbox the bind fails too: GNU tar then writes into "$PWD/$2", that is into
 // the snapshot without the requested path. See the report of this slice.
 //
-// The snapshot is prepared with the parent resolved as Go's runBuild does it
-// (publication.go resolveBuild, snapshotDepth): flat-<parent> when it exists,
-// the unnamed parent otherwise, and none when there is no parent.
+// The snapshot carries no parent: a version is the tar the client sent, not a
+// layer over the version before it (Go's overlaySeed comments).
+//
+// A committed snapshot under KEY is reused only when <N>.seeded names this
+// tar's sha256 (Go's overlaySeededFrom); otherwise it is removed and seeded
+// again.
 
 #include "core/overlay_seed.hpp"
 
@@ -450,48 +453,50 @@ void collect_tree(const std::string &root, const std::string &rel, std::vector<s
     }
 }
 
-// Go's runBuild parent (publication.go resolveBuild): flat-<parent> when that
-// committed snapshot with no parent exists, <parent> otherwise, "" for none.
-std::expected<std::string, SnapError> build_parent(SnapshotStore &store, std::string_view parent) {
-    if (parent.empty()) {
-        return std::string{};
+// Go's newID (ops.go): 16 bytes of crypto/rand as 32 lowercase hex digits.
+std::expected<std::string, std::string> new_id() {
+    auto random = ovl::sys::stdfs::open("/dev/urandom", O_RDONLY, 0);
+    if (!random) {
+        return std::unexpected("overlay seed: open /dev/urandom: " + ovl::sys::stdfs::io_error_text(random.error()));
     }
-    const std::string flat = "flat-" + std::string(parent);
-    auto info = store.stat(flat);
-    if (info) {
-        if (info->kind != SnapKind::Committed || !info->parent.empty()) {
-            return std::unexpected(SnapError{SnapErrKind::Other, 0, "invalid checkpoint " + flat});
+    unsigned char bytes[16];
+    std::size_t filled = 0;
+    while (filled < sizeof bytes) {
+        const ssize_t n = ::read(random->as_raw_fd(), bytes + filled, sizeof bytes - filled);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected("overlay seed: read /dev/urandom: " + IoError{errno}.to_string());
         }
-        return flat;
+        if (n == 0) {
+            return std::unexpected("overlay seed: read /dev/urandom: " + IoError{EIO}.to_string());
+        }
+        filled += static_cast<std::size_t>(n);
     }
-    if (!info.error().is_not_found()) {
-        return std::unexpected(SnapError{info.error().kind, info.error().errno_value,
-                                          "inspect checkpoint " + flat + ": " + info.error().text});
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (unsigned char b : bytes) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0xf]);
     }
-    info = store.stat(parent);
-    if (!info) {
-        return std::unexpected(SnapError{info.error().kind, info.error().errno_value,
-                                          "inspect parent \"" + std::string(parent) + "\": " + info.error().text});
-    }
-    if (info->kind != SnapKind::Committed) {
-        return std::unexpected(SnapError{SnapErrKind::Other, 0, "parent \"" + std::string(parent) + "\" is not committed"});
-    }
-    return std::string(parent);
+    return out;
 }
 
 std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg, const OverlayProject &project,
-                                  std::string_view key, int64_t n, unsigned owner) {
+                                  std::string_view key, int64_t n, std::string_view sha256_hex, unsigned owner) {
     const std::string what = "seed version " + std::string(key) + " of project " + project.name;
-    auto parent = build_parent(store, std::string_view{});
-    if (!parent) {
-        return std::unexpected(err_text(EINVAL, what + ": " + parent.error().text));
-    }
-    // A committed snapshot under KEY is one this call did not commit: a seed
-    // killed after its commit or a retry with a different tar. It is removed
-    // and seeded again; its lower layers, never extracted, cannot carry a
-    // member the new tar dropped.
+    // Go's overlaySeed reuses a committed snapshot only when <N>.seeded proves
+    // it is THIS tar (overlaySeededFrom); a snapshot without the marker, or
+    // one another sha names, is this attempt's to remove.
     auto info = store.stat(key);
     if (info && info->kind == SnapKind::Committed) {
+        if (!sha256_hex.empty() && overlay_seeded_from(cfg, project.name, n, sha256_hex)) {
+            return {};
+        }
+        // Not proven: remove and seed again. Its lower layers, never
+        // extracted, cannot carry a member the new tar dropped.
         if (info->parent.empty()) {
             if (auto removed = store.remove(key); !removed) {
                 return std::unexpected(err_text(removed.error().errno_value,
@@ -543,13 +548,19 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     if (auto made = mkdir_p(target, kOverlaySeedDirMode, "overlay seed: create the target directory"); !made) {
         return std::unexpected(made.error());
     }
-    // Prepare names the active snapshot, Commit names the committed one, and
-    // they differ as Go's do (publication.go: active "build-"+id is prepared,
-    // o.name is committed over it). Committing under the prepared name itself
-    // asks the store to create a name that already exists, so the active
-    // snapshot is prepared under its own name here.
-    const std::string active = "seed-" + std::string(key);
-    auto prepared = store.prepare(active, *parent);
+    // Go's overlaySeed runs the extraction through `run -commit`, which
+    // prepares its active snapshot as "build-"+id (publication.go runBuild:
+    // id := newID(); active := "build-" + id) and commits KEY over it. The
+    // same form here: the lock sweep and the GC treat build-<32 lowercase hex>
+    // as a managed transient, "seed-"+key as a name of nobody's.
+    auto id = new_id();
+    if (!id) {
+        return std::unexpected(err_text(EIO, what + ": " + id.error()));
+    }
+    const std::string active = "build-" + *id;
+    // The version is a snapshot of its own, not a layer over the version
+    // before it: no parent (Go's overlaySeed calls run -commit with KEY alone).
+    auto prepared = store.prepare(active, "");
     if (!prepared) {
         return std::unexpected(err_text(prepared.error().errno_value, what + ": prepare the snapshot: " +
                                                                            prepared.error().text));
@@ -720,7 +731,9 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
 
 OverlaySeedFn fill_overlay_seed(SnapshotStore &store, const OverlayConfig &cfg, unsigned owner) {
     return [&store, &cfg, owner](const OverlayProject &project, std::string_view key, int64_t n,
-                                 std::string_view) { return seed(store, cfg, project, key, n, owner); };
+                                 std::string_view sha256_hex) {
+        return seed(store, cfg, project, key, n, sha256_hex, owner);
+    };
 }
 
 } // namespace ws

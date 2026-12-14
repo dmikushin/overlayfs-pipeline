@@ -14,10 +14,13 @@
 // because this function committed it and a later step (the stored usage, the
 // extracted modes) failed.
 //
-// A committed snapshot under KEY that this attempt did not commit is removed
-// first and seeded again (Go's overlaySeed). The <N>.seeded marker plays no
-// part: Go's caller writes it after the seed returns, so it cannot be the
-// proof of this attempt, and overlay_up rewrites it on every up.
+// A committed snapshot under KEY is reused when <N>.seeded names SHA256_HEX,
+// this tar's sha256 (Go's overlaySeededFrom); otherwise it is removed and
+// seeded again (Go's overlaySeed). The seed writes no marker: overlay_up
+// writes it after the seed returns.
+//
+// The version carries no parent, and its active snapshot is named
+// "build-"+<32 lowercase hex>, as publication.go prepares every build's.
 
 #pragma once
 
