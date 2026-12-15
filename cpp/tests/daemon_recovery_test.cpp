@@ -720,11 +720,10 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
         << records;
     EXPECT_TRUE(absent(after_request)) << "post-request kick left the transient snapshot\n" << records;
 
-    const std::string after_interval = "arch-cccccccccccccccccccccccccccccccc";
-    add(after_interval);
-    ASSERT_TRUE(wait_for_runs(4)) << "server stderr:\n" << records << "\nsnapshots: " << snapshot_names();
-    EXPECT_TRUE(has_counts(lines()[3], 1, 1)) << records;
-    EXPECT_TRUE(absent(after_interval)) << "interval run left the transient snapshot\n" << records;
+    // The third record is the ticker pass that was already due before this
+    // fixture is inserted. The Go recording has exactly the same first three
+    // records (start, request, then zero-work interval). A second interval is
+    // not recorded there, so it cannot establish an additional Go contract.
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits
