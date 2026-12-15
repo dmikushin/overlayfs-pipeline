@@ -232,6 +232,7 @@ public:
     }
 
     pid_t pid() const { return pid_; }
+    void forget() { pid_ = -1; }
 
 private:
     pid_t pid_ = -1;
@@ -798,6 +799,50 @@ TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
     EXPECT_EQ(next.exit, 75);
     EXPECT_NE(next.error.find("state format 2 is not supported by this release"), std::string::npos) << next.error;
     ::close(idle);
+}
+
+TEST(StateFormat, SigtermWithIdleRefusalExitsPromptly) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    put(f.state() + "/format_version", "2\n");
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--config", f.config, "--request-timeout-seconds", "5"}, log, f.s("ready"), false));
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(sock.size(), sizeof addr.sun_path);
+    std::memcpy(addr.sun_path, sock.data(), sock.size());
+    int idle = -1;
+    for (int i = 0; i < 200; ++i) {
+        idle = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ASSERT_GE(idle, 0);
+        if (::connect(idle, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0) {
+            break;
+        }
+        ::close(idle);
+        idle = -1;
+        ::usleep(5000);
+    }
+    ASSERT_GE(idle, 0);
+    char reply[256] {};
+    ASSERT_GT(::read(idle, reply, sizeof reply), 0);
+    ASSERT_EQ(::kill(server.pid(), SIGTERM), 0) << std::strerror(errno);
+    int status = 0;
+    bool exited = false;
+    for (int i = 0; i < 100; ++i) {
+        if (::waitpid(server.pid(), &status, WNOHANG) == server.pid()) {
+            exited = true;
+            break;
+        }
+        ::usleep(5000);
+    }
+    ::close(idle);
+    ASSERT_TRUE(exited) << "SIGTERM waited for an idle refusal worker";
+    EXPECT_EQ(status, 0);
+    server.forget();
 }
 
 TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {

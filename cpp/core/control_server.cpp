@@ -43,6 +43,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1192,9 +1193,13 @@ int serve(const ServerOptions &options) {
             }
             const std::string reason = migrated.error();
             std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
-            std::mutex refuse_mu;
-            std::condition_variable refuse_done;
-            int refusing = 0;
+            struct RefuseState {
+                std::mutex mu;
+                int refusing = 0;
+                bool stopping = false;
+                std::set<int> connections;
+            };
+            const auto refusing = std::make_shared<RefuseState>();
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
                 if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
@@ -1211,34 +1216,37 @@ int serve(const ServerOptions &options) {
                     // refuseAll writes before reading, but Go runs this work
                     // per accepted connection. An idle peer therefore holds
                     // only its own worker, never the accept loop.
-                    std::lock_guard lock(refuse_mu);
-                    if (refusing >= serving_config->max_clients) {
+                    std::lock_guard lock(refusing->mu);
+                    if (refusing->refusing >= serving_config->max_clients) {
                         write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
                         ::close(fd);
                         continue;
                     }
-                    ++refusing;
-                    std::thread([&, fd] {
+                    ++refusing->refusing;
+                    refusing->connections.insert(fd);
+                    const ServerOptions refusal_options = options;
+                    std::thread([refusing, reason, refusal_options, fd] {
                         const int flags = ::fcntl(fd, F_GETFL);
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
                         write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
-                        set_timeout(fd, SO_RCVTIMEO, options.request_timeout_seconds);
+                        set_timeout(fd, SO_RCVTIMEO, refusal_options.request_timeout_seconds);
                         char ignored = 0;
                         (void)::recv(fd, &ignored, 1, 0);
                         ::close(fd);
-                        {
-                            std::lock_guard done_lock(refuse_mu);
-                            --refusing;
-                        }
-                        refuse_done.notify_all();
+                        std::lock_guard done_lock(refusing->mu);
+                        refusing->connections.erase(fd);
+                        --refusing->refusing;
                     }).detach();
                 }
             }
             {
-                std::unique_lock lock(refuse_mu);
-                refuse_done.wait(lock, [&] { return refusing == 0; });
+                std::lock_guard lock(refusing->mu);
+                refusing->stopping = true;
+                for (const int fd : refusing->connections) {
+                    ::shutdown(fd, SHUT_RDWR);
+                }
             }
             ::close(listen_fd);
             ::close(pipes[0]);
@@ -1350,11 +1358,20 @@ int serve(const ServerOptions &options) {
                     attempt_inflight = true;
                 }
                 std::string failure;
-                if (attempt_result.wait_for(deadline) == std::future_status::ready) {
-                    failure = attempt_result.get();
-                    attempt_inflight = false;
-                } else {
-                    failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
+                const auto attempt_deadline = std::chrono::steady_clock::now() + deadline;
+                for (;;) {
+                    if (start_stop.load()) {
+                        return;
+                    }
+                    if (attempt_result.wait_for(std::chrono::milliseconds{100}) == std::future_status::ready) {
+                        failure = attempt_result.get();
+                        attempt_inflight = false;
+                        break;
+                    }
+                    if (std::chrono::steady_clock::now() >= attempt_deadline) {
+                        failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
+                        break;
+                    }
                 }
                 if (failure.empty()) {
                     // Go starts every maintenance loop only after the first
