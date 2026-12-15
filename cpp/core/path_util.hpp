@@ -27,6 +27,12 @@ std::string join_path(std::string_view dir, std::string_view name);
 /// ovl::sys::create_dir_all, whose mode is 0777.
 std::expected<void, IoError> mkdir_all_0700(const std::string &path);
 
+/// Go's lowercase errno text, as fmt prints syscall errors.
+std::string go_errno_text(int error);
+
+/// Go's fs.PathError text: OP PATH: lowercase strerror(ERR).
+std::string go_path_error(std::string_view operation, std::string_view path, int error);
+
 /// strings.TrimSpace: leading and trailing Unicode spaces cut from TEXT.
 std::string trim_space(std::string_view text);
 

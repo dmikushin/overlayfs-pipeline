@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,18 @@ std::string join_path(std::string_view dir, std::string_view name) {
     }
     out.append(name);
     return out;
+}
+
+std::string go_errno_text(int error) {
+    std::string text = std::strerror(error);
+    if (!text.empty()) {
+        text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
+    }
+    return text;
+}
+
+std::string go_path_error(std::string_view operation, std::string_view path, int error) {
+    return std::string(operation) + " " + std::string(path) + ": " + go_errno_text(error);
 }
 
 // Go's os.MkdirAll(dir, 0700). create_dir_all uses 0777, which is not this mode.
