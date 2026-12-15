@@ -60,7 +60,7 @@ std::string join_path(std::string_view dir, std::string_view name) {
 /// release does not read is answered with, FOUND already as the sentence
 /// quotes it. Its class is refusal, which exitCode gives 75.
 IoError unsupported_format(const std::string &found) {
-    return IoError{ETIMEDOUT, "state format " + found + " is not supported by this release (" + release_id("") +
+    return IoError{ETIMEDOUT, "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
                                  " reads format " + std::to_string(kStateFormatVersion) +
                                  " and migrates older ones at the daemon's start): activate a release that "
                                  "supports format " +
@@ -104,7 +104,7 @@ std::expected<int, IoError> check_state_format(const Layout &layout) {
         return std::unexpected(found.error());
     }
     if (*found != kStateFormatVersion) {
-        return std::unexpected(unsupported_format("\"" + std::to_string(*found) + "\""));
+        return std::unexpected(unsupported_format(std::to_string(*found)));
     }
     return found;
 }

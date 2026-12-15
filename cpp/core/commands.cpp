@@ -3930,28 +3930,45 @@ int request_main(int argc, char **argv) {
     }
     g_last_error.clear();
     g_recorded = false;
-    // main.go:390-403 checks every command except daemon/check-state before
-    // dispatch. The seven read-only commands must use the isolated format
-    // reader, because their parent must not open a filesystem path itself.
+    // main.go:390-403 gates every command except daemon/check-state. The
+    // seven bounded commands use the isolated reader; the remaining ported
+    // operator commands use their existing state-format reader below.
     if (command != "daemon" && command != "check-state") {
         std::optional<std::string> format_error;
-        int found = 0;
+        int found = kStateFormatVersion;
+        bool refusal = false;
         if (bounded_config) {
             auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
-            if (result) {
-                found = *result;
+            if (!result) {
+                format_error = "state format: " + result.error();
+                refusal = true;
             } else {
-                format_error = result.error();
+                found = result->value;
+                if (!result->error.empty()) {
+                    format_error = result->error;
+                    refusal = result->refusal;
+                }
+            }
+        } else {
+            Layout layout;
+            layout.state = cfg->state;
+            auto result = check_state_format(layout);
+            if (!result) {
+                format_error = result.error().text;
+                refusal = true;
+            } else {
+                found = *result;
             }
         }
         if (format_error) {
             if (command == "status") {
-                write_fd(STDOUT_FILENO, "release=" + release_id("") + "\nstate_format_version=" +
-                                        std::to_string(kStateFormatVersion) + "\nstate_format_supported=" +
-                                        std::to_string(found) + "\nstate_format_error=" + *format_error + "\n");
+                write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+                                        std::to_string(found) + "\nstate_format_supported=" +
+                                        std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
             }
-            const int exit = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
+            const int exit = refusal ? kExitRefused : kExitFailure;
             g_last_error = *format_error;
+            log_error(exit);
             return exit;
         }
     }

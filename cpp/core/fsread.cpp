@@ -22,6 +22,7 @@
 #include <string>
 
 #include "core/handover.hpp"
+#include "core/identity.hpp"
 #include "core/json_go.hpp"
 
 namespace ws::fsread {
@@ -101,7 +102,8 @@ std::string read_ready(int fd, bool &closed) {
 } // namespace
 
 std::expected<std::string, std::string> read_bounded(const std::string &group, const std::string &path,
-                                                      const std::string &config, const std::string &key, int bound_ms) {
+                                                      const std::string &config, const std::string &key, int bound_ms,
+                                                      bool whole_reply = false) {
     const auto started = std::chrono::steady_clock::now();
     const std::string name = fs_read_name(group, key);
     const std::string abandoned = name + "/abandoned";
@@ -147,8 +149,12 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
         if (elapsed >= bound_ms) {
             ::close(mark); ::close(abandon);
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started);
             return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                                   "): the helper of an earlier command has not returned for 10s (bound 10s; one in flight per group)");
+                                   "): the helper of an earlier command has not returned for " +
+                                   std::to_string((waited.count() + 50) / 100 * 100) + "ms (bound " +
+                                   std::to_string(bound_ms) + "ms; one in flight per group)");
         }
         ::poll(nullptr, 0, 20);
     }
@@ -202,6 +208,8 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
         if (!err_closed) stderr_text += read_ready(err[0], err_closed);
         if (!exited && ::waitpid(pid, &status, WNOHANG) == pid) exited = true;
         if (std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(bound_ms) && (!out_closed || !err_closed || !exited)) {
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started);
             ::kill(-pid, SIGKILL);
             sockaddr_un abandon_addr{};
             socklen_t abandon_len = 0;
@@ -210,7 +218,8 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
             }
             close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); ::close(mark); ::close(abandon);
             return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                                   ") has not returned for 10s (bound 10s); its helper pid " + std::to_string(pid) +
+                                   ") has not returned for " + std::to_string((waited.count() + 50) / 100 * 100) +
+                                   "ms (bound " + std::to_string(bound_ms) + "ms); its helper pid " + std::to_string(pid) +
                                    " is killed and left to die when its I/O returns");
         }
     }
@@ -228,6 +237,7 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
     }
     const json::Value *value = reply->field("value");
     const json::Value *error = reply->field("error");
+    if (whole_reply) return stdout_text;
     if (value == nullptr) {
         return std::unexpected("fs-read " + group + " (" + path + "): the helper gave no reply (invalid character; exit " +
                                std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)) + "): " + stderr_text);
@@ -248,16 +258,26 @@ std::expected<std::string, std::string> read_config_bounded(const std::string &p
     return value->str();
 }
 
-std::expected<int, std::string> read_format_bounded(const std::string &config_path, const std::string &state,
-                                                    int64_t request_timeout_seconds) {
-    auto reply = read_bounded("format", config_path, "{\"state\":" + json::Value::string(state).dump() + "}", state,
-                              static_cast<int>(request_timeout_seconds * 1000));
+std::expected<FormatReply, std::string> read_format_bounded(const std::string &config_path, const std::string &state,
+                                                            int64_t request_timeout_seconds) {
+    (void)config_path;
+    auto reply = read_bounded("format", state, "{\"state\":" + json::Value::string(state).dump() + "}", state,
+                              static_cast<int>(request_timeout_seconds * 1000), true);
     if (!reply) return std::unexpected(reply.error());
     auto value = json::parse(*reply);
-    if (!value || value->kind() != json::Value::Kind::Int) {
+    if (!value || !value->is_object() || value->field("value") == nullptr ||
+        value->field("value")->kind() != json::Value::Kind::Int) {
         return std::unexpected("fs-read format (" + state + "): decode the helper's value: invalid character");
     }
-    return static_cast<int>(value->integer());
+    FormatReply out;
+    out.value = static_cast<int>(value->field("value")->integer());
+    if (const auto *error = value->field("error"); error != nullptr && error->kind() == json::Value::Kind::String) {
+        out.error = error->str();
+    }
+    if (const auto *refusal = value->field("refusal"); refusal != nullptr && refusal->kind() == json::Value::Kind::Bool) {
+        out.refusal = refusal->boolean();
+    }
+    return out;
 }
 
 int main() {
@@ -285,11 +305,12 @@ int main() {
 
     json::Value value = json::Value::null();
     std::string error;
+    bool refusal = false;
     if (group->str() == "config") {
         FILE *file = std::fopen(path->str().c_str(), "rb");
         std::string bytes;
         if (file == nullptr) {
-            error = "read " + path->str() + ": open " + path->str() + ": " + go_errno(errno);
+            error = "config loader: read " + path->str() + ": open " + path->str() + ": " + go_errno(errno);
         } else {
             char buf[4096];
             for (;;) {
@@ -304,58 +325,25 @@ int main() {
         }
         value = json::Value::string(bytes);
     } else if (group->str() == "format") {
-        const std::string format_path = state.empty() ? "format_version" : state + "/format_version";
-        FILE *file = std::fopen(format_path.c_str(), "rb");
-        if (file == nullptr) {
-            if (errno == ENOENT) {
-                value = json::Value::integer(1);
-            } else {
-                error = "state format: read " + format_path + ": read " + format_path + ": " + go_errno(errno);
-                value = json::Value::integer(0);
-            }
+        Layout layout;
+        layout.state = state;
+        auto found = check_state_format(layout);
+        if (found) {
+            value = json::Value::integer(*found);
         } else {
-            std::string text;
-            char buf[128];
-            while (const std::size_t n = std::fread(buf, 1, sizeof buf, file)) text.append(buf, n);
-            if (std::ferror(file)) {
-                error = "state format: read " + format_path + ": read " + format_path + ": " + go_errno(errno);
-                value = json::Value::integer(0);
-            } else {
-                const auto first = text.find_first_not_of(" \t\n\v\f\r");
-                const auto last = text.find_last_not_of(" \t\n\v\f\r");
-                text = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
-                char *end = nullptr;
-                errno = 0;
-                const long parsed = std::strtol(text.c_str(), &end, 10);
-                const bool numeric = end != text.c_str() && *end == '\0' && errno != ERANGE && parsed >= 1 && parsed <= INT_MAX;
-                if (!numeric || parsed > 1) {
-                    const std::string shown = numeric ? std::to_string(parsed) : json::Value::string(text).dump();
-                    std::string release(WS_RELEASE_COMMIT);
-                    if (release.empty()) release = "unknown";
-                    if (release.size() > 12) release.resize(12);
-                    error = "state format " + shown + " is not supported by this release (" + release +
-                            " reads format 1 and migrates older ones at the daemon's start): activate a release that supports format " + shown;
-                    value = json::Value::integer(0);
-                } else {
-                    value = json::Value::integer(parsed);
-                }
-            }
-            std::fclose(file);
+            value = json::Value::integer(0);
+            error = found.error().text;
+            refusal = found.error().errno_value == ETIMEDOUT;
         }
-    } else if (group->str() == "state") {
-        value = json::Value::object({
-            {"daemon", json::Value::object({{"daemon_pid", json::Value::string("none")}})},
-            {"head", json::Value::string("")},
-            {"paused", json::Value::string("")},
-            {"admissions", json::Value::integer(0)},
-            {"admissions_valid", json::Value::boolean(true)},
-        });
     } else {
         write_all(STDERR_FILENO, "fs-read: unknown group \"" + group->str() + "\"\n");
         return 2;
     }
     std::string reply = "{\"value\":" + value.dump();
-    if (!error.empty()) reply += ",\"error\":" + json::Value::string(error).dump();
+    if (!error.empty()) {
+        reply += ",\"error\":" + json::Value::string(error).dump();
+        if (refusal) reply += ",\"refusal\":true";
+    }
     reply += "}\n";
     write_all(STDOUT_FILENO, reply);
     return 0;

@@ -16,9 +16,15 @@ int main();
 /// after Go's fixed configReadBound.
 std::expected<std::string, std::string> read_config_bounded(const std::string &path);
 
+struct FormatReply {
+    int value = 0;
+    std::string error;
+    bool refusal = false;
+};
+
 /// Read the state format through the fs-read helper, bounded by
 /// request_timeout_seconds as checkStateFormatBounded does in Go.
-std::expected<int, std::string> read_format_bounded(const std::string &config_path, const std::string &state,
-                                                    int64_t request_timeout_seconds);
+std::expected<FormatReply, std::string> read_format_bounded(const std::string &config_path, const std::string &state,
+                                                            int64_t request_timeout_seconds);
 
 } // namespace ws::fsread

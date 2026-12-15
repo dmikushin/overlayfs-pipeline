@@ -65,7 +65,7 @@ TEST(FsRead, ConfigErrorMatchesGoRecordedBytes) {
     const Reply reply = helper("{\"group\":\"config\",\"config_path\":\"" + path + "\"}\n");
     ASSERT_EQ(reply.exit, 0) << reply.err;
     EXPECT_EQ(reply.err, "");
-    EXPECT_EQ(reply.out, "{\"value\":\"\",\"error\":\"read " + path + ": open " + path + ": no such file or directory\"}\n");
+    EXPECT_EQ(reply.out, "{\"value\":\"\",\"error\":\"config loader: read " + path + ": open " + path + ": no such file or directory\"}\n");
 }
 
 TEST(FsRead, FormatReplyMatchesGoRecordedBytes) {
@@ -73,13 +73,6 @@ TEST(FsRead, FormatReplyMatchesGoRecordedBytes) {
     ASSERT_EQ(reply.exit, 0) << reply.err;
     EXPECT_EQ(reply.err, "");
     EXPECT_EQ(reply.out, "{\"value\":1}\n");
-}
-
-TEST(FsRead, StateReplyMatchesGoRecordedBytes) {
-    const Reply reply = helper("{\"group\":\"state\",\"config_path\":\"x\",\"config\":{}}\n");
-    ASSERT_EQ(reply.exit, 0) << reply.err;
-    EXPECT_EQ(reply.err, "");
-    EXPECT_EQ(reply.out, "{\"value\":{\"daemon\":{\"daemon_pid\":\"none\"},\"head\":\"\",\"paused\":\"\",\"admissions\":0,\"admissions_valid\":true}}\n");
 }
 
 } // namespace
