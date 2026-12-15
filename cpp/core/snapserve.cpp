@@ -101,7 +101,12 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
     if (!store) {
         return std::unexpected("serve: open snapshot store " + root + ": " + store.error().text);
     }
-    return serve_readiness(listener->socket.as_raw_fd(), *store, stop);
+    auto served = serve_readiness(listener->socket.as_raw_fd(), *store, stop);
+    listener->socket.reset();
+    if (::unlink(socket.c_str()) != 0 && errno != ENOENT && served) {
+        return std::unexpected("serve: close plugin socket: " + go_errno_text(errno));
+    }
+    return served;
 }
 
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,

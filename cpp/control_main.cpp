@@ -8,14 +8,20 @@
 #include "core/control_server.hpp"
 #include "core/quota.hpp"
 #include "core/request_updown.hpp"
+#include "core/snapserve.hpp"
 #include "core/supervisor.hpp"
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace {
+
+volatile sig_atomic_t serve_stopped = 0;
+
+void stop_serve(int) { serve_stopped = 1; }
 
 std::string need(int &i, int argc, char **argv, const char *flag) {
     if (i + 1 >= argc) {
@@ -30,6 +36,31 @@ std::string need(int &i, int argc, char **argv, const char *flag) {
 int main(int argc, char **argv) {
     if (argc >= 2) {
         const std::string mode = argv[1];
+        if (mode == "serve") {
+            std::string config_path;
+            for (int i = 2; i < argc; ++i) {
+                if (std::string(argv[i]) == "-config" && i + 1 < argc) {
+                    config_path = argv[++i];
+                    continue;
+                }
+                std::fprintf(stderr, "serve: unexpected argument %s\n", argv[i]);
+                return 2;
+            }
+            auto cfg = ws::commands::load_serving_config(config_path);
+            if (!cfg || !cfg->error.empty()) {
+                std::fputs(ws::commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
+                return 1;
+            }
+            serve_stopped = 0;
+            ::signal(SIGTERM, stop_serve);
+            ::signal(SIGINT, stop_serve);
+            auto served = ws::serve_plugin(cfg->root, cfg->socket, [] { return serve_stopped != 0; });
+            if (!served) {
+                std::fprintf(stderr, "%s\n", served.error().c_str());
+                return 1;
+            }
+            return 0;
+        }
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
         }
