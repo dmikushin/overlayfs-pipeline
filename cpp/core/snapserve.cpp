@@ -5,6 +5,7 @@
 #include "core/snapserve.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -14,6 +15,7 @@
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
@@ -87,6 +89,44 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
         return std::unexpected("serve: listen on plugin socket: " + go_errno_text(errno));
     }
     return out;
+}
+
+std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
+                                                 const std::function<bool()> &stop) {
+    for (;;) {
+        pollfd ready {listener, POLLIN, 0};
+        const int polled = ::poll(&ready, 1, 20);
+        if (polled < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected("serve: accept readiness connection: " + go_errno_text(errno));
+        }
+        if (stop()) {
+            return {};
+        }
+        if (polled == 0) {
+            continue;
+        }
+        const int client = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        if (client < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected("serve: accept readiness connection: " + go_errno_text(errno));
+        }
+        std::thread([client, &store] {
+            char request[32] {};
+            const ssize_t n = ::read(client, request, sizeof request);
+            if (n == 15 && std::string_view(request, static_cast<std::size_t>(n)) == "STAT readiness\n") {
+                auto stat = store.stat("readiness");
+                const char *reply = stat || stat.error().is_not_found() ? "notfound\n" : "err\n";
+                const ssize_t wrote = ::write(client, reply, std::strlen(reply));
+                (void)wrote;
+            }
+            ::close(client);
+        }).detach();
+    }
 }
 
 } // namespace ws

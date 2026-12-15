@@ -2,6 +2,7 @@
 //
 // Values below are Go pluginListen behavior from internal/engine/main.go.
 
+#include <atomic>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -10,6 +11,7 @@
 
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "core/snapserve.hpp"
 #include "support.hpp"
@@ -27,6 +29,30 @@ void bind_stale_socket(const std::string &path) {
     std::memcpy(addr.sun_path, path.data(), path.size());
     ASSERT_EQ(::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof addr), 0);
     ASSERT_EQ(::close(fd), 0);
+}
+
+int connect_socket(const std::string &path) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    EXPECT_GE(fd, 0);
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    EXPECT_LT(path.size(), sizeof addr.sun_path);
+    std::memcpy(addr.sun_path, path.data(), path.size());
+    EXPECT_EQ(::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof addr), 0);
+    return fd;
+}
+
+std::string probe_exchange(const std::string &path, std::string_view request) {
+    const int fd = connect_socket(path);
+    if (fd < 0) {
+        return {};
+    }
+    EXPECT_EQ(::write(fd, request.data(), request.size()), static_cast<ssize_t>(request.size()));
+    char reply[32] {};
+    const ssize_t n = ::read(fd, reply, sizeof reply);
+    EXPECT_GE(n, 0);
+    ::close(fd);
+    return n > 0 ? std::string(reply, static_cast<std::size_t>(n)) : std::string();
 }
 
 } // namespace
@@ -52,6 +78,25 @@ TEST(Snapserve, ReplacesStaleSocketAfterTakingLock) {
     ASSERT_FALSE(second);
     EXPECT_NE(second.error().find("serve: another server holds " + path + ".lock (pids "), std::string::npos)
         << second.error();
+}
+
+TEST(Snapserve, ReadinessRepliesOnlyToExactProbe) {
+    ws::test::TempDir dir;
+    const std::string path = socket_path(dir);
+    auto listener = ws::plugin_listen(path);
+    ASSERT_TRUE(listener) << listener.error();
+    auto store = ws::SnapshotStore::open_plugin(dir.path() + "/store");
+    ASSERT_TRUE(store) << store.error().text;
+    std::atomic<bool> stop = false;
+    std::thread server([&] {
+        auto served = ws::serve_readiness(listener->socket.as_raw_fd(), *store, [&] { return stop.load(); });
+        EXPECT_TRUE(served) << served.error();
+    });
+
+    EXPECT_EQ(probe_exchange(path, "STAT readiness\n"), "notfound\n");
+    EXPECT_EQ(probe_exchange(path, "STAT bad\n"), "");
+    stop = true;
+    server.join();
 }
 
 TEST(Snapserve, LeavesNoSocketWhenDirectoryInspectionFails) {
