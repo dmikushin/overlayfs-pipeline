@@ -49,4 +49,14 @@ struct ControlSweepRun {
 /// `sweep -apply` from a request is that same exit 2.
 ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long peer_uid);
 
+/// strconv.Quote of TEXT, the toolchain's own strconv.IsPrint deciding which
+/// code points print (go_tables.inc): the %q of every refusal these commands
+/// state, the "invalid value %q" of the flag package, and the quoted default
+/// PrintDefaults prints for a string flag. An invalid UTF-8 byte is \xNN.
+std::string go_rune_quote(std::string_view text);
+
+/// strconv.Atoi: optional sign, then digits only, int64's range. OUT is the
+/// value; false on any other text (strconv's syntax and range errors).
+bool atoi_go(std::string_view text, int64_t &out);
+
 } // namespace ws

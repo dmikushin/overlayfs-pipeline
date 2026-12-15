@@ -30,6 +30,12 @@ std::expected<void, IoError> mkdir_all_0700(const std::string &path);
 /// strings.TrimSpace: leading and trailing Unicode spaces cut from TEXT.
 std::string trim_space(std::string_view text);
 
+/// filepath.Clean, lexically (path/filepath/path.go Clean; Go's
+/// filepathlite.Clean): empty segments and "." dropped, a ".." cancelling the
+/// segment before it (kept at the front of a relative path), the result "/"
+/// or "." when nothing is left. DeviceOf cleans the path it stats with it.
+std::string clean_path(const std::string &path);
+
 /// The file at PATH trimmed, "" when it is missing or unreadable.
 std::string read_trim(std::string_view path);
 

@@ -221,10 +221,34 @@ struct Parser {
         while (i < in.size() && std::isdigit(static_cast<unsigned char>(in[i]))) {
             ++i;
         }
-        if (i < in.size() && (in[i] == '.' || in[i] == 'e' || in[i] == 'E')) {
-            return fail("journal numbers are integers; a fraction would not round-trip");
+        if (i < in.size() && in[i] == '.') {
+            ++i;
+            const std::size_t fraction = i;
+            while (i < in.size() && std::isdigit(static_cast<unsigned char>(in[i]))) {
+                ++i;
+            }
+            if (i == fraction) {
+                return fail("expected a digit after decimal point");
+            }
+        }
+        if (i < in.size() && (in[i] == 'e' || in[i] == 'E')) {
+            ++i;
+            if (i < in.size() && (in[i] == '+' || in[i] == '-')) {
+                ++i;
+            }
+            const std::size_t exponent = i;
+            while (i < in.size() && std::isdigit(static_cast<unsigned char>(in[i]))) {
+                ++i;
+            }
+            if (i == exponent) {
+                return fail("expected an exponent digit");
+            }
         }
         const std::string digits(in.substr(start, i - start));
+        if (digits.find_first_of(".eE") != std::string::npos) {
+            out = Value::number(digits);
+            return true;
+        }
         try {
             std::size_t used = 0;
             const long long v = std::stoll(digits, &used, 10);
