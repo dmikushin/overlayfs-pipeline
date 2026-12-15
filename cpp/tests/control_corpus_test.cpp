@@ -1434,13 +1434,13 @@ TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
     EXPECT_EQ(before.st_dev, after.st_dev);
     EXPECT_EQ(before.st_ino, after.st_ino);
 
-    const Case probe = {"status", {"status"}, {}, false, "", true};
+    const Case probe = {"status", {"status", "-json"}, {}, false, "", true};
     const Wire wire = round_trip(server, probe);
     ASSERT_TRUE(wire.fail.empty()) << wire.fail << "\n" << server.log();
     EXPECT_EQ(wire.exit_code, 0) << wire.raw;
     auto report = ws::json::parse(wire.stdout_text);
     ASSERT_TRUE(report.has_value()) << wire.stdout_text;
-    EXPECT_EQ(report->field("daemon")->str(), std::to_string(server.pid()));
+    EXPECT_EQ(report->field("daemon_pid")->integer(), server.pid());
 
     const std::string sock = server.sock();
     server.stop();
