@@ -1362,11 +1362,14 @@ int serve(const ServerOptions &options) {
     if (serving_config) {
         if (cgroups.error.empty()) {
             if (auto capped = commands::limit_daemon_leaf(cgroups.service, serving_config->service_memory_max_bytes); !capped) {
-                std::fprintf(stderr, "daemon memory limit not applied: %s\n", capped.error().c_str());
+                const std::string line = ws::slog_text_line("daemon memory limit not applied", {{"error", capped.error()}});
+                std::fputs(line.c_str(), stderr);
             }
         } else {
-            std::fprintf(stderr, "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes: %s\n",
-                         cgroups.error.c_str());
+            const std::string line = ws::slog_text_line(
+                "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+                {{"error", cgroups.error}});
+            std::fputs(line.c_str(), stderr);
         }
     }
 
