@@ -92,4 +92,23 @@ TEST(FsRead, ConfigUsesTheRealGoConfigDecoder) {
     EXPECT_EQ(number.err, "fs-read: parse the config on stdin: json: cannot unmarshal number into Go value of type engine.Config\n");
 }
 
+TEST(FsRead, HelperRequestFailureCorpus) {
+    const Reply empty = helper("");
+    EXPECT_EQ(empty.exit, 2);
+    EXPECT_EQ(empty.err, "fs-read: read the request on stdin: EOF\n");
+
+    ws::test::TempDir dir;
+    const std::string state = dir("state");
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    std::ofstream(state + "/format_version", std::ios::binary) << "99999999999\n";
+    const Reply huge_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
+    ASSERT_EQ(huge_format.exit, 0) << huge_format.err;
+    EXPECT_NE(huge_format.out.find("state format \\\"99999999999\\\" is not supported"), std::string::npos);
+
+    std::ofstream(state + "/format_version", std::ios::binary | std::ios::trunc) << "\xC2\xA0" "1\n";
+    const Reply nbsp_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
+    ASSERT_EQ(nbsp_format.exit, 0) << nbsp_format.err;
+    EXPECT_NE(nbsp_format.out.find("state format \\\"\xC2\xA0" "1\\\" is not supported"), std::string::npos);
+}
+
 } // namespace
