@@ -243,7 +243,8 @@ std::string type_error(Kind kind, std::string_view value, std::string_view field
         return "json: cannot unmarshal " + what + " into Go struct field " + std::string(field_path) + " of type " +
                std::string(go_type);
     }
-    return "json: cannot unmarshal " + what + " into Go value of type " + std::string(field_path);
+    return "json: cannot unmarshal " + what + " into " + std::string(field_path) + " of type " +
+           std::string(go_type);
 }
 
 // Whether an int64 field of Go takes the number's decimal text: strconv.
