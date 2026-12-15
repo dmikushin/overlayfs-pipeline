@@ -6,6 +6,7 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/quota.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,13 @@ int main(int argc, char **argv) {
         }
         if (mode == "--request") {
             return ws::commands::request_main(argc, argv);
+        }
+        if (mode == "check-quota-mount") {
+            std::vector<std::string> args;
+            for (int i = 2; i < argc; ++i) {
+                args.emplace_back(argv[i]);
+            }
+            return ws::check_quota_mount_main(args);
         }
     }
     ws::control::ServerOptions options;

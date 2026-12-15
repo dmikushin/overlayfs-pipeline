@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "core/store_loss.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/stdfs.hpp"
@@ -283,6 +284,138 @@ std::string quota_state(std::string_view root, const QuotaReads &reads) {
                " (the unit applies it with setquota at start)";
     }
     return format_float_f(static_cast<double>(limit) / static_cast<double>(uint64_t{1} << 30)) + " GiB";
+}
+
+namespace {
+
+std::string slog_time() {
+    const sysx::Realtime now = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(now.sec);
+    if (!local.ok) {
+        return utc_rfc3339(now.sec);
+    }
+    const int offset = local.offset_seconds;
+    const char sign = offset < 0 ? '-' : '+';
+    const int absolute = offset < 0 ? -offset : offset;
+    char text[64];
+    std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02d:%02d", local.year, local.month,
+                  local.day, local.hour, local.minute, local.second, now.nsec / 1000000, sign, absolute / 3600,
+                  (absolute / 60) % 60);
+    return text;
+}
+
+std::string quote_text(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 2);
+    out.push_back('"');
+    for (const char c : text) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (c == '\n') {
+            out += "\\n";
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string fstab_with_quota(std::string_view path) {
+    auto stx = ovl::sys::statx(AT_FDCWD, path, 0, STATX_MNT_ID);
+    if (!stx) {
+        return {};
+    }
+    const std::expected<std::string, int> data = open_read("/proc/self/mountinfo");
+    if (!data) {
+        return {};
+    }
+    const std::string id = format_u64(stx->stx_mnt_id);
+    for (const std::string_view line : split_lines(*data)) {
+        const std::vector<std::string_view> f = fields(line);
+        if (f.size() < 10 || f[0] != id) {
+            continue;
+        }
+        std::size_t sep = f.size();
+        for (std::size_t i = 6; i < f.size(); ++i) {
+            if (f[i] == "-") {
+                sep = i;
+                break;
+            }
+        }
+        if (sep == f.size() || sep + 3 >= f.size()) {
+            return {};
+        }
+        std::vector<std::string_view> options;
+        for (const std::string_view opt : split_commas(std::string(f[5]) + "," + std::string(f[sep + 3]))) {
+            if (opt != "" && opt != "rw" && std::find(options.begin(), options.end(), opt) == options.end()) {
+                options.push_back(opt);
+            }
+        }
+        options.push_back("usrquota");
+        std::string joined;
+        for (std::size_t i = 0; i < options.size(); ++i) {
+            if (i != 0) {
+                joined.push_back(',');
+            }
+            joined += options[i];
+        }
+        return std::string(f[sep + 2]) + " " + std::string(f[4]) + " " + std::string(f[sep + 1]) + " " + joined +
+               " 0 0";
+    }
+    return {};
+}
+
+} // namespace
+
+int check_quota_mount_main(const std::vector<std::string> &args) {
+    if (args.size() != 1) {
+        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=2\n",
+                     slog_time().c_str(), quote_text("check-quota-mount PATH").c_str());
+        return 2;
+    }
+    const std::string &path = args[0];
+    const auto enabled = mount_has_quota(path, "/proc/self/mountinfo", QuotaReads{});
+    if (!enabled) {
+        std::string reason = enabled.error();
+        const std::string prefix = "statx " + path + ": ";
+        if (reason.starts_with(prefix)) {
+            reason.erase(0, prefix.size());
+            if (!reason.empty() && reason[0] >= 'A' && reason[0] <= 'Z') {
+                reason[0] = static_cast<char>(reason[0] - 'A' + 'a');
+            }
+            const std::size_t marker = reason.rfind(" (os error ");
+            if (marker != std::string::npos) {
+                reason.erase(marker);
+            }
+        }
+        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=1\n",
+                     slog_time().c_str(),
+                     quote_text("check-quota-mount: read the mount options of " + path + ": " + reason).c_str());
+        return 1;
+    }
+    if (*enabled) {
+        return 0;
+    }
+    const std::string line = fstab_with_quota(path);
+    if (line.empty()) {
+        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=1\n",
+                     slog_time().c_str(),
+                     quote_text("check-quota-mount: " + path +
+                                " is not mounted with usrquota, and its fstab line cannot be derived: mount id not found in /proc/self/mountinfo")
+                         .c_str());
+        return 1;
+    }
+    const std::vector<std::string_view> f = fields(line);
+    const std::string remedy = f.size() > 2 && f[2] == "tmpfs"
+                                    ? "tmpfs cannot enable usrquota by a remount (the kernel refuses), so it must be among the options " + path +
+                                          " is mounted with: put this line in /etc/fstab (or the option in its mount unit's Options=); it takes effect at its next mount, for /dev/shm the next boot (systemd itself mounts /dev/shm with usrquota when the kernel supports tmpfs quotas)"
+                                    : "add this line to /etc/fstab and remount " + path + " (mount -o remount " + path + ")";
+    std::fprintf(stderr,
+                 "check-quota-mount: %s is not mounted with usrquota, so the service's quota cannot be applied (setquota fails) and every build would be refused with 75; %s:\n%s\n",
+                 path.c_str(), remedy.c_str(), line.c_str());
+    return 1;
 }
 
 QuotaReads QuotaReads::on_this_host() {

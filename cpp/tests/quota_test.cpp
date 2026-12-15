@@ -18,6 +18,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <unistd.h>
 
@@ -30,6 +31,10 @@
 
 #include "core/quota.hpp"
 #include "support.hpp"
+
+#ifndef WS_CONTROL
+#error "WS_CONTROL: wscore_control path is required"
+#endif
 
 namespace {
 
@@ -51,6 +56,11 @@ constexpr std::string_view kMountinfo =
 
 /// Reads that fail when used: a case that reaches them by mistake fails as an
 /// unexpected sentence, not as a crash.
+struct Captured {
+    int code = 127;
+    std::string text;
+};
+
 QuotaReads unused_reads() {
     QuotaReads r;
     r.mount_has_quota = [](std::string_view) -> std::expected<bool, std::string> {
@@ -63,7 +73,68 @@ QuotaReads unused_reads() {
     return r;
 }
 
+Captured run_quota_command(const std::vector<std::string> &args) {
+    int pipefd[2] = {-1, -1};
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+        return {127, "pipe"};
+    }
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        std::vector<char *> argv{const_cast<char *>(WS_CONTROL)};
+        for (const std::string &arg : args) {
+            argv.push_back(const_cast<char *>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+        ::execv(WS_CONTROL, argv.data());
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    std::string text;
+    char buffer[4096];
+    for (;;) {
+        const ssize_t read = ::read(pipefd[0], buffer, sizeof(buffer));
+        if (read <= 0) {
+            break;
+        }
+        text.append(buffer, static_cast<std::size_t>(read));
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), text};
+}
+
 } // namespace
+
+TEST(QuotaMount, OperatorCommandMatchesGoHostCases) {
+    const Captured enabled = run_quota_command({"check-quota-mount", "/dev/shm"});
+    EXPECT_EQ(enabled.code, 0);
+    EXPECT_EQ(enabled.text, "");
+
+    const Captured disabled = run_quota_command({"check-quota-mount", "/home/marcusmae"});
+    EXPECT_EQ(disabled.code, 1);
+    EXPECT_EQ(disabled.text,
+              "check-quota-mount: /home/marcusmae is not mounted with usrquota, so the service's quota cannot be applied "
+              "(setquota fails) and every build would be refused with 75; add this line to /etc/fstab and remount "
+              "/home/marcusmae (mount -o remount /home/marcusmae):\n"
+              "/dev/sdh5:/dev/nvme0n1p4:/dev/sdd1:/dev/sdf1:/dev/sdg1:/dev/sde1:/dev/sdc1:/dev/sdb1:/dev/sda1 / bcachefs "
+              "noatime,usrquota 0 0\n");
+
+    const std::string absent = "/home/marcusmae/scratch/overlayfs-pipeline/swarm/qmount/nope";
+    const Captured missing = run_quota_command({"check-quota-mount", absent});
+    EXPECT_EQ(missing.code, 1);
+    EXPECT_TRUE(missing.text.ends_with(" level=ERROR msg=\"check-quota-mount: read the mount options of " + absent +
+                                       ": no such file or directory\" component=workspaced exit=1\n"))
+        << missing.text;
+
+    const Captured bad = run_quota_command({"check-quota-mount"});
+    EXPECT_EQ(bad.code, 2);
+    EXPECT_TRUE(bad.text.ends_with(" level=ERROR msg=\"check-quota-mount PATH\" component=workspaced exit=2\n")) << bad.text;
+}
 
 // unit_test.go TestQuotaInMountinfo.
 TEST(Quota, QuotaInMountinfo) {
