@@ -361,17 +361,22 @@ void SnapshotReaper::start() {
     trigger();
     thread_ = std::thread([this] {
         std::unique_lock lock(mu_);
+        auto next_tick = std::chrono::steady_clock::now() + interval_;
         while (!stopping_) {
-            if (!kicked_) {
-                // A ticker receive is itself a reap trigger. wait_for's false
-                // return therefore falls through to run(), rather than looping
-                // back and waiting for another whole interval.
-                wake_.wait_for(lock, interval_, [this] { return stopping_ || kicked_; });
-            }
+            // Go's time.Ticker is independent of channel kicks: a request kick
+            // must not restart the interval. wait_until keeps that schedule and
+            // its false return is the ticker receive that invokes reap().
+            wake_.wait_until(lock, next_tick, [this] { return stopping_ || kicked_; });
             if (stopping_) {
                 return;
             }
             kicked_ = false;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_tick) {
+                do {
+                    next_tick += interval_;
+                } while (next_tick <= now);
+            }
             lock.unlock();
             run();
             lock.lock();

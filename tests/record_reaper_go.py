@@ -53,7 +53,8 @@ def main() -> int:
     config_path = out / "config.json"
     config_path.write_text(json.dumps(config) + "\n")
     binary = out / "workspaced"
-    subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, check=True)
+    build_env = os.environ | {"GO111MODULE": "on"}
+    subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=build_env, check=True)
     with (out / "daemon.stderr").open("w") as stderr:
         proc = subprocess.Popen([str(binary), "daemon", "-config", str(config_path)], cwd=repo,
                                 stdout=subprocess.DEVNULL, stderr=stderr, text=True)
