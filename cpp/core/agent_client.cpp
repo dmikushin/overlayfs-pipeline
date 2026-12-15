@@ -145,7 +145,10 @@ int pack_delivery(const std::string &gitdir, const std::vector<std::string> &arg
     revs.insert(revs.end(), staged.begin(), staged.end());
     std::string input; for (const auto &r : revs) input += r + "\n";
     const GitCaptured packed = git_capture({"pack-objects", "--stdout", "--revs", "--local", "-q"}, input);
-    if (packed.code != 0) return -1;
+    if (packed.code != 0) {
+        std::fputs(packed.err.c_str(), stderr);
+        return -packed.code;
+    }
     const int fd = temp_pack(); if (fd < 0) return -1;
     if (::write(fd, packed.out.data(), packed.out.size()) != static_cast<ssize_t>(packed.out.size()) || ::lseek(fd, 0, SEEK_SET) < 0) { ::close(fd); return -1; }
     return fd;
@@ -206,7 +209,10 @@ int main(int argc, char **argv) {
     int pack = -1;
     if (needs_pack(args)) {
         if (in_repo) pack = pack_delivery(*gitdir, args, call.tips); else pack = empty_pack();
-        if (pack < 0) return 1;
+        if (pack < 0) {
+            const int code = -pack > 1 ? -pack : 1;
+            return fail("client: prepare objects: exit status " + std::to_string(code), code);
+        }
         call.extra_fds.push_back(pack);
     }
     const control::Outcome out = control::call(call);
