@@ -2322,6 +2322,15 @@ int cmd_sweep(const std::vector<std::string> &argv) {
 }
 
 int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    auto remove_usage_error = [](std::string_view message) {
+        const std::string usage = "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
+                                  "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+        write_fd(STDERR_FILENO, std::string(message) + "\n" + usage);
+        const std::string when = now_rfc3339();
+        write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
+                                 " component=" + std::string(kProgramName) + " exit=2\n");
+        return kExitUsage;
+    };
     bool apply = false;
     std::vector<std::string> positional;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -2330,16 +2339,16 @@ int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
             apply = true;
         } else if (arg == "-config") {
             if (++i == args.size()) {
-                return usage_error("flag needs an argument: -config");
+                return remove_usage_error("flag needs an argument: -config");
             }
         } else if (arg.starts_with("-")) {
-            return usage_error("flag provided but not defined: " + arg);
+            return remove_usage_error("flag provided but not defined: " + arg);
         } else {
             positional.push_back(arg);
         }
     }
     if (positional.size() != 1) {
-        return usage_error("remove requires exactly one snapshot name");
+        return remove_usage_error("remove requires exactly one snapshot name");
     }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
@@ -2353,6 +2362,28 @@ int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
     if (!apply) {
         write_fd(STDOUT_FILENO, "would remove " + positional[0] + " (committed leaf, unprotected); rerun with -apply\n");
         return 0;
+    }
+    const std::string when = now_rfc3339();
+    const std::string invocation = g_invocation;
+    const std::string pid = std::to_string(sysx::get_pid());
+    const std::string text = "time=" + text_value(when) + " level=INFO msg=\"snapshot removed\" component=" +
+                             std::string(kProgramName) + " op=remove request=" + g_request_id +
+                             " invocation=" + invocation + " pid=" + pid + " snapshot=" + text_value(removed->name) +
+                             " parent=" + text_value(removed->parent) + "\n";
+    write_fd(STDERR_FILENO, text);
+    if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
+        const std::string line = "{\"time\":" + slog_json_string(when) +
+                                 ",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"" +
+                                 std::string(kProgramName) + "\",\"op\":\"remove\",\"request\":" +
+                                 slog_json_string(g_request_id) + ",\"invocation\":" + slog_json_string(invocation) +
+                                 ",\"pid\":" + slog_json_string(pid) + ",\"snapshot\":" +
+                                 slog_json_string(removed->name) + ",\"parent\":" + slog_json_string(removed->parent) + "}\n";
+        auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                     static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                     std::chrono::milliseconds{5000});
+        if (fd) {
+            (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+        }
     }
     write_fd(STDOUT_FILENO, "removed " + positional[0] + "\n");
     return 0;
@@ -2390,9 +2421,9 @@ int request_main(int argc, char **argv) {
     g_request_id = sysx::get_env(control::kRequestEnv);
     g_invocation = control::new_request_id();
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go): the id line, unless the
-    // client asked not to be told it.
-    if (sysx::get_env(control::kRequestQuietEnv) != "1") {
+    // setupLogging's topOfRequest branch (ops.go): only daemon requests have
+    // a request id and therefore an id line; operator invocations do not.
+    if (!g_request_id.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
@@ -2422,6 +2453,9 @@ int request_main(int argc, char **argv) {
         g_recorded = true;
     } else if (command == "remove") {
         code = cmd_remove(*cfg, args);
+    }
+    if (code == kExitUsage) {
+        g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
         // A command that failed without naming its error leaves main.go's

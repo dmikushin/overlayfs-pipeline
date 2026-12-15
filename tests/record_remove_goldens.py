@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def fold(text: str, fixture: Path) -> str:
     text = text.replace(str(fixture), "<fixture>")
+    text = re.sub(r"held by pids [0-9]+", "held by pids <holder-pid>", text)
     for key, replacement in (("time=", "time=<time>"), ("invocation=", "invocation=<invocation>"), ("pid=", "pid=<pid>")):
         start = 0
         while (at := text.find(key, start)) >= 0:
@@ -96,8 +98,8 @@ def stop(process: subprocess.Popen) -> None:
 
 
 def command(binary: Path, cfg: Path, argv: list[str], fixture: Path) -> dict:
-    env = {"PATH": "/usr/bin:/bin", "BUILD_SNAPSHOTTER_REQUEST": REQUEST}
-    result = subprocess.run([binary, "remove", "-config", cfg, *argv], env=env, text=True, capture_output=True)
+    env = {"PATH": "/usr/bin:/bin", "BUILD_SNAPSHOTTER_REQUEST": REQUEST, "BUILD_SNAPSHOTTER_CONFIG": str(cfg)}
+    result = subprocess.run([binary, "remove", *argv], env=env, text=True, capture_output=True)
     return {"exit": result.returncode, "stdout": fold(result.stdout, fixture), "stderr": fold(result.stderr, fixture)}
 
 
