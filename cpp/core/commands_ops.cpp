@@ -736,7 +736,6 @@ using commands_detail::FormatRecord;
 using commands_detail::read_state_format;
 using commands_detail::unsupported_format;
 using commands_detail::generation_of;
-using commands_detail::check_state_format;
 
 // ---- pause / resume --------------------------------------------------------------
 
@@ -767,7 +766,7 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
         early_failure(error, kExitFailure);
         return kExitFailure;
     }
-    if (const auto format_error = check_state_format(cfg); format_error) {
+    if (const auto format_error = state_format_error(cfg); format_error) {
         const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
         session.failure(*format_error, code);
         return code;
@@ -803,6 +802,10 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
 }
 
 } // namespace
+
+std::optional<std::string> state_format_error(const EngineConfig &cfg) {
+    return commands_detail::check_state_format(cfg);
+}
 
 int run_pause(const std::vector<std::string> &args) { return run_pause_resume(true, args); }
 int run_resume(const std::vector<std::string> &args) { return run_pause_resume(false, args); }
@@ -891,7 +894,7 @@ int run_project(const std::vector<std::string> &args) {
         early_failure(error, kExitFailure);
         return kExitFailure;
     }
-    if (const auto format_error = check_state_format(cfg); format_error) {
+    if (const auto format_error = state_format_error(cfg); format_error) {
         const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
         session.failure(*format_error, code);
         return code;
@@ -949,7 +952,7 @@ int run_generation(const std::vector<std::string> &args) {
         early_failure(error, kExitFailure);
         return kExitFailure;
     }
-    if (const auto format_error = check_state_format(cfg); format_error) {
+    if (const auto format_error = state_format_error(cfg); format_error) {
         const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
         session.failure(*format_error, code);
         return code;

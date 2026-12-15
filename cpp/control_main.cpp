@@ -5,8 +5,10 @@
 // that path before socket().
 
 #include "core/agent_client.hpp"
+#include "core/build_exec_gate.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/mount_worker.hpp"
 #include "core/quota.hpp"
 #include "core/request_updown.hpp"
 #include "core/supervisor.hpp"
@@ -37,8 +39,14 @@ int main(int argc, char **argv) {
         if (mode == "--request") {
             return ws::commands::request_main(argc, argv);
         }
+        if (mode == "mount-worker") {
+            return ws::mount_worker_main(argc - 2, argv + 2);
+        }
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
+        }
+        if (mode == "build-exec-gate") {
+            return ws::build_exec_gate_main(argc - 1, argv + 1);
         }
         const bool daemon_request = std::getenv("BUILD_SNAPSHOTTER_REQUEST") != nullptr;
         if (ws::commands::domain_command(mode) || mode == "folder" ||
@@ -55,9 +63,9 @@ int main(int argc, char **argv) {
             request.push_back(nullptr);
             return ws::commands::request_main(argc + 1, request.data());
         }
-        // main.go's dispatch of the operator commands. Each word after the
-        // command belongs to that command's flag set; journal-points and init
-        // are dispatched before any flag set (main.go:264, :286).
+        // main.go's dispatch of the operator and client commands this slice.
+        // Each word after the command belongs to that command's flag set;
+        // journal-points and init are dispatched before any flag set.
         std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
             args.emplace_back(argv[i]);

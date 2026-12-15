@@ -109,18 +109,29 @@ std::string lease_key(std::string_view name) {
     return std::string(name.substr(0, hex));
 }
 
-bool lease_held(const std::string &path) {
+struct LeaseProbe {
+    bool held = false;
+    ovl::sys::UniqueFd fd;
+};
+
+std::expected<LeaseProbe, int> probe_lease(const std::string &path) {
     auto opened = ovl::sys::stdfs::open(path, O_RDWR, 0);
     if (!opened) {
-        // A missing lease is free. Any other open failure is not a free lease:
-        // the reaper leaves the snapshot for the next sweep (reaper.go).
-        return opened.error() != ENOENT;
+        if (opened.error() == ENOENT) {
+            return LeaseProbe{};
+        }
+        return std::unexpected(opened.error());
     }
     auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, std::chrono::milliseconds{0}, "lease", path);
-    if (!locked && locked.error().errno_value == ETIMEDOUT) {
-        return true;
+    if (!locked) {
+        if (locked.error().errno_value == ETIMEDOUT) {
+            return LeaseProbe{true, {}};
+        }
+        return std::unexpected(locked.error().errno_value);
     }
-    return false;
+    // Keep the descriptor until Remove completes: Go's deferred lease.Close
+    // keeps its exclusive flock across that operation.
+    return LeaseProbe{false, std::move(*opened)};
 }
 
 FolderMountRequest mount_of(const FolderRecord &record) {
@@ -323,8 +334,14 @@ std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderReco
     return folder_reap_impl(world, record, idle, hours, sink);
 }
 
-std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout) {
+std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout,
+                                                                  SnapReapReport report, const std::atomic<bool> *cancelled) {
     SnapReapResult result;
+    // store.Walk checks ctx.Err once before it reads the metadata. Its callback
+    // receives the context but reaper.go does not inspect it there.
+    if (cancelled != nullptr && cancelled->load()) {
+        return result;
+    }
     std::vector<std::string> names;
     auto walked = store.walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
         ++result.walked;
@@ -339,17 +356,135 @@ std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore 
     const std::string leases = join_path(layout.state, "leases");
     for (const std::string &name : names) {
         const std::string path = join_path(leases, lease_key(name) + ".lease");
-        if (lease_held(path)) {
+        auto probe = probe_lease(path);
+        // Go skips both a busy lock and any non-timeout probe error.
+        if (!probe || probe->held) {
             continue;
+        }
+        // store.Remove checks ctx.Err immediately before it takes metadata.lock.
+        if (cancelled != nullptr && cancelled->load()) {
+            return result;
         }
         auto removed = store.remove(name);
         if (!removed) {
+            if (report) {
+                report(Level::Warn, "reaper: remove abandoned transient snapshot failed; the next sweep reclaims it",
+                       {Attr::str("snapshot", name), Attr::str("error", removed.error().text)});
+            }
             continue;
+        }
+        if (report) {
+            report(Level::Info, "reaper: removed abandoned transient snapshot", {Attr::str("snapshot", name)});
         }
         ++result.removed;
         ::unlink(path.c_str());
     }
     return result;
+}
+
+SnapshotReaper::SnapshotReaper(Layout layout, std::chrono::seconds interval, Report report)
+    : layout_(std::move(layout)), interval_(interval), report_(std::move(report)) {}
+
+SnapshotReaper::~SnapshotReaper() { stop(); }
+
+void SnapshotReaper::start() {
+    trigger();
+    thread_ = std::thread([this] {
+        std::unique_lock lock(mu_);
+        auto next_tick = std::chrono::steady_clock::now() + interval_;
+        while (!stopping_) {
+            // Go's time.Ticker is independent of channel kicks: a request kick
+            // must not restart the interval. wait_until keeps that schedule and
+            // its false return is the ticker receive that invokes reap().
+            wake_.wait_until(lock, next_tick, [this] { return stopping_ || kicked_; });
+            if (stopping_) {
+                return;
+            }
+            const bool kicked = kicked_;
+            kicked_ = false;
+            const auto now = std::chrono::steady_clock::now();
+            const bool ticked = now >= next_tick;
+            if (ticked) {
+                do {
+                    next_tick += interval_;
+                } while (next_tick <= now);
+            }
+            lock.unlock();
+            run();
+            lock.lock();
+            // Go's select receives only one ready case. If both ticker and kick
+            // were ready, the other remains ready and invokes a second pass.
+            if (kicked && ticked) {
+                kicked_ = true;
+            }
+        }
+    });
+}
+
+void SnapshotReaper::trigger() {
+    std::lock_guard lock(mu_);
+    kicked_ = true;
+    wake_.notify_one();
+}
+
+void SnapshotReaper::cancel() { cancelled_.store(true); }
+
+void SnapshotReaper::abandon() {
+    cancel();
+    {
+        std::lock_guard lock(mu_);
+        stopping_ = true;
+    }
+    wake_.notify_one();
+    if (thread_.joinable()) {
+        thread_.detach();
+    }
+}
+
+void SnapshotReaper::stop() {
+    {
+        std::lock_guard lock(mu_);
+        stopping_ = true;
+        wake_.notify_one();
+    }
+    // Go's local store observes ctx before Walk and each Remove, never while
+    // inside its metadata lock. The token provides those same cancellation
+    // points; a syscall already inside the local store still completes.
+    cancel();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void SnapshotReaper::run() {
+    const auto started = std::chrono::steady_clock::now();
+    int walked = 0;
+    int removed = 0;
+    // The reaper dial waits for the plugin `serve` port: only that port can
+    // provide its socket dial, Stat readiness probe, shared boot lock, and
+    // cleanup-timeout context. open_meta therefore deliberately does not take
+    // open_shared's boot lock.
+    auto store = SnapshotStore::open_meta(layout_.root);
+    if (!store) {
+        report_(Level::Error, "reaper: dial plugin", {Attr::str("error", store.error().text)});
+    } else {
+        auto reaped = reap_abandoned_snapshots(*store, layout_, report_, &cancelled_);
+        if (!reaped) {
+            report_(Level::Error, "reaper: list snapshots", {Attr::str("error", reaped.error().text)});
+        } else {
+            walked = reaped->walked;
+            removed = reaped->removed;
+        }
+    }
+    // serve() does not join Go's reaper goroutine. Daemon-context cancellation
+    // ends its deferred logger with the process, so no completed-run record is
+    // observable after shutdown interrupted this pass.
+    if (cancelled_.load()) {
+        return;
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    report_(Level::Info, "reaper: run finished",
+            {Attr::integer("snapshots", walked), Attr::integer("removed", removed), Attr::floating("seconds", seconds)});
 }
 
 } // namespace ws

@@ -60,6 +60,7 @@
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/snapstore.hpp"
 #include "core/project.hpp"
 #include "core/overlay_base.hpp"
 #include "core/runtime_state.hpp"
@@ -103,6 +104,42 @@ std::string normalize_startgate(std::string text) {
         }
     }
     return text;
+}
+
+std::string reaper_golden() { return ws::test::read_file(std::string(WS_PROTOCOL) + "/reaper.golden"); }
+
+std::string normalize_reaper_records(std::string_view text) {
+    std::string normalized;
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const std::size_t end = text.find('\n', begin);
+        const std::string_view line = text.substr(begin, end == std::string_view::npos ? text.size() - begin : end - begin);
+        const std::size_t snapshot = line.find("msg=\"reaper: removed abandoned transient snapshot\"");
+        if (snapshot != std::string_view::npos) {
+            const std::size_t value = line.find(" snapshot=", snapshot);
+            if (value != std::string_view::npos) {
+                normalized += "time=<time> level=INFO msg=reaper-removed";
+                normalized.append(line.substr(value));
+                normalized.push_back('\n');
+            }
+        }
+        const std::size_t finished = line.find("msg=\"reaper: run finished\"");
+        if (finished != std::string_view::npos) {
+            const std::size_t snapshots = line.find(" snapshots=", finished);
+            const std::size_t seconds = line.find(" seconds=", snapshots);
+            if (snapshots != std::string_view::npos && seconds != std::string_view::npos &&
+                line.substr(snapshots).find(" removed=1 ") != std::string_view::npos) {
+                normalized += "time=<time> level=INFO msg=reaper-finished";
+                normalized.append(line.substr(snapshots, seconds - snapshots));
+                normalized += " seconds=<seconds>\n";
+            }
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        begin = end + 1;
+    }
+    return normalized;
 }
 
 ws::json::Value startgate_oracle(const char *name) {
@@ -1212,6 +1249,93 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     }
     ASSERT_EQ(after.exit, 0) << "reply error=" << after.error << "\nserver log:\n" << log.take();
     EXPECT_TRUE(exists(ready));
+}
+
+// Go's reaper starts with a one-slot kick, accepts post-request kicks without
+// blocking a handler, and receives periodic ticks independently.  Each fixture
+// is injected only after the preceding removal; the fourth assertion therefore
+// proves a later interval pass, rather than reusing the request kick.
+TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    std::string doc = ws::test::read_file(f.config);
+    ASSERT_FALSE(doc.empty());
+    doc = replace_value(std::move(doc), "reap_interval_seconds", "1");
+    ASSERT_FALSE(doc.empty());
+    std::ofstream(f.config, std::ios::binary | std::ios::trunc) << doc;
+    auto store = ws::SnapshotStore::open_meta(f.s("root"));
+    ASSERT_TRUE(store) << store.error().text;
+    const std::string at_start = "build-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    ASSERT_TRUE(store->prepare(at_start, ""));
+    store->close();
+    store = std::unexpected(ws::SnapError{});
+    mkdirs(f.state() + "/leases");
+    const std::string sock = f.s("s/reaper.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("reaper.err"));
+    ASSERT_GE(log.fd(), 0);
+    const std::string ready = f.s("reaper.ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "20",
+                              "--max-clients", "2", "--max-clients-per-uid", "2", "--read-only-clients", "2",
+                              "--cleanup-timeout-seconds", "1"},
+                             log, ready))
+        << log.take();
+    auto absent = [&](const std::string &name) {
+        auto opened = ws::SnapshotStore::open_meta(f.s("root"));
+        if (!opened) {
+            ADD_FAILURE() << opened.error().text;
+            return false;
+        }
+        const auto result = opened->stat(name);
+        opened->close();
+        return !result;
+    };
+    auto wait_absent = [&](const std::string &name, const char *phase) {
+        for (int i = 0; i < 600; ++i) {
+            if (absent(name)) {
+                return true;
+            }
+            ::usleep(5000);
+        }
+        ADD_FAILURE() << phase << " did not remove " << name << "\n" << log.take();
+        return false;
+    };
+    auto wait_golden = [&] {
+        for (int i = 0; i < 600; ++i) {
+            const std::string records = ws::test::read_file(f.s("reaper.err"));
+            if (normalize_reaper_records(records) == reaper_golden()) {
+                return true;
+            }
+            ::usleep(5000);
+        }
+        ADD_FAILURE() << "reaper did not finish Go's three fixture passes\n" << log.take();
+        return false;
+    };
+    ASSERT_TRUE(wait_absent(at_start, "start kick"));
+
+    auto add = [&](const std::string &name) {
+        auto opened = ws::SnapshotStore::open_meta(f.s("root"));
+        ASSERT_TRUE(opened) << opened.error().text;
+        ASSERT_TRUE(opened->prepare(name, ""));
+        opened->close();
+    };
+    const std::string after_request = "ckpt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    add(after_request);
+    ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
+    ASSERT_TRUE(wait_absent(after_request, "request kick"));
+
+    // The first interval after the request can coincide with its kick.  Wait it
+    // out before injecting the third fixture, then assert a fourth pass removes
+    // it. This is the reviewer probe's fourth-pass condition.
+    ::usleep(2200000);
+    const std::string after_interval = "arch-cccccccccccccccccccccccccccccccc";
+    add(after_interval);
+    ASSERT_TRUE(wait_absent(after_interval, "later interval"));
+    ASSERT_TRUE(wait_golden());
+    const std::string records = ws::test::read_file(f.s("reaper.err"));
+    EXPECT_EQ(normalize_reaper_records(records), reaper_golden()) << records;
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits
