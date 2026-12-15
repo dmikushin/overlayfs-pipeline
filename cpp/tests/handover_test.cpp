@@ -62,9 +62,12 @@ void write_file(const std::string &path, std::string_view body) {
     } while (false)
 
 /// Stops a server by hand, before the end of a case: SIGTERM, then SIGKILL
-/// after 500 ms. A child of this process is reaped by waitpid; one it did not
-/// fork (a handover's successor) answers ECHILD and is reaped by its own
-/// parent. stop() returns whether PID was still running when it looked.
+/// after 500 ms to PID's process GROUP (spawn_server's child is the group
+/// leader of its own session), so a handover successor the server forked is
+/// signalled by the same stop as the server that started it. A child of this
+/// process is reaped by waitpid; one it did not fork answers ECHILD and is
+/// reaped by its own parent, which is then gone. stop() returns whether PID
+/// was still running when it looked.
 struct Stopped {
     pid_t pid = -1;
     explicit Stopped(pid_t p) : pid(p) {}
@@ -76,7 +79,7 @@ struct Stopped {
             return false;
         }
         const bool was_running = ws::test::alive(pid) && ws::test::process_state(pid) != 'Z';
-        ::kill(pid, SIGTERM);
+        ::kill(-pid, SIGTERM);
         for (int i = 0; i < 50; ++i) {
             int status = 0;
             const pid_t got = ::waitpid(pid, &status, WNOHANG);
@@ -86,7 +89,7 @@ struct Stopped {
             }
             ::poll(nullptr, 0, 10);
         }
-        ::kill(pid, SIGKILL);
+        ::kill(-pid, SIGKILL);
         int status = 0;
         ::waitpid(pid, &status, 0);
         pid = -1;
@@ -138,6 +141,9 @@ pid_t spawn_server(const std::string &program, const std::vector<std::string> &a
     if (!ws::test::set_parent_death_signal(SIGKILL) || ::getppid() != parent) {
         _exit(127);
     }
+    // Own session, so this pid is its own process group: STOPPED stops the
+    // group, the handover's re-exec of a successor included.
+    ::setsid();
     ::dup2(in, STDIN_FILENO);
     ::dup2(out, STDOUT_FILENO);
     ::dup2(out, STDERR_FILENO);
@@ -553,20 +559,23 @@ TEST(Handover, ZeroCutAndRecord) {
     const pid_t successor = static_cast<pid_t>(new_pid->integer());
     ASSERT_TRUE(started.add(successor)) << "the handover's successor is not running: " << successor << " " << record;
     Stopped new_server(successor);
-    for (int i = 0; i < 200; ++i) {
-        int status = 0;
-        if (::waitpid(pid, &status, WNOHANG) == pid) {
-            old_server.pid = -1;
-            break;
-        }
-        ::poll(nullptr, 0, 10);
-    }
 
     ::poll(nullptr, 0, 50);
     run.store(false);
     for (std::thread &client : clients) {
         client.join();
     }
+    bool old_exited = false;
+    for (int i = 0; i < 1000; ++i) {
+        int status = 0;
+        if (::waitpid(pid, &status, WNOHANG) == pid) {
+            old_server.pid = -1;
+            old_exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            break;
+        }
+        ::poll(nullptr, 0, 10);
+    }
+    EXPECT_TRUE(old_exited) << "the predecessor did not drain and join its connection threads: " << pid;
     const int sent = count.sent.load();
     const int replied = count.replied.load();
     const int refused = count.refused.load();
@@ -680,26 +689,65 @@ TEST(Handover, GoDaemonHandsToCpp) {
 
     // dir("daemon.err") is this binary's, as every test child's output is: the
     // file holds its stdin, stdout and stderr, so the daemon never holds
-    // ctest's output pipe, and the "daemon listening" line it logs at start is
-    // its readiness.
+    // ctest's output pipe.
+    //
+    // A started Go daemon logs both "serving" from internal/engine/main.go:851
+    // and "daemon listening" from internal/engine/daemon.go:797. The test
+    // waits for the latter because the handover goroutine requires its plugin
+    // server to have started successfully.
     const std::string err_path = dir.path() + "/daemon.err";
     ::unsetenv("NOTIFY_SOCKET");
     const pid_t go_pid = spawn_server(entry, {"daemon", "-config", cfg}, err_path, started);
     ASSERT_GT(go_pid, 0);
     Stopped go_server(go_pid);
-    bool listening = false;
-    for (int i = 0; i < 200 && !listening; ++i) {
-        listening = ws::test::read_file(err_path).find("msg=\"daemon listening\"") != std::string::npos;
+    // The readiness this test needs is "the daemon process runs and its control
+    // socket is open", which is what it then signals. Its first line is Go's
+    // "control socket open; refusing requests until the start completes"
+    // (daemon.go:404), logged before the start attempt, so no request of this
+    // test reaches the Go daemon: the only one it sends comes after the record,
+    // to the C++ successor.
+    bool bound = false;
+    for (int i = 0; i < 300 && !bound; ++i) {
+        bound = ws::test::read_file(err_path).find("msg=\"control socket open") != std::string::npos;
         if (::kill(go_pid, 0) != 0) {
             break;
         }
         ::poll(nullptr, 0, 20);
     }
-    ASSERT_TRUE(listening) << "the Go daemon's log: " << ws::test::read_file(err_path);
+    ASSERT_TRUE(bound) << "the Go daemon's log: " << ws::test::read_file(err_path);
+    // And its start must have finished: runStart starts as the goroutine that
+    // runs next after the line above (daemon.go:406), and Go's handover
+    // goroutine refuses with "this daemon's plugin server is not running (its
+    // start has not succeeded)" (daemon.go:420) if SIGUSR2 wins that race.
+    // Measured under a full ctest -j16 alongside: the record said
+    // outcome="failed: ... its start has not succeeded" and this test failed.
+    // So this waits for msg="daemon listening" (daemon.go:797), the line a
+    // start that succeeded logs; a start attempt that was still running logs
+    // no earlier line that says the same.
+    bool started_up = false;
+    for (int i = 0; i < 1500 && !started_up; ++i) {
+        started_up = ws::test::read_file(err_path).find("msg=\"daemon listening\"") != std::string::npos;
+        if (::kill(go_pid, 0) != 0) {
+            break;
+        }
+        ::poll(nullptr, 0, 20);
+    }
+    ASSERT_TRUE(started_up) << "the Go daemon's log: " << ws::test::read_file(err_path);
 
     std::filesystem::remove(dir.walk("p") + "/current");
     std::filesystem::create_directory_symlink(rel_cpp, dir.walk("p") + "/current");
     ASSERT_EQ(::kill(go_pid, SIGUSR2), 0);
+    // The handover point: Go logs it when its handover goroutine takes the
+    // request (daemon.go:415), before startSuccessor dups the listener.
+    bool requested = false;
+    for (int i = 0; i < 200 && !requested; ++i) {
+        requested = ws::test::read_file(err_path).find("msg=\"handover requested") != std::string::npos;
+        if (::kill(go_pid, 0) != 0) {
+            break;
+        }
+        ::poll(nullptr, 0, 20);
+    }
+    ASSERT_TRUE(requested) << "the Go daemon's log: " << ws::test::read_file(err_path);
     const std::string record_path = sock + ".handover";
     ASSERT_TRUE(wait_file(record_path, 8000)) << ws::test::read_file(err_path);
     const std::string record = slurp(record_path);
@@ -872,7 +920,12 @@ TEST(Handover, BadReleaseKeepsServing) {
         write_file(binary, bytes);
     }
     ::chmod(binary.c_str(), 0755);
-    write_file(release + "/SHA256SUMS", std::string(64, '0') + "  workspaced\n");
+    // Keep the first handover in check_release while SIGUSR2 is sent again.
+    // Its reader holds this FIFO's inode; replacing the pathname before closing
+    // the writer makes the first attempt consume the bad checksum and the
+    // buffered retry consume the good regular file.
+    const std::string sums = release + "/SHA256SUMS";
+    ASSERT_EQ(::mkfifo(sums.c_str(), 0600), 0) << std::strerror(errno);
     std::filesystem::create_directory_symlink(release, dir.walk("p") + "/current");
     // dir("run"), created for its mode: the plugin socket's parent.
     std::filesystem::create_directories(dir("run"));
@@ -884,19 +937,66 @@ TEST(Handover, BadReleaseKeepsServing) {
     Stopped server(pid);
     ASSERT_TRUE(wait_file(ready, 3000)) << slurp(dir("server.log"));
     ASSERT_EQ(::kill(pid, SIGUSR2), 0);
-    ASSERT_TRUE(wait_file(sock + ".handover", 5000));
-    const std::string record = slurp(sock + ".handover");
-    EXPECT_NE(record.find("\"outcome\":\"failed: "), std::string::npos) << record;
-    EXPECT_EQ(record.find("\"new_pid\""), std::string::npos) << record;
-    ClientCount count;
-    // No cut assertion: one_request adds the refusal to cut and to refused, so
-    // the refusal of a failed handover reads as a cut (run3.log measured cut=1
-    // with this request failing; the one below succeeded).
-    EXPECT_TRUE(one_request(sock, count));
-    EXPECT_EQ(count.refused.load(), 0);
-    // Stopped and reaped before the check looks: the failed handover keeps the
-    // predecessor, and the case ends it itself.
-    EXPECT_EQ(server.stop(), true) << "the predecessor was not running: " << pid;
+    // Wait until the first handover is inside check_release, then queue its
+    // one permitted retry before its failure record can exist.
+    int fifo_writer = -1;
+    for (int i = 0; i < 500 && fifo_writer < 0; ++i) {
+        fifo_writer = ::open(sums.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fifo_writer < 0 && errno == ENXIO) {
+            ::poll(nullptr, 0, 10);
+            continue;
+        }
+    }
+    ASSERT_GE(fifo_writer, 0) << std::strerror(errno);
+    ASSERT_EQ(::kill(pid, SIGUSR2), 0);
+    ASSERT_EQ(::write(fifo_writer, std::string(64, '0').data(), 64), 64) << std::strerror(errno);
+    ASSERT_EQ(::unlink(sums.c_str()), 0) << std::strerror(errno);
+    write_file(sums, ws::handover::sha256_hex(slurp(binary)) + "  workspaced\n");
+    ASSERT_EQ(::close(fifo_writer), 0) << std::strerror(errno);
+    // The failure record is the completion barrier: only after it exists may
+    // the C++ accept loop observe and start the queued retry.
+    ASSERT_TRUE(wait_file(sock + ".handover", 5000)) << slurp(dir("server.log"));
+
+    std::string repaired_record;
+    bool retried = false;
+    for (int i = 0; i < 500 && !retried; ++i) {
+        if (::access((sock + ".handover").c_str(), R_OK) == 0) {
+            repaired_record = slurp(sock + ".handover");
+            auto record = ws::json::parse(repaired_record);
+            retried = record && record->is_object() && record->field("outcome") != nullptr &&
+                      record->field("outcome")->str() == "handed over";
+        }
+        if (!retried) {
+            ::poll(nullptr, 0, 10);
+        }
+    }
+    ASSERT_TRUE(retried) << slurp(dir("server.log")) << " record=" << repaired_record;
+    auto repaired = ws::json::parse(repaired_record);
+    ASSERT_TRUE(repaired) << repaired.error() << " body=" << repaired_record;
+    ASSERT_TRUE(repaired->is_object());
+    EXPECT_NE(slurp(dir("server.log")).find("handover failed; this daemon keeps serving"), std::string::npos)
+        << "the first handover did not fail";
+    const ws::json::Value *new_pid = repaired->field("new_pid");
+    ASSERT_TRUE(new_pid != nullptr && new_pid->kind() == ws::json::Value::Kind::Int) << repaired_record;
+    const pid_t successor = static_cast<pid_t>(new_pid->integer());
+    ASSERT_TRUE(started.add(successor)) << "the repaired handover successor is not running: " << successor;
+    Stopped new_server(successor);
+    bool predecessor_exited = false;
+    for (int i = 0; i < 500; ++i) {
+        int status = 0;
+        if (::waitpid(pid, &status, WNOHANG) == pid) {
+            server.pid = -1;
+            predecessor_exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            break;
+        }
+        ::poll(nullptr, 0, 10);
+    }
+    ASSERT_TRUE(predecessor_exited) << "predecessor did not exit after repaired handover\n" << slurp(dir("server.log"));
+    ClientCount successor_count;
+    EXPECT_TRUE(one_request(sock, successor_count)) << "successor did not serve after repaired handover";
+    EXPECT_EQ(successor_count.refused.load(), 0);
+    EXPECT_EQ(new_server.stop(), true) << "the repaired handover successor was not running: " << successor;
+    EXPECT_EQ(server.stop(), false) << "the predecessor was running after successful handover: " << pid;
     EXPECT_NO_LEAK(started);
 }
 
