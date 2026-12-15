@@ -77,7 +77,12 @@ protected:
     static void SetUpTestSuite() {
         go_dir = std::make_unique<ws::test::TempDir>();
         go_bin = (*go_dir)("workspaced");
-        const Result built = invoke({"/usr/bin/go", "build", "-o", go_bin, "./cmd/workspaced"}, (*go_dir)("build"), WS_REPO);
+        std::vector<std::string> build{"/usr/bin/go", "build"};
+#if defined(WS_TESTHOOKS)
+        build.insert(build.end(), {"-tags", "testhooks"});
+#endif
+        build.insert(build.end(), {"-o", go_bin, "./cmd/workspaced"});
+        const Result built = invoke(build, (*go_dir)("build"), WS_REPO);
         ASSERT_EQ(built.code, 0) << built.out << built.err;
     }
 
