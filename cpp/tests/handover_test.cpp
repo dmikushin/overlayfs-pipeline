@@ -900,6 +900,49 @@ TEST(Handover, BadReleaseKeepsServing) {
     EXPECT_NO_LEAK(started);
 }
 
+TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
+    // Recorded from the Go daemon in this source tree (daemon.go:264-275):
+    // SIGHUP logs this warning and keeps serving; SIGTERM/SIGINT log the
+    // signal's Go name before stopping. wscore_control deliberately has no
+    // SIGUSR2 case: unlike wscore_handover it owns no handover state.
+    constexpr std::string_view hup = "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"\n";
+    constexpr std::string_view terminated = "level=INFO msg=\"daemon stopping\" signal=terminated\n";
+    constexpr std::string_view interrupted = "level=INFO msg=\"daemon stopping\" signal=interrupt\n";
+    ws::test::TempDir dir;
+    ws::test::TestStarted started;
+
+    const auto exercise = [&](const std::string &program, const std::vector<std::string> &args, std::string_view stop,
+                              const std::string &name) {
+        const std::string ready = dir(name + ".ready");
+        const std::string log = dir(name + ".log");
+        std::vector<std::string> words = args;
+        words.insert(words.end(), {"--ready", ready});
+        const pid_t pid = spawn_server(program, words, log, started);
+        ASSERT_GT(pid, 0);
+        ASSERT_TRUE(wait_file(ready, 3000)) << slurp(log);
+        ASSERT_EQ(::kill(pid, SIGHUP), 0) << std::strerror(errno);
+        ASSERT_TRUE(wait_file(log, 1000));
+        for (int i = 0; i < 100 && slurp(log).find(hup) == std::string::npos; ++i) {
+            ::poll(nullptr, 0, 10);
+        }
+        EXPECT_NE(slurp(log).find(hup), std::string::npos) << slurp(log);
+        const int signal = stop == interrupted ? SIGINT : SIGTERM;
+        ASSERT_EQ(::kill(pid, signal), 0) << std::strerror(errno);
+        int status = 0;
+        for (int i = 0; i < 200 && ::waitpid(pid, &status, WNOHANG) != pid; ++i) {
+            ::poll(nullptr, 0, 10);
+        }
+        ASSERT_FALSE(ws::test::alive(pid)) << slurp(log);
+        EXPECT_NE(slurp(log).find(stop), std::string::npos) << slurp(log);
+    };
+
+    const std::string control = dir.walk("r") + "/c.sock";
+    exercise(WS_CONTROL, {"--control", control}, terminated, "control-term");
+    exercise(WS_CONTROL, {"--control", control + ".i"}, interrupted, "control-int");
+    exercise(WS_HANDOVER, {"--control", control + ".h"}, terminated, "handover-term");
+    EXPECT_NO_LEAK(started);
+}
+
 TEST(Handover, NoProcessOutlivesItsTest) {
     // R12: a handover test left its successor daemon serving on 2026-12-14; it
     // held ctest's output pipe and `ctest -j16` waited 19 minutes for EOF after

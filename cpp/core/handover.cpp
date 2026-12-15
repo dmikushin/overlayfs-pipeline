@@ -393,13 +393,23 @@ namespace {
 
 void on_signal(int sig) {
     // The slot holds -1 or a number this process never closes (SignalPipe):
-    // the write cannot land on a number a later open took.
+    // the write cannot land on a number a later open took. The handler only
+    // writes; the serve loop logs SIGHUP and stop signals.
     const int fd = g_signal_pipe[sig == SIGUSR2 ? 1 : 0][SignalPipe::WRITE].load(std::memory_order_relaxed);
     if (fd >= 0) {
-        const char byte = sig == SIGUSR2 ? 2 : 1;
+        const char byte = sig == SIGUSR2 ? 2 : (sig == SIGHUP ? 3 : (sig == SIGINT ? 'i' : 't'));
         const ssize_t n = ::write(fd, &byte, 1);
         (void)n;
     }
+}
+
+void log_ignored_hup() {
+    std::fprintf(stderr, "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"\n");
+}
+
+void log_stopping(char signal) {
+    const char *name = signal == 'i' ? "interrupt" : "terminated";
+    std::fprintf(stderr, "level=INFO msg=\"daemon stopping\" signal=%s\n", name);
 }
 
 int bind_listener(const std::string &path, std::string &error) {
@@ -972,6 +982,7 @@ int serve(const ServeOptions &options) {
     action.sa_handler = on_signal;
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGHUP, &action, nullptr);
     ::sigaction(SIGUSR2, &action, nullptr);
 
     if (!options.ready_path.empty()) {
@@ -1020,8 +1031,21 @@ int serve(const ServeOptions &options) {
             break;
         }
         if ((pfds[0].revents & POLLIN) != 0) {
-            stopping.store(true);
-            break;
+            char bytes[64];
+            const ssize_t count = ::read(stop_pipe.read_end(), bytes, sizeof bytes);
+            if (count > 0) {
+                for (ssize_t i = 0; i < count; ++i) {
+                    if (bytes[i] == 3) {
+                        log_ignored_hup();
+                        continue;
+                    }
+                    log_stopping(bytes[i]);
+                    stopping.store(true);
+                }
+            }
+            if (stopping.load()) {
+                break;
+            }
         }
         if ((pfds[1].revents & POLLIN) != 0) {
             char byte = 0;

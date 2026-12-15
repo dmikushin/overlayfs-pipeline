@@ -51,12 +51,23 @@ namespace {
 
 int g_stop_pipe = -1;
 
-void on_stop_signal(int) {
+// The handler only selects a byte and writes the self-pipe. Logging belongs to
+// serve(), where stdio and the logger's formatting are safe to use.
+void on_stop_signal(int sig) {
     if (g_stop_pipe >= 0) {
-        const char byte = 1;
+        const char byte = sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't');
         const ssize_t n = ::write(g_stop_pipe, &byte, 1);
         (void)n;
     }
+}
+
+void log_ignored_hup() {
+    std::fprintf(stderr, "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"\n");
+}
+
+void log_stopping(char signal) {
+    const char *name = signal == 'i' ? "interrupt" : "terminated";
+    std::fprintf(stderr, "level=INFO msg=\"daemon stopping\" signal=%s\n", name);
 }
 
 std::string errno_text(int err) {
@@ -1094,6 +1105,7 @@ int serve(const ServerOptions &options) {
     action.sa_handler = on_stop_signal;
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGHUP, &action, nullptr);
 
     // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
     // path, so a second process cannot remove the live socket and then fail.
@@ -1354,8 +1366,23 @@ int serve(const ServerOptions &options) {
             rc = 1;
             break;
         }
-        // The signal handler only writes this pipe. Any byte is SIGTERM or SIGINT.
-        if ((pfds[1].revents & POLLIN) != 0 || stopping.load()) {
+        // The signal handler only writes this pipe. SIGHUP is observed and
+        // ignored, matching daemon.go; SIGTERM and SIGINT stop the server.
+        if ((pfds[1].revents & POLLIN) != 0) {
+            char bytes[64];
+            const ssize_t count = ::read(pipes[0], bytes, sizeof bytes);
+            if (count > 0) {
+                for (ssize_t i = 0; i < count; ++i) {
+                    if (bytes[i] == 'h') {
+                        log_ignored_hup();
+                        continue;
+                    }
+                    log_stopping(bytes[i]);
+                    stopping.store(true);
+                }
+            }
+        }
+        if (stopping.load()) {
             break;
         }
         if ((pfds[0].revents & POLLIN) == 0) {
