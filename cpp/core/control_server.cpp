@@ -34,10 +34,12 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -1190,6 +1192,10 @@ int serve(const ServerOptions &options) {
             }
             const std::string reason = migrated.error();
             std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
+            std::mutex refuse_mu;
+            std::condition_variable refuse_done;
+            std::vector<std::thread> refuse_workers;
+            int refusing = 0;
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
                 if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
@@ -1203,23 +1209,41 @@ int serve(const ServerOptions &options) {
                 }
                 const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
                 if (fd >= 0) {
-                    // listen_socket is non-blocking so the accept loop can
-                    // observe stop; Go's accepted UnixConn is blocking. A
-                    // non-blocking reply can return EAGAIN after its first
-                    // short write and leave a client no JSON at all.
-                    const int flags = ::fcntl(fd, F_GETFL);
-                    if (flags >= 0) {
-                        ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                    // refuseAll writes before reading, but Go runs this work
+                    // per accepted connection. An idle peer therefore holds
+                    // only its own worker, never the accept loop.
+                    std::lock_guard lock(refuse_mu);
+                    if (refusing >= options.max_clients) {
+                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        ::close(fd);
+                        continue;
                     }
-                    write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
-                    // refuseAll writes before it reads so a client whose send
-                    // races accept can receive 75 instead of EPIPE. Keep this
-                    // fd until the peer supplies its request (bounded by the
-                    // configured request timeout), like daemon.go:641-648.
-                    set_timeout(fd, SO_RCVTIMEO, options.request_timeout_seconds);
-                    char ignored = 0;
-                    (void)::recv(fd, &ignored, 1, 0);
-                    ::close(fd);
+                    ++refusing;
+                    refuse_workers.emplace_back([&, fd] {
+                        const int flags = ::fcntl(fd, F_GETFL);
+                        if (flags >= 0) {
+                            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                        }
+                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        set_timeout(fd, SO_RCVTIMEO, options.request_timeout_seconds);
+                        char ignored = 0;
+                        (void)::recv(fd, &ignored, 1, 0);
+                        ::close(fd);
+                        {
+                            std::lock_guard done_lock(refuse_mu);
+                            --refusing;
+                        }
+                        refuse_done.notify_all();
+                    });
+                }
+            }
+            {
+                std::unique_lock lock(refuse_mu);
+                refuse_done.wait(lock, [&] { return refusing == 0; });
+            }
+            for (std::thread &worker : refuse_workers) {
+                if (worker.joinable()) {
+                    worker.join();
                 }
             }
             ::close(listen_fd);
@@ -1301,23 +1325,42 @@ int serve(const ServerOptions &options) {
                        ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
         starter = std::thread([&] {
             const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
+            const auto deadline = std::chrono::seconds{30};
             const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
+            bool attempt_inflight = false;
+            std::future<std::string> attempt_result;
             while (!start_stop.load()) {
-                ws::Layout store_layout;
-                store_layout.root = serving_config->root;
-                store_layout.state = serving_config->state;
-                store_layout.projects = serving_config->projects;
-                store_layout.control = serving_config->socket;
+                if (!attempt_inflight) {
+                    auto done = std::make_shared<std::promise<std::string>>();
+                    attempt_result = done->get_future();
+                    const commands::EngineConfig config = *serving_config;
+                    std::thread([config, done] {
+                        ws::Layout store_layout;
+                        store_layout.root = config.root;
+                        store_layout.state = config.state;
+                        store_layout.projects = config.projects;
+                        store_layout.control = config.socket;
+                        std::string failure;
+                        if (auto recovered = ws::recover_store(store_layout); !recovered) {
+                            failure = "store recovery: " + recovered.error().to_string();
+                        } else {
+                            ws::Layout restore_layout;
+                            restore_layout.state = config.state;
+                            (void)ws::load_restores(restore_layout);
+                            if (auto prepared = commands::prepare_serving(config); !prepared) {
+                                failure = prepared.error();
+                            }
+                        }
+                        done->set_value(std::move(failure));
+                    }).detach();
+                    attempt_inflight = true;
+                }
                 std::string failure;
-                if (auto recovered = ws::recover_store(store_layout); !recovered) {
-                    failure = "store recovery: " + recovered.error().to_string();
+                if (attempt_result.wait_for(deadline) == std::future_status::ready) {
+                    failure = attempt_result.get();
+                    attempt_inflight = false;
                 } else {
-                    ws::Layout restore_layout;
-                    restore_layout.state = serving_config->state;
-                    (void)ws::load_restores(restore_layout);
-                    if (auto prepared = commands::prepare_serving(*serving_config); !prepared) {
-                        failure = prepared.error();
-                    }
+                    failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
                 }
                 if (failure.empty()) {
                     // Go starts every maintenance loop only after the first

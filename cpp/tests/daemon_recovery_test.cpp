@@ -742,6 +742,45 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
 // Go oracle: tests/protocol/record_startgate.py makes root a file, records the
 // initial 75 "starting since" reply, replaces it with a directory, then records
 // an exit-0 request. The C++ server must keep its listener while retrying.
+// Go's refuseAll starts one capped goroutine per accepted peer. The first
+// connection receives its reply but stays idle; a second must still receive its
+// own refusal rather than waiting for the first one's request timeout.
+TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    put(f.state() + "/format_version", "2\n");
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    const std::string ready = f.s("ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
+                             log, ready, false));
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(sock.size(), sizeof addr.sun_path);
+    std::memcpy(addr.sun_path, sock.data(), sock.size());
+    int idle = -1;
+    for (int i = 0; i < 200; ++i) {
+        idle = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ASSERT_GE(idle, 0);
+        if (::connect(idle, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0) {
+            break;
+        }
+        ::close(idle);
+        idle = -1;
+        ::usleep(5000);
+    }
+    ASSERT_GE(idle, 0);
+    char first[256] {};
+    ASSERT_GT(::read(idle, first, sizeof first), 0);
+    const SocketReply next = request_reply(sock, f.root, {"status"});
+    EXPECT_EQ(next.exit, 75);
+    EXPECT_NE(next.error.find("state format 2 is not supported by this release"), std::string::npos) << next.error;
+    ::close(idle);
+}
+
 TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
