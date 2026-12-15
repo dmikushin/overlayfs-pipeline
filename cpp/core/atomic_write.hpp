@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -15,46 +14,9 @@
 #include <utility>
 #include <vector>
 
+#include "core/gc_sweep_log.hpp"
+
 namespace ws {
-
-/// Typed sweep attribute, retained until control_sweep writes the audit record.
-struct GcSweepAttr {
-    enum class Kind { String, Int, Bool };
-
-    std::string key;
-    Kind kind = Kind::String;
-    std::string text;
-    int64_t i = 0;
-    bool b = false;
-
-    static GcSweepAttr str(std::string key, std::string value) {
-        return {std::move(key), Kind::String, std::move(value)};
-    }
-    static GcSweepAttr integer(std::string key, int64_t value) {
-        GcSweepAttr attr{std::move(key), Kind::Int, ""};
-        attr.i = value;
-        return attr;
-    }
-    static GcSweepAttr boolean(std::string key, bool value) {
-        GcSweepAttr attr{std::move(key), Kind::Bool, ""};
-        attr.b = value;
-        return attr;
-    }
-};
-
-/// One log record an operation makes as it runs, in order: gc.go's sweep's
-/// (gc_sweep.hpp) "sweep planned" (gc.go:266), "sweep keeps a snapshot that
-/// gained a child since the plan" (Info, gc.go:308), "sweep removal failed;
-/// ancestors skipped" (Error, gc.go:313), "snapshot removed" (gc.go:323),
-/// "free checkpoint locks removed" (gc.go:333), "sweep stopped at its bound"
-/// (Warn, gc.go:300) and "sweep finished" (gc.go:347). The sweep records each
-/// one where Go logs it and the caller writes it there; nothing is written by
-/// the operation itself.
-struct GcSweepLog {
-    std::string level; ///< "INFO", "WARN" or "ERROR"
-    std::string msg;
-    std::vector<GcSweepAttr> attrs; ///< slog's own order and Go attribute kinds
-};
 
 /// A filesystem failure of this core: the errno of the call that failed.
 struct IoError {

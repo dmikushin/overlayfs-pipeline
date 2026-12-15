@@ -42,6 +42,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/gc_sweep_log.hpp"
 #include "core/overlay_base.hpp"
 #include "core/snapstore.hpp"
 
@@ -126,6 +127,7 @@ struct GcPlan {
 /// ancestors, a non-committed root, a missing parent and an unresolvable order
 /// are refusals whose text is Go's.
 std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vector<std::string> roots,
-                                                 bool everything);
+                                                 bool everything,
+                                                 std::vector<GcSweepLog> *emitted_logs = nullptr);
 
 } // namespace ws

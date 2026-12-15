@@ -300,7 +300,7 @@ std::string gc_resolve_root(const std::map<std::string, SnapInfo> &records, std:
 }
 
 std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vector<std::string> roots,
-                                                 bool everything) {
+                                                 bool everything, std::vector<GcSweepLog> *emitted_logs) {
     const std::map<std::string, SnapInfo> &records = world.records;
     GcPlan plan;
 
@@ -396,9 +396,13 @@ std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vect
             // Abandoned transients of a dead build, checkpoint, archive or
             // restore are eligible; a folder record's view was kept above;
             // anything else is a snapshot this plan does not understand.
-            plan.logs.push_back(GcSweepLog{"WARN", "unmanaged non-committed snapshot kept",
-                                           {GcSweepAttr::str("snapshot", name),
-                                            GcSweepAttr::str("kind", std::string(kind_label(info.kind)))}});
+            GcSweepLog log{"WARN", "unmanaged non-committed snapshot kept",
+                           {GcSweepAttr::str("snapshot", name),
+                            GcSweepAttr::str("kind", std::string(kind_label(info.kind)))}};
+            plan.logs.push_back(log);
+            if (emitted_logs != nullptr) {
+                emitted_logs->push_back(std::move(log));
+            }
             if (auto err = protect(name, std::string("unmanaged ") + kind_label(info.kind))) {
                 return std::unexpected(std::move(*err));
             }

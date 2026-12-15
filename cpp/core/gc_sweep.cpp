@@ -107,6 +107,11 @@ struct BatchPlan {
     void close() { leases.clear(); }
 };
 
+struct PlanBatchError {
+    std::string text;
+    std::vector<GcSweepLog> logs;
+};
+
 // The text of a failed store call: SnapError.text, or the errno's.
 std::string snap_text(const SnapError &err) {
     return err.text.empty() ? IoError(err.errno_value).to_string() : err.text;
@@ -232,7 +237,7 @@ std::expected<std::map<std::string, std::string>, std::string> folder_views(cons
 // planSweep (gc.go:60-207), under the caller's maintenance lock: the walk,
 // projectGenerations, folderViews, the lease probes of gc.go:125-162, then
 // gc_plan_sweep.
-std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcSweepConfig &cfg,
+std::expected<BatchPlan, PlanBatchError> plan_batch(SnapshotStore &store, const GcSweepConfig &cfg,
                                                  const std::vector<std::string> &roots, bool everything,
                                                  const LeaseProbeFn &probe) {
     BatchPlan batch;
@@ -241,7 +246,7 @@ std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcS
         return {};
     });
     if (!walked) {
-        return std::unexpected("walk snapshots: " + snap_text(walked.error()));
+        return std::unexpected(PlanBatchError{"walk snapshots: " + snap_text(walked.error()), {}});
     }
 
     // gc.go:73: the projects' generations, from the records the walk took.
@@ -251,7 +256,7 @@ std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcS
     overlay.layout.projects = cfg.projects;
     auto generations = project_root_generations(overlay, batch.records);
     if (!generations) {
-        return std::unexpected(std::move(generations.error()));
+        return std::unexpected(PlanBatchError{std::move(generations.error()), {}});
     }
 
     // gc.go:132-142. Go records a key in plan.leases when the probe was HELD
@@ -280,7 +285,7 @@ std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcS
 
     auto views = folder_views(cfg);
     if (!views) {
-        return std::unexpected(std::move(views.error()));
+        return std::unexpected(PlanBatchError{std::move(views.error()), {}});
     }
 
     GcWorld world;
@@ -289,14 +294,15 @@ std::expected<BatchPlan, std::string> plan_batch(SnapshotStore &store, const GcS
     world.views = std::move(*views);
     world.probe = probe_key;
     
+    std::vector<GcSweepLog> plan_logs;
     std::expected<GcPlan, std::string> planned = std::unexpected(std::string());
     try {
-        planned = gc_plan_sweep(world, roots, everything);
+        planned = gc_plan_sweep(world, roots, everything, &plan_logs);
     } catch (const ProbeFailure &refused) {
-        return std::unexpected(refused.text);
+        return std::unexpected(PlanBatchError{refused.text, std::move(plan_logs)});
     }
     if (!planned) {
-        return std::unexpected(std::move(planned.error()));
+        return std::unexpected(PlanBatchError{std::move(planned.error()), std::move(plan_logs)});
     }
     batch.plan = std::move(*planned);
     return batch;
@@ -509,7 +515,8 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
         }
         auto planned = plan_batch(*store, cfg, *roots, everything, probe);
         if (!planned) {
-            return refuse(IoError{0, std::move(planned.error())});
+            result.logs.insert(result.logs.end(), planned.error().logs.begin(), planned.error().logs.end());
+            return refuse(IoError{0, std::move(planned.error().text)});
         }
         BatchPlan plan = std::move(*planned);
         result.logs.insert(result.logs.end(), plan.plan.logs.begin(), plan.plan.logs.end());
