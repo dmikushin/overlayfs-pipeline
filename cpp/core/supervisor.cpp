@@ -146,7 +146,13 @@ std::string look_path(const char *name) {
         _exit(1);
     }
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, nullptr));
-    if (child == 0) { ::close(ready[1]); char go; (void)::read(ready[0], &go, 1); inner(seconds, extra, command); }
+    if (child == 0) {
+        ::close(ready[1]);
+        if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::setsid() < 0) _exit(1);
+        char go;
+        (void)::read(ready[0], &go, 1);
+        inner(seconds, extra, command);
+    }
     if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str()); _exit(1); }
     // The daemon signals this supervisor's process group on client hangup.
     // Go's outer process stays alive to wait for the inner PID-namespace init,
