@@ -6,9 +6,15 @@
 #include "core/folder_gitstate.hpp"
 
 #include "core/folder_repo.hpp"
+#include "core/folder_overlay.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/json_go.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
+#include <filesystem>
+#include <fstream>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <sstream>
@@ -471,6 +477,87 @@ std::expected<void, IoError> git_state_submodules(const GitStateRepo &top, std::
         }
     }
     return {};
+}
+
+std::expected<GitStateResult, IoError> folder_git_state(const FolderRecord &folder, std::string_view fuse_bin) {
+    GitStateResult report;
+    const std::string scratch = folder.store + "/scratch-gitstate";
+    const std::string view = scratch + "/view";
+    (void)unmount_quiet(view);
+    std::error_code ec;
+    std::filesystem::remove_all(scratch, ec);
+    std::filesystem::create_directories(scratch + "/objects/info", ec);
+    std::filesystem::create_directories(view, ec);
+    if (ec) {
+        return std::unexpected(IoError(ec.value(), "create " + scratch));
+    }
+    struct Guard {
+        std::string scratch, view;
+        ~Guard() { (void)unmount_quiet(view); std::error_code e; std::filesystem::remove_all(scratch, e); }
+    } guard{scratch, view};
+    auto gitview = build_folder_git_view(folder);
+    if (!gitview) return std::unexpected(gitview.error());
+    auto mask = overlay_gitfile_mask(folder_upper(folder), *gitview, scratch, folder.build_dirs);
+    if (!mask) return std::unexpected(mask.error());
+    std::vector<std::string> lowers = {folder_upper(folder)};
+    lowers.insert(lowers.end(), folder.lowers.begin(), folder.lowers.end());
+    if (!mask->empty()) lowers.insert(lowers.begin(), *mask);
+    std::string lowerdir;
+    for (const auto &lower : lowers) { if (!lowerdir.empty()) lowerdir += ':'; lowerdir += lower; }
+    auto mounted = mount_view(std::string(fuse_bin), view, "lowerdir=" + lowerdir);
+    if (!mounted) return std::unexpected(mounted.error());
+    const std::string shadow = shadow_repo(folder);
+    std::vector<std::string> alts = {*gitview + "/objects", shadow + "/objects", folder.git->canonical + "/objects"};
+    const auto all_alts = folder_alternates(folder);
+    if (all_alts.size() > 1) alts.insert(alts.end(), all_alts.begin() + 1, all_alts.end());
+    GitStateRepo top{&folder, *gitview, view, scratch + "/objects", alts};
+    const std::string ref = std::string(kGitStateRef) + folder.id;
+    std::vector<std::string> tips = {top.rev("HEAD"), top.rev("refs/stash")};
+    const auto stash = top.stash(); tips.insert(tips.end(), stash.begin(), stash.end());
+    const auto reflog0 = fields(top.optional({"reflog", "show", "--format=%H", "HEAD", "--"})); tips.insert(tips.end(), reflog0.begin(), reflog0.end());
+    const auto notes0 = top.notes(); tips.insert(tips.end(), notes0.begin(), notes0.end());
+    const std::string published = folder.pending ? folder.pending->base : std::string();
+    const auto missing = git_state_missing(top, tips, published);
+    if (!missing.empty()) {
+        std::string what = "objects of HEAD, its reflog, the branches, tags, notes or stash (";
+        for (std::size_t i = 0; i < std::min<std::size_t>(3, missing.size()); ++i) { if (i) what += ", "; what += missing[i]; }
+        report.waiting = git_state_waiting(what + ")");
+        return report;
+    }
+    const std::string head = top.rev("HEAD^{commit}");
+    std::vector<GitStateParent> parents;
+    std::vector<std::string> work;
+    for (const auto &oid : stash) parents.push_back({oid, "stash"});
+    if (!stash.empty()) work.push_back(std::to_string(stash.size()) + " stash entries");
+    for (const std::string_view marker : {"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer"}) {
+        struct stat st {}; if (::lstat((*gitview + "/" + std::string(marker)).c_str(), &st) == 0) work.push_back("an operation in progress (" + std::string(marker) + ")");
+    }
+    if (!notes0.empty()) { work.push_back("notes (refs/notes)"); for (const auto &oid : notes0) parents.push_back({oid, "notes"}); }
+    auto edits = git_state_hidden(top, view, {}); if (!edits) return std::unexpected(edits.error());
+    if (!edits->empty()) { std::string names; for (std::size_t i = 0; i < std::min<std::size_t>(3, edits->size()); ++i) { if (i) names += " "; names += (*edits)[i].path; } work.push_back(std::to_string(edits->size()) + " edits hidden by assume-unchanged or skip-worktree, e.g. [" + names + "]"); }
+    for (const auto &oid : reflog0) if (oid != head) parents.push_back({oid, "reflog"});
+    std::vector<std::string> own_tips = {head}; const auto branches = fields(top.optional({"for-each-ref", "--format=%(objectname)", "refs/heads", "refs/tags"})); own_tips.insert(own_tips.end(), branches.begin(), branches.end()); own_tips.insert(own_tips.end(), reflog0.begin(), reflog0.end());
+    const std::string mine = git_state_own(top, git_state_unique_strings(own_tips), published);
+    if (!mine.empty()) work.push_back("commit " + git_state_first_n(mine, 12) + " is not on the published line (HEAD, a branch, a tag or HEAD's reflog reaches it)");
+    auto subs = git_state_submodules(top, view, parents, work); if (!subs) return std::unexpected(subs.error());
+    const std::string index = scratch + "/index-edits";
+    for (const auto &edit : *edits) { auto oid = top.git(edit.data, {}, {"hash-object", "-w", "--no-filters", "--stdin"}); if (!oid) return std::unexpected(oid.error()); auto updated = top.git({}, index, {"update-index", "--add", "--cacheinfo", edit.mode + "," + *oid + "," + edit.path}); if (!updated) return std::unexpected(updated.error()); }
+    auto tree = edits->empty() ? top.git({}, {}, {"mktree"}) : top.git({}, index, {"write-tree"}); if (!tree) return std::unexpected(tree.error());
+    GitStateRepo state{&folder, shadow, {}, scratch + "/objects", alts};
+    std::vector<json::Value> parent_json; for (const auto &p : parents) parent_json.push_back(json::Value::object({{"oid", json::Value::string(p.oid)}, {"role", json::Value::string(p.role)}}));
+    const std::string record = json::Value::object({{"folder", json::Value::string(folder.id)}, {"head", json::Value::string(head)}, {"parents", json::Value::array(std::move(parent_json))}, {"work", json::Value::strings(work)}}).dump();
+    const std::string prev = state.rev(ref);
+    if (!prev.empty()) { const std::string body = state.optional({"cat-file", "commit", prev}); const auto split = body.find("\n\n"); if (split != std::string::npos && body.substr(split + 2) == record && state.rev(prev + "^{tree}") == *tree) { report.work = std::move(work); report.commit = prev; return report; } }
+    std::vector<std::string> args = {"commit-tree", *tree}; for (const auto &p : parents) { args.push_back("-p"); args.push_back(p.oid); }
+    auto commit = state.git(record + "\n", {}, args); if (!commit) return std::unexpected(commit.error());
+    std::filesystem::create_directories(shadow + "/objects/pack", ec); if (ec) return std::unexpected(IoError(ec.value()));
+    std::string revs = *commit + "\n"; for (const std::string &q : {published, prev}) if (!q.empty()) revs += "^" + q + "\n";
+    std::vector<std::string> pack_env = folder_git_env(shadow, [&] { std::vector<std::string> x = {scratch + "/objects"}; x.insert(x.end(), alts.begin(), alts.end()); return x; }()); env_set(pack_env, "GIT_OBJECT_DIRECTORY", shadow + "/objects");
+    const GitRan packed = service_git_run(service_git_argv(folder, {"-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs", "--honor-pack-keep", "-q", shadow + "/objects/pack/pack"}), pack_env, revs);
+    if (packed.code != 0) return std::unexpected(IoError(packed.code, "folder " + folder.id + ": pack git state: exit status " + std::to_string(packed.code) + ": " + trim_space(packed.err)));
+    args = {"-c", "core.fsync=all", "update-ref", "-m", "gitstate", ref, *commit}; if (!prev.empty()) args.push_back(prev);
+    auto updated = state.git({}, {}, args); if (!updated) return std::unexpected(updated.error());
+    report.work = std::move(work); report.commit = *commit; return report;
 }
 
 } // namespace ws
