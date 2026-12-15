@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "core/audit.hpp"
 #include "sys/mod.hpp"
 
 namespace ws {
@@ -52,6 +54,9 @@ struct GitSourceProject {
     /// stateLock waits this long (config lockTimeout). Taken only when the
     /// published line is about to move.
     std::chrono::milliseconds lock_timeout{5000};
+    /// The request child's slog writer. fast_forward_git_source records the
+    /// durable published-line advance before project_up prints "project up".
+    std::function<void(std::string_view, std::vector<Attr>)> info;
 };
 
 /// One git invocation, argv[0] == "git". ENV is what was added on top of the

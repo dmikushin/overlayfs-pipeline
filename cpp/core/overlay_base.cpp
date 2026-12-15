@@ -1092,8 +1092,12 @@ std::expected<void, IoError> prepare_path(std::string_view path) {
         return std::unexpected(err_errno(errno));
     }
     if (st.st_uid != static_cast<uid_t>(::geteuid())) {
-        return std::unexpected(err_text(EPERM, "up: path " + raw + " belongs to uid " + std::to_string(st.st_uid) +
-                                                   ", not to the service"));
+        IoError error{EPERM, "up: path " + raw + " belongs to uid " + std::to_string(st.st_uid) +
+                                       ", not to the service"};
+        // Go wraps this ownership refusal in usageError; EPERM alone means
+        // exit 1, so carry that class independently of the syscall cause.
+        error.classification = IoError::Classification::Usage;
+        return std::unexpected(std::move(error));
     }
     if (::chmod(opened.c_str(), 0700) != 0) {
         return std::unexpected(err_errno(errno));

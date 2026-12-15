@@ -519,6 +519,7 @@ GitSourceProject git_project(const ProjectConfig &cfg, const ProjectFile &file) 
     project.path = file.path;
     project.lock_wait = cfg.lock_wait;
     project.lock_timeout = cfg.lock_timeout;
+    project.info = cfg.info;
     return project;
 }
 
@@ -1165,6 +1166,10 @@ std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cf
             if (attempt >= 3) {
                 return fail(EAGAIN, "up: the published line of " + spec.project + " kept moving while its new epoch " +
                                         std::to_string(epoch) + " was seeded; run up again");
+            }
+            if (cfg.info) {
+                cfg.info("published line moved while seeding; seeding its new tip",
+                         {Attr::str("project", spec.project), Attr::str("seeded", current), Attr::str("now", *now)});
             }
             continue;
         }

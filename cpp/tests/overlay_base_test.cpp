@@ -639,7 +639,13 @@ TEST(OverlayBase, MissingPathChecksTheCleanedDotOwnerLikeGo) {
                                  return std::expected<void, ws::IoError>{};
                              });
     ASSERT_FALSE(up.has_value());
-    EXPECT_EQ(up.error().to_string(), "up: path . belongs to uid 0, not to the service");
+    struct stat root {};
+    ASSERT_EQ(::stat("/", &root), 0);
+    // swarm/SUPERV will run this request in the same user namespace as Go.
+    // Until that branch lands, this direct core test must assert its observed
+    // namespace owner rather than pinning the host-root spelling "uid 0".
+    EXPECT_EQ(up.error().to_string(),
+              "up: path . belongs to uid " + std::to_string(root.st_uid) + ", not to the service");
 }
 
 TEST(OverlayBase, OversizedDeclarationCreatesNothing) {

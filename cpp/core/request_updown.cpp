@@ -213,6 +213,9 @@ int exit_code_of(Kind kind) {
 ///   - the ledger's EDQUOT (overlay_base.cpp byte_refusal / entry_refusal).
 /// Everything else is exit 1, exitCode's own fallthrough.
 Kind kind_of(const IoError &error) {
+    if (error.classification == IoError::Classification::Usage) {
+        return Kind::Usage;
+    }
     switch (error.errno_value) {
     case EINVAL:
         return Kind::Usage;
