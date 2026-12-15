@@ -1269,6 +1269,10 @@ int serve(const ServerOptions &options) {
     } slot_clear;
     Admission admission(options.max_clients, options.read_only_clients, options.max_clients_per_uid);
     StartGate start_gate;
+    // daemon.go startMaintenance starts the recovery pass before clearing the
+    // gate. Keep its owner in serve() so shutdown joins it before the audit
+    // session it records into is destroyed.
+    std::unique_ptr<commands::RecoveryRunner> recovery;
     std::atomic<bool> start_stop{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
@@ -1300,6 +1304,11 @@ int serve(const ServerOptions &options) {
                     // Recovery maintenance is separate background work; it must not
                     // keep the start gate armed after the successful store and
                     // prepare steps.
+                    // Go's startMaintenance runs recoveryPass once before
+                    // runStart clears startGate. This preserves that ordering;
+                    // only a successful start owns the runner.
+                    recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
+                    recovery->start([] { return false; }, period);
                     start_gate.open();
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
@@ -1409,7 +1418,6 @@ int serve(const ServerOptions &options) {
     // The guard stops and joins the runner before this function's scopes end,
     // which is before stop() closes the pipes the panic callback writes to and
     // before the session the pass records into is destroyed.
-    std::unique_ptr<commands::RecoveryRunner> recovery;
     int rc = 0;
     for (;;) {
         pollfd pfds[2] {};
@@ -1511,12 +1519,12 @@ int serve(const ServerOptions &options) {
     // The recovery pass stops with the server, before the pipes it watches
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
-    recovery.reset();
     start_stop.store(true);
     start_wait.notify_all();
     if (starter.joinable()) {
         starter.join();
     }
+    recovery.reset();
     g_stop_pipe = -1;
     ::close(pipes[0]);
     ::close(pipes[1]);

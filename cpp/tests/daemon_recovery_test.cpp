@@ -86,6 +86,17 @@ namespace {
 
 constexpr time_t kPast = 120;
 
+std::string normalize_startgate(std::string text) {
+    const std::string prefix = "workspaced daemon: not serving since ";
+    if (text.starts_with(prefix)) {
+        const std::size_t end = text.find(": store recovery:", prefix.size());
+        if (end != std::string::npos) {
+            text.replace(prefix.size(), end - prefix.size(), "<time>");
+        }
+    }
+    return text;
+}
+
 // One whole stderr of the daemon, emptied after each phase so one phase's
 // records are read alone. Open before the fork, so the daemon's fd is this
 // file's and a read sees every byte already written (a file the daemon kept
@@ -723,18 +734,24 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     Started server;
     ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
                              log, ready, false));
+    // startGate has four states. The recorded oracle is the initial running
+    // attempt, but its scheduling is deliberately unconstrained by Go. Wait
+    // for the deterministic state after this failed attempt instead: Go
+    // runStart arms this exact cause until the next reap retry.
     SocketReply before;
     for (int i = 0; i < 200; ++i) {
         before = request_reply(sock, f.root, {"status"});
-        if (before.exit != -1) {
+        if (before.exit == 75 &&
+            before.error.find(": store recovery: mkdir " + f.s("root") + ": not a directory;") != std::string::npos) {
             break;
         }
         ::usleep(5000);
     }
     ASSERT_EQ(before.exit, 75) << "reply error=" << before.error << "\nserver log:\n" << log.take();
-    ASSERT_NE(before.error.find("workspaced daemon: starting since "), std::string::npos)
-        << "reply error=" << before.error << "\nserver log:\n" << log.take();
-    ASSERT_NE(before.error.find("; retry when it is done"), std::string::npos)
+    const std::string expected_before =
+        "workspaced daemon: not serving since <time>: store recovery: mkdir " + f.s("root") + ": not a directory; "
+        "every request is refused until a start attempt succeeds (retried every 1s)";
+    EXPECT_EQ(normalize_startgate(before.error), expected_before)
         << "reply error=" << before.error << "\nserver log:\n" << log.take();
     ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
     ASSERT_TRUE(::mkdir(f.s("root").c_str(), 0700) == 0) << std::strerror(errno);
