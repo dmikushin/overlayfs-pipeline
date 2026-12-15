@@ -48,6 +48,7 @@
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
+#include "core/request_updown.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
@@ -3850,6 +3851,10 @@ int request_main(int argc, char **argv) {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = flag_usage(command);
     }
+    if (command == "pin") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     if (!early_usage.empty() && early_flags.help) {
         write_fd(STDERR_FILENO, early_usage);
         return 0;
@@ -3859,31 +3864,19 @@ int request_main(int argc, char **argv) {
             return remove_usage_error(early_flags.error);
         }
         write_fd(STDERR_FILENO, early_flags.error + "\n" + early_usage);
-        write_fd(STDERR_FILENO, slog_text(early_flags.error, {{"component", std::string(kProgramName)},
-                                                              {"exit", std::to_string(kExitUsage)}}));
+        write_fd(STDERR_FILENO, slog_text_line(early_flags.error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
         return kExitUsage;
     }
     const RequestFlagSet &remove_flags = early_flags;
-    if (command == "pin") {
-        const RequestFlagSet pin_flags = parse_flags(args, {"config"}, {});
-        if (pin_flags.help) {
-            write_fd(STDERR_FILENO, "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
-            return 0;
-        }
-        if (!pin_flags.error.empty()) {
-            write_fd(STDERR_FILENO, pin_flags.error + "\nUsage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
-            write_fd(STDERR_FILENO, slog_text_line(pin_flags.error,
-                                                   {{"component", std::string(kProgramName)}, {"exit", "2"}}));
-            return kExitUsage;
-        }
-    }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0 &&
-                                            !remove_flags.values.at("config").empty()
-                                        ? remove_flags.values.at("config")
+    const std::string config_path = early_flags.values.count("config") != 0 &&
+                                            !early_flags.values.at("config").empty()
+                                        ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
     auto cfg = load_config(config_path);
     // main.go's status plus readOnlyHelped commands load through
@@ -3953,11 +3946,16 @@ int request_main(int argc, char **argv) {
         request.insert(request.end(), args.begin(), args.end());
         code = cmd_sweep(request);
         g_recorded = true;
+    } else if (ws::request::handles(command)) {
+        std::vector<std::string> updown_argv;
+        updown_argv.push_back(command);
+        updown_argv.insert(updown_argv.end(), args.begin(), args.end());
+        return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // remove flag-parser refusals returned before setupLogging; command usage
-    // refusals instead reach main.go's deferred logger through log_error below.
+    // Flag-parser refusals returned before setupLogging; command argument
+    // refusals reach main.go's deferred logger through log_error below.
     if (code != 0 && !g_recorded) {
         if (g_pin_cancelled != 0) {
             log_cancelled(code);
@@ -3981,7 +3979,7 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "explain" || name == "sweep" || name == "remove";
+           name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "pin";
 }
 
 EngineConfig engine_config(const ControlConfig &source) {
@@ -4003,6 +4001,9 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
     cfg.project_paths = source.project_paths;
+    cfg.control = source.control;
+    cfg.line_max_bytes = source.line_max_bytes;
+    cfg.request_timeout_seconds = source.request_timeout_seconds;
     return cfg;
 }
 
