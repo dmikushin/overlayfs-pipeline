@@ -154,12 +154,14 @@ std::string look_path(const char *name) {
         inner(seconds, extra, command);
     }
     if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str()); _exit(1); }
-    // The daemon signals this supervisor's process group on client hangup.
-    // Go's outer process stays alive to wait for the inner PID-namespace init,
-    // which turns that SIGTERM into SIGKILL after its cleanup interval.
-    ::signal(SIGTERM, SIG_IGN);
-    ::signal(SIGINT, SIG_IGN);
-    ::signal(SIGHUP, SIG_IGN);
+    // Forward daemon cancellation to the PID-namespace init, which gives its
+    // command the cleanup interval before killing the namespace.
+    g_terminated = 0;
+    struct sigaction terminate_action {};
+    terminate_action.sa_handler = on_terminate;
+    ::sigaction(SIGTERM, &terminate_action, nullptr);
+    ::sigaction(SIGINT, &terminate_action, nullptr);
+    ::sigaction(SIGHUP, &terminate_action, nullptr);
     ::close(ready[0]);
     const std::string base = "/proc/" + std::to_string(child) + "/";
     const std::string uid = std::to_string(::getuid()) + " " + std::to_string(::getuid()) + " 1\n";
@@ -185,7 +187,18 @@ std::string look_path(const char *name) {
     }
     ::close(ready[1]);
     int status = 0;
-    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    for (;;) {
+        const pid_t got = ::waitpid(child, &status, 0);
+        if (got == child) break;
+        if (got < 0 && errno == EINTR) {
+            if (g_terminated) {
+                g_terminated = 0;
+                (void)::kill(child, SIGTERM);
+            }
+            continue;
+        }
+        if (got < 0) _exit(1);
+    }
     _exit(status_of(status));
 }
 } // namespace
