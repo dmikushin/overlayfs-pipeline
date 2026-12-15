@@ -98,15 +98,6 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
 
 } // namespace ws
 
-namespace ws::commands {
-
-/// setupJobCgroups' refusal, from core/commands.cpp's implementation (Go's
-/// function lives with the daemon's start rather than with the loop's
-/// ledger): theCgroups.err as its %v prints it, "" when it is nil.
-std::string cgroup_delegation_check(const SpaceLoopInputs &inputs);
-
-} // namespace ws::commands
-
 namespace ws {
 
 /// One iteration: sample the engine paths and the host (SAMPLER), observe,

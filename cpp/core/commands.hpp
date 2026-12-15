@@ -134,10 +134,9 @@ struct JobCgroups {
     std::string error;
 };
 
-/// setupJobCgroups and limitDaemonLeaf. The default paths are Go's host paths;
-/// PATHS lets the existing EnginePaths filesystem abstraction exercise a fake
-/// cgroup2 tree without changing the daemon's production path.
-JobCgroups setup_job_cgroups(const EnginePaths &paths = {});
+/// setupJobCgroups and limitDaemonLeaf. setup_job_cgroups reads precisely the
+/// host paths that Go reads: /proc/self/cgroup and /sys/fs/cgroup.
+JobCgroups setup_job_cgroups();
 std::expected<void, std::string> limit_daemon_leaf(const std::string &service, uint64_t limit);
 
 /// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the

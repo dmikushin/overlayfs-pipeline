@@ -4117,10 +4117,6 @@ bool has_fields_word(const std::string &text, std::string_view want) {
 
 } // namespace
 
-/// cgroup_delegation_check_of, defined below its own description with the rest
-/// of setupJobCgroups' check.
-std::string cgroup_delegation_check_of(const EnginePaths &paths);
-
 /// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
 /// Config and the package variables before the ledger exists.
 SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgroups) {
@@ -4134,11 +4130,10 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgr
     return inputs;
 }
 
-/// setupJobCgroups (jobcgroup.go:35-88). PATHS is EnginePaths only to make
-/// the Go-defined filesystem protocol independently testable; the daemon calls
-/// it with Go's /proc/self/cgroup and /sys/fs/cgroup.
-JobCgroups setup_job_cgroups(const EnginePaths &paths) {
-    const std::string own = self_cgroup(paths);
+/// setupJobCgroups (jobcgroup.go:35-88). Go names these host paths directly;
+/// this port deliberately does the same, rather than accepting test paths.
+JobCgroups setup_job_cgroups() {
+    const std::string own = self_cgroup(EnginePaths{});
     if (own.empty()) {
         return {{}, "the daemon's cgroup v2 is unknown (/proc/self/cgroup)"};
     }
@@ -4248,10 +4243,6 @@ std::expected<void, std::string> limit_daemon_leaf(const std::string &service, u
         }
     }
     return {};
-}
-
-std::string cgroup_delegation_check(const SpaceLoopInputs &inputs) {
-    return setup_job_cgroups(inputs.cgroup_paths).error;
 }
 
 std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg, const JobCgroups &cgroups) {
