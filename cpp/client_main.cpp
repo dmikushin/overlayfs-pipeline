@@ -6,6 +6,7 @@
 // dial_control is exit 2 and does not connect.
 
 #include "core/control_client.hpp"
+#include "core/path_util.hpp"
 #include "core/workspace_cache.hpp"
 
 #include <fcntl.h>
@@ -50,30 +51,33 @@ bool request_id(const std::string &arg) {
     return true;
 }
 
-void report_cache_error(const ws::IoError &error) {
-    if (!error.text.empty()) {
-        std::fprintf(stderr, "%s\n", error.text.c_str());
-    } else {
-        std::fprintf(stderr, "%s\n", error.to_string().c_str());
-    }
+void report_workspace_error(std::string message, int exit_code) {
+    const std::string invocation = ws::control::new_request_id();
+    std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", "workspace"},
+        {"request", invocation}, {"invocation", invocation}, {"pid", std::to_string(::getpid())},
+        {"exit", std::to_string(exit_code)}}).c_str(), stderr);
+}
+
+void report_cache_error(const ws::IoError &error, int exit_code = 1) {
+    report_workspace_error(error.text.empty() ? error.to_string() : error.text, exit_code);
 }
 
 int workspace_cache_command(const std::vector<std::string> &argv) {
     if (argv.size() < 2) {
-        std::fprintf(stderr, "workspace: missing argument 2 (see the usage)\n");
+        report_workspace_error("missing argument 2 (see the usage)", 2);
         return 2;
     }
     if (argv[1] == "create") {
         if (argv.size() < 3) {
-            std::fprintf(stderr, "workspace: missing argument 3 (see the usage)\n");
+            report_workspace_error("missing argument 3 (see the usage)", 2);
             return 2;
         }
         if (argv.size() < 4) {
-            std::fprintf(stderr, "workspace: missing argument 4 (see the usage)\n");
+            report_workspace_error("missing argument 4 (see the usage)", 2);
             return 2;
         }
         if (argv.size() > 4) {
-            std::fprintf(stderr, "workspace: unexpected argument %s\n", argv[4].c_str());
+            report_workspace_error("unexpected argument " + ws::control::go_quote(argv[4]), 2);
             return 2;
         }
         auto result = ws::workspace_cache_create(argv[2], argv[3]);
@@ -86,11 +90,11 @@ int workspace_cache_command(const std::vector<std::string> &argv) {
     }
     if (argv[1] == "rm") {
         if (argv.size() < 3) {
-            std::fprintf(stderr, "workspace: missing argument 3 (see the usage)\n");
+            report_workspace_error("missing argument 3 (see the usage)", 2);
             return 2;
         }
         if (argv.size() > 3) {
-            std::fprintf(stderr, "workspace: unexpected argument %s\n", argv[3].c_str());
+            report_workspace_error("unexpected argument " + ws::control::go_quote(argv[3]), 2);
             return 2;
         }
         auto result = ws::workspace_cache_rm(argv[2]);
@@ -101,7 +105,7 @@ int workspace_cache_command(const std::vector<std::string> &argv) {
         std::fputs(result->c_str(), stdout);
         return 0;
     }
-    std::fprintf(stderr, "workspace: unknown cache command %s\n", argv[1].c_str());
+    report_workspace_error("unknown cache command " + ws::control::go_quote(argv[1]), 2);
     return 2;
 }
 
@@ -179,10 +183,14 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    rewrite_client_argv(request.argv);
+    if (::getuid() == 0 || ::getuid() != ::geteuid()) {
+        report_workspace_error("workspace runs with the caller's own, ordinary credentials", 2);
+        return 2;
+    }
     if (!request.argv.empty() && request.argv[0] == "cache") {
         return workspace_cache_command(request.argv);
     }
-    rewrite_client_argv(request.argv);
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {
         std::fprintf(stderr, "%s\n", out.error.c_str());
