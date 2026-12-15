@@ -96,6 +96,23 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
 int run_mount_worker(const std::string &target, const std::vector<SnapMount> &snapshot,
                      const std::vector<std::string> &argv) {
     if (argv.empty()) return 127;
+    char self[4096];
+    const ssize_t self_n = ::readlink("/proc/self/exe", self, sizeof self - 1);
+    if (self_n <= 0 || self_n >= static_cast<ssize_t>(sizeof self - 1)) return 127;
+    self[self_n] = '\0';
+    std::string mounts = "[";
+    for (std::size_t i = 0; i < snapshot.size(); ++i) {
+        if (i != 0) mounts += ',';
+        const SnapMount &mount = snapshot[i];
+        mounts += "{\"Type\":" + json::Value::string(mount.type).dump() + ",\"Source\":" +
+                  json::Value::string(mount.source).dump() + ",\"Target\":\"\",\"Options\":[";
+        for (std::size_t j = 0; j < mount.options.size(); ++j) {
+            if (j != 0) mounts += ',';
+            mounts += json::Value::string(mount.options[j]).dump();
+        }
+        mounts += "]}";
+    }
+    mounts += "]";
     int ready[2];
     if (::pipe2(ready, O_CLOEXEC) != 0) return 127;
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | SIGCHLD, nullptr));
