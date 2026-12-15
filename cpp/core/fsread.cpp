@@ -158,7 +158,7 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
                 std::chrono::steady_clock::now() - started);
             return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
                                    "): the helper of an earlier command has not returned for " +
-                                   go_duration(static_cast<int>(waited.count())) + " (bound " +
+                                   go_duration(bound_ms) + " (bound " +
                                    go_duration(bound_ms) + "; one in flight per group)");
         }
         ::poll(nullptr, 0, 20);
@@ -223,7 +223,7 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
             }
             close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); ::close(mark); ::close(abandon);
             return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                                   ") has not returned for " + go_duration(static_cast<int>(waited.count())) +
+                                   ") has not returned for " + go_duration(bound_ms) +
                                    " (bound " + go_duration(bound_ms) + "); its helper pid " + std::to_string(pid) +
                                    " is killed and left to die when its I/O returns");
         }
