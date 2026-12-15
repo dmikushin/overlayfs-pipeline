@@ -87,6 +87,7 @@ struct GitStateResult {
     std::vector<std::string> work;
     std::string commit;
     std::string waiting;
+    bool unchanged = false;
 };
 
 using GitStateFn = std::function<std::expected<GitStateResult, IoError>(const FolderRecord &folder,

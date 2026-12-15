@@ -11,6 +11,7 @@
 #include "core/json_go.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cerrno>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <sstream>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -26,6 +28,38 @@
 
 namespace ws {
 namespace {
+
+constexpr std::array<std::string_view, 7> kGitStateBusy = {
+    "MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer",
+};
+
+bool json_equal(const json::Value &a, const json::Value &b) {
+    if (a.kind() != b.kind()) {
+        return false;
+    }
+    switch (a.kind()) {
+    case json::Value::Kind::Null:
+        return true;
+    case json::Value::Kind::Bool:
+        return a.boolean() == b.boolean();
+    case json::Value::Kind::Int:
+        return a.integer() == b.integer();
+    case json::Value::Kind::String:
+        return a.str() == b.str();
+    case json::Value::Kind::Array:
+        if (a.array().size() != b.array().size()) return false;
+        for (std::size_t i = 0; i < a.array().size(); ++i) if (!json_equal(a.array()[i], b.array()[i])) return false;
+        return true;
+    case json::Value::Kind::Object:
+        if (a.object().size() != b.object().size()) return false;
+        for (const auto &[key, value] : a.object()) {
+            const json::Value *other = b.field(key);
+            if (other == nullptr || !json_equal(value, *other)) return false;
+        }
+        return true;
+    }
+    return false;
+}
 
 std::string trim_space(std::string text) {
     const auto space = [](unsigned char c) {
@@ -463,7 +497,7 @@ std::expected<void, IoError> git_state_submodules(const GitStateRepo &top, std::
         if (!sub.notes().empty()) {
             work.push_back("notes in the submodule " + path);
         }
-        for (const std::string_view marker : {"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer"}) {
+        for (const std::string_view marker : kGitStateBusy) {
             if (::lstat((gitdir + "/" + std::string(marker)).c_str(), &st) == 0) {
                 work.push_back("an operation in progress in the submodule " + path + " (" + std::string(marker) + ")");
             }
@@ -486,6 +520,9 @@ std::expected<GitStateResult, IoError> folder_git_state(const FolderRecord &fold
     (void)unmount_quiet(view);
     std::error_code ec;
     std::filesystem::remove_all(scratch, ec);
+    if (ec) {
+        return std::unexpected(IoError(ec.value()));
+    }
     std::filesystem::create_directories(scratch + "/objects/info", ec);
     std::filesystem::create_directories(view, ec);
     if (ec) {
@@ -529,7 +566,7 @@ std::expected<GitStateResult, IoError> folder_git_state(const FolderRecord &fold
     std::vector<std::string> work;
     for (const auto &oid : stash) parents.push_back({oid, "stash"});
     if (!stash.empty()) work.push_back(std::to_string(stash.size()) + " stash entries");
-    for (const std::string_view marker : {"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer"}) {
+    for (const std::string_view marker : kGitStateBusy) {
         struct stat st {}; if (::lstat((*gitview + "/" + std::string(marker)).c_str(), &st) == 0) work.push_back("an operation in progress (" + std::string(marker) + ")");
     }
     if (!notes0.empty()) { work.push_back("notes (refs/notes)"); for (const auto &oid : notes0) parents.push_back({oid, "notes"}); }
@@ -547,14 +584,31 @@ std::expected<GitStateResult, IoError> folder_git_state(const FolderRecord &fold
     std::vector<json::Value> parent_json; for (const auto &p : parents) parent_json.push_back(json::Value::object({{"oid", json::Value::string(p.oid)}, {"role", json::Value::string(p.role)}}));
     const std::string record = json::Value::object({{"folder", json::Value::string(folder.id)}, {"head", json::Value::string(head)}, {"parents", json::Value::array(std::move(parent_json))}, {"work", json::Value::strings(work)}}).dump();
     const std::string prev = state.rev(ref);
-    if (!prev.empty()) { const std::string body = state.optional({"cat-file", "commit", prev}); const auto split = body.find("\n\n"); if (split != std::string::npos && body.substr(split + 2) == record && state.rev(prev + "^{tree}") == *tree) { report.work = std::move(work); report.commit = prev; return report; } }
+    if (!prev.empty()) {
+        const std::string body = state.optional({"cat-file", "commit", prev});
+        const auto split = body.find("\n\n");
+        if (split != std::string::npos) {
+            const auto old = json::parse(std::string_view(body).substr(split + 2));
+            const auto fresh = json::parse(record);
+            if (old && fresh && json_equal(*old, *fresh) && state.rev(prev + "^{tree}") == *tree) {
+                report.work = std::move(work);
+                report.commit = prev;
+                report.unchanged = true;
+                return report;
+            }
+        }
+    }
     std::vector<std::string> args = {"commit-tree", *tree}; for (const auto &p : parents) { args.push_back("-p"); args.push_back(p.oid); }
     auto commit = state.git(record + "\n", {}, args); if (!commit) return std::unexpected(commit.error());
     std::filesystem::create_directories(shadow + "/objects/pack", ec); if (ec) return std::unexpected(IoError(ec.value()));
     std::string revs = *commit + "\n"; for (const std::string &q : {published, prev}) if (!q.empty()) revs += "^" + q + "\n";
     std::vector<std::string> pack_env = folder_git_env(shadow, [&] { std::vector<std::string> x = {scratch + "/objects"}; x.insert(x.end(), alts.begin(), alts.end()); return x; }()); env_set(pack_env, "GIT_OBJECT_DIRECTORY", shadow + "/objects");
     const GitRan packed = service_git_run(service_git_argv(folder, {"-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs", "--honor-pack-keep", "-q", shadow + "/objects/pack/pack"}), pack_env, revs);
-    if (packed.code != 0) return std::unexpected(IoError(packed.code, "folder " + folder.id + ": pack git state: exit status " + std::to_string(packed.code) + ": " + trim_space(packed.err)));
+    if (packed.code != 0) {
+        const std::string status = packed.code == -SIGKILL ? "signal: killed"
+                                                           : "exit status " + std::to_string(packed.code);
+        return std::unexpected(IoError(packed.code, "folder " + folder.id + ": pack git state: " + status));
+    }
     args = {"-c", "core.fsync=all", "update-ref", "-m", "gitstate", ref, *commit}; if (!prev.empty()) args.push_back(prev);
     auto updated = state.git({}, {}, args); if (!updated) return std::unexpected(updated.error());
     report.work = std::move(work); report.commit = *commit; return report;
