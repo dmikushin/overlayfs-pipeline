@@ -88,6 +88,9 @@ struct ProjectConfig {
     std::string config_path;
     std::chrono::milliseconds lock_wait{5000};
     std::chrono::milliseconds lock_timeout{5000};
+    /// The request child's slog writer. project.cpp calls it at the same
+    /// lifecycle boundaries as git_source.go's logger.Info records.
+    std::function<void(std::string_view, std::vector<Attr>)> info;
     std::function<std::expected<void, IoError>(const ProjectRecord &, int64_t epoch, std::string_view tip)> seed;
     std::function<std::expected<void, IoError>(const ProjectConfig &, std::string_view name)> restore;
 };

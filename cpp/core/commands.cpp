@@ -48,6 +48,7 @@
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
+#include "core/request_updown.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
@@ -3928,6 +3929,11 @@ int request_main(int argc, char **argv) {
         request.insert(request.end(), args.begin(), args.end());
         code = cmd_sweep(request);
         g_recorded = true;
+    } else if (ws::request::handles(command)) {
+        std::vector<std::string> updown_argv;
+        updown_argv.push_back(command);
+        updown_argv.insert(updown_argv.end(), args.begin(), args.end());
+        return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
@@ -3979,6 +3985,9 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
     cfg.project_paths = source.project_paths;
+    cfg.control = source.control;
+    cfg.line_max_bytes = source.line_max_bytes;
+    cfg.request_timeout_seconds = source.request_timeout_seconds;
     return cfg;
 }
 

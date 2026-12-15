@@ -1046,50 +1046,60 @@ ProjectConfig parser_config_of(const OverlayConfig &cfg) {
 }
 
 std::expected<void, IoError> prepare_path(std::string_view path) {
-    if (path.empty() || path.front() != '/') {
-        return std::unexpected(err_text(EINVAL, "up: path " + std::string(path) + " must be absolute"));
-    }
+    // filepath.Clean in git_source.go runs before Openat2. An omitted path is
+    // "."; Openat2 starts from /, so that is /'s owner, while the refusal
+    // deliberately retains the document's relative spelling.
+    const std::string raw = path.empty() ? "." : std::string(path);
+    const bool relative_dot = raw == ".";
     std::string built;
     std::size_t i = 0;
-    while (i < path.size()) {
-        while (i < path.size() && path[i] == '/') {
+    while (i < raw.size()) {
+        while (i < raw.size() && raw[i] == '/') {
             ++i;
         }
-        if (i >= path.size()) {
+        if (i >= raw.size()) {
             break;
         }
-        const std::size_t slash = path.find('/', i);
-        const std::string part(path.substr(i, slash == std::string_view::npos ? path.size() - i : slash - i));
-        i = slash == std::string_view::npos ? path.size() : slash + 1;
+        const std::size_t slash = raw.find('/', i);
+        const std::string part(raw.substr(i, slash == std::string::npos ? raw.size() - i : slash - i));
+        i = slash == std::string::npos ? raw.size() : slash + 1;
+        if (relative_dot) {
+            break;
+        }
         if (part.empty() || part == "." || part == "..") {
-            return std::unexpected(err_text(EINVAL, "up: path " + std::string(path) + " is not canonical"));
+            return std::unexpected(err_text(EINVAL, "up: path " + raw + " is not canonical"));
         }
         built.push_back('/');
         built += part;
         struct stat st {};
         if (::lstat(built.c_str(), &st) != 0) {
             if (errno != ENOENT) {
-                return std::unexpected(err_text(errno, "up: path " + std::string(path) + ": " + IoError{errno}.to_string()));
+                return std::unexpected(err_text(errno, "up: path " + raw + ": " + IoError{errno}.to_string()));
             }
             if (::mkdir(built.c_str(), 0700) != 0 && errno != EEXIST) {
-                return std::unexpected(err_text(errno, "up: path " + std::string(path) + ": " + IoError{errno}.to_string()));
+                return std::unexpected(err_text(errno, "up: path " + raw + ": " + IoError{errno}.to_string()));
             }
             continue;
         }
         if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
-            return std::unexpected(err_text(EINVAL, "up: path " + std::string(path) + ": " + built +
+            return std::unexpected(err_text(EINVAL, "up: path " + raw + ": " + built +
                                                         " is a symlink or not a directory; symlinks are refused in the build path"));
         }
     }
+    const std::string opened = relative_dot ? "/" : raw;
     struct stat st {};
-    if (::stat(std::string(path).c_str(), &st) != 0) {
+    if (::stat(opened.c_str(), &st) != 0) {
         return std::unexpected(err_errno(errno));
     }
     if (st.st_uid != static_cast<uid_t>(::geteuid())) {
-        return std::unexpected(err_text(EPERM, "up: path " + std::string(path) + " belongs to uid " +
-                                                   std::to_string(st.st_uid) + ", not to the service"));
+        IoError error{EPERM, "up: path " + raw + " belongs to uid " + std::to_string(st.st_uid) +
+                                       ", not to the service"};
+        // Go wraps this ownership refusal in usageError; EPERM alone means
+        // exit 1, so carry that class independently of the syscall cause.
+        error.classification = IoError::Classification::Usage;
+        return std::unexpected(std::move(error));
     }
-    if (::chmod(std::string(path).c_str(), 0700) != 0) {
+    if (::chmod(opened.c_str(), 0700) != 0) {
         return std::unexpected(err_errno(errno));
     }
     return {};
@@ -1990,7 +2000,11 @@ std::expected<OverlayUpResult, IoError> overlay_up(const OverlayConfig &cfg, int
                                                                      "\" until publication: " + pin.error().to_string()));
     }
     const std::string tar = overlay_tar_path(cfg, project.name, next.n);
-    if (auto prepared = prepare_path(spec->path); !prepared) {
+    // overlayUp's project path is the process directory when the client's
+    // document omits path. Keep "." rather than turning it into an empty
+    // path: preparePath cleans and ownership-checks that relative value.
+    const std::string_view project_path = spec->path.empty() ? std::string_view{"."} : std::string_view{spec->path};
+    if (auto prepared = prepare_path(project_path); !prepared) {
         return std::unexpected(prepared.error());
     }
     if (auto saved = save_project(cfg, project); !saved) {
