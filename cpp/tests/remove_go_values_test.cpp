@@ -161,7 +161,13 @@ void run_case(const char *name, const std::vector<std::string> &args, bool held)
         ASSERT_GE((holder = ::open(lease.c_str(), O_CREAT | O_RDWR, 0600)), 0);
         ASSERT_EQ(::flock(holder, LOCK_SH | LOCK_NB), 0);
     }
-    Result got = request(args, config, dir);
+    std::vector<std::string> request_args = args;
+    for (std::string &arg : request_args) {
+        if (arg == "__MISSING_CONFIG__") {
+            arg = dir("missing-config.json");
+        }
+    }
+    Result got = request(request_args, config, dir);
     if (holder >= 0) {
         ::close(holder);
     }
@@ -191,6 +197,11 @@ TEST(RemoveGoValues, RequestChildMatchesGoGoldens) {
     run_case("leased", {"-apply", "free"}, true);
     run_case("unknown", {"missing"}, false);
     run_case("bad-flags", {"-bad", "free"}, false);
+    run_case("positional-after-flag", {"free", "-apply"}, false);
+    run_case("help", {"-h"}, false);
+    run_case("apply-false", {"-apply=false", "free"}, false);
+    run_case("double-apply", {"--apply", "free"}, false);
+    run_case("config-override", {"-config", "__MISSING_CONFIG__", "free"}, false);
 }
 
 } // namespace

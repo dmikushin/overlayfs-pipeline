@@ -107,8 +107,9 @@ def stop(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def command(binary: Path, cfg: Path, argv: list[str], fixture: Path) -> dict:
-    env = {"PATH": "/usr/bin:/bin", "BUILD_SNAPSHOTTER_REQUEST": REQUEST, "BUILD_SNAPSHOTTER_CONFIG": str(cfg)}
+def command(binary: Path, cfg: Path, argv: list[str], fixture: Path, env_cfg: Path | None = None) -> dict:
+    env = {"PATH": "/usr/bin:/bin", "BUILD_SNAPSHOTTER_REQUEST": REQUEST,
+           "BUILD_SNAPSHOTTER_CONFIG": str(env_cfg if env_cfg is not None else cfg)}
     result = subprocess.run([binary, "remove", *argv], env=env, text=True, capture_output=True)
     return {"exit": result.returncode, "stdout": fold(result.stdout, fixture), "stderr": fold(result.stderr, fixture)}
 
@@ -125,10 +126,15 @@ def record_case(binary: Path, output: Path, case: str) -> None:
             if lease:
                 held = open(fixture / "state" / "leases" / "free.lease", "r+")
                 fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            if case not in {"bad-flags"}:
+            if case not in {"bad-flags", "help", "config-override"}:
                 serve = start_serve(binary, cfg, fixture)
-            args = {"dry-run": ["free"], "apply": ["-apply", "free"], "leased": ["-apply", "free"],
-                    "unknown": ["missing"], "bad-flags": ["-bad", "free"]}[case]
+            args = {
+                "dry-run": ["free"], "apply": ["-apply", "free"], "leased": ["-apply", "free"],
+                "unknown": ["missing"], "bad-flags": ["-bad", "free"],
+                "positional-after-flag": ["free", "-apply"], "help": ["-h"],
+                "apply-false": ["-apply=false", "free"], "double-apply": ["--apply", "free"],
+                "config-override": ["-config", str(fixture / "missing-config.json"), "free"],
+            }[case]
             result = command(binary, cfg, args, fixture)
             result["state"] = state(fixture, name)
         finally:
@@ -148,7 +154,8 @@ def main() -> None:
     scratch.mkdir(parents=True, exist_ok=True)
     binary = scratch / "workspaced"
     subprocess.run(["go", "build", "-o", binary, "./cmd/workspaced"], cwd=ROOT, env={**os.environ, "GO111MODULE": "on"}, check=True)
-    for case in ("dry-run", "apply", "leased", "unknown", "bad-flags"):
+    for case in ("dry-run", "apply", "leased", "unknown", "bad-flags", "positional-after-flag", "help",
+                 "apply-false", "double-apply", "config-override"):
         record_case(binary, args.output, case)
 
 

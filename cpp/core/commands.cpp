@@ -3399,47 +3399,25 @@ int cmd_sweep(const std::vector<std::string> &argv) {
     return run.code;
 }
 
+std::string remove_usage() {
+    return "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
+           "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+}
+
 int remove_usage_error(std::string_view message) {
-    const std::string usage = "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
-                              "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
-    write_fd(STDERR_FILENO, std::string(message) + "\n" + usage);
+    write_fd(STDERR_FILENO, std::string(message) + "\n" + remove_usage());
     const std::string when = now_rfc3339();
     write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
                              " component=" + std::string(kProgramName) + " exit=2\n");
     return kExitUsage;
 }
 
-std::optional<std::string> parse_remove_args(const std::vector<std::string> &args, bool *apply,
-                                             std::string *snapshot) {
-    *apply = false;
-    std::vector<std::string> positional;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        const std::string &arg = args[i];
-        if (arg == "-apply") {
-            *apply = true;
-        } else if (arg == "-config") {
-            if (++i == args.size()) {
-                return "flag needs an argument: -config";
-            }
-        } else if (arg.starts_with("-")) {
-            return "flag provided but not defined: " + arg;
-        } else {
-            positional.push_back(arg);
-        }
+int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
+    if (flags.positional.size() != 1) {
+        return command_usage_error("remove", "remove requires exactly one snapshot name");
     }
-    if (positional.size() != 1) {
-        return "remove requires exactly one snapshot name";
-    }
-    *snapshot = std::move(positional[0]);
-    return std::nullopt;
-}
-
-int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    bool apply = false;
-    std::string snapshot;
-    if (const auto error = parse_remove_args(args, &apply, &snapshot); error.has_value()) {
-        return remove_usage_error(*error);
-    }
+    const bool apply = flags.values.count("apply") != 0 && flags.values.at("apply") == "true";
+    const std::string &snapshot = flags.positional[0];
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
     remove_cfg.state = cfg.state;
@@ -3497,22 +3475,41 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // main.go parses remove's flags before loadConfig and setupLogging. A usage
-    // refusal therefore has neither a request banner nor a request-id record.
+    // main.go parses remove's flags before loadConfig and setupLogging. Flag
+    // refusals therefore have neither a request banner nor a request-id record;
+    // -h/-help prints only Go flag's usage and exits successfully.
+    FlagSet remove_flags;
     if (command == "remove") {
-        bool apply = false;
-        std::string snapshot;
-        if (const auto error = parse_remove_args(args, &apply, &snapshot); error.has_value()) {
-            return remove_usage_error(*error);
+        remove_flags = parse_flags(args, {"apply", "config"}, {"apply"});
+        if (remove_flags.help) {
+            write_fd(STDERR_FILENO, remove_usage());
+            return 0;
+        }
+        if (!remove_flags.error.empty()) {
+            return remove_usage_error(remove_flags.error);
         }
     }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    auto cfg = load_config_or_refusal(sysx::get_env(kConfigEnv));
+    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
+                                        ? remove_flags.values.at("config")
+                                        : sysx::get_env(kConfigEnv);
+    auto cfg = load_config_or_refusal(config_path);
     if (!cfg) {
-        write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        // Go's config loader returns its original os.PathError through main's
+        // deferred logger. The older request-child wording is retained for the
+        // other commands; remove now follows its Go flag/config sequence.
+        if (command == "remove" && cfg.error().starts_with("commands: read config ") &&
+            cfg.error().ends_with(": no such file")) {
+            const std::string message = "config loader: read " + config_path + ": open " + config_path +
+                                        ": no such file or directory";
+            write_fd(STDERR_FILENO, slog_text(message, {{"component", std::string(kProgramName)},
+                                                        {"exit", std::to_string(kExitFailure)}}));
+        } else {
+            write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        }
         return kExitFailure;
     }
     if (!cfg->error.empty()) {
@@ -3562,9 +3559,9 @@ int request_main(int argc, char **argv) {
         code = cmd_sweep(request);
         g_recorded = true;
     } else if (command == "remove") {
-        code = cmd_remove(*cfg, args);
+        code = cmd_remove(*cfg, remove_flags);
     }
-    if (code == kExitUsage) {
+    if (code == kExitUsage && command != "remove") {
         g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
