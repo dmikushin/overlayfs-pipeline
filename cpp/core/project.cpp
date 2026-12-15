@@ -657,7 +657,12 @@ void skip_broken_project(std::string_view pass, std::string_view name, const IoE
 
 void project_loads(std::string_view name) {
     std::lock_guard lock(broken_projects_mutex);
-    broken_projects.erase(std::string(name));
+    if (broken_projects.erase(std::string(name)) != 0) {
+        std::fputs(ws::slog_text_line("stored project loads again; passes over the projects include it",
+                                      {{"component", "workspaced"}, {"project", std::string(name)}}, "INFO")
+                       .c_str(),
+                   stderr);
+    }
 }
 
 std::string project_state_bytes(std::string_view file, int64_t epoch, bool down, int64_t owner, std::string_view kind) {

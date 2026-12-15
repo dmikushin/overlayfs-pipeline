@@ -1831,7 +1831,11 @@ void fill_spares(const std::string &dir) {
 
 std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                       std::string_view level = "ERROR") {
-    return slog_text_line(message, attrs, level);
+    std::vector<std::pair<std::string, std::string>> all;
+    all.reserve(attrs.size() + 1);
+    all.emplace_back("component", kProgramName);
+    all.insert(all.end(), attrs.begin(), attrs.end());
+    return slog_text_line(message, all, level);
 }
 
 // The Go error's text of a command that failed: the deferred func's record
@@ -4357,8 +4361,10 @@ void enforce_git_fsync(const EngineConfig &cfg) {
         if (set.code != 0) {
             const std::string error = "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": exit status " +
                                       std::to_string(set.code) + ": " + trim_space(set.out);
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"durability: repository without core.fsync not repaired; retried next period\" repo=%s error=%s\n",
-                         repo.c_str(), error.c_str());
+            std::fputs(slog_text("durability: repository without core.fsync not repaired; retried next period",
+                                 {{"repo", repo}, {"error", error}}, "ERROR")
+                           .c_str(),
+                       stderr);
             continue;
         }
         std::fprintf(stderr, "component=workspaced level=WARN msg=\"durability: core.fsync was missing and is now set\" repo=%s core.fsync=%s\n",
@@ -4550,8 +4556,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
                         if (audit != nullptr) {
                             audit->record(Level::Info, message, std::vector<Attr>{Attr::str("lease", key)});
                         }
-                        std::fprintf(stderr, "component=workspaced level=INFO msg=\"%.*s\" lease=%.*s\n",
-                                     static_cast<int>(message.size()), message.data(), static_cast<int>(key.size()), key.data());
+                        std::fputs(slog_text(message, {{"lease", key}}, "INFO").c_str(), stderr);
                     }
                     ::close(fd);
                 }
@@ -4567,8 +4572,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     std::string list_error;
     const std::vector<std::string> names = project_names(cfg, list_error);
     if (!list_error.empty()) {
-        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime check: list projects\" error=%s\n",
-                     list_error.c_str());
+        std::fputs(slog_text("runtime check: list projects", {{"error", list_error}}, "ERROR").c_str(), stderr);
         return;
     }
     const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
