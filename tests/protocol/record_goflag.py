@@ -11,6 +11,8 @@ cases = [(command, args) for command, sets in {
     "logs": [["-h"], ["-h=1"], ["-x"], ["---x"], ["-full-argv=yes"], ["-project"], ["--", "x"], ["x", "-project", "y"], ["-"]],
     "status": [["-h"], ["-h=1"], ["-x"], ["---x"], ["--", "x"], ["x", "--json"], ["-"]],
     "list": [["-h"], ["-h=1"], ["-x"], ["---x"], ["--", "x"], ["x", "--usage"], ["-"]],
+    "head": [["-h"], ["-h=1"], ["-x"], ["---x"], ["--", "x"], ["x", "-config", "y"], ["-"]],
+    "ps": [["-h"], ["-h=1"], ["-x"], ["---x"], ["--", "x"], ["x", "-config", "y"], ["-"]],
     "remove": [["-h"], ["-h=1"], ["-x"], ["---x"], ["-apply=yes"]],
     "explain": [["-h"], ["-h=1"], ["-x"], ["---x"], ["-full-argv=yes"], ["--", "x"], ["x", "-full-argv"], ["-"]],
 }.items() for args in sets]

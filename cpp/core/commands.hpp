@@ -177,7 +177,7 @@ private:
 };
 
 /// Go flag.FlagSet.Parse semantics for request-child command flag sets.
-struct FlagSet {
+struct RequestFlagSet {
     std::map<std::string, std::string> values;
     std::map<std::string, bool> bools;
     std::vector<std::string> positional;
@@ -185,8 +185,8 @@ struct FlagSet {
     bool help = false;
 };
 
-FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
-                    const std::vector<std::string> &bools);
+RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
+                           const std::vector<std::string> &bools);
 
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.

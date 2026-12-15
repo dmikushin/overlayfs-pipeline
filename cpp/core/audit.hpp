@@ -247,8 +247,8 @@ public:
 /// RequestAudit is that interface widened by flush).
 class AuditSession final : public AuditRecordSink, public RequestAudit {
 public:
-    static std::expected<std::unique_ptr<AuditSession>, IoError> open(LogConfig config,
-                                                                     std::string_view op);
+    static std::expected<std::unique_ptr<AuditSession>, IoError> open(
+        LogConfig config, std::string_view op, std::optional<LogIdentity> identity = std::nullopt);
 
     AuditSession(const AuditSession &) = delete;
     AuditSession &operator=(const AuditSession &) = delete;
