@@ -51,13 +51,20 @@ std::string fold(std::string text, const std::string &dir) {
         text.replace(pos + 13, (end == std::string::npos ? text.size() : end) - pos - 13, "<holder-pid>");
         pos = text.find("held by pids ", pos + 13);
     }
-    for (const auto &[key, to] : std::vector<std::pair<std::string, std::string>>{{"\"time\":\"", "\"time\":\"<time>\""}, {"\"invocation\":\"", "\"invocation\":\"<invocation>\""}, {"\"pid\":\"", "\"pid\":\"<pid>\""}}) {
+    for (const auto &[key, to] : std::vector<std::pair<std::string, std::string>>{{"\"time\":\"", "\"time\":\"<time>\""}, {"\"invocation\":\"", "\"invocation\":\"<invocation>\""}}) {
         for (std::size_t pos = text.find(key); pos != std::string::npos;) {
             const std::size_t begin = pos + key.size();
             const std::size_t end = text.find('"', begin);
             text.replace(pos, end - pos + 1, to);
             pos = text.find(key, pos + to.size());
         }
+    }
+    // Preserve pid's JSON number token while masking only its process value.
+    for (std::size_t pos = text.find("\"pid\":"); pos != std::string::npos;) {
+        const std::size_t begin = pos + std::string("\"pid\":").size();
+        const std::size_t end = text.find_first_not_of("0123456789", begin);
+        text.replace(begin, (end == std::string::npos ? text.size() : end) - begin, "0");
+        pos = text.find("\"pid\":", begin + 1);
     }
     for (const auto &[key, to] : std::vector<std::pair<std::string, std::string>>{{"time=", "time=<time>"},
                                                                                     {"invocation=", "invocation=<invocation>"},

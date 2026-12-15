@@ -11,6 +11,8 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "core/atomic_write.hpp"
 
@@ -28,6 +30,12 @@ std::expected<void, IoError> mkdir_all_0700(const std::string &path);
 /// strings.TrimSpace: leading and trailing Unicode spaces cut from TEXT.
 std::string trim_space(std::string_view text);
 
+/// filepath.Clean, lexically (path/filepath/path.go Clean; Go's
+/// filepathlite.Clean): empty segments and "." dropped, a ".." cancelling the
+/// segment before it (kept at the front of a relative path), the result "/"
+/// or "." when nothing is left. DeviceOf cleans the path it stats with it.
+std::string clean_path(const std::string &path);
+
 /// The file at PATH trimmed, "" when it is missing or unreadable.
 std::string read_trim(std::string_view path);
 
@@ -40,5 +48,20 @@ void note(const char *level, std::string_view msg);
 /// attribute, ops.go newLogger: workspaced in the daemon, workspace in a
 /// project's build).
 void note_from(std::string_view component, const char *level, std::string_view msg);
+
+/// Go slog's TextHandler representation for one string value: needsQuoting and
+/// strconv.Quote, including Go's Unicode tables and malformed UTF-8 handling.
+std::string slog_text_value(std::string_view value);
+
+/// strconv.IsPrint, using Go's generated Unicode print tables.
+bool go_printable(char32_t rune);
+
+/// Go slog's TextHandler timestamp with the process's local wall-clock zone.
+std::string slog_text_time();
+
+/// Go slog's TextHandler line: local wall time with milliseconds and numeric
+/// offset, followed by level, message, and attributes in supplied order.
+std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                           std::string_view level = "ERROR");
 
 } // namespace ws
