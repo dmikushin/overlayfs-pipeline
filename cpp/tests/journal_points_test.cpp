@@ -112,8 +112,14 @@ std::string go_journal_points(const ws::test::TempDir &dir) {
         }
         ::close(fd);
         ::setenv("GO111MODULE", "on", 1);
+#if defined(WS_TESTHOOKS)
+        char *const argv[] = {const_cast<char *>("go"), const_cast<char *>("build"), const_cast<char *>("-tags"),
+                              const_cast<char *>("testhooks"), const_cast<char *>("-o"), const_cast<char *>(binary.c_str()),
+                              const_cast<char *>("./cmd/workspaced"), nullptr};
+#else
         char *const argv[] = {const_cast<char *>("go"), const_cast<char *>("build"), const_cast<char *>("-o"),
                               const_cast<char *>(binary.c_str()), const_cast<char *>("./cmd/workspaced"), nullptr};
+#endif
         ::execv("/usr/bin/go", argv);
         ::_exit(127);
     }
