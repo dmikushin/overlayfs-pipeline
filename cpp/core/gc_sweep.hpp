@@ -185,4 +185,21 @@ std::expected<GcSweepResult, IoError> gc_sweep_with_facts(
 /// sweep command does (refusal -> 75), without polling.
 std::optional<int> gc_sweep_timeout_seconds(std::string_view refusal);
 
+/// safeRemove (gc.go:443-510): remove exactly one committed, unprotected leaf.
+/// A dry run holds a free lease while reporting the planned removal; an apply
+/// removes its free lease, records the snapshot data needed by the command's
+/// audit line. The command logs the completed removal before it invokes
+/// gc_cleanup_backend(), matching safeRemove's logger.Info before cleanupBackend.
+/// Refusals retain Go's error sentence.
+struct GcRemoveResult {
+    std::string name;
+    std::string parent;
+    bool applied = false;
+};
+std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, std::string_view name, bool apply,
+                                                      std::chrono::milliseconds lock_timeout);
+
+/// cleanupBackend (gc.go:509): execute after safeRemove's success record.
+std::expected<void, IoError> gc_cleanup_backend(const GcSweepConfig &cfg);
+
 } // namespace ws
