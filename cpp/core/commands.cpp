@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/git_source.hpp"
@@ -3561,37 +3562,33 @@ Filled fill_config(const json::Value &parsed, std::string path) {
 }
 
 
-std::expected<EngineConfig, std::string> load_config(std::string path) {
-    bool missing = false;
-    const std::string body = read_file(path, &missing);
-    if (missing || body.empty()) {
-        return std::unexpected("commands: read config " + path + ": " +
-                               (missing ? std::string("no such file") : std::string("empty")));
-    }
-    auto parsed = json::parse(body);
-    if (!parsed || !parsed->is_object()) {
-        return std::unexpected("commands: parse config " + path + ": " +
-                               (parsed ? std::string("not an object") : parsed.error()));
-    }
-    EngineConfig cfg = fill_config(*parsed, std::move(path)).cfg;
-    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
-        return std::unexpected("commands: config " + cfg.path + ": min_free_bytes and max_backend_bytes must be >= 0");
-    }
-    // Config.validate (config.go): user_quota is one of the three values.
-    // Refused here, as Go's config loader refuses it.
-    if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
-        // The sentence is not clipped here nor in config_loader_record: the
-        // record carries the whole loader error.
-        EngineConfig refused = cfg;
-        refused.error = "config loader: " + cfg.path +
-                        ": user_quota must be auto, required or off, got " + go_quote(cfg.user_quota);
-        refused.error_record = config_loader_record(cfg, refused.error);
-        return refused;
-    }
-    if (cfg.root.empty() || cfg.state.empty() || cfg.socket.empty() || cfg.view.empty()) {
-        return std::unexpected("commands: config " + cfg.path + " is missing root, socket, state or view");
-    }
+EngineConfig engine_config(const ControlConfig &source) {
+    EngineConfig cfg;
+    cfg.path = source.path;
+    cfg.root = source.root;
+    cfg.socket = source.socket;
+    cfg.state = source.state;
+    cfg.view = source.view;
+    cfg.projects = source.projects;
+    cfg.log_file = source.log_file;
+    cfg.previous_log_file = source.previous_log_file;
+    cfg.user_quota = source.user_quota;
+    cfg.min_free_bytes = source.min_free_bytes;
+    cfg.max_backend_bytes = source.max_backend_bytes;
+    cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
+    cfg.log_keep = static_cast<uint64_t>(source.log_keep);
+    cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
+    cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
+    cfg.project_paths = source.project_paths;
     return cfg;
+}
+
+std::expected<EngineConfig, std::string> load_config(std::string path) {
+    auto loaded = load_control_config(path);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+    return engine_config(*loaded);
 }
 
 std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path) {
