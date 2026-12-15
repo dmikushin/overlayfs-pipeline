@@ -1194,7 +1194,6 @@ int serve(const ServerOptions &options) {
             std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
             std::mutex refuse_mu;
             std::condition_variable refuse_done;
-            std::vector<std::thread> refuse_workers;
             int refusing = 0;
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
@@ -1213,13 +1212,13 @@ int serve(const ServerOptions &options) {
                     // per accepted connection. An idle peer therefore holds
                     // only its own worker, never the accept loop.
                     std::lock_guard lock(refuse_mu);
-                    if (refusing >= options.max_clients) {
+                    if (refusing >= serving_config->max_clients) {
                         write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
                         ::close(fd);
                         continue;
                     }
                     ++refusing;
-                    refuse_workers.emplace_back([&, fd] {
+                    std::thread([&, fd] {
                         const int flags = ::fcntl(fd, F_GETFL);
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
@@ -1234,17 +1233,12 @@ int serve(const ServerOptions &options) {
                             --refusing;
                         }
                         refuse_done.notify_all();
-                    });
+                    }).detach();
                 }
             }
             {
                 std::unique_lock lock(refuse_mu);
                 refuse_done.wait(lock, [&] { return refusing == 0; });
-            }
-            for (std::thread &worker : refuse_workers) {
-                if (worker.joinable()) {
-                    worker.join();
-                }
             }
             ::close(listen_fd);
             ::close(pipes[0]);

@@ -749,6 +749,10 @@ TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const Fixture f = make_fixture(dir, true);
+    std::string doc = ws::test::read_file(f.config);
+    doc = replace_value(doc, "max_clients", "2");
+    ASSERT_FALSE(doc.empty());
+    put(f.config, doc);
     put(f.state() + "/format_version", "2\n");
     const std::string sock = f.s("s/control.sock");
     mkdirs(f.s("s"));

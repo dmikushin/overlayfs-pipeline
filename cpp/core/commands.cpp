@@ -4040,6 +4040,8 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     cfg.lock_timeout_seconds = lock_timeout < 0 ? 0 : static_cast<int>(lock_timeout);
     const int64_t cleanup_timeout = json_int(parsed.field("cleanup_timeout_seconds"), 0);
     cfg.cleanup_timeout_seconds = cleanup_timeout < 0 ? 0 : static_cast<int>(cleanup_timeout);
+    const int64_t max_clients = json_int(parsed.field("max_clients"), 0);
+    cfg.max_clients = max_clients < 0 ? 0 : static_cast<int>(max_clients);
     const auto string_field = [&parsed](const char *name) {
         const json::Value *field = parsed.field(name);
         return field == nullptr || field->kind() == json::Value::Kind::String;
