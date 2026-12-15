@@ -2007,11 +2007,6 @@ std::string g_invocation;
 std::string g_op;
 EngineConfig *g_log_cfg = nullptr;
 
-std::string now_rfc3339() {
-    const auto clock = sysx::realtime_clock();
-    return rfc3339_nano(clock.sec, static_cast<int32_t>(clock.nsec));
-}
-
 // slog's TextHandler value: bare when every byte is 0x21..0x7E and none is '=',
 // otherwise the JSON-quoted form (NEEDS_QUOTE in log/slog/handler.go). An empty
 // value is quoted.
@@ -2030,7 +2025,7 @@ std::string text_value(std::string_view text) {
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
 void log_error(int exit_code) {
-    const std::string when = now_rfc3339();
+    const std::string when = audit_rfc3339_now();
     const int pid = sysx::get_pid();
     const std::vector<std::pair<std::string, std::string>> base = {
         {"component", std::string(kProgramName)},
@@ -2048,11 +2043,9 @@ void log_error(int exit_code) {
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"ERROR\",\"msg\":" + slog_json_string(g_last_error);
-    for (const auto &item : base) {
-        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
-    }
-    line += ",\"exit\":" + std::to_string(exit_code) + "}\n";
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Error, g_last_error,
+                                               {Attr::integer("exit", exit_code)});
     auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
                                  static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                  std::chrono::milliseconds{5000});
@@ -3296,25 +3289,16 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
 /// attributes (component, op, request, invocation, pid). auditLogger is not
 /// the client logger, so this writes JSONL only.
 void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
-    const std::string when = now_rfc3339();
-    const std::vector<std::pair<std::string, std::string>> base = {
-        {"component", std::string(kProgramName)},
-        {"op", g_op},
-        {"request", g_request_id},
-        {"invocation", g_invocation},
-        {"pid", std::to_string(sysx::get_pid())},
-    };
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"WARN\",\"msg\":" + slog_json_string(message);
-    for (const auto &item : base) {
-        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
-    }
+    std::vector<Attr> record_attrs;
+    record_attrs.reserve(attrs.size());
     for (const auto &item : attrs) {
-        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
+        record_attrs.push_back(Attr::str(item.first, item.second));
     }
-    line += "}\n";
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, sysx::get_pid(), true};
+    const std::string line = audit_json_record(identity, Level::Warn, message, record_attrs);
     auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
                                  static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                  std::chrono::milliseconds{5000});
@@ -3406,7 +3390,7 @@ std::string remove_usage() {
 
 int remove_usage_error(std::string_view message) {
     write_fd(STDERR_FILENO, std::string(message) + "\n" + remove_usage());
-    const std::string when = now_rfc3339();
+    const std::string when = audit_rfc3339_now();
     write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
                              " component=" + std::string(kProgramName) + " exit=2\n");
     return kExitUsage;
@@ -3431,7 +3415,7 @@ int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
         write_fd(STDOUT_FILENO, "would remove " + snapshot + " (committed leaf, unprotected); rerun with -apply\n");
         return 0;
     }
-    const std::string when = now_rfc3339();
+    const std::string when = audit_rfc3339_now();
     const std::string invocation = g_invocation;
     const std::string pid = std::to_string(sysx::get_pid());
     const std::string text = "time=" + text_value(when) + " level=INFO msg=\"snapshot removed\" component=" +
@@ -3440,12 +3424,11 @@ int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
                              " parent=" + text_value(removed->parent) + "\n";
     write_fd(STDERR_FILENO, text);
     if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
-        const std::string line = "{\"time\":" + slog_json_string(when) +
-                                 ",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"" +
-                                 std::string(kProgramName) + "\",\"op\":\"remove\",\"request\":" +
-                                 slog_json_string(g_request_id) + ",\"invocation\":" + slog_json_string(invocation) +
-                                 ",\"pid\":" + slog_json_string(pid) + ",\"snapshot\":" +
-                                 slog_json_string(removed->name) + ",\"parent\":" + slog_json_string(removed->parent) + "}\n";
+        const LogIdentity identity{std::string(kProgramName), "remove", g_request_id, invocation,
+                                   sysx::get_pid(), true};
+        const std::string line = audit_json_record(identity, Level::Info, "snapshot removed",
+                                                   {Attr::str("snapshot", removed->name),
+                                                    Attr::str("parent", removed->parent)});
         auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
                                      static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                      std::chrono::milliseconds{5000});
