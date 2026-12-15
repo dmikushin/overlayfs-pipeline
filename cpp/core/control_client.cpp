@@ -150,21 +150,21 @@ bool parse_reply(std::string_view raw, Reply &reply, std::string &error) {
     for (const auto &[key, value] : fields) {
         if (key == "exit") {
             if (value.kind != "number" || !go_json_int64_takes(value.text)) {
-                error = parse_failure(raw, go_json_field_type_error(value.kind, "engine.controlReply", "Exit", "int"));
+                error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "exit", "int"));
                 return false;
             }
             reply.exit_code = static_cast<int>(go_json_int64(value.text));
         } else if (key == "error") {
             if (value.kind == "null") continue;
             if (value.kind != "string") {
-                error = parse_failure(raw, go_json_field_type_error(value.kind, "engine.controlReply", "Error", "string"));
+                error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "error", "string"));
                 return false;
             }
             reply.error = value.text;
         } else if (key == "request") {
             if (value.kind == "null") continue;
             if (value.kind != "string") {
-                error = parse_failure(raw, go_json_field_type_error(value.kind, "engine.controlReply", "Request", "string"));
+                error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "request", "string"));
                 return false;
             }
             reply.request = value.text;
@@ -175,12 +175,15 @@ bool parse_reply(std::string_view raw, Reply &reply, std::string &error) {
     auto parsed = json::parse(raw);
     if (const json::Value *head = parsed->field("folder_head"); head != nullptr && !head->is_null()) {
         if (head->kind() != json::Value::Kind::Array) {
-            error = parse_failure(raw, go_json_field_type_error("object", "engine.controlReply", "FolderHead", "[]string"));
+            const JsonMember *member = nullptr;
+            for (const auto &[key, value] : fields) if (key == "folder_head") member = &value;
+            error = parse_failure(raw, go_json_field_type_error(member == nullptr ? "null" : member->kind,
+                                                               "controlReply", "folder_head", "[]string"));
             return false;
         }
         for (const json::Value &item : head->array()) {
             if (item.kind() != json::Value::Kind::String) {
-                error = parse_failure(raw, go_json_field_type_error("number", "engine.controlReply", "FolderHead", "[]string"));
+                error = parse_failure(raw, go_json_field_type_error("number", "controlReply", "folder_head", "[]string"));
                 return false;
             }
             reply.folder_head.push_back(item.str());
@@ -237,11 +240,6 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
-            }
-            // net.UnixConn's ReadBytes exposes a peer close as io.EOF. Linux
-            // may report the same close to a raw AF_UNIX read as ECONNRESET.
-            if (errno == ECONNRESET) {
-                return "client: the daemon at " + path + " closed the connection without an exit status: EOF";
             }
             return "client: the daemon at " + path + " closed the connection without an exit status: " + errno_text(errno);
         }
