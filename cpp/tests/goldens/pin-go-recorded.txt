@@ -1,0 +1,12 @@
+# Go oracle: Go binary built from this tree, fixture config as Pin.GoRecordedRefusalsAndChildStatus
+# volatile time, invocation and pid are folded by pin_go_values_test.cpp
+invalid.code=2
+invalid.stdout=
+invalid.stderr=workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)
+invalid.stderr.contains=msg="snapshot name \"bad/name\" must match
+missing.code=2
+missing.stderr.contains=msg="pin requires NAME -- command [args...]"
+failure.code=7
+failure.stdout=ok
+failure.stderr.contains=level=INFO msg=pinned
+failure.stderr.contains=msg="exit status 7"

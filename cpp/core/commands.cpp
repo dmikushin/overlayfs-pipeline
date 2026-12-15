@@ -2043,6 +2043,16 @@ std::string text_value(std::string_view text) {
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
+void log_info(std::string_view message, std::string_view snapshot) {
+    const std::string when = now_rfc3339();
+    const int pid = sysx::get_pid();
+    std::string text = "time=" + text_value(when) + " level=INFO msg=" + text_value(message) +
+                       " component=" + std::string(kProgramName) + " op=" + text_value(g_op) +
+                       " request=" + text_value(g_request_id) + " invocation=" + text_value(g_invocation) +
+                       " pid=" + std::to_string(pid) + " snapshot=" + text_value(snapshot) + "\n";
+    write_fd(STDERR_FILENO, text);
+}
+
 void log_error(int exit_code) {
     const std::string when = now_rfc3339();
     const int pid = sysx::get_pid();
@@ -2318,16 +2328,16 @@ namespace {
 // stderr_text starts with when the request names an id and is not quiet.
 int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     if (args.size() < 3 || args[1] != "--") {
-        write_fd(STDERR_FILENO, "pin requires NAME -- command [args...]\n");
+        g_last_error = "pin requires NAME -- command [args...]";
         return kExitUsage;
     }
     const std::string &name = args[0];
     static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
     static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
     if (!std::regex_match(name, snapshot_name) || std::regex_search(name, managed_name)) {
-        write_fd(STDERR_FILENO, "snapshot name \"" + name +
-                                  "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
-                                  "prefix (build-, ckpt-, arch-, rest-)\n");
+        g_last_error = "snapshot name \"" + name +
+                       "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
+                       "prefix (build-, ckpt-, arch-, rest-)";
         return kExitUsage;
     }
     const std::string lease_dir = join_path(cfg.state, "leases");
@@ -2342,6 +2352,7 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return held.error().errno_value == ETIMEDOUT ? 75 : kExitFailure;
     }
     std::vector<std::string> command(args.begin() + 2, args.end());
+    log_info("pinned", name);
     auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
     if (!child) {
         write_fd(STDERR_FILENO, command[0] + ": " + std::strerror(child.error()) + "\n");
