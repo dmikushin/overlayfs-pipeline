@@ -20,6 +20,7 @@
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
@@ -1390,6 +1391,24 @@ int serve(const ServerOptions &options) {
         serving_config = std::move(*cfg);
     }
 
+    // daemon.go calls setupJobCgroups only after the Config is available; a
+    // configuration refusal therefore never moves the process.
+    supervisor::killable_by_oom();
+    const commands::JobCgroups cgroups = commands::setup_job_cgroups();
+    if (serving_config) {
+        if (cgroups.error.empty()) {
+            if (auto capped = commands::limit_daemon_leaf(cgroups.service, serving_config->service_memory_max_bytes); !capped) {
+                const std::string line = ws::slog_text_line("daemon memory limit not applied", {{"error", capped.error()}});
+                std::fputs(line.c_str(), stderr);
+            }
+        } else {
+            const std::string line = ws::slog_text_line(
+                "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+                {{"error", cgroups.error}});
+            std::fputs(line.c_str(), stderr);
+        }
+    }
+
     // daemon.go writes daemon.json and its reserve after state-format migration
     // but before binding the control listener. Neither is retried by runStart.
     if (serving_config) {
@@ -1690,7 +1709,7 @@ int serve(const ServerOptions &options) {
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
-                    space_loop = commands::start_space_loop(*serving_config);
+                    space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
