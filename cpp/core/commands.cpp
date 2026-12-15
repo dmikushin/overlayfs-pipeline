@@ -1839,7 +1839,11 @@ void fill_spares(const std::string &dir) {
 
 std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                       std::string_view level = "ERROR") {
-    return slog_text_line(message, attrs, level);
+    std::vector<std::pair<std::string, std::string>> all;
+    all.reserve(attrs.size() + 1);
+    all.emplace_back("component", kProgramName);
+    all.insert(all.end(), attrs.begin(), attrs.end());
+    return slog_text_line(message, all, level);
 }
 
 // The Go error's text of a command that failed: the deferred func's record
@@ -4311,7 +4315,7 @@ std::string config_refusal_text(const std::string &error) {
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+    return slog_text(error, {{"exit", std::to_string(kExitFailure)}});
 }
 
 // --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --
@@ -4388,8 +4392,10 @@ void enforce_git_fsync(const EngineConfig &cfg) {
                        stderr);
             continue;
         }
-        std::fprintf(stderr, "component=workspaced level=WARN msg=\"durability: core.fsync was missing and is now set\" repo=%s core.fsync=%s\n",
-                     repo.c_str(), std::string(kGitFsync).c_str());
+        std::fputs(slog_text("durability: core.fsync was missing and is now set",
+                             {{"repo", repo}, {"core.fsync", std::string(kGitFsync)}}, "WARN")
+                       .c_str(),
+                   stderr);
     }
 }
 
@@ -4416,8 +4422,10 @@ void check_adoption(const EngineConfig &cfg) {
         }
         auto missing = missing_runtime(project_cfg, *project);
         if (!missing) {
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=\"adoption check of %s: %s\"\n",
-                         name.c_str(), missing.error().to_string().c_str());
+            std::fputs(slog_text("adoption check failed; retried next period",
+                                 {{"error", "adoption check of " + name + ": " + missing.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
             return;
         }
         if (missing->generation_missing) {
@@ -4427,8 +4435,7 @@ void check_adoption(const EngineConfig &cfg) {
     if (!lacking.empty()) {
         auto losses = read_losses(layout);
         if (!losses) {
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=%s\n",
-                         losses.error().to_string().c_str());
+            std::fputs(slog_text("adoption check failed; retried next period", {{"error", losses.error().to_string()}}, "ERROR").c_str(), stderr);
             return;
         }
         if (losses->empty() || losses->back().cause != kLossAdopted || losses->back().adoption != adoption) {
@@ -4439,8 +4446,7 @@ void check_adoption(const EngineConfig &cfg) {
             loss.projects = std::move(lacking);
             loss.adoption = adoption;
             if (auto appended = append_loss(layout, loss); !appended) {
-                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=%s\n",
-                             appended.error().to_string().c_str());
+                std::fputs(slog_text("adoption check failed; retried next period", {{"error", appended.error().to_string()}}, "ERROR").c_str(), stderr);
                 return;
             }
             std::string projects_text = "[";
@@ -4459,8 +4465,10 @@ void check_adoption(const EngineConfig &cfg) {
     }
     testhook::die_store("adopt-recorded");
     if (::unlink(adopt_pending_path(layout).c_str()) != 0 && errno != ENOENT) {
-        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=%s\n",
-                     ovl::sys::stdfs::io_error_text(errno).c_str());
+        std::fputs(slog_text("adoption check failed; retried next period",
+                             {{"error", ovl::sys::stdfs::io_error_text(errno)}}, "ERROR")
+                       .c_str(),
+                   stderr);
     }
 }
 
@@ -4540,8 +4548,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     if (entries && !entries->empty()) {
         auto store = SnapshotStore::open_shared(cfg.root);
         if (!store) {
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: dial\" error=%s\n",
-                         store.error().text.c_str());
+            std::fputs(slog_text("stale lease check: dial", {{"error", store.error().text}}, "ERROR").c_str(), stderr);
         } else {
             std::set<std::string> keys;
             auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -4549,8 +4556,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
                 return {};
             });
             if (!walked) {
-                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: records\" error=%s\n",
-                             walked.error().text.c_str());
+                std::fputs(slog_text("stale lease check: records", {{"error", walked.error().text}}, "ERROR").c_str(), stderr);
             } else {
                 const time_t now = ::time(nullptr);
                 for (const auto &entry : *entries) {
@@ -4606,8 +4612,11 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
             if (auto shown = show_runtime(layout, name, "state unknown", project.error().to_string(),
                                           std::chrono::system_clock::now());
                 !shown) {
-                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=\"state unknown\" path=%s error=%s\n",
-                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "state unknown"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
             }
             continue;
         }
@@ -4621,21 +4630,29 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
         }
         auto missing = missing_runtime(project_cfg, *project);
         if (!missing) {
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime check failed; retried next period\" project=%s error=%s\n",
-                         name.c_str(), missing.error().to_string().c_str());
+            std::fputs(slog_text("runtime check failed; retried next period",
+                                 {{"project", name}, {"error", missing.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
             if (auto shown = show_runtime(layout, name, "state unknown", missing.error().to_string(),
                                           std::chrono::system_clock::now());
                 !shown) {
-                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=\"state unknown\" path=%s error=%s\n",
-                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "state unknown"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
             }
             continue;
         }
         if (missing->missing.empty()) {
             forget_restore_series(layout, name);
             if (auto shown = show_runtime(layout, name, "up", "", std::chrono::system_clock::now()); !shown) {
-                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=up path=%s error=%s\n",
-                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "up"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
             }
             continue;
         }
@@ -4649,11 +4666,16 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
             testhook::die_store("restore-started");
             if (auto shown = show_runtime(layout, name, "restoring", missing->missing, now);
                 !shown) {
-                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=restoring path=%s error=%s\n",
-                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "restoring"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
             }
-            std::fprintf(stderr, "component=workspaced level=WARN msg=\"restoring the project's runtime (restart policy)\" project=%s missing=%s attempt=%d\n",
-                         name.c_str(), missing->missing.c_str(), restoring.attempts);
+            std::fputs(slog_text("restoring the project's runtime (restart policy)",
+                                 {{"project", name}, {"missing", missing->missing}, {"attempt", std::to_string(restoring.attempts)}}, "WARN")
+                           .c_str(),
+                       stderr);
             // Boundary: Go's startRestore now invokes superviseRestore. That
             // function has no C++ port, so this loop deliberately starts none.
             continue;
@@ -4661,8 +4683,11 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
         const std::string detail = missing->missing + "; restart policy is no";
         if (auto shown = show_runtime(layout, name, "down (runtime missing)", detail, std::chrono::system_clock::now());
             !shown) {
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=\"down (runtime missing)\" path=%s error=%s\n",
-                         name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+            std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                 {{"project", name}, {"state", "down (runtime missing)"}, {"path", runtime_state_path(layout, name)},
+                                  {"error", shown.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
         }
     }
 }
