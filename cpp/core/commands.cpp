@@ -2085,22 +2085,8 @@ const json::Value *field_of(const RecordFields &fields, std::string_view key) {
     return nullptr;
 }
 
-/// The flags of one command line as main.go's flag package parses them.
-struct FlagSet {
-    std::map<std::string, std::string> values;
-    std::map<std::string, bool> bools;
-    std::vector<std::string> positional;
-    std::string error;
-    bool help = false;
-};
-
-/// parse_flags parses ARGV as Go's flag package does for a flag set that
-/// defines only DEFINED (those in BOOLS take no value): -NAME VALUE,
-/// -NAME=VALUE, --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is
-/// ErrHelp; a flag the set does not define and a flag given twice are errors
-/// (the set is the command's, so both are its usage errors).
-FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
-                    const std::vector<std::string> &bools);
+/// parse_flags is declared in commands.hpp so control_sweep uses the same Go
+/// flag semantics as every request-child command.
 
 /// usageError for one command (main.go:560-561, ops.go:35): the message Go
 /// returned, which main.go's deferred func records.
@@ -3221,6 +3207,8 @@ int command_usage_error(std::string_view command, std::string_view message) {
 /// parse_flags implements flag.FlagSet.Parse with ContinueOnError for the
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
 /// first positional argument, and lets a defined flag be set repeatedly.
+} // namespace
+
 FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                     const std::vector<std::string> &bools) {
     FlagSet out;
@@ -3265,7 +3253,7 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
             has_value = true;
         }
         if (!is_defined(name)) {
-            if (!has_value && (name == "h" || name == "help")) {
+            if (name == "h" || name == "help") {
                 out.help = true;
                 return out;
             }
@@ -3293,6 +3281,8 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
     out.positional.insert(out.positional.end(), argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
     return out;
 }
+
+namespace {
 
 /// logger_warn: a WARN record through auditLogger after the request's own
 /// attributes (component, op, request, invocation, pid). auditLogger is not

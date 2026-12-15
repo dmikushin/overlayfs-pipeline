@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <expected>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -146,6 +147,18 @@ private:
     bool stop_ = false;
     std::thread thread_;
 };
+
+/// Go flag.FlagSet.Parse semantics for request-child command flag sets.
+struct FlagSet {
+    std::map<std::string, std::string> values;
+    std::map<std::string, bool> bools;
+    std::vector<std::string> positional;
+    std::string error;
+    bool help = false;
+};
+
+FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
+                    const std::vector<std::string> &bools);
 
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.

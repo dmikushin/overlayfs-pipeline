@@ -16,6 +16,7 @@
 
 #include "core/control_sweep.hpp"
 
+#include "core/commands.hpp"
 #include "core/go_tables.inc"
 
 #include <sys/stat.h>
@@ -184,87 +185,6 @@ std::string slog_line(std::string_view level, const std::string &message, const 
         out += " " + key + "=" + slog_value(value);
     }
     out += "\n";
-    return out;
-}
-
-// The flags `sweep` accepts (main.go:333-337): -config, -apply, -everything.
-struct SweepFlags {
-    std::string config;
-    bool apply = false;
-    bool everything = false;
-    std::vector<std::string> positional;
-};
-
-// flag.FlagSet.Parse with ContinueOnError: what it prints before the usage
-// (FLAG_STDERR) and the error it returns.
-std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string> &args, std::string &flag_stderr) {
-    SweepFlags out;
-    bool positional_only = false;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        const std::string &arg = args[i];
-        if (positional_only || arg.size() < 2 || arg[0] != '-') {
-            out.positional.push_back(arg);
-            continue;
-        }
-        if (arg == "--") {
-            positional_only = true;
-            continue;
-        }
-        std::string name = arg.substr(arg.starts_with("--") ? 2 : 1);
-        // flag.parseOne: an empty name, or one that starts with '-' or '=',
-        // is "bad flag syntax".
-        if (name.empty() || name[0] == '-' || name[0] == '=') {
-            flag_stderr = "bad flag syntax: " + arg + "\n";
-            return std::unexpected(Fault{ErrorKind::Usage, "bad flag syntax: " + arg});
-        }
-        std::string value;
-        bool has_value = false;
-        // An '=' in the first position cannot split: the loop starts at 1.
-        if (const auto eq = name.find('=', 1); eq != std::string::npos) {
-            value = name.substr(eq + 1);
-            name = name.substr(0, eq);
-            has_value = true;
-        }
-        if (name == "apply" || name == "everything") {
-            bool parsed = true;
-            if (has_value) {
-                if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
-                    parsed = true;
-                } else if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") {
-                    parsed = false;
-                } else {
-                    // flag.Value.Set's bool error is strconv.ParseBool's
-                    // ErrSyntax, whose text is "parse error".
-                    flag_stderr = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error\n";
-                    return std::unexpected(Fault{ErrorKind::Usage, "invalid boolean value " + control::go_quote(value) +
-                                                                       " for -" + name + ": parse error"});
-                }
-            }
-            (name == "apply" ? out.apply : out.everything) = parsed;
-            continue;
-        }
-        if (name == "config") {
-            if (!has_value) {
-                if (i + 1 >= args.size()) {
-                    flag_stderr = "flag needs an argument: -config\n";
-                    return std::unexpected(Fault{ErrorKind::Usage, "flag needs an argument: -config"});
-                }
-                value = args[++i];
-            }
-            out.config = value;
-            continue;
-        }
-        if (name == "help" || name == "h") {
-            // flag.ErrHelp: flag.Parse writes the usage and returns ErrHelp,
-            // and dispatch returns nil on it (main.go:350-353), so the
-            // command succeeds. Parse printed the usage; the command does
-            // not print it again.
-            flag_stderr = flag_usage();
-            return std::unexpected(Fault{ErrorKind::Help, ""});
-        }
-        flag_stderr = "flag provided but not defined: -" + name + "\n";
-        return std::unexpected(Fault{ErrorKind::Usage, "flag provided but not defined: -" + name});
-    }
     return out;
 }
 
@@ -553,30 +473,21 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         return run;
     };
 
-    std::string flag_stderr;
-    auto flags = parse_sweep_flags(args, flag_stderr);
-    if (!flags) {
-        // What Parse wrote: the flag's message, or for -h/-help the usage
-        // alone (failf, flag.go). The error it returns is logged as it is
-        // (main.go:350-354, 415).
-        run.stderr_text += flag_stderr;
-        if (flags.error().kind == ErrorKind::Help) {
-            run.code = 0; // flag.ErrHelp: dispatch returns nil (main.go:350-353)
-            return run;
-        }
-        // failf writes the usage after the message (flag.go, a ErrHelp does
-        // not reach it).
+    const commands::FlagSet flags = commands::parse_flags(args, {"config", "apply", "everything"}, {"apply", "everything"});
+    if (flags.help) {
         run.stderr_text += flag_usage();
-        return fail_early(flags.error());
+        return run;
     }
-    // The config (main.go:364-372): a load failure is a usage error (Go's
-    // loadConfig answers usageError).
-    // config.go:262-274: parseConfig's errors carry no usageError, so a
-    // refused config is exit 1 (exitCode's default), not 2. Measured with the
-    // w8a Go probe: an unknown key, a malformed value and a broken rule all
-    // exit 1. Only a missing config (loadConfig's own usageError, config.go:243)
-    // is exit 2.
-    auto cfg = load_control_config(flags->config);
+    if (!flags.error.empty()) {
+        run.stderr_text += flags.error + "\n" + flag_usage();
+        return fail_early(Fault{ErrorKind::Usage, flags.error});
+    }
+    // The config (main.go:364-372): an empty -config value deliberately falls
+    // back to BUILD_SNAPSHOTTER_CONFIG in Go's loadConfig.
+    const std::string config_path = flags.values.count("config") != 0 && !flags.values.at("config").empty()
+                                        ? flags.values.at("config")
+                                        : sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
+    auto cfg = load_control_config(config_path);
     if (!cfg) {
         const ErrorKind kind =
             cfg.error().starts_with("no config: pass -config") ? ErrorKind::Usage : ErrorKind::Failure;
@@ -618,7 +529,8 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     const auto stop_at = std::chrono::system_clock::now() + std::chrono::seconds(timeout_s);
     const auto lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
     auto swept =
-        gc_sweep(sweep_cfg, flags->positional, flags->apply, flags->everything, stop_at, timeout_s, lock_timeout);
+        gc_sweep(sweep_cfg, flags.positional, flags.bools.count("apply") != 0 && flags.bools.at("apply"),
+                 flags.bools.count("everything") != 0 && flags.bools.at("everything"), stop_at, timeout_s, lock_timeout);
     GcSweepResult result;
     if (swept) {
         result = *swept;
@@ -644,7 +556,7 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     char line[256];
     std::snprintf(line, sizeof line, "kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%s\n",
                   result.kept, result.eligible, result.removed, result.failed, result.left, result.leases_removed,
-                  flags->apply ? "true" : "false");
+                  flags.bools.count("apply") != 0 && flags.bools.at("apply") ? "true" : "false");
     run.stdout_text += line;
     if (swept) {
         run.code = 0;
