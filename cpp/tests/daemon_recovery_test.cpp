@@ -637,13 +637,23 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
         opened->close();
         return !result;
     };
-    for (int i = 0; i < 200; ++i) {
-        if (absent(at_start)) {
-            break;
+    std::string records;
+    auto runs = [&] {
+        std::size_t count = 0;
+        for (std::size_t at = 0; (at = records.find("reaper: run finished", at)) != std::string::npos; ++count) {
+            ++at;
         }
-        ::usleep(5000);
-    }
-    EXPECT_TRUE(absent(at_start)) << "start kick did not remove the transient snapshot";
+        return count;
+    };
+    auto wait_for_run = [&](std::size_t expected) {
+        for (int i = 0; i < 400 && runs() < expected; ++i) {
+            ::usleep(5000);
+            records += log.take();
+        }
+        return runs() >= expected;
+    };
+    ASSERT_TRUE(wait_for_run(1)) << records;
+    EXPECT_TRUE(absent(at_start)) << "start kick left the transient snapshot\n" << records;
 
     auto add = [&](const std::string &name) {
         auto opened = ws::SnapshotStore::open_meta(f.s("root"));
@@ -655,32 +665,19 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
     const std::string after_request = "ckpt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     add(after_request);
     ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
-    for (int i = 0; i < 200; ++i) {
-        if (absent(after_request)) {
-            break;
-        }
-        ::usleep(5000);
-    }
-    EXPECT_TRUE(absent(after_request)) << "post-request kick did not remove the transient snapshot";
+    ASSERT_TRUE(wait_for_run(2)) << records;
+    EXPECT_TRUE(absent(after_request)) << "post-request kick left the transient snapshot\n" << records;
 
-    // Let any periodic receive already pending at the request boundary finish
-    // before creating the interval-only fixture. Its next removal then must be
-    // caused by a later interval, not by the preceding request kick.
-    ::usleep(2200000);
+    // Wait for a no-work interval record. Its following interval is independent
+    // of the request kick above, so the snapshot introduced next is observed by
+    // that next tick, not attributed by elapsed wall-clock time.
+    ASSERT_TRUE(wait_for_run(3)) << records;
+    EXPECT_NE(records.find("snapshots=0 removed=0"), std::string::npos) << records;
     const std::string after_interval = "arch-cccccccccccccccccccccccccccccccc";
     add(after_interval);
-    for (int i = 0; i < 600; ++i) {
-        if (absent(after_interval)) {
-            break;
-        }
-        ::usleep(5000);
-    }
-    const bool interval_gone = absent(after_interval);
-    const std::string records = log.take();
-    EXPECT_TRUE(interval_gone) << "interval tick did not remove the transient snapshot\n" << records;
-    EXPECT_NE(records.find("reaper: run finished"), std::string::npos) << records;
-    EXPECT_NE(records.find("snapshots=1"), std::string::npos) << records;
-    EXPECT_NE(records.find("removed=1"), std::string::npos) << records;
+    ASSERT_TRUE(wait_for_run(4)) << records;
+    EXPECT_TRUE(absent(after_interval)) << "interval run left the transient snapshot\n" << records;
+    EXPECT_NE(records.find("snapshots=1 removed=1"), std::string::npos) << records;
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits
