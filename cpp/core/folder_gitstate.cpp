@@ -245,6 +245,55 @@ std::expected<std::vector<GitStateEdit>, IoError> git_state_hidden(const GitStat
     return out;
 }
 
+std::unordered_set<std::string> git_state_patch_ids(const GitStateRepo &repo, const std::vector<std::string> &commits) {
+    if (commits.empty()) {
+        return {};
+    }
+    std::string input;
+    for (const std::string &commit : commits) {
+        input += commit;
+        input.push_back('\n');
+    }
+    auto diff = repo.git(input, {}, {"diff-tree", "-p", "--no-renames", "--stdin"});
+    if (!diff) {
+        return {};
+    }
+    auto ids = repo.git(*diff, {}, {"patch-id", "--verbatim"});
+    if (!ids) {
+        return {};
+    }
+    std::unordered_set<std::string> out;
+    std::istringstream lines(*ids);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::vector<std::string> fields_of_line = fields(line);
+        if (fields_of_line.size() == 2) {
+            out.insert(fields_of_line[0]);
+        }
+    }
+    return out;
+}
+
+bool git_state_landed(const GitStateRepo &repo, std::string_view commit, std::string_view published,
+                      std::string_view published_tree, const std::unordered_set<std::string> &published_ids) {
+    for (const std::string &id : git_state_patch_ids(repo, {std::string(commit)})) {
+        if (published_ids.contains(id)) {
+            return true;
+        }
+    }
+    const std::string parent = repo.rev(std::string(commit) + "^1");
+    if (parent.empty() || published_tree.empty()) {
+        return false;
+    }
+    auto merged = repo.git({}, {}, {"merge-tree", "--write-tree", "--merge-base=" + parent,
+                                    std::string(published), std::string(commit)});
+    if (!merged) {
+        return false;
+    }
+    const std::size_t newline = merged->find('\n');
+    return merged->substr(0, newline) == published_tree;
+}
+
 std::vector<std::string> git_state_missing(const GitStateRepo &repo, const std::vector<std::string> &tips,
                                            std::string_view published) {
     const std::vector<std::string> unique = git_state_unique_strings(tips);
@@ -291,6 +340,67 @@ std::vector<std::string> git_state_missing(const GitStateRepo &repo, const std::
         }
     }
     return missing;
+}
+
+std::string git_state_own(const GitStateRepo &repo, const std::vector<std::string> &tips, std::string_view published) {
+    if (tips.empty()) {
+        return {};
+    }
+    std::string input;
+    for (const std::string &tip : tips) {
+        input += tip;
+        input.push_back('\n');
+    }
+    if (!published.empty()) {
+        input += "^";
+        input += published;
+        input.push_back('\n');
+    }
+    auto listed = repo.git(input, {}, {"rev-list", "--reverse", "--topo-order", "--format=%T %P%n%s", "--stdin"});
+    if (!listed) {
+        return "?";
+    }
+    std::vector<std::string> lines;
+    std::istringstream stream(*listed);
+    std::string line;
+    while (std::getline(stream, line)) {
+        lines.push_back(std::move(line));
+    }
+    std::unordered_set<std::string> own;
+    const std::string published_tree = published.empty() ? std::string() : repo.rev(std::string(published) + "^{tree}");
+    std::unordered_set<std::string> published_ids;
+    bool have_published_ids = false;
+    constexpr std::string_view rechain_subject = "folder rechain onto ";
+    for (std::size_t i = 0; i + 2 < lines.size(); i += 3) {
+        const std::vector<std::string> header = fields(lines[i]);
+        const std::vector<std::string> meta = fields(lines[i + 1]);
+        if (header.size() < 2 || meta.empty()) {
+            continue;
+        }
+        const std::string &oid = header[1];
+        const bool recreate = lines[i + 2].starts_with(rechain_subject) && meta.size() == 3 && !own.contains(meta[1]) &&
+                              repo.rev(meta[2] + "^{tree}") == meta[0];
+        if (recreate) {
+            continue;
+        }
+        if (!published.empty()) {
+            if (!have_published_ids) {
+                std::string side_input = std::string(published) + "\n";
+                for (const std::string &tip : tips) {
+                    side_input += "^" + tip + "\n";
+                }
+                auto side_result = repo.git(side_input, {}, {"rev-list", "--no-merges", "--stdin"});
+                published_ids = side_result ? git_state_patch_ids(repo, fields(*side_result)) : std::unordered_set<std::string>{};
+                have_published_ids = true;
+            }
+            if (git_state_landed(repo, oid, published, published_tree, published_ids)) {
+                continue;
+            }
+        }
+        own.insert(oid);
+        return oid;
+    }
+    return {};
 }
 
 } // namespace ws

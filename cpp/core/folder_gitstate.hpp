@@ -53,4 +53,6 @@ std::expected<std::vector<GitStateEdit>, IoError> git_state_hidden(const GitStat
 std::vector<std::string> git_state_missing(const GitStateRepo &repo, const std::vector<std::string> &tips,
                                            std::string_view published);
 
+std::string git_state_own(const GitStateRepo &repo, const std::vector<std::string> &tips, std::string_view published);
+
 } // namespace ws

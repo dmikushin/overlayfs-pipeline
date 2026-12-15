@@ -650,6 +650,39 @@ TEST(GitState, HiddenEditsReadNoFollowViewFiles) {
     EXPECT_EQ((*missing)[0].path, "assume.txt");
 }
 
+TEST(GitState, OwnCommitExcludesLandedPatch) {
+    ws::test::TempDir dir;
+    const std::string work = dir("work");
+    std::filesystem::create_directories(work);
+    git_id(work, {"init", "-q", "-b", "main"});
+    write_file(work + "/a.txt", "base\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "base"});
+    const std::string base = git_id(work, {"rev-parse", "HEAD"});
+    git_id(work, {"branch", "published", base});
+    write_file(work + "/a.txt", "same patch\n", 0644);
+    git_id(work, {"commit", "-qam", "local patch"});
+    const std::string local = git_id(work, {"rev-parse", "HEAD"});
+    git_id(work, {"checkout", "-q", "published"});
+    write_file(work + "/a.txt", "same patch\n", 0644);
+    git_id(work, {"commit", "-qam", "published patch"});
+    const std::string published = git_id(work, {"rev-parse", "HEAD"});
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = work + "/.git";
+    folder.git->canonical = work + "/.git";
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, folder.git->repo, work, folder.git->repo + "/objects", {}};
+    EXPECT_EQ(ws::git_state_own(state, {local}, published), "");
+    git_id(work, {"checkout", "-q", local});
+    write_file(work + "/b.txt", "local only\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "local only"});
+    const std::string unlanded = git_id(work, {"rev-parse", "HEAD"});
+    EXPECT_EQ(ws::git_state_own(state, {unlanded}, published), unlanded);
+}
+
 TEST(FolderShadow, ExcludesPublishedLineNotTheBase) {
     require_fuse();
     ws::test::TempDir dir;
