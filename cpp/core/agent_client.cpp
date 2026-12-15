@@ -7,6 +7,7 @@
 
 #include "core/control_client.hpp"
 #include "core/git_source.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 
 #include <fcntl.h>
@@ -165,6 +166,14 @@ int main(int argc, char **argv) {
         args[1] = *resolved;
     }
     auto gitdir = git_in_dir("", {"rev-parse", "--absolute-git-dir"});
+    if (!gitdir) {
+        const std::string diagnostic = gitdir.error().to_string();
+        const std::size_t status = diagnostic.find(": exit status ");
+        const std::size_t suffix = status == std::string::npos ? std::string::npos : diagnostic.find(": ", status + 1);
+        if (suffix != std::string::npos) {
+            std::fputs((diagnostic.substr(suffix + 2) + "\n").c_str(), stderr);
+        }
+    }
     const bool in_repo = static_cast<bool>(gitdir) && !gitdir->empty();
     control::Call call;
     call.program = control::Program::Workspaced;
@@ -179,7 +188,18 @@ int main(int argc, char **argv) {
     }
     const control::Outcome out = control::call(call);
     if (pack >= 0) ::close(pack);
-    if (out.usage || !out.replied) { std::fprintf(stderr, "%s\n", out.error.c_str()); return out.usage ? 2 : 1; }
+    if (out.usage || !out.replied) {
+        const int code = out.usage ? 2 : 1;
+        const std::string invocation = control::new_request_id();
+        std::fputs(slog_text_line(out.error,
+                                  {{"component", "workspaced"}, {"op", "agent"},
+                                   {"request", invocation}, {"invocation", invocation},
+                                   {"pid", std::to_string(static_cast<long>(::getpid()))},
+                                   {"exit", std::to_string(code)}})
+                       .c_str(),
+                   stderr);
+        return code;
+    }
     if (in_repo) {
         const std::string path = *gitdir + "/" + std::string(kHeadFile);
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

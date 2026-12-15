@@ -82,7 +82,15 @@ func agentChannelServer(t *testing.T, socket, mode string) (chan agentChannelRun
         conn, err := ln.AcceptUnix()
         if err != nil { result <- agentChannelRun{}; return }
         defer conn.Close()
-        if mode == "close" { result <- agentChannelRun{}; return }
+        if mode == "close" {
+            // A Unix Close after unread client bytes may become ECONNRESET. The
+            // agent client must receive the graceful peer close Go reports.
+            _ = conn.CloseWrite()
+            result <- agentChannelRun{}
+            var byte [1]byte
+            _, _ = conn.Read(byte[:])
+            return
+        }
         // readRequest is the production server-side framing implementation.
         req, files, err := readRequest(conn)
         for _, f := range files { defer f.Close() }

@@ -8,6 +8,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cctype>
+#include <cstring>
 #include <fstream>
 #include <string>
 
@@ -40,13 +42,32 @@ TEST(AgentChannel, GoComparedHarnessRecordsEveryRequiredErrorPath) {
     std::ifstream cpp(output + "/cpp.json");
     const std::string got((std::istreambuf_iterator<char>(go)), {});
     const std::string port((std::istreambuf_iterator<char>(cpp)), {});
-    // The fixture itself exercises normal status/sync and the four required
-    // errors: unset agent socket, absent socket, peer close, malformed reply.
-    for (const char *name : {"status", "sync-outside-repo", "unset-agent-env", "socket-missing",
-                             "close-after-accept", "malformed-reply"}) {
-        EXPECT_NE(got.find(name), std::string::npos);
-        EXPECT_NE(port.find(name), std::string::npos);
-    }
+    ASSERT_FALSE(got.empty());
+    ASSERT_FALSE(port.empty());
+    // Each run has a private root, process id and fresh slog values. Those are
+    // transport-independent volatility; every exit, stdout, stderr message and
+    // observed request frame must otherwise be Go-equal.
+    const auto normalize = [](std::string text) {
+        for (std::size_t at = 0; (at = text.find("/go/", at)) != std::string::npos;) {
+            text.replace(at, 4, "/CLIENT/");
+            at += 8;
+        }
+        for (std::size_t at = 0; (at = text.find("/cpp/", at)) != std::string::npos;) {
+            text.replace(at, 5, "/CLIENT/");
+            at += 8;
+        }
+        for (const char *key : {"time=", "request=", "invocation=", "pid="}) {
+            for (std::size_t at = 0; (at = text.find(key, at)) != std::string::npos;) {
+                const std::size_t begin = at + std::strlen(key);
+                std::size_t end = begin;
+                while (end < text.size() && !std::isspace(static_cast<unsigned char>(text[end]))) ++end;
+                text.replace(begin, end - begin, "<volatile>");
+                at = begin + 10;
+            }
+        }
+        return text;
+    };
+    EXPECT_EQ(normalize(port), normalize(got));
 }
 
 } // namespace
