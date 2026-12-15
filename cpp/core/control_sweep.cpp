@@ -113,40 +113,6 @@ std::string flag_defaults() {
 // from here; this port used to, and does not.
 std::string flag_usage() { return "Usage of sweep:\n" + flag_defaults(); }
 
-// time.Now() as slog's TextHandler writes it: RFC 3339 with milliseconds in
-// the host's zone (log/slog TextHandler's appendTime).
-std::string slog_time() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
-    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
-    std::tm local {};
-    ::localtime_r(&seconds, &local);
-    char date[64];
-    std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &local);
-    char zone[16];
-    std::strftime(zone, sizeof zone, "%z", &local);
-    std::string offset(zone);
-    if (offset.size() == 5) {
-        offset.insert(3, ":"); // Go prints -07:00; strftime's %z is -0700
-    }
-    char out[96];
-    std::snprintf(out, sizeof out, "%s.%03lld%s", date, static_cast<long long>(millis), offset.c_str());
-    return out;
-}
-
-// slog.TextHandler's quoting (needsQuoting): a bare token when every
-// byte is printable ASCII except space, '=', '"' and the escaping set; else
-// strconv.Quote's text.
-std::string slog_value(std::string_view value) {
-    bool bare = !value.empty();
-    for (unsigned char ch : value) {
-        if (ch < 0x20 || ch >= 0x7f || ch == ' ' || ch == '=' || ch == '"' || ch == '\\') {
-            bare = false;
-            break;
-        }
-    }
-    return bare ? std::string(value) : control::go_quote(value);
-}
 
 // The logger this process builds BEFORE setupLogging runs (setupLogging,
 // ops.go:82-148, is called at main.go:386, after the flags at :350 and the
@@ -157,7 +123,7 @@ std::string slog_value(std::string_view value) {
 // flag and config refusals print "component=workspaced exit=N" and no more.
 std::string slog_line_early(std::string_view level, const std::string &message,
                             const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
+    std::string out = "time=" + slog_text_value("time-unavailable") + " level=" + std::string(level) + " msg=" + slog_value(message);
     out += " component=" + slog_value(kProgram);
     for (const auto &[key, value] : attrs) {
         out += " " + key + "=" + slog_value(value);
@@ -174,7 +140,7 @@ std::string slog_line_early(std::string_view level, const std::string &message,
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
                       const std::string &invocation,
                       const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
+    std::string out = "time=" + slog_text_value("time-unavailable") + " level=" + std::string(level) + " msg=" + slog_value(message);
     out += " component=" + slog_value(kProgram);
     out += " op=" + slog_value("sweep");
     out += " request=" + slog_value(request.empty() ? invocation : request);

@@ -43,6 +43,13 @@ void note(const char *level, std::string_view msg);
 /// project's build).
 void note_from(std::string_view component, const char *level, std::string_view msg);
 
+/// Go slog's TextHandler representation for one string value: needsQuoting and
+/// strconv.Quote, including Go's Unicode tables and malformed UTF-8 handling.
+std::string slog_text_value(std::string_view value);
+
+/// Go slog's TextHandler timestamp with the process's local wall-clock zone.
+std::string slog_text_time();
+
 /// Go slog's TextHandler line: local wall time with milliseconds and numeric
 /// offset, followed by level, message, and attributes in supplied order.
 std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,

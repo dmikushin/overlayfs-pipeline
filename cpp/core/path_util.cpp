@@ -89,71 +89,146 @@ std::string read_trim(std::string_view path) {
 
 namespace {
 
-bool valid_utf8(std::string_view value) {
-    for (std::size_t i = 0; i < value.size();) {
-        const unsigned char c = static_cast<unsigned char>(value[i]);
-        if (c < 0x80) {
-            ++i;
-            continue;
-        }
-        std::size_t width = 0;
-        if (c >= 0xc2 && c <= 0xdf) {
-            width = 2;
-        } else if (c >= 0xe0 && c <= 0xef) {
-            width = 3;
-        } else if (c >= 0xf0 && c <= 0xf4) {
-            width = 4;
-        }
-        if (width == 0 || i + width > value.size()) {
-            return false;
-        }
-        for (std::size_t j = 1; j < width; ++j) {
-            if ((static_cast<unsigned char>(value[i + j]) & 0xc0) != 0x80) {
-                return false;
-            }
-        }
-        i += width;
+// utf8.DecodeRuneInString: invalid encoding consumes exactly one byte.
+std::pair<char32_t, std::size_t> decode_rune(std::string_view s, std::size_t i) {
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) {
+        return {b0, 1};
     }
-    return true;
+    const auto continuation = [&](std::size_t at) {
+        return at < s.size() && (static_cast<unsigned char>(s[at]) & 0xc0) == 0x80;
+    };
+    if (b0 >= 0xc2 && b0 <= 0xdf && continuation(i + 1)) {
+        return {static_cast<char32_t>(((b0 & 0x1f) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3f)), 2};
+    }
+    if (b0 >= 0xe0 && b0 <= 0xef && continuation(i + 1) && continuation(i + 2)) {
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        if (!((b0 == 0xe0 && b1 < 0xa0) || (b0 == 0xed && b1 >= 0xa0))) {
+            return {static_cast<char32_t>(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) |
+                                          (static_cast<unsigned char>(s[i + 2]) & 0x3f)),
+                    3};
+        }
+    }
+    if (b0 >= 0xf0 && b0 <= 0xf4 && continuation(i + 1) && continuation(i + 2) && continuation(i + 3)) {
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        if (!((b0 == 0xf0 && b1 < 0x90) || (b0 == 0xf4 && b1 >= 0x90))) {
+            return {static_cast<char32_t>(((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) |
+                                          ((static_cast<unsigned char>(s[i + 2]) & 0x3f) << 6) |
+                                          (static_cast<unsigned char>(s[i + 3]) & 0x3f)),
+                    4};
+        }
+    }
+    return {0xfffd, 1};
+}
+
+bool range_contains(const char32_t *ranges, std::size_t count, char32_t r) {
+    for (std::size_t i = 0; i < count; i += 2) {
+        if (r >= ranges[i] && r <= ranges[i + 1]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool point_contains(const char32_t *points, std::size_t count, char32_t r) {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (points[i] == r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool go_is_print(char32_t r) {
+    if (r < 0x10000) {
+        return range_contains(kGoPrint16, std::size(kGoPrint16), r) &&
+               !point_contains(kGoNotPrint16, std::size(kGoNotPrint16), r);
+    }
+    return r <= 0x10ffff && range_contains(kGoPrint32, std::size(kGoPrint32), r) &&
+           !point_contains(kGoNotPrint32, std::size(kGoNotPrint32), r - 0x10000);
+}
+
+bool go_is_space(char32_t r) {
+    for (const RuneRange range : kGoSpace) {
+        if (r >= range.lo && r <= range.hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void append_hex(std::string &out, char32_t r, int digits) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
+        out.push_back(kHex[(r >> shift) & 0x0f]);
+    }
 }
 
 std::string slog_value(std::string_view value) {
-    const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
-    bool quote = value.empty() || !valid_utf8(value);
-    for (const char ch : value) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
+    bool quote = value.empty();
+    for (std::size_t i = 0; i < value.size();) {
+        const unsigned char b = static_cast<unsigned char>(value[i]);
+        if (b < 0x80) {
+            // json_handler.go safeSet has every ASCII byte except controls, quote and backslash.
+            if (b != '\\' && (b == ' ' || b == '=' || b < 0x20 || b == '"')) {
+                quote = true;
+                break;
+            }
+            ++i;
+            continue;
+        }
+        const auto [r, width] = decode_rune(value, i);
+        if (width == 1 || go_is_space(r) || !go_is_print(r)) {
             quote = true;
             break;
         }
+        i += width;
     }
     if (!quote) {
         return std::string(value);
     }
     std::string out{"\""};
     for (std::size_t i = 0; i < value.size();) {
-        const unsigned char c = static_cast<unsigned char>(value[i]);
-        if (c == '"' || c == '\\') {
+        const auto [r, width] = decode_rune(value, i);
+        if (width == 1 && r == 0xfffd && static_cast<unsigned char>(value[i]) >= 0x80) {
+            out += "\\x";
+            append_hex(out, static_cast<unsigned char>(value[i]), 2);
+        } else if (r == '"' || r == '\\') {
             out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
+            out.push_back(static_cast<char>(r));
+        } else if (go_is_print(r)) {
+            out.append(value.substr(i, width));
+        } else if (r == '\a') {
+            out += "\\a";
+        } else if (r == '\b') {
+            out += "\\b";
+        } else if (r == '\f') {
+            out += "\\f";
+        } else if (r == '\n') {
             out += "\\n";
-        } else if (c == '\r') {
+        } else if (r == '\r') {
             out += "\\r";
-        } else if (c == '\t') {
+        } else if (r == '\t') {
             out += "\\t";
-        } else if (c < 0x20 || c == 0x7f || c >= 0x80) {
-            char text[8];
-            std::snprintf(text, sizeof(text), "\\x%02x", c);
-            out += text;
+        } else if (r == '\v') {
+            out += "\\v";
+        } else if (r < 0x20 || r == 0x7f) {
+            out += "\\x";
+            append_hex(out, r, 2);
+        } else if (r < 0x10000) {
+            out += "\\u";
+            append_hex(out, r, 4);
         } else {
-            out.push_back(static_cast<char>(c));
+            out += "\\U";
+            append_hex(out, r, 8);
         }
-        ++i;
+        i += width;
     }
     out.push_back('"');
     return out;
 }
+
+std::string slog_text_value(std::string_view value) { return slog_value(value); }
 
 std::string slog_time() {
     const sysx::Realtime now = sysx::realtime_clock();
