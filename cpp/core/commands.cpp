@@ -4356,7 +4356,8 @@ void enforce_git_fsync(const EngineConfig &cfg) {
         }
         const GitCaptured set = git_capture({"config", "--file", repo + "/config", "core.fsync", std::string(kGitFsync)});
         if (set.code != 0) {
-            const std::string error = "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": " + set.err;
+            const std::string error = "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": exit status " +
+                                      std::to_string(set.code) + ": " + trim_space(set.err + set.out);
             std::fprintf(stderr, "component=workspaced level=ERROR msg=\"durability: repository without core.fsync not repaired; retried next period\" repo=%s error=%s\n",
                          repo.c_str(), error.c_str());
             continue;
@@ -4365,30 +4366,6 @@ void enforce_git_fsync(const EngineConfig &cfg) {
                      repo.c_str(), std::string(kGitFsync).c_str());
     }
 }
-
-namespace {
-
-// project.go skipBrokenProject: a missing record is a normal concurrent purge;
-// other unchanged load errors are announced only once per project.
-std::mutex broken_project_errors_mutex;
-std::map<std::string, std::string> broken_project_errors;
-
-bool skip_broken_project(std::string_view pass, std::string_view name, const IoError &error) {
-    if (error.errno_value == ENOENT) {
-        return true;
-    }
-    std::lock_guard lock(broken_project_errors_mutex);
-    auto [at, inserted] = broken_project_errors.emplace(std::string(name), error.to_string());
-    if (!inserted && at->second == error.to_string()) {
-        return true;
-    }
-    at->second = error.to_string();
-    std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served\" project=%.*s pass=%.*s error=%s\n",
-                 static_cast<int>(name.size()), name.data(), static_cast<int>(pass.size()), pass.data(), error.to_string().c_str());
-    return true;
-}
-
-} // namespace
 
 void check_adoption(const EngineConfig &cfg) {
     Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
@@ -4440,8 +4417,18 @@ void check_adoption(const EngineConfig &cfg) {
                              appended.error().to_string().c_str());
                 return;
             }
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"store lost: the store had no id and projects recorded up lack their generation\" time=%s projects=%s\n",
-                         when.c_str(), loss.projects.front().c_str());
+            std::string projects_text = "[";
+            for (std::size_t i = 0; i < loss.projects.size(); ++i) {
+                if (i != 0) {
+                    projects_text += " ";
+                }
+                projects_text += loss.projects[i];
+            }
+            projects_text += "]";
+            std::fputs(slog_text("store lost: the store had no id and projects recorded up lack their generation",
+                                 {{"time", when}, {"projects", projects_text}}, "ERROR")
+                           .c_str(),
+                       stderr);
         }
     }
     testhook::die_store("adopt-recorded");
@@ -4470,6 +4457,11 @@ void adopt_restore_series(const Layout &layout) {
     }
     for (const auto &[name, state] : load_restores(layout).series) {
         restore_series[layout.state].emplace(name, RestoreSeries{state});
+        std::fputs(slog_text("restore state resumed", {{"project", name}, {"attempts", std::to_string(state.attempts)},
+                                                      {"failed", state.failed}, {"next", restore_time_rfc3339(state.next, state.next_nanos)}},
+                             "INFO")
+                       .c_str(),
+                   stderr);
     }
 }
 

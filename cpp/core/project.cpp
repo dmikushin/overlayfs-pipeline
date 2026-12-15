@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <optional>
 
 #include "core/control_protocol.hpp"
@@ -499,9 +501,7 @@ std::vector<ClaimedProject> recorded_claims(const ProjectConfig &cfg) {
         const std::string name = entry.name.substr(0, entry.name.size() - 5);
         auto loaded = load_project(cfg, name);
         if (!loaded) {
-            if (loaded.error().errno_value != ENOENT) {
-                warn_line("stored project skipped: it does not load", name, "error=" + loaded.error().to_string());
-            }
+            skip_broken_project("project claims", name, loaded.error());
             continue;
         }
         out.emplace_back(name, claim_claims(loaded->file.path));
@@ -628,6 +628,30 @@ struct JournalGuard {
 
 void set_project_recovery_config(std::optional<ProjectConfig> cfg) { recovery_config_slot() = std::move(cfg); }
 
+namespace {
+std::mutex broken_projects_mutex;
+std::map<std::string, std::string> broken_projects;
+}
+
+void skip_broken_project(std::string_view pass, std::string_view name, const IoError &error) {
+    if (error.errno_value == ENOENT) {
+        return;
+    }
+    std::lock_guard lock(broken_projects_mutex);
+    auto [at, inserted] = broken_projects.emplace(std::string(name), error.to_string());
+    if (!inserted && at->second == error.to_string()) {
+        return;
+    }
+    at->second = error.to_string();
+    std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served\" project=%.*s pass=%.*s error=%s\n",
+                 static_cast<int>(name.size()), name.data(), static_cast<int>(pass.size()), pass.data(), error.to_string().c_str());
+}
+
+void project_loads(std::string_view name) {
+    std::lock_guard lock(broken_projects_mutex);
+    broken_projects.erase(std::string(name));
+}
+
 std::string project_state_bytes(std::string_view file, int64_t epoch, bool down, int64_t owner, std::string_view kind) {
     std::vector<std::pair<std::string, json::Value>> fields = {
         {"file", json::Value::string(std::string(file))},
@@ -716,6 +740,7 @@ std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std
         return fail(spec.error().errno_value, "stored file of project " + std::string(name) + ": " + spec.error().to_string());
     }
     record.file = std::move(*spec);
+    project_loads(name);
     return record;
 }
 
@@ -1026,7 +1051,7 @@ void finish_releases(const Layout &layout) {
         }
         auto loaded = load_project(cfg, name);
         if (!loaded && loaded.error().errno_value != ENOENT) {
-            warn_line("stored project skipped: it does not load", name, "error=" + loaded.error().to_string());
+            skip_broken_project("finish releases", name, loaded.error());
             lock->release();
             continue;
         }

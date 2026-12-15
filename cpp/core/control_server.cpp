@@ -1165,16 +1165,6 @@ int serve(const ServerOptions &options) {
                 return 1;
             }
         }
-        // loadRestores (daemon.go startAttempt): the restore series a killed
-        // daemon left, read before the first runtime check. Its result is
-        // what checkRuntimes would resume from; that loop is not this
-        // server's, so the series is read, and an entry it cannot parse is
-        // logged, exactly as Go logs it.
-        {
-            ws::Layout restore_layout;
-            restore_layout.state = serving_config->state;
-            (void)ws::load_restores(restore_layout);
-        }
         if (auto prepared = commands::prepare_serving(*serving_config); !prepared) {
             std::fprintf(stderr, "%s\n", prepared.error().c_str());
             ::close(listen_fd);

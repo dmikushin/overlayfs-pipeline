@@ -111,12 +111,12 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "store-boot\tboot-id\t" + store + "\tstore_loss.cpp:ws::reset_boot\n"
         "store-adoption\tadopt-marked\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-adoption\tadopted-id\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-adoption\tadopt-recorded\t" + store + "\tcommands.cpp:ws::commands::check_adoption\n"
         "store-recovery\trecord\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-recovery\treset\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-recovery\tquota\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-recovery\tid\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
-        "store-adoption\tadopt-recorded\t" + store + "\tcommands.cpp:ws::commands::check_adoption\n"
-        "store-restore\trestore-started\t" + store + "\tcommands.cpp:ws::commands::run_check_runtimes\n"
+        "restore\trestore-started\t" + store + "\tcommands.cpp:ws::commands::run_check_runtimes\n"
         "daemon-purge\tstoreid-pending\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tpurge-journaled\t" + env + "\tproject.cpp:ws::project_down\n"
@@ -186,7 +186,7 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         for (const std::string &field : fields) {
             EXPECT_FALSE(field.empty()) << line;
         }
-        const bool store_family = fields[0].rfind("store-", 0) == 0;
+        const bool store_family = fields[0].rfind("store-", 0) == 0 || fields[0] == "restore";
         EXPECT_EQ(fields[2], store_family ? store : env);
         points.push_back(fields[1]);
         exported.push_back(Exported{fields[1], fields[2]});
