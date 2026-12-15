@@ -2570,12 +2570,10 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 }
 
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
-    // daemon.go start: the file is read to place the record and the directories
-    // the daemon writes, but a document validate refuses does not stop it (Go
-    // reads the file again in each request child and refuses that request).
-    // Measured: a running Go daemon whose config was rewritten to
-    // user_quota=sometimes answers status with exit 1 and the loader's record.
-    // Only a file the loader cannot read at all keeps Go from starting.
+    // Go's dispatch runs loadConfig (validate included) before daemon(), so any
+    // refusal stops the start; serve() exits 1 on this error (ruling R19). A
+    // document rewritten under a running server is re-read by each request
+    // child and refused per request, as Go's request child does.
     return load_config_or_refusal(path);
 }
 

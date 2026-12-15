@@ -60,9 +60,9 @@ struct EngineConfig {
     /// error is the loader's own refusal (Go's "config loader: <path>: ...")
     /// when the document the daemon was given is not acceptable. The request
     /// child answers its own request with this text (exit 1 for a loader
-    /// refusal). The server's start goes on serving without the recovery
-    /// pass, as it does for every refused document. Empty when the document
-    /// loaded.
+    /// refusal). At the server's start a refused document stops the server
+    /// before it listens, as Go's daemon start does (ruling R19). Empty when
+    /// the document loaded.
     std::string error;
     /// error_record is stderr's text when `error` is the config loader's own
     /// record (slog text with time=, level=ERROR, msg=, component=, exit=);

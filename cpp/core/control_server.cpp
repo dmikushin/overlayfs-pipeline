@@ -1316,12 +1316,10 @@ int serve(const ServerOptions &options) {
     // 1) never reaches Go's startMaintenance: Go's start loads it through
     // loadConfig, and validate's "reap_interval_seconds must be at least 1"
     // stops the daemon before it serves (measured: the Go daemon exits 1
-    // with the unclipped logger record; see ReapIntervalBelowOneIsTheLoadersRefusal
-    // in daemon_recovery_test.cpp). So a refused document advances NO
-    // integration: a 0 s ticker would be a wakeup storm, and Go has no ticker
-    // on that document at all. The refusal is already on stderr, as Go's
-    // logger puts it there; this server keeps serving, as it does for every
-    // refused document (the corpus's ConfigLoaderRefusalIsOneSlogRecord).
+    // with the unclipped logger record; see
+    // LoaderRefusalsExitBeforeListeningAndRunNoRecoveryPass in
+    // daemon_recovery_test.cpp). serve() has already exited on such a
+    // document (R19), so the runner only starts on a loaded config.
     // The guard stops and joins the runner before this function's scopes end,
     // which is before stop() closes the pipes the panic callback writes to and
     // before the session the pass records into is destroyed.
