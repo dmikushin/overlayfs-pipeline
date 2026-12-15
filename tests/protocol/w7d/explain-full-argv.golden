@@ -1,0 +1,19 @@
+argv: explain -full-argv 111111111111
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 00000000000f
+reply.exit: 0
+reply.error: 
+stdout: |
+  request     111111111111
+  who         uid 1000 pid 42
+  when        t7 .. t9
+  command     up -project alpha token-secret
+  phase       publish
+  outcome     succeeded (exit 0)
+  snapshot    alpha.2.git-finished
+  processes   start/up publish/up finish/up
+  log         workspaced logs 111111111111 (3 audit records)
+stderr: |
+  workspaced: request 00000000000f (explain: workspaced explain 00000000000f)

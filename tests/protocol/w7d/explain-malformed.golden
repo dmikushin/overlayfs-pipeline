@@ -1,0 +1,11 @@
+argv: explain not-an-id
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 00000000000e
+reply.exit: 2
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request 00000000000e (explain: workspaced explain 00000000000e)
+  time=<time> level=ERROR msg="explain takes one request id (12 hex digits), or one full commit id" component=workspaced op=explain request=00000000000e invocation=<invocation> pid=<pid> exit=2
