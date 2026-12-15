@@ -59,6 +59,7 @@
 
 #include "core/atomic_write.hpp"
 #include "core/gc_plan.hpp"
+#include "core/gc_sweep_log.hpp"
 #include "core/snapstore.hpp"
 #include "sys/mod.hpp"
 

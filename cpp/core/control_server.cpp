@@ -7,6 +7,7 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 
+#include "core/audit.hpp"
 #include "core/request_updown.hpp"
 
 #include "core/child_env.hpp"
@@ -73,7 +74,7 @@ bool parse_supervisor_report(std::string_view report, int &code) {
 
 namespace {
 
-int g_stop_pipe = -1;
+std::atomic<int> g_stop_pipe{-1};
 
 // time.Duration.String for the integral-second periods accepted by EngineConfig.
 std::string go_duration(std::chrono::seconds value) {
@@ -90,21 +91,35 @@ std::string go_duration(std::chrono::seconds value) {
     return std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
 }
 
-void on_stop_signal(int) {
-    if (g_stop_pipe >= 0) {
-        const char byte = 1;
-        const ssize_t n = ::write(g_stop_pipe, &byte, 1);
+// The handler only selects a byte and writes the self-pipe. Logging belongs to
+// serve(), where stdio and the logger's formatting are safe to use.
+void on_stop_signal(int sig) {
+    const int saved_errno = errno;
+    const int fd = g_stop_pipe.load(std::memory_order_relaxed);
+    if (fd >= 0) {
+        const char byte = sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't');
+        const ssize_t n = ::write(fd, &byte, 1);
         (void)n;
     }
+    errno = saved_errno;
 }
 
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
+void log_ignored_hup(std::string_view invocation) {
+    const std::string line = slog_daemon_text_line(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
+                                                   invocation, sysx::get_pid());
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopping(char signal, std::string_view invocation) {
+    const char *name = signal == 'i' ? "interrupt" : "terminated";
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopping", invocation, sysx::get_pid(),
+                                                   " signal=" + std::string(name));
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopped(std::string_view invocation) {
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopped", invocation, sysx::get_pid());
+    std::fputs(line.c_str(), stderr);
 }
 
 // syscall_linux.go anyToSockaddr: a leading NUL is an abstract or unnamed
@@ -262,7 +277,7 @@ ReadResult read_request(int fd, const std::string &socket_path, int timeout_seco
                             "): connection reset by peer";
                 return out;
             }
-            out.error = read_op_error(fd, socket_path, errno_text(errno));
+            out.error = read_op_error(fd, socket_path, go_errno_text(errno));
             return out;
         }
         if (msg.msg_controllen > 0) {
@@ -467,7 +482,7 @@ std::string peer_cmdline(int pid) {
     const std::string path = "/proc/" + std::to_string(pid) + "/cmdline";
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return "unreadable: open " + path + ": " + errno_text(errno);
+        return "unreadable: open " + path + ": " + go_errno_text(errno);
     }
     std::string data;
     char buf[4096];
@@ -478,7 +493,7 @@ std::string peer_cmdline(int pid) {
                 continue;
             }
             ::close(fd);
-            return "unreadable: read " + path + ": " + errno_text(errno);
+            return "unreadable: read " + path + ": " + go_errno_text(errno);
         }
         if (n == 0) {
             break;
@@ -697,19 +712,10 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
-    // daemon.go supplies cfg.path for a configured service. The protocol corpus
-    // deliberately exercises a framing-only server with the same inherited
-    // default that Go's request child reads; preserve it in explicit argv.
-    const std::string config_path = options.config_path.empty()
-                                        ? sysx::get_env("BUILD_SNAPSHOTTER_CONFIG")
-                                        : options.config_path;
-    // Status/ps/list/head and up/down run in a request child only when the
-    // daemon itself has an explicit config. The inherited corpus default is
-    // deliberately only sweep's operator config, not a daemon configuration.
-    const bool domain = !options.config_path.empty() && !request.argv.empty() &&
-                        (commands::domain_command(request.argv[0]) ||
-                         ws::request::handles(request.argv[0]));
-    // Sweep remains a request child for a framing-only corpus server.
+    const std::string &config_path = options.config_path;
+    const bool domain = !request.argv.empty() &&
+                        (commands::domain_command(request.argv[0]) || request.argv[0] == "project" ||
+                         request.argv[0] == "folder" || ws::request::handles(request.argv[0]));
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
     // daemon.go runRequest: this outer child is one request supervisor.  Its
     // inner PID-namespace init receives the previous request-child argv.
@@ -718,14 +724,16 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     argv.push_back(std::to_string(options.cleanup_timeout_seconds));
     argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
     argv.push_back(options.stub_path);
-    if (domain || sweep) {
+    if (options.stub_hold) {
+        argv.push_back("--request-stub-hold");
+    } else if (domain || sweep) {
         argv.push_back(request.argv.front());
         argv.push_back("-config");
         argv.push_back(config_path);
     } else {
-        argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+        argv.push_back("--request-stub");
     }
-    if (domain || sweep) {
+    if (!options.stub_hold && (domain || sweep)) {
         argv.insert(argv.end(), request.argv.begin() + 1, request.argv.end());
     } else {
         argv.insert(argv.end(), request.argv.begin(), request.argv.end());
@@ -755,16 +763,14 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (request.quiet) {
         set(kRequestQuietEnv, "1");
     }
-    if (!options.config_path.empty()) {
-        set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
-    }
+    set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
     // The child is the request's first process, so setupLogging's topOfRequest
-    // (ops.go) holds and it appears in its environment. It clears the mark a
-    // descendant carries; a mark inherited from whatever started the common
-    // parent (a test's own run) must not hide the child's banner.
-    env.erase(std::find_if(env.begin(), env.end(), [](const std::string &item) {
-        return item.starts_with(std::string(control::kRequestNestedEnv) + "=");
-    }), env.end());
+    // must see no inherited marker. A test binary can itself inherit either
+    // marker; retaining it suppresses this request's Go banner and error log.
+    std::erase_if(env, [](const std::string &item) {
+        return item.starts_with(std::string(control::kRequestNestedEnv) + "=") ||
+               item.starts_with("BUILD_SNAPSHOTTER_REQUEST_TOP=");
+    });
     std::vector<char *> argv_p;
     argv_p.reserve(argv.size() + 1);
     for (std::string &arg : argv) {
@@ -778,7 +784,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         if (report[1] >= 0) ::close(report[1]);
         if (exec_error[0] >= 0) ::close(exec_error[0]);
         if (exec_error[1] >= 0) ::close(exec_error[1]);
-        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + go_errno_text(errno)};
     }
     set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(static_cast<int>(fds.size())));
     std::vector<char *> env_p;
@@ -794,7 +800,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         ::close(report[1]);
         ::close(exec_error[0]);
         ::close(exec_error[1]);
-        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + go_errno_text(err)};
     }
     if (pid == 0) {
         ::close(exec_error[0]);
@@ -832,7 +838,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         ::close(report[0]);
         int status = 0;
         ::waitpid(pid, &status, 0);
-        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + go_errno_text(err)};
     }
     track_child(pid);
     return {pid, report[0], {}};
@@ -1019,7 +1025,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         if (sink != nullptr) {
             sink->request_flush();
         }
-        reply(Reply{code, std::move(error), {}});
+        reply(Reply{code, std::move(error), {}, {}});
     };
     // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
     // Consequently a gated daemon returns 75 even for garbage or no descriptors.
@@ -1044,6 +1050,21 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         if (config) {
             const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
             if (!precheck.error.empty()) {
+                // Go reports this daemon-side refusal through the request's
+                // client logger before its reply, so reproduce the banner and
+                // final slog record rather than returning silently.
+                const std::string invocation = control::new_request_id();
+                if (!read.request.quiet) {
+                    const std::string banner = std::string(kProgramName) + ": request " + request_id +
+                                               " (explain: " + std::string(kProgramName) + " explain " + request_id + ")\n";
+                    (void)::write(read.fds[2], banner.data(), banner.size());
+                }
+                const std::string record = "time=" + ws::utc_rfc3339(ws::sysx::realtime_clock().sec) +
+                                           " level=ERROR msg=" + ws::control::go_quote(precheck.error) +
+                                           " component=" + std::string(kProgramName) + " op=up request=" + request_id +
+                                           " invocation=" + invocation + " pid=" + std::to_string(ws::sysx::get_pid()) +
+                                           " exit=" + std::to_string(precheck.exit) + "\n";
+                (void)::write(read.fds[2], record.data(), record.size());
                 reply_refused(precheck.exit, precheck.error, {});
                 return;
             }
@@ -1076,7 +1097,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     close_fds(read.fds);
     if (child.pid < 0) {
         // The child never started, so no "client request started" record.
-        reply_admitted(Reply{kExitFailure, child.error, {}});
+        reply_admitted(Reply{kExitFailure, child.error, {}, {}});
         return;
     }
     // daemon.go:1279. The message is: one process now serves the request.
@@ -1088,7 +1109,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         int status = 0;
         ::waitpid(child.pid, &status, 0);
         untrack_child(child.pid);
-        reply_admitted(Reply{kExitFailure, "pipe: " + errno_text(errno), {}});
+        reply_admitted(Reply{kExitFailure, "pipe: " + go_errno_text(errno), {}, {}});
         return;
     }
     std::thread killer([&] {
@@ -1158,7 +1179,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
               Attr::str("supervisor_signal", supervisor_signal)});
-    reply_admitted(Reply{code, {}, {}});
+    reply_admitted(Reply{code, {}, {}, {}});
     // The records this request produced (started/finished, the argv ref) are
     // on disk before a reader can observe the reply's effect (daemon.go:1338).
     if (sink != nullptr) {
@@ -1175,7 +1196,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
 int listen_socket(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
-        error = "control: socket: " + errno_text(errno);
+        error = "control: socket: " + go_errno_text(errno);
         return -1;
     }
     sockaddr_un addr {};
@@ -1188,18 +1209,18 @@ int listen_socket(const std::string &path, std::string &error) {
     std::memcpy(addr.sun_path, path.data(), path.size());
     ::unlink(path.c_str());
     if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
-        error = "control: bind " + path + ": " + errno_text(errno);
+        error = "control: bind " + path + ": " + go_errno_text(errno);
         ::close(fd);
         return -1;
     }
     if (::fchmod(fd, 0660) != 0 || ::chmod(path.c_str(), 0660) != 0) {
-        error = "control: chmod " + path + ": " + errno_text(errno);
+        error = "control: chmod " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
     }
     if (::listen(fd, 128) != 0) {
-        error = "control: listen " + path + ": " + errno_text(errno);
+        error = "control: listen " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
@@ -1303,15 +1324,24 @@ int serve(const ServerOptions &options) {
     }
     ovl::sys::ignore_sigpipe();
     int pipes[2] = {-1, -1};
-    if (::pipe2(pipes, O_CLOEXEC | O_NONBLOCK) != 0) {
-        std::fprintf(stderr, "control: pipe: %s\n", errno_text(errno).c_str());
+    int starter_stop[2] = {-1, -1};
+    if (::pipe2(pipes, O_CLOEXEC | O_NONBLOCK) != 0 ||
+        ::pipe2(starter_stop, O_CLOEXEC | O_NONBLOCK) != 0) {
+        const int err = errno;
+        if (pipes[0] >= 0) ::close(pipes[0]);
+        if (pipes[1] >= 0) ::close(pipes[1]);
+        if (starter_stop[0] >= 0) ::close(starter_stop[0]);
+        if (starter_stop[1] >= 0) ::close(starter_stop[1]);
+        std::fprintf(stderr, "control: pipe: %s\n", go_errno_text(err).c_str());
         return 1;
     }
-    g_stop_pipe = pipes[1];
+    g_stop_pipe.store(pipes[1], std::memory_order_release);
+    const std::string daemon_invocation = new_short_id();
     struct sigaction action {};
     action.sa_handler = on_stop_signal;
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGHUP, &action, nullptr);
 
     // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
     // path, so a second process cannot remove the live socket and then fail.
@@ -1329,14 +1359,14 @@ int serve(const ServerOptions &options) {
     instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (instance_lock.fd < 0) {
         // os.OpenFile's PathError: "open <path>: <errno>".
-        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), errno_text(errno).c_str());
+        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
         return 1;
     }
     if (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
         const ws::Holders held = ws::lock_holders(instance_lock.fd);
         const std::string pids = !held.why.empty() ? held.why : (held.pids.empty() ? "none-visible" : held.pids);
         std::fprintf(stderr, "daemon: another daemon holds %s (pids %s): %s\n", lock_path.c_str(), pids.c_str(),
-                     errno_text(errno).c_str());
+                     go_errno_text(errno).c_str());
         return 1;
     }
 
@@ -1374,12 +1404,14 @@ int serve(const ServerOptions &options) {
                 std::atomic<int> count = 0;
                 int stop_fd = -1;
             };
-            const int refuse_stop = ::fcntl(pipes[0], F_DUPFD_CLOEXEC, 3);
+            const int refuse_stop = ::fcntl(starter_stop[0], F_DUPFD_CLOEXEC, 3);
             if (refuse_stop < 0) {
                 ::close(listen_fd);
                 ::close(pipes[0]);
                 ::close(pipes[1]);
-                g_stop_pipe = -1;
+                ::close(starter_stop[0]);
+                ::close(starter_stop[1]);
+                g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
                 return 1;
             }
             const auto refusing = std::make_shared<RefuseState>(refuse_stop);
@@ -1389,7 +1421,20 @@ int serve(const ServerOptions &options) {
                     continue;
                 }
                 if ((waits[1].revents & POLLIN) != 0) {
-                    break;
+                    char bytes[64];
+                    const ssize_t count = ::read(pipes[0], bytes, sizeof bytes);
+                    bool stop = false;
+                    for (ssize_t i = 0; i < count; ++i) {
+                        if (bytes[i] == 'h') {
+                            log_ignored_hup(daemon_invocation);
+                        } else if (bytes[i] == 'i' || bytes[i] == 't') {
+                            log_stopping(bytes[i], daemon_invocation);
+                            stop = true;
+                        }
+                    }
+                    if (stop) {
+                        break;
+                    }
                 }
                 if ((waits[0].revents & POLLIN) == 0) {
                     continue;
@@ -1404,7 +1449,7 @@ int serve(const ServerOptions &options) {
                            !refusing->count.compare_exchange_weak(held, held + 1)) {
                     }
                     if (held >= serving_config->max_clients) {
-                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
                         ::close(fd);
                         continue;
                     }
@@ -1414,7 +1459,7 @@ int serve(const ServerOptions &options) {
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
-                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
                         pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
                         const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
                         while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
@@ -1427,7 +1472,10 @@ int serve(const ServerOptions &options) {
             ::close(listen_fd);
             ::close(pipes[0]);
             ::close(pipes[1]);
-            g_stop_pipe = -1;
+            ::close(starter_stop[0]);
+            ::close(starter_stop[1]);
+            g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
+            log_stopped(daemon_invocation);
             return 0;
         }
     }
@@ -1442,6 +1490,18 @@ int serve(const ServerOptions &options) {
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
+    }
+    // A daemon without a config has no start attempt; it starts serving as
+    // soon as its listener is ready. Configured daemons publish readiness only
+    // after their successful start attempt below.
+    if (!serving_config && !options.ready_path.empty()) {
+        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+        if (ready >= 0) {
+            const char text[] = "serving\n";
+            const ssize_t n = ::write(ready, text, sizeof text - 1);
+            (void)n;
+            ::close(ready);
+        }
     }
     // daemon.go startMaintenance starts this only after the first successful
     // attempt, and its owner joins the ticker during daemon shutdown.
@@ -1554,7 +1614,7 @@ int serve(const ServerOptions &options) {
                     attempt_inflight = true;
                 }
                 std::string failure;
-                pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {pipes[0], POLLIN, 0}};
+                pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {starter_stop[0], POLLIN, 0}};
                 const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
                 if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
                     return;
@@ -1699,12 +1759,33 @@ int serve(const ServerOptions &options) {
             if (errno == EINTR) {
                 continue;
             }
-            std::fprintf(stderr, "control: stopping: poll: %s\n", errno_text(errno).c_str());
+            std::fprintf(stderr, "control: stopping: poll: %s\n", go_errno_text(errno).c_str());
             rc = 1;
             break;
         }
-        // The signal handler only writes this pipe. Any byte is SIGTERM or SIGINT.
-        if ((pfds[1].revents & POLLIN) != 0 || stopping.load()) {
+        // The signal handler only writes this pipe. SIGHUP is observed and
+        // ignored, matching daemon.go; SIGTERM and SIGINT stop the server.
+        if ((pfds[1].revents & POLLIN) != 0) {
+            char bytes[64];
+            const ssize_t count = ::read(pipes[0], bytes, sizeof bytes);
+            if (count > 0) {
+                for (ssize_t i = 0; i < count; ++i) {
+                    if (bytes[i] == 'h') {
+                        log_ignored_hup(daemon_invocation);
+                        continue;
+                    }
+                    if (bytes[i] == 'i' || bytes[i] == 't') {
+                        if (!stopping.exchange(true)) {
+                            log_stopping(bytes[i], daemon_invocation);
+                            const char stop = 1;
+                            const ssize_t wrote = ::write(starter_stop[1], &stop, 1);
+                            (void)wrote;
+                        }
+                    }
+                }
+            }
+        }
+        if (stopping.load()) {
             break;
         }
         if ((pfds[0].revents & POLLIN) == 0) {
@@ -1733,7 +1814,7 @@ int serve(const ServerOptions &options) {
         release_closed_unread();
         Admission::Hold unread = admission.connect(cred->uid);
         if (!unread.why.empty()) {
-            write_reply(fd, Reply{kExitTempfail, unread.why, {}}, 1);
+            write_reply(fd, Reply{kExitTempfail, unread.why, {}, {}}, 1);
             ::close(fd);
             continue;
         }
@@ -1794,9 +1875,18 @@ int serve(const ServerOptions &options) {
         starter.join();
     }
     recovery.reset();
-    g_stop_pipe = -1;
+    if (rc == 0) {
+        log_stopped(daemon_invocation);
+    } else {
+        const std::string line = slog_daemon_text_line(Level::Error, "daemon stopped by an error", daemon_invocation,
+                                                       sysx::get_pid(), " error=\"control server failed\"");
+        std::fputs(line.c_str(), stderr);
+    }
+    g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
     ::close(pipes[0]);
     ::close(pipes[1]);
+    ::close(starter_stop[0]);
+    ::close(starter_stop[1]);
     // On return, every worker has been joined (on_exit): slot_clear goes first
     // (declared after the session, so destroyed before it), and the session's
     // destructor appends what it still holds, as daemon.go's audit.Close does.
