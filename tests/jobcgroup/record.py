@@ -12,7 +12,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,8 +50,8 @@ func TestJobCgroupRecorder(t *testing.T) {
 }
 '''
 
-def run(cmd, env):
-    return subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+def run(cmd, env, cwd=None):
+    return subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd)
 
 def main():
     p = argparse.ArgumentParser()
@@ -64,15 +63,26 @@ def main():
     a.output.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ | {"JOBCGROUP_RECORD": str(a.output), "JOBCGROUP_TRANSIENT_SCOPE": "1"}
     if a.side == "go":
-        with tempfile.TemporaryDirectory(dir=os.environ.get("OVERLAYFS_PIPELINE_SCRATCH", str(Path.home() / "scratch"))) as d:
-            dst = Path(d) / "engine"
-            shutil.copytree(ENGINE, dst)
-            (dst / "jobcgroup_recorder_test.go").write_text(GO_TEST)
-            payload = ["go", "test", "-run", "^TestJobCgroupRecorder$", "-count=1", "."]
-            command = ["sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "sh", str(dst), *payload]
+        scratch = os.environ.get("OVERLAYFS_PIPELINE_SCRATCH", str(Path.home() / "scratch"))
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            work = Path(d)
+            added_test = work / "jobcgroup_recorder_test.go"
+            overlay = work / "overlay.json"
+            binary = work / "jobcgroup.test"
+            added_test.write_text(GO_TEST)
+            # The overlay adds a test to the actual module package without
+            # copying its source outside go.mod.  Build before systemd-run, so
+            # the scope contains only the test binary that performs setup.
+            overlay.write_text(json.dumps({"Replace": {
+                str(ENGINE / "jobcgroup_recorder_test.go"): str(added_test),
+            }}))
+            built = run(["go", "test", "-c", "-overlay", str(overlay), "-o", str(binary), "./internal/engine"],
+                        env | {"GO111MODULE": "on"}, ROOT)
+            if built.returncode:
+                sys.stderr.write(built.stderr); sys.stderr.write(built.stdout); return built.returncode
             scope = ["systemd-run", "--user", "--scope", "--quiet"]
             if a.delegate: scope += ["-p", "Delegate=yes"]
-            r = run(scope + command, env)
+            r = run(scope + [str(binary), "-test.run=^TestJobCgroupRecorder$", "-test.count=1"], env)
     else:
         if not a.cpp_test: p.error("--cpp-test is required for C++")
         scope = ["systemd-run", "--user", "--scope", "--quiet"]
