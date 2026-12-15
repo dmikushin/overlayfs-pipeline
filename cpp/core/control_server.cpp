@@ -713,7 +713,12 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     env_p.push_back(nullptr);
 
     int report[2] = {-1, -1};
-    if (::pipe2(report, O_CLOEXEC) != 0) {
+    int exec_error[2] = {-1, -1};
+    if (::pipe2(report, O_CLOEXEC) != 0 || ::pipe2(exec_error, O_CLOEXEC) != 0) {
+        if (report[0] >= 0) ::close(report[0]);
+        if (report[1] >= 0) ::close(report[1]);
+        if (exec_error[0] >= 0) ::close(exec_error[0]);
+        if (exec_error[1] >= 0) ::close(exec_error[1]);
         return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
     }
     set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(3 + static_cast<int>(fds.size()) - 3));
@@ -722,9 +727,12 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         const int err = errno;
         ::close(report[0]);
         ::close(report[1]);
+        ::close(exec_error[0]);
+        ::close(exec_error[1]);
         return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
     }
     if (pid == 0) {
+        ::close(exec_error[0]);
         ::setsid();
         ::prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (::getppid() == 1) {
@@ -746,15 +754,17 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         ::close_range(static_cast<unsigned>(report_dst + 1), ~0U, 0);
         ::execve(argv_p[0], argv_p.data(), env_p.data());
         const int err = errno;
-        const ssize_t n = ::write(report[1], &err, sizeof err);
+        const ssize_t n = ::write(exec_error[1], &err, sizeof err);
         (void)n;
         ::_exit(127);
     }
     ::close(report[1]);
+    ::close(exec_error[1]);
     int err = 0;
-    const ssize_t n = ::read(report[0], &err, sizeof err);
-    ::close(report[0]);
+    const ssize_t n = ::read(exec_error[0], &err, sizeof err);
+    ::close(exec_error[0]);
     if (n == static_cast<ssize_t>(sizeof err)) {
+        ::close(report[0]);
         int status = 0;
         ::waitpid(pid, &status, 0);
         return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
