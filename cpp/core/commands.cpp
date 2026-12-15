@@ -4064,6 +4064,20 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         if (!done) { write_fd(STDERR_FILENO, done.error().text); return done.error().status; }
         write_fd(STDOUT_FILENO, *done); return 0;
     }
+    if (op == "settle") {
+        const std::string scratch = record->store + "/scratch";
+        (void)unmount_quiet(scratch + "/view");
+        (void)unmount_quiet(scratch + "/mnt");
+        for (const std::string &path : {scratch, record->store + "/rechain-plan.tmp", record->store + "/rechain-plan"}) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            if (ec) {
+                write_fd(STDERR_FILENO, "folder-job: remove " + path + ": " + ec.message() + "\n");
+                return kExitFailure;
+            }
+        }
+        return 0;
+    }
     write_fd(STDERR_FILENO, "folder-job: unknown operation " + control::go_quote(op) + "\n");
     return kExitFailure;
 }
