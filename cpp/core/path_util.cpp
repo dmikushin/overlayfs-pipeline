@@ -5,6 +5,7 @@
 // it.
 
 #include "core/path_util.hpp"
+#include "core/sysx.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -84,6 +85,64 @@ std::string read_trim(std::string_view path) {
         return {};
     }
     return trim_space(*data);
+}
+
+namespace {
+
+std::string slog_value(std::string_view value) {
+    const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
+    bool quote = value.empty() || value.front() == '!';
+    for (const char ch : value) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
+            quote = true;
+            break;
+        }
+    }
+    if (!quote) {
+        return std::string(value);
+    }
+    std::string out{"\""};
+    for (const char ch : value) {
+        if (ch == '\\' || ch == '"') {
+            out.push_back('\\');
+        }
+        if (ch == '\n') {
+            out += "\\n";
+        } else {
+            out.push_back(ch);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string slog_time() {
+    const sysx::Realtime now = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(now.sec);
+    if (!local.ok) {
+        return "1970-01-01T00:00:00.000+00:00";
+    }
+    const int offset = local.offset_seconds;
+    const char sign = offset < 0 ? '-' : '+';
+    const int absolute = offset < 0 ? -offset : offset;
+    char text[64];
+    std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02d:%02d", local.year, local.month,
+                  local.day, local.hour, local.minute, local.second, now.nsec / 1000000, sign, absolute / 3600,
+                  (absolute / 60) % 60);
+    return text;
+}
+
+} // namespace
+
+std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                           std::string_view level) {
+    std::string line = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
+    for (const auto &[key, value] : attrs) {
+        line += " " + key + "=" + slog_value(value);
+    }
+    line.push_back('\n');
+    return line;
 }
 
 void note(const char *level, std::string_view msg) { note_from("wscore", level, msg); }

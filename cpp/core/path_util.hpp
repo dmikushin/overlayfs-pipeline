@@ -11,6 +11,8 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "core/atomic_write.hpp"
 
@@ -40,5 +42,10 @@ void note(const char *level, std::string_view msg);
 /// attribute, ops.go newLogger: workspaced in the daemon, workspace in a
 /// project's build).
 void note_from(std::string_view component, const char *level, std::string_view msg);
+
+/// Go slog's TextHandler line: local wall time with milliseconds and numeric
+/// offset, followed by level, message, and attributes in supplied order.
+std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                           std::string_view level = "ERROR");
 
 } // namespace ws

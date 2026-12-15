@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#include "core/store_loss.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/stdfs.hpp"
@@ -288,40 +288,6 @@ std::string quota_state(std::string_view root, const QuotaReads &reads) {
 
 namespace {
 
-std::string slog_time() {
-    const sysx::Realtime now = sysx::realtime_clock();
-    const sysx::LocalTime local = sysx::local_time(now.sec);
-    if (!local.ok) {
-        return utc_rfc3339(now.sec);
-    }
-    const int offset = local.offset_seconds;
-    const char sign = offset < 0 ? '-' : '+';
-    const int absolute = offset < 0 ? -offset : offset;
-    char text[64];
-    std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02d:%02d", local.year, local.month,
-                  local.day, local.hour, local.minute, local.second, now.nsec / 1000000, sign, absolute / 3600,
-                  (absolute / 60) % 60);
-    return text;
-}
-
-std::string quote_text(std::string_view text) {
-    std::string out;
-    out.reserve(text.size() + 2);
-    out.push_back('"');
-    for (const char c : text) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
-            out.push_back(c);
-        } else if (c == '\n') {
-            out += "\\n";
-        } else {
-            out.push_back(c);
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
 std::expected<std::string, std::string> fstab_with_quota(std::string_view path) {
     auto stx = ovl::sys::statx(AT_FDCWD, path, 0, STATX_MNT_ID);
     if (!stx) {
@@ -372,8 +338,10 @@ std::expected<std::string, std::string> fstab_with_quota(std::string_view path) 
 
 int check_quota_mount_main(const std::vector<std::string> &args) {
     if (args.size() != 1) {
-        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=2\n",
-                     slog_time().c_str(), quote_text("check-quota-mount PATH").c_str());
+        std::fputs(slog_text_line("check-quota-mount PATH",
+                                  {{"component", "workspaced"}, {"exit", "2"}})
+                       .c_str(),
+                   stderr);
         return 2;
     }
     const std::string &path = args[0];
@@ -391,9 +359,10 @@ int check_quota_mount_main(const std::vector<std::string> &args) {
                 reason.erase(marker);
             }
         }
-        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=1\n",
-                     slog_time().c_str(),
-                     quote_text("check-quota-mount: read the mount options of " + path + ": " + reason).c_str());
+        std::fputs(slog_text_line("check-quota-mount: read the mount options of " + path + ": " + reason,
+                                  {{"component", "workspaced"}, {"exit", "1"}})
+                       .c_str(),
+                   stderr);
         return 1;
     }
     if (*enabled) {
@@ -401,10 +370,11 @@ int check_quota_mount_main(const std::vector<std::string> &args) {
     }
     const auto line = fstab_with_quota(path);
     if (!line) {
-        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=1\n", slog_time().c_str(),
-                     quote_text("check-quota-mount: " + path +
-                                " is not mounted with usrquota, and its fstab line cannot be derived: " + line.error())
-                         .c_str());
+        std::fputs(slog_text_line("check-quota-mount: " + path +
+                                      " is not mounted with usrquota, and its fstab line cannot be derived: " + line.error(),
+                                  {{"component", "workspaced"}, {"exit", "1"}})
+                       .c_str(),
+                   stderr);
         return 1;
     }
     const std::vector<std::string_view> f = fields(*line);

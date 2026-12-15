@@ -1804,28 +1804,7 @@ void fill_spares(const std::string &dir) {
 
 std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                       std::string_view level = "ERROR") {
-    auto value = [](std::string_view v) {
-        const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
-        bool quote = v.empty();
-        for (const char ch : v) {
-            const unsigned char c = static_cast<unsigned char>(ch);
-            if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
-                quote = true;
-                break;
-            }
-        }
-        if (!v.empty() && v.front() == '!') {
-            quote = true;
-        }
-        return quote ? go_quote(v) : std::string(v);
-    };
-    std::string line = "time=" + utc_rfc3339(sysx::realtime_clock().sec) + " level=" + std::string(level) +
-                       " msg=" + value(message);
-    for (const auto &[key, text] : attrs) {
-        line += " " + key + "=" + value(text);
-    }
-    line.push_back('\n');
-    return line;
+    return slog_text_line(message, attrs, level);
 }
 
 // handler at level=ERROR, the WHOLE loader sentence as the message, the
