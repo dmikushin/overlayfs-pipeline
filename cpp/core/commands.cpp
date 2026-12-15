@@ -3978,14 +3978,17 @@ int request_main(int argc, char **argv) {
                 }
             }
         } else {
-            Layout layout;
-            layout.state = cfg->state;
-            auto result = check_state_format(layout);
+            auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
             if (!result) {
-                format_error = result.error().text;
+                found = 0;
+                format_error = "state format: " + result.error();
                 refusal = true;
             } else {
-                found = *result;
+                found = result->value;
+                if (!result->error.empty()) {
+                    format_error = result->error;
+                    refusal = result->refusal;
+                }
             }
         }
         if (format_error) {

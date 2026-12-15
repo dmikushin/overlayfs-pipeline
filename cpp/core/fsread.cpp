@@ -351,7 +351,7 @@ int main() {
         FILE *file = std::fopen(path.c_str(), "rb");
         std::string bytes;
         if (file == nullptr) {
-            error = "config loader: read " + path + ": open " + path + ": " + go_errno(errno);
+            error = "read " + path + ": open " + path + ": " + go_errno(errno);
         } else {
             char buf[4096];
             for (;;) {
