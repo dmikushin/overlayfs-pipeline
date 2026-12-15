@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/path_util.hpp"
 #include "core/quota.hpp"
 #include "support.hpp"
 
@@ -109,6 +110,20 @@ Captured run_quota_command(const std::vector<std::string> &args) {
 }
 
 } // namespace
+
+TEST(Slog, TextHandlerQuoteMatchesGoProbe) {
+    const std::vector<std::pair<std::string, std::string>> attrs{{"tab", "a\tb"}, {"cr", "a\rb"},
+                                                                  {"control", std::string({'a', '\x01', 'b'})},
+                                                                  {"delete", std::string({'a', '\x7f', 'b'})},
+                                                                  {"invalid", std::string({'a', static_cast<char>(0xff), 'b'})}};
+    const std::string line = ws::slog_text_line("message", attrs);
+    EXPECT_NE(line.find("msg=message"), std::string::npos) << line;
+    EXPECT_NE(line.find("tab=\"a\\tb\""), std::string::npos) << line;
+    EXPECT_NE(line.find("cr=\"a\\rb\""), std::string::npos) << line;
+    EXPECT_NE(line.find("control=\"a\\x01b\""), std::string::npos) << line;
+    EXPECT_NE(line.find("delete=\"a\\x7fb\""), std::string::npos) << line;
+    EXPECT_NE(line.find("invalid=\"a\\xffb\""), std::string::npos) << line;
+}
 
 TEST(QuotaMount, OperatorCommandMatchesGoHostCases) {
     const Captured enabled = run_quota_command({"check-quota-mount", "/dev/shm"});

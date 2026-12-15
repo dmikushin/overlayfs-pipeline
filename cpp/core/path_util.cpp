@@ -89,9 +89,37 @@ std::string read_trim(std::string_view path) {
 
 namespace {
 
+bool valid_utf8(std::string_view value) {
+    for (std::size_t i = 0; i < value.size();) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        std::size_t width = 0;
+        if (c >= 0xc2 && c <= 0xdf) {
+            width = 2;
+        } else if (c >= 0xe0 && c <= 0xef) {
+            width = 3;
+        } else if (c >= 0xf0 && c <= 0xf4) {
+            width = 4;
+        }
+        if (width == 0 || i + width > value.size()) {
+            return false;
+        }
+        for (std::size_t j = 1; j < width; ++j) {
+            if ((static_cast<unsigned char>(value[i + j]) & 0xc0) != 0x80) {
+                return false;
+            }
+        }
+        i += width;
+    }
+    return true;
+}
+
 std::string slog_value(std::string_view value) {
     const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
-    bool quote = value.empty() || value.front() == '!';
+    bool quote = value.empty() || !valid_utf8(value);
     for (const char ch : value) {
         const unsigned char c = static_cast<unsigned char>(ch);
         if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
@@ -103,15 +131,25 @@ std::string slog_value(std::string_view value) {
         return std::string(value);
     }
     std::string out{"\""};
-    for (const char ch : value) {
-        if (ch == '\\' || ch == '"') {
+    for (std::size_t i = 0; i < value.size();) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c == '"' || c == '\\') {
             out.push_back('\\');
-        }
-        if (ch == '\n') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == '\n') {
             out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 0x20 || c == 0x7f || c >= 0x80) {
+            char text[8];
+            std::snprintf(text, sizeof(text), "\\x%02x", c);
+            out += text;
         } else {
-            out.push_back(ch);
+            out.push_back(static_cast<char>(c));
         }
+        ++i;
     }
     out.push_back('"');
     return out;

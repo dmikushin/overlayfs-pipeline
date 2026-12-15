@@ -288,14 +288,26 @@ std::string quota_state(std::string_view root, const QuotaReads &reads) {
 
 namespace {
 
+std::string bare_errno(int error) {
+    std::string text = ovl::sys::stdfs::io_error_text(error);
+    const std::string suffix = " (os error " + std::to_string(error) + ")";
+    if (text.ends_with(suffix)) {
+        text.erase(text.size() - suffix.size());
+    }
+    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
+        text[0] = static_cast<char>(text[0] - 'A' + 'a');
+    }
+    return text;
+}
+
 std::expected<std::string, std::string> fstab_with_quota(std::string_view path) {
     auto stx = ovl::sys::statx(AT_FDCWD, path, 0, STATX_MNT_ID);
     if (!stx) {
-        return std::unexpected(ovl::sys::stdfs::io_error_text(stx.error().err));
+        return std::unexpected(bare_errno(stx.error().err));
     }
     const std::expected<std::string, int> data = open_read("/proc/self/mountinfo");
     if (!data) {
-        return std::unexpected(ovl::sys::stdfs::io_error_text(data.error()));
+        return std::unexpected(go_error_text("open /proc/self/mountinfo", data.error()));
     }
     const std::string id = format_u64(stx->stx_mnt_id);
     for (const std::string_view line : split_lines(*data)) {
