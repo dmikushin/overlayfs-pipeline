@@ -150,7 +150,8 @@ bool parse_reply(std::string_view raw, Reply &reply, std::string &error) {
     for (const auto &[key, value] : fields) {
         if (key == "exit") {
             if (value.kind != "number" || !go_json_int64_takes(value.text)) {
-                error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "exit", "int"));
+                const std::string what = value.kind == "number" ? "number " + value.text : value.kind;
+                error = parse_failure(raw, go_json_field_type_error(what, "controlReply", "exit", "int"));
                 return false;
             }
             reply.exit_code = static_cast<int>(go_json_int64(value.text));
@@ -170,23 +171,23 @@ bool parse_reply(std::string_view raw, Reply &reply, std::string &error) {
             reply.request = value.text;
         }
     }
-    // go_json_members establishes encoding/json's syntax and scalar field
-    // errors. json::parse only supplies the already validated string array.
-    auto parsed = json::parse(raw);
-    if (const json::Value *head = parsed->field("folder_head"); head != nullptr && !head->is_null()) {
-        if (head->kind() != json::Value::Kind::Array) {
-            const JsonMember *member = nullptr;
-            for (const auto &[key, value] : fields) if (key == "folder_head") member = &value;
-            error = parse_failure(raw, go_json_field_type_error(member == nullptr ? "null" : member->kind,
-                                                               "controlReply", "folder_head", "[]string"));
+    for (const auto &[key, value] : fields) {
+        if (key != "folder_head" || value.kind == "null") continue;
+        if (value.kind != "array") {
+            error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "folder_head", "[]string"));
             return false;
         }
-        for (const json::Value &item : head->array()) {
-            if (item.kind() != json::Value::Kind::String) {
-                error = parse_failure(raw, go_json_field_type_error("number", "controlReply", "folder_head", "[]string"));
+        for (std::size_t i = 0; i < value.items.size(); ++i) {
+            const JsonMember &item = value.items[i];
+            if (item.kind == "null") {
+                reply.folder_head.emplace_back();
+            } else if (item.kind == "string") {
+                reply.folder_head.push_back(item.text);
+            } else {
+                error = parse_failure(raw, "json: cannot unmarshal " + item.kind + " into controlReply.folder_head." +
+                                               std::to_string(i) + " of type string");
                 return false;
             }
-            reply.folder_head.push_back(item.str());
         }
     }
     return true;

@@ -77,6 +77,7 @@ struct JsonMember {
     std::string kind;
     std::string text;
     bool boolean = false;
+    std::vector<JsonMember> items;
 };
 
 /// json.Unmarshal one document into an object-like Go struct. OUT preserves

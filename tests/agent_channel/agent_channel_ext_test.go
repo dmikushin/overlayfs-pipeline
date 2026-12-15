@@ -94,7 +94,12 @@ func TestAgentChannelExt(t *testing.T) {
 		{"flag-bogus", []string{"-bogus"}, "", ""},
 		{"flag-help", []string{"-h"}, "", ""},
 		{"reply-bad-type", []string{"status"}, `{"exit":"x"}`, ""},
+		{"reply-exit-fraction", []string{"status"}, `{"exit":1.5}`, ""},
+		{"reply-exit-exponent", []string{"status"}, `{"exit":1e3}`, ""},
+		{"reply-exit-overflow", []string{"status"}, `{"exit":99999999999999999999}`, ""},
 		{"reply-head-bad", []string{"sync"}, `{"exit":0,"folder_head":"x"}`, "repo"},
+		{"reply-head-bool", []string{"sync"}, `{"exit":0,"folder_head":[true]}`, "repo"},
+		{"reply-head-null", []string{"sync"}, `{"exit":0,"folder_head":[null,"a"]}`, "repo"},
 	}
 	var got []extCase
 	var prev string
