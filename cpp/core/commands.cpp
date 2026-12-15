@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <array>
+#include <dirent.h>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -4170,6 +4171,123 @@ int request_main(int argc, char **argv) {
     return code;
 }
 
+namespace {
+
+constexpr auto kFolderJobGrace = std::chrono::seconds{3};
+constexpr auto kFolderJobKillWait = std::chrono::seconds{2};
+
+std::vector<std::string> folder_job_fields(const std::string &text) {
+    std::vector<std::string> fields;
+    std::size_t at = 0;
+    while (at < text.size()) {
+        while (at < text.size() && std::isspace(static_cast<unsigned char>(text[at]))) ++at;
+        const std::size_t start = at;
+        while (at < text.size() && !std::isspace(static_cast<unsigned char>(text[at]))) ++at;
+        if (at != start) fields.push_back(text.substr(start, at - start));
+    }
+    return fields;
+}
+
+std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    const pid_t self = ::getpid();
+    const std::string own = self_cgroup(EnginePaths{});
+    const std::string service = std::filesystem::path(cfg.control).parent_path().filename().string();
+    const std::string unit = std::filesystem::path(own).filename().string();
+    const std::string prefix = service + "-folder-job@" + std::string(id) + ".";
+    if (!own.empty() && unit.starts_with(prefix) && unit.ends_with(".service")) {
+        std::vector<pid_t> pids;
+        if (const auto data = ovl::sys::stdfs::read(own + "/cgroup.procs")) {
+            for (const std::string &word : folder_job_fields(std::string(data->begin(), data->end()))) {
+                int pid = 0;
+                const auto [at, error] = std::from_chars(word.data(), word.data() + word.size(), pid);
+                if (error == std::errc{} && at == word.data() + word.size() && pid > 0 && pid != self) {
+                    pids.push_back(static_cast<pid_t>(pid));
+                }
+            }
+        }
+        return pids;
+    }
+
+    std::map<pid_t, pid_t> parents;
+    if (DIR *proc = ::opendir("/proc")) {
+        while (dirent *entry = ::readdir(proc)) {
+            int pid = 0;
+            const std::string name(entry->d_name);
+            const auto [at, error] = std::from_chars(name.data(), name.data() + name.size(), pid);
+            if (error != std::errc{} || at != name.data() + name.size() || pid <= 0) continue;
+            if (const auto stat = ovl::sys::stdfs::read("/proc/" + name + "/stat")) {
+                const std::string text(stat->begin(), stat->end());
+                const std::size_t close = text.rfind(')');
+                if (close == std::string::npos) continue;
+                const std::vector<std::string> fields = folder_job_fields(text.substr(close + 1));
+                int parent = 0;
+                if (fields.size() >= 2 && fields[0] != "Z") {
+                    const auto [parent_at, parent_error] = std::from_chars(fields[1].data(), fields[1].data() + fields[1].size(), parent);
+                    if (parent_error == std::errc{} && parent_at == fields[1].data() + fields[1].size() && parent > 0) {
+                        parents.emplace(static_cast<pid_t>(pid), static_cast<pid_t>(parent));
+                    }
+                }
+            }
+        }
+        ::closedir(proc);
+    }
+    std::vector<pid_t> pids;
+    for (const auto &[pid, parent] : parents) {
+        for (pid_t ancestor = parent; ancestor > 1;) {
+            if (ancestor == self) { pids.push_back(pid); break; }
+            const auto it = parents.find(ancestor);
+            if (it == parents.end()) break;
+            ancestor = it->second;
+        }
+    }
+    return pids;
+}
+
+std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    int signal = SIGTERM;
+    auto deadline = std::chrono::steady_clock::now() + kFolderJobGrace;
+    for (;;) {
+        std::vector<pid_t> pids = folder_job_children(cfg, id);
+        if (pids.empty()) return {};
+        if (std::chrono::steady_clock::now() > deadline) {
+            if (signal == SIGKILL) return pids;
+            signal = SIGKILL;
+            deadline = std::chrono::steady_clock::now() + kFolderJobKillWait;
+        }
+        for (pid_t pid : pids) (void)::kill(pid, signal);
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+}
+
+[[noreturn]] void cancel_folder_job(const ControlConfig &cfg, std::string id, int signal) {
+    const std::vector<pid_t> left = end_folder_job_children(cfg, id);
+    std::string text = "folder-job " + id + ": cancelled by " + (signal == SIGTERM ? "SIGTERM" : "SIGINT");
+    if (!left.empty()) {
+        text += "; children still alive after SIGKILL (left to the kernel): [";
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            if (i != 0) text += " ";
+            text += std::to_string(left[i]);
+        }
+        text += "]";
+    }
+    write_fd(STDERR_FILENO, text + "\n");
+    ::_exit(128 + signal);
+}
+
+void cancel_folder_job_on_signal(const ControlConfig &cfg, std::string id) {
+    sigset_t signals;
+    ::sigemptyset(&signals);
+    ::sigaddset(&signals, SIGTERM);
+    ::sigaddset(&signals, SIGINT);
+    (void)::pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+    std::thread([cfg, id = std::move(id), signals] mutable {
+        int signal = 0;
+        if (::sigwait(&signals, &signal) == 0) cancel_folder_job(cfg, std::move(id), signal);
+    }).detach();
+}
+
+} // namespace
+
 int run_folder_unit(std::string_view command, const std::vector<std::string> &args, std::string_view self_path) {
     const RequestFlagSet flags = parse_flags(args, {"config", "id", "git"}, {"git"});
     if (flags.help) {
@@ -4191,6 +4309,9 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     if (!cfg) {
         write_fd(STDERR_FILENO, cfg.error() + "\n");
         return cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure;
+    }
+    if (command == "folder-job") {
+        cancel_folder_job_on_signal(*cfg, id);
     }
     Layout layout;
     layout.state = cfg->state;
@@ -4444,7 +4565,7 @@ std::vector<std::string> strings_fields(const std::string &text) {
 
 /// slices.Contains(strings.Fields(TEXT), WANT).
 bool has_fields_word(const std::string &text, std::string_view want) {
-    for (const std::string &word : strings_fields(text)) {
+    for (const std::string &word : folder_job_fields(text)) {
         if (word == want) {
             return true;
         }
