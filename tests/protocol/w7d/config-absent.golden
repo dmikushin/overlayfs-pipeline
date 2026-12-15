@@ -8,4 +8,4 @@ reply.error:
 stdout: 
 stderr: |
   workspaced: request 000000000001 (explain: workspaced explain 000000000001)
-  time=2026-12-15T10:49:46.240+01:00 level=ERROR msg="project missing does not exist on this service" component=workspaced op=config request=000000000001 invocation=ba14be0d98aa pid=393777 exit=1
+  time=<time> level=ERROR msg="project missing does not exist on this service" component=workspaced op=config request=000000000001 invocation=<invocation> pid=<pid> exit=1

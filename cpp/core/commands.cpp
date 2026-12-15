@@ -2553,7 +2553,11 @@ std::expected<std::vector<std::string>, std::string> read_audit(
                 continue;
             }
             if (legacy[path]) {
-                notes.push_back("previous audit log " + path + " skipped: " + ovl::sys::stdfs::io_error_text(bytes.error()));
+                std::string why = std::strerror(bytes.error());
+                if (!why.empty()) {
+                    why[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(why[0])));
+                }
+                notes.push_back("previous audit log " + path + " skipped: open " + path + ": " + why);
                 continue;
             }
             return std::unexpected("open " + path + ": " + ovl::sys::stdfs::io_error_text(bytes.error()));
@@ -2907,8 +2911,19 @@ std::vector<std::pair<std::string, std::string>> dedent_argv(const std::vector<s
             pairs.emplace_back(a, "<arg>");
         }
     }
-    std::stable_sort(pairs.begin(), pairs.end(),
-                     [](const auto &x, const auto &y) { return x.first.size() > y.first.size(); });
+    // Go sorts its flat alternating []string, not logical pairs. Preserve that
+    // order before passing adjacent entries to strings.NewReplacer.
+    std::vector<std::string> flat;
+    for (const auto &[from, to] : pairs) {
+        flat.push_back(from);
+        flat.push_back(to);
+    }
+    std::stable_sort(flat.begin(), flat.end(),
+                     [](const std::string &x, const std::string &y) { return x.size() > y.size(); });
+    pairs.clear();
+    for (std::size_t at = 0; at + 1 < flat.size(); at += 2) {
+        pairs.emplace_back(std::move(flat[at]), std::move(flat[at + 1]));
+    }
     return pairs;
 }
 
@@ -3046,9 +3061,18 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
     for (const std::string &note : *read) {
         write_fd(STDOUT_FILENO, "# note: " + note + "\n");
     }
+    // Go resolves argv from audit-argv.jsonl for redaction even without
+    // -full-argv; that file changes display only when FULL is true.
+    std::map<std::string, std::vector<std::string>> redact_args = full_args;
+    if (!full) {
+        auto resolved = full_argv(cfg);
+        if (resolved) {
+            redact_args = std::move(*resolved);
+        }
+    }
     std::vector<std::string> argv;
     for (const RecordFields &fields : records) {
-        if (auto words = record_argv(fields, "argv", &full_args)) {
+        if (auto words = record_argv(fields, "argv", &redact_args)) {
             argv = *words;
             break;
         }
@@ -3403,7 +3427,15 @@ int request_main(int argc, char **argv) {
         write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
         return kExitFailure;
     }
-    g_log_cfg = &*cfg;
+    // main.go keeps setupLogging on its discard logger for every read-only
+    // command. logs -full-argv enables its audit sink in cmd_logs because
+    // revealing argv is itself an audited disclosure.
+    g_log_cfg = nullptr;
+    const bool read_only = command == "status" || command == "ps" || command == "list" ||
+                           command == "head" || command == "config" || command == "logs";
+    if (!read_only) {
+        g_log_cfg = &*cfg;
+    }
     g_request_id = sysx::get_env(control::kRequestEnv);
     g_invocation = control::new_request_id();
     g_op = command;

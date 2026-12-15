@@ -8,4 +8,4 @@ reply.error:
 stdout: 
 stderr: |
   workspaced: request 000000000004 (explain: workspaced explain 000000000004)
-  time=2026-12-15T10:49:46.379+01:00 level=ERROR msg="logs: no audit record of request 5f5f5f5f5f5f in /home/marcusmae/scratch/wst/w7d/serv/f/audit.jsonl and no transcript (open /home/marcusmae/scratch/wst/w7d/serv/f/requests/5f5f5f5f5f5f.log: no such file or directory)" component=workspaced op=logs request=000000000004 invocation=cbd67beb7523 pid=394106 exit=1
+  time=<time> level=ERROR msg="logs: no audit record of request 5f5f5f5f5f5f in /home/marcusmae/scratch/wst/w7d/serv/f/audit.jsonl and no transcript (open /home/marcusmae/scratch/wst/w7d/serv/f/requests/5f5f5f5f5f5f.log: no such file or directory)" component=workspaced op=logs request=000000000004 invocation=<invocation> pid=<pid> exit=1

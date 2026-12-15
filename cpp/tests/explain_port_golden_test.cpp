@@ -59,7 +59,10 @@ struct Fixture {
     std::string root;
     std::string dir;  // <root>/f, the copy the child reads
     std::string src;  // the path the stored project file names
-    explicit Fixture(const std::string &tmp) : root(tmp) {
+    bool unreadable_previous = false;
+    bool legacy_ref = false;
+    explicit Fixture(const std::string &tmp, bool unreadable_previous_in = false, bool legacy_ref_in = false)
+        : root(tmp), unreadable_previous(unreadable_previous_in), legacy_ref(legacy_ref_in) {
         dir = root + "/f";
         src = root + "/src/alpha";
         make_dirs(dir + "/requests");
@@ -71,15 +74,26 @@ struct Fixture {
         // One line per selection rule of mentionsProject (git_source.go):
         // `project`, an old inline argv's -project pair, a snapshot prefix of
         // the project, and one record that names it by none of them.
-        write_text(dir + "/audit.jsonl",
-                   R"({"time":"t1","level":"INFO","msg":"picked by project","project":"alpha","request":"0123456789ab"})" "\n"
-                   R"({"time":"t2","level":"INFO","msg":"picked by argv","argv":["down","-project","alpha"],"request":"0123456789ab"})" "\n"
-                   R"({"time":"t3","level":"INFO","msg":"picked by snapshot","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
-                   R"({"time":"t4","level":"INFO","msg":"not picked: taskfile","train":"alphabet","request":"0123456789ab"})" "\n"
-                   R"({"time":"t5","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
-                   "{not json\n"
-                   R"({"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"})" "\n",
-                   0640);
+        if (legacy_ref) {
+            write_text(dir + "/audit.jsonl",
+                       R"({"time":"t1","level":"INFO","msg":"ran echo s3cret now","request":"0123456789ab","argv":{"command":"exec","args":0,"ref":"000000000001"}})" "\n",
+                       0640);
+            write_text(dir + "/audit-argv.jsonl",
+                       R"({"ref":"000000000001","argv":["exec","echo","s3cret","now"]})" "\n", 0640);
+        } else {
+            write_text(dir + "/audit.jsonl",
+                       R"({"time":"t1","level":"INFO","msg":"picked by project","project":"alpha","request":"0123456789ab"})" "\n"
+                       R"({"time":"t2","level":"INFO","msg":"picked by argv","argv":["down","-project","alpha"],"request":"0123456789ab"})" "\n"
+                       R"({"time":"t3","level":"INFO","msg":"picked by snapshot","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
+                       R"({"time":"t4","level":"INFO","msg":"not picked: taskfile","train":"alphabet","request":"0123456789ab"})" "\n"
+                       R"({"time":"t5","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
+                       "{not json\n"
+                       R"({"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"})" "\n",
+                       0640);
+        }
+        if (unreadable_previous) {
+            write_text(dir + "/previous-audit.jsonl", "unreadable\n", 0000);
+        }
         write_text(dir + "/requests/abababababab.log",
                    "time=2026-12-14T08:00:00Z level=INFO msg=\"started\" component=workspaced op=exec\n"
                    "the tool said echo s3cret twice, echo s3cret\n",
@@ -103,13 +117,14 @@ struct ChildRun {
 ChildRun request_child(const Fixture &f, const std::string &id, const std::vector<std::string> &argv) {
     ChildRun run;
     const std::string config = f.root + "/config.json";
+    const std::string previous = f.unreadable_previous ? "  \"previous_log_file\": \"" + f.dir + "/previous-audit.jsonl\",\n" : "";
     write_text(config,
                "{\n"
                "  \"root\": \"" + f.root + "/root\",\n"
                "  \"socket\": \"" + f.root + "/s/plugin.sock\",\n"
                "  \"state\": \"" + f.root + "/state\",\n"
                "  \"view\": \"" + f.root + "/view\",\n"
-               "  \"log_file\": \"" + f.dir + "/audit.jsonl\",\n"
+               "  \"log_file\": \"" + f.dir + "/audit.jsonl\",\n" + previous +
                "  \"log_max_bytes\": 3000,\n"
                "  \"log_keep\": 4,\n"
                "  \"min_free_bytes\": 0,\n"
@@ -260,8 +275,8 @@ std::vector<std::string> golden_block(const std::string &golden, const std::stri
 
 /// replace_volatile blanks a run's own values in one line the way the Go
 /// corpus blanks them (protocol_corpus_test.go corpusNormalize): the temp
-/// directory, the request id, and `time`/`pid`/`invocation`/`ref` attributes
-/// and object fields.
+/// directory, the request id, and exactly `time`/`pid`/`invocation`
+/// attributes and object fields.
 std::string replace_volatile_line(std::string line, const std::string &dir, const std::string &request_id) {
     const auto replace_all = [&line](const std::string &from, const std::string &to) {
         if (from.empty()) {
@@ -281,7 +296,7 @@ std::string replace_volatile_line(std::string line, const std::string &dir, cons
             line.replace(0, space, "time=<time>");
         }
     }
-    for (const char *key : {"time", "pid", "invocation", "ref"}) {
+    for (const char *key : {"time", "pid", "invocation"}) {
         const std::string json_prefix = std::string("\"") + key + "\":";
         for (std::size_t at = 0; (at = line.find(json_prefix, at)) != std::string::npos;) {
             std::size_t stop = at + json_prefix.size();
@@ -352,7 +367,8 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         {"config-empty", "aaaaaaaaaaac"},          {"config-project-stored", "aaaaaaaaaaad"},
         {"logs-missing", "aaaaaaaaaaae"},          {"logs-old", "aaaaaaaaaaaf"},
         {"logs-transcript", "aaaaaaaaaaa0"},       {"logs-full-argv", "aaaaaaaaaaa1"},
-        {"logs-project", "aaaaaaaaaaa2"},
+        {"logs-project", "aaaaaaaaaaa2"},          {"logs-previous-unreadable", "aaaaaaaaaaa3"},
+        {"logs-legacy-ref", "aaaaaaaaaaa4"},
     };
     int equal = 0;
     for (const auto &[name, request_id] : cases) {
@@ -366,7 +382,7 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         ASSERT_FALSE(golden.empty()) << "missing " << harness << name << ".golden";
         const std::vector<std::string> argv = golden_argv(golden);
         ASSERT_FALSE(argv.empty()) << name;
-        const Fixture f(tmp.path());
+        const Fixture f(tmp.path(), name == "logs-previous-unreadable", name == "logs-legacy-ref");
         const ChildRun run = request_child(f, request_id, argv);
         std::string exit = "-1";
         for (const std::string &line : split_lines(golden)) {

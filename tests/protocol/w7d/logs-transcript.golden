@@ -7,7 +7,7 @@ reply.exit: 0
 reply.error: 
 stdout: |
   # transcript /home/marcusmae/scratch/wst/w7d/serv/f/requests/abababababab.log
-  time=2026-12-14T08:00:00Z level=INFO msg="started" component=workspaced op=exec
+  time=<time> level=INFO msg="started" component=workspaced op=exec
   the tool said echo s3cret twice, echo s3cret
 stderr: |
   workspaced: request 000000000006 (explain: workspaced explain 000000000006)
