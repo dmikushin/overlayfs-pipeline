@@ -1028,6 +1028,9 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
         const pid_t pid = spawn_server(program, words, log, started);
         ASSERT_GT(pid, 0);
         ASSERT_TRUE(wait_file(ready, 60000)) << slurp(log);
+        // start attempts can log recovery before readiness. Signal parity begins
+        // after the daemon is serving, so retain only records caused by signals.
+        write_file(log, "");
         ASSERT_EQ(::kill(pid, SIGHUP), 0) << std::strerror(errno);
         ASSERT_TRUE(wait_file(log, 1000));
         for (int i = 0; i < 100 && slurp(log).find(hup) == std::string::npos; ++i) {
