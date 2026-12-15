@@ -3,12 +3,15 @@
 #include "support.hpp"
 
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <fcntl.h>
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,7 +34,8 @@ struct Result {
 // Regular files avoid pipe backpressure while retaining each program's exact
 // stdout and stderr bytes. The child owns both descriptors and closes neither
 // end inherited from a parent pipe.
-Result invoke(const std::vector<std::string> &words, const std::string &dir, const char *cwd = nullptr) {
+Result invoke(const std::vector<std::string> &words, const std::string &dir, const char *cwd = nullptr,
+              std::optional<mode_t> umask = std::nullopt) {
     const std::string out_path = dir + "/stdout";
     const std::string err_path = dir + "/stderr";
     const pid_t parent = ::getpid();
@@ -46,6 +50,9 @@ Result invoke(const std::vector<std::string> &words, const std::string &dir, con
         }
         ::close(out);
         ::close(err);
+        if (umask) {
+            ::umask(*umask);
+        }
         ::setenv("GO111MODULE", "on", 1);
         std::vector<char *> argv;
         for (const std::string &word : words) argv.push_back(const_cast<char *>(word.c_str()));
@@ -59,12 +66,20 @@ Result invoke(const std::vector<std::string> &words, const std::string &dir, con
 }
 
 std::string normalize_time(std::string text) {
-    const std::string key = "time=";
-    for (std::size_t at = 0; (at = text.find(key, at)) != std::string::npos;) {
-        const std::size_t end = text.find(' ', at);
-        if (end == std::string::npos) break;
-        text.replace(at + key.size(), end - at - key.size(), "<time>");
-        at += key.size() + sizeof("<time>") - 1;
+    // The Go binary is built from this worktree while it is intentionally
+    // dirty during the differential run; the configured C++ binary has its
+    // last configure's clean release stamp.
+    for (std::size_t at = 0; (at = text.find("+dirty", at)) != std::string::npos;) {
+        text.erase(at, sizeof("+dirty") - 1);
+    }
+    for (const std::string_view key : {"time=", "request=", "invocation=", "pid="}) {
+        for (std::size_t at = 0; (at = text.find(key, at)) != std::string::npos;) {
+            const std::size_t end = text.find(' ', at);
+            const std::size_t value_end = end == std::string::npos ? text.find('\n', at) : end;
+            if (value_end == std::string::npos) break;
+            text.replace(at + key.size(), value_end - at - key.size(), "<value>");
+            at += key.size() + sizeof("<value>") - 1;
+        }
     }
     return text;
 }
@@ -90,6 +105,10 @@ protected:
 
     void equal_command(const std::string &name, const std::vector<std::string> &args) {
         ws::test::TempDir dir;
+        equal_command_in(dir, name, args);
+    }
+
+    void equal_command_in(const ws::test::TempDir &dir, const std::string &name, const std::vector<std::string> &args) {
         std::vector<std::string> go{go_bin, name};
         std::vector<std::string> cpp{WS_CONTROL, name};
         go.insert(go.end(), args.begin(), args.end());
@@ -100,6 +119,53 @@ protected:
         EXPECT_EQ(actual.out, expected.out);
         EXPECT_EQ(normalize_time(actual.err), normalize_time(expected.err));
     }
+
+    std::string config_with_format(ws::test::TempDir &dir, int format) {
+        const std::string root = std::filesystem::canonical(dir.path()).string();
+        const std::string state = root + "/state";
+        const std::string config = root + "/config.json";
+        EXPECT_EQ(::mkdir(state.c_str(), 0700), 0);
+        std::ofstream(state + "/format_version") << format << '\n';
+        std::ofstream(config) << "{\"root\":\"" << root << "/root\",\"socket\":\"" << root << "/socket"
+                              << "\",\"state\":\"" << state << "\",\"view\":\"" << root << "/view"
+                              << "\",\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"control\":\"" << root << "/control.sock\",\"user_quota\":\"off\"}\n";
+        return config;
+    }
+
+    void equal_with_format(const std::string &command) {
+        ws::test::TempDir dir;
+        const std::string config = config_with_format(dir, 2);
+        std::vector<std::string> args{"-config", config};
+        if (command == "pause") {
+            args.insert(args.end(), {"-reason", "maintenance"});
+        }
+        equal_command_in(dir, command, args);
+    }
+
+    void equal_init_modes(mode_t caller_umask) {
+        ws::test::TempDir dir;
+        const std::string root = std::filesystem::canonical(dir.path()).string();
+        const auto args_for = [](const std::string &base) {
+            return std::vector<std::string>{"-config", base + "/config.json", "-root", base + "/root", "-socket",
+                                            base + "/socket/plugin.sock", "-state", base + "/state", "-view", base + "/view",
+                                            "-projects", base + "/projects", "-user-quota", "off", "-min-free-bytes", "0"};
+        };
+        std::vector<std::string> go{go_bin, "init"};
+        std::vector<std::string> cpp{WS_CONTROL, "init"};
+        const auto go_args = args_for(root + "/go-tree");
+        const auto cpp_args = args_for(root + "/cpp-tree");
+        go.insert(go.end(), go_args.begin(), go_args.end());
+        cpp.insert(cpp.end(), cpp_args.begin(), cpp_args.end());
+        const Result expected = invoke(go, dir("go"), nullptr, caller_umask);
+        const Result actual = invoke(cpp, dir("cpp"), nullptr, caller_umask);
+        EXPECT_EQ(actual.code, expected.code);
+        EXPECT_EQ(normalize_time(actual.err), normalize_time(expected.err));
+        struct stat go_st {}, cpp_st {};
+        ASSERT_EQ(::stat((root + "/go-tree/projects").c_str(), &go_st), 0);
+        ASSERT_EQ(::stat((root + "/cpp-tree/projects").c_str(), &cpp_st), 0);
+        EXPECT_EQ(cpp_st.st_mode & 0777, go_st.st_mode & 0777);
+        EXPECT_EQ(cpp_st.st_mode & 0777, 0750);
+    }
 };
 
 TEST_F(OperatorCommandsGo, Pause) { equal_command("pause", {"-bad"}); }
@@ -109,5 +175,15 @@ TEST_F(OperatorCommandsGo, Project) { equal_command("project", {"-bad"}); }
 TEST_F(OperatorCommandsGo, CheckState) { equal_command("check-state", {"-bad"}); }
 TEST_F(OperatorCommandsGo, JournalPoints) { equal_command("journal-points", {}); }
 TEST_F(OperatorCommandsGo, Init) { equal_command("init", {"-bad"}); }
+TEST_F(OperatorCommandsGo, InitHelp) { equal_command("init", {"-h"}); }
+TEST_F(OperatorCommandsGo, InitLongHelp) { equal_command("init", {"-help"}); }
+TEST_F(OperatorCommandsGo, InitDirectoriesIgnoreUmask0077) { equal_init_modes(0077); }
+TEST_F(OperatorCommandsGo, InitDirectoriesIgnoreUmask0000) { equal_init_modes(0000); }
+TEST_F(OperatorCommandsGo, PauseRefusesNewerState) { equal_with_format("pause"); }
+TEST_F(OperatorCommandsGo, ResumeRefusesNewerState) { equal_with_format("resume"); }
+TEST_F(OperatorCommandsGo, GenerationRefusesNewerState) { equal_with_format("generation"); }
+TEST_F(OperatorCommandsGo, ProjectRefusesNewerState) { equal_with_format("project"); }
+TEST_F(OperatorCommandsGo, ProjectStopsConfigScanAtDoubleDash) { equal_command("project", {"--", "-config"}); }
+TEST_F(OperatorCommandsGo, ProjectAcceptsThreeDashConfig) { equal_command("project", {"---config"}); }
 
 } // namespace

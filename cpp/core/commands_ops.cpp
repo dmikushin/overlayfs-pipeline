@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -368,9 +369,9 @@ public:
     }
 
     /// flag.FlagSet.Parse with ContinueOnError (flag.go:1075-1177). Returns the
-    /// exit code a failure of the flags takes (2 through dispatch's
-    /// usageError; 0 for -h/-help, flag.ErrHelp, which dispatch returns nil on):
-    /// the failure line and the usage are already on stderr. Nothing when the
+    /// exit code a failure of the flags takes. Most commands return 0 for
+    /// flag.ErrHelp; initPipeline wraps every Parse error in usageError.
+    /// The failure line and usage are already on stderr. Nothing when the
     /// words parsed; positional holds what is left.
     std::optional<int> parse(const std::vector<std::string> &args) {
         std::size_t at = 0;
@@ -416,6 +417,7 @@ public:
                 // special case does not depend on the value.
                 if (flag_name == "help" || flag_name == "h") {
                     write_fd(STDERR_FILENO, usage_text());
+                    failure_text = "flag: help requested";
                     return 0;
                 }
                 return fail("flag provided but not defined: -" + flag_name);
@@ -616,6 +618,32 @@ std::string unsupported_format(const std::string &found) {
            " and migrates older ones at the daemon's start): activate a release that supports format " + found;
 }
 
+std::string go_path_error(std::string_view operation, const std::string &path, int error) {
+    std::string text = std::strerror(error);
+    if (!text.empty()) {
+        text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
+    }
+    return std::string(operation) + " " + path + ": " + text;
+}
+
+std::optional<std::string> check_state_format(const EngineConfig &cfg) {
+    const FormatRecord format = read_state_format(cfg.state);
+    if (!format.error.empty()) {
+        return format.error;
+    }
+    if (format.unsupported) {
+        return unsupported_format(go_rune_quote(format.shown));
+    }
+    if (format.version > kStateFormatVersion) {
+        return unsupported_format(std::to_string(format.version));
+    }
+    if (format.version < kStateFormatVersion) {
+        return "state format " + std::to_string(format.version) + " predates this release's format " +
+               std::to_string(kStateFormatVersion) + ": the daemon migrates it at its start";
+    }
+    return std::nullopt;
+}
+
 // ---- project records -----------------------------------------------------------
 
 ProjectConfig project_config_of(const EngineConfig &cfg) {
@@ -759,6 +787,8 @@ using commands_detail::FormatRecord;
 using commands_detail::read_state_format;
 using commands_detail::unsupported_format;
 using commands_detail::generation_of;
+using commands_detail::go_path_error;
+using commands_detail::check_state_format;
 
 // ---- pause / resume --------------------------------------------------------------
 
@@ -793,6 +823,10 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
         session.failure(op + " takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
+    if (const auto format_error = check_state_format(cfg); format_error) {
+        session.failure(*format_error, kExitRefused);
+        return kExitRefused;
+    }
     if (pause) {
         if (trim_space(reason).empty()) {
             session.failure("pause requires -reason", kExitUsage);
@@ -800,7 +834,9 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
         }
         const std::string path = join_path(cfg.state, "paused");
         if (auto wrote = atomic_write(path, reason + "\n"); !wrote) {
-            session.failure("pause: " + wrote.error().to_string(), kExitFailure);
+            const IoError &error = wrote.error();
+            const std::string text = error.text.empty() ? error.to_string() : error.text;
+            session.failure("pause: " + text, kExitFailure);
             return kExitFailure;
         }
         session.record("INFO", "admission paused", {{"reason", reason}});
@@ -808,7 +844,7 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
     }
     const std::string path = join_path(cfg.state, "paused");
     if (auto removed = ovl::sys::stdfs::remove_file(path); !removed && removed.error() != ENOENT) {
-        session.failure("resume: " + ovl::sys::stdfs::io_error_text(removed.error()), kExitFailure);
+        session.failure("resume: " + go_path_error("remove", path, removed.error()), kExitFailure);
         return kExitFailure;
     }
     session.record("INFO", "admission resumed", {});
@@ -872,8 +908,13 @@ int run_project(const std::vector<std::string> &args) {
     const std::string config_env(kConfigEnv);
     bool config_supplied = std::getenv(config_env.c_str()) != nullptr && std::getenv(config_env.c_str())[0] != '\0';
     for (const std::string &arg : args) {
-        config_supplied = config_supplied || arg == "-config" || arg == "--config" || arg.starts_with("-config=") ||
-                          arg.starts_with("--config=");
+        if (arg == "--") {
+            break;
+        }
+        const std::size_t first = arg.find_first_not_of('-');
+        const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
+        config_supplied = config_supplied || (first != std::string::npos && first > 0 &&
+                                              (bare == "config" || bare.starts_with("config=")));
     }
     if (!config_supplied) {
         early_failure("project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
@@ -902,6 +943,10 @@ int run_project(const std::vector<std::string> &args) {
     if (!flags.positional.empty()) {
         session.failure("project takes no positional arguments", kExitUsage);
         return kExitUsage;
+    }
+    if (const auto format_error = check_state_format(cfg); format_error) {
+        session.failure(*format_error, kExitRefused);
+        return kExitRefused;
     }
     // projectCommand (project.go:564): no name lists every stored project.
     if (project_flag.empty()) {
@@ -955,6 +1000,10 @@ int run_generation(const std::vector<std::string> &args) {
     if (!flags.positional.empty()) {
         session.failure("generation takes no positional arguments", kExitUsage);
         return kExitUsage;
+    }
+    if (const auto format_error = check_state_format(cfg); format_error) {
+        session.failure(*format_error, kExitRefused);
+        return kExitRefused;
     }
     auto loaded = load_project(project_config_of(cfg), project_flag);
     if (!loaded) {
@@ -1288,7 +1337,7 @@ std::expected<void, std::string> mkdir_all_mode(const std::string &path, mode_t 
                 // directory is success, anything else there is its own error.
                 const bool exists = err == EEXIST && ::stat(partial.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
                 if (!exists) {
-                    return std::unexpected("mkdir " + partial + ": " + ovl::sys::stdfs::io_error_text(err));
+                    return std::unexpected(go_path_error("mkdir", partial, err));
                 }
             }
         } else if (at == 0) {
@@ -1305,7 +1354,7 @@ std::expected<void, std::string> mkdir_all_mode(const std::string &path, mode_t 
 int run_init(const std::vector<std::string> &args) {
     // The unit's UMask=0027 (main.go:249-255): init makes the service's
     // directories, so their modes do not depend on the caller's umask.
-    const mode_t was = ::umask(0027);
+    (void)::umask(0027);
     FlagSet flags;
     flags.name = "init";
     InitConfig cfg;
@@ -1375,10 +1424,11 @@ int run_init(const std::vector<std::string> &args) {
     flags.string_flag("user-quota", "auto, required or off", &cfg.user_quota);
     flags.string_flag("control", "the daemon's control socket for clients", &cfg.control);
     if (auto code = flags.parse(args); code) {
-        if (*code != 0) {
-            early_failure(flags.failure_text, *code);
-        }
-        return *code;
+        // initPipeline wraps flag.ErrHelp as usageError, unlike dispatch's
+        // other command parsers.
+        const std::string error = flags.failure_text.empty() ? "flag: help requested" : flags.failure_text;
+        early_failure(error, kExitUsage);
+        return kExitUsage;
     }
     // The flag values land in cfg through the spec's parsed int/uint values.
     cfg.log_max_bytes = flags.flags[log_max].int_value.value_or(cfg.log_max_bytes);
@@ -1409,7 +1459,6 @@ int run_init(const std::vector<std::string> &args) {
     cfg.reap_interval_seconds = flags.flags[reap].int_value.value_or(cfg.reap_interval_seconds);
     cfg.protect = protect;
     cfg.project_paths = project_paths;
-    ::umask(was);
 
     const auto usage_error = [](const std::string &message) {
         // initPipeline returns a usageError before setupLogging runs: the early
@@ -1515,8 +1564,7 @@ int run_init(const std::vector<std::string> &args) {
     const int fd = ::open(out.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) {
         const int err = errno;
-        early_failure("init: create config " + out + " (refusing to overwrite): open " + out + ": " +
-                          ovl::sys::stdfs::io_error_text(err),
+        early_failure("init: create config " + out + " (refusing to overwrite): " + go_path_error("open", out, err),
                       kExitFailure);
         return kExitFailure;
     }
