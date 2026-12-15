@@ -6,6 +6,7 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/fsread.hpp"
 #include "core/quota.hpp"
 
 #include <cstdio>
@@ -33,6 +34,9 @@ int main(int argc, char **argv) {
         }
         if (mode == "--request") {
             return ws::commands::request_main(argc, argv);
+        }
+        if (mode == "fs-read") {
+            return ws::fsread::main();
         }
         // main.go's dispatch of the operator and client commands this slice
         // adds. Each word after the command is the flag set's (flags start at

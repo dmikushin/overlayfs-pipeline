@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "support.hpp"
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <fstream>
+#include <string>
+
+#ifndef WS_CONTROL
+#error "WS_CONTROL must name wscore_control"
+#endif
+
+namespace {
+
+struct Reply {
+    int exit = -1;
+    std::string out;
+    std::string err;
+};
+
+Reply helper(const std::string &request) {
+    int input[2] = {-1, -1};
+    int output[2] = {-1, -1};
+    int errors[2] = {-1, -1};
+    if (::pipe(input) != 0 || ::pipe(output) != 0 || ::pipe(errors) != 0) return {};
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::dup2(input[0], STDIN_FILENO);
+        ::dup2(output[1], STDOUT_FILENO);
+        ::dup2(errors[1], STDERR_FILENO);
+        ::close(input[0]); ::close(input[1]); ::close(output[0]); ::close(output[1]); ::close(errors[0]); ::close(errors[1]);
+        char *const argv[] = {const_cast<char *>(WS_CONTROL), const_cast<char *>("fs-read"), nullptr};
+        ::execv(argv[0], argv);
+        ::_exit(127);
+    }
+    ::close(input[0]); ::close(output[1]); ::close(errors[1]);
+    (void)::write(input[1], request.data(), request.size());
+    ::close(input[1]);
+    auto slurp = [](int fd) { std::string text; char buf[1024]; for (;;) { const ssize_t n = ::read(fd, buf, sizeof buf); if (n <= 0) return text; text.append(buf, static_cast<std::size_t>(n)); } };
+    Reply reply;
+    reply.out = slurp(output[0]);
+    reply.err = slurp(errors[0]);
+    ::close(output[0]); ::close(errors[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    reply.exit = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return reply;
+}
+
+TEST(FsRead, ConfigReplyMatchesGoRecordedBytes) {
+    ws::test::TempDir dir;
+    const std::string path = dir("config.json");
+    std::ofstream(path, std::ios::binary) << "{\"root\":\"x\"}\n";
+    const Reply reply = helper("{\"group\":\"config\",\"config_path\":\"" + path + "\"}\n");
+    ASSERT_EQ(reply.exit, 0) << reply.err;
+    EXPECT_EQ(reply.err, "");
+    EXPECT_EQ(reply.out, "{\"value\":\"{\\\"root\\\":\\\"x\\\"}\\n\"}\n");
+}
+
+TEST(FsRead, ConfigErrorMatchesGoRecordedBytes) {
+    ws::test::TempDir dir;
+    const std::string path = dir("missing.json");
+    const Reply reply = helper("{\"group\":\"config\",\"config_path\":\"" + path + "\"}\n");
+    ASSERT_EQ(reply.exit, 0) << reply.err;
+    EXPECT_EQ(reply.err, "");
+    EXPECT_EQ(reply.out, "{\"value\":\"\",\"error\":\"read " + path + ": open " + path + ": no such file or directory\"}\n");
+}
+
+} // namespace
