@@ -124,6 +124,25 @@ TEST(QuotaMount, OperatorCommandMatchesGoHostCases) {
               "/dev/sdh5:/dev/nvme0n1p4:/dev/sdd1:/dev/sdf1:/dev/sdg1:/dev/sde1:/dev/sdc1:/dev/sdb1:/dev/sda1 / bcachefs "
               "noatime,usrquota 0 0\n");
 
+    const Captured run = run_quota_command({"check-quota-mount", "/run"});
+    EXPECT_EQ(run.code, 1);
+    EXPECT_EQ(run.text,
+              "check-quota-mount: /run is not mounted with usrquota, so the service's quota cannot be applied (setquota "
+              "fails) and every build would be refused with 75; tmpfs cannot enable usrquota by a remount (the kernel "
+              "refuses), so it must be among the options /run is mounted with: put this line in /etc/fstab (or the option "
+              "in its mount unit's Options=); it takes effect at its next mount, for /dev/shm the next boot (systemd itself "
+              "mounts /dev/shm with usrquota when the kernel supports tmpfs quotas):\n"
+              "run /run tmpfs nosuid,nodev,relatime,mode=755,inode64,huge=advise,usrquota 0 0\n");
+
+    const Captured dev = run_quota_command({"check-quota-mount", "/dev"});
+    EXPECT_EQ(dev.code, 1);
+    EXPECT_EQ(dev.text,
+              "check-quota-mount: /dev is not mounted with usrquota, so the service's quota cannot be applied (setquota "
+              "fails) and every build would be refused with 75; add this line to /etc/fstab and remount /dev (mount -o "
+              "remount /dev):\n"
+              "dev /dev devtmpfs nosuid,relatime,size=264069732k,nr_inodes=66017433,mode=755,inode64,huge=advise,usrquota "
+              "0 0\n");
+
     const std::string absent = "/home/marcusmae/scratch/overlayfs-pipeline/swarm/qmount/nope";
     const Captured missing = run_quota_command({"check-quota-mount", absent});
     EXPECT_EQ(missing.code, 1);

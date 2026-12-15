@@ -322,14 +322,14 @@ std::string quote_text(std::string_view text) {
     return out;
 }
 
-std::string fstab_with_quota(std::string_view path) {
+std::expected<std::string, std::string> fstab_with_quota(std::string_view path) {
     auto stx = ovl::sys::statx(AT_FDCWD, path, 0, STATX_MNT_ID);
     if (!stx) {
-        return {};
+        return std::unexpected(ovl::sys::stdfs::io_error_text(stx.error().err));
     }
     const std::expected<std::string, int> data = open_read("/proc/self/mountinfo");
     if (!data) {
-        return {};
+        return std::unexpected(ovl::sys::stdfs::io_error_text(data.error()));
     }
     const std::string id = format_u64(stx->stx_mnt_id);
     for (const std::string_view line : split_lines(*data)) {
@@ -345,10 +345,11 @@ std::string fstab_with_quota(std::string_view path) {
             }
         }
         if (sep == f.size() || sep + 3 >= f.size()) {
-            return {};
+            return std::unexpected("malformed mountinfo line \"" + std::string(line) + "\"");
         }
+        const std::string mount_options = std::string(f[5]) + "," + std::string(f[sep + 3]);
         std::vector<std::string_view> options;
-        for (const std::string_view opt : split_commas(std::string(f[5]) + "," + std::string(f[sep + 3]))) {
+        for (const std::string_view opt : split_commas(mount_options)) {
             if (opt != "" && opt != "rw" && std::find(options.begin(), options.end(), opt) == options.end()) {
                 options.push_back(opt);
             }
@@ -364,7 +365,7 @@ std::string fstab_with_quota(std::string_view path) {
         return std::string(f[sep + 2]) + " " + std::string(f[4]) + " " + std::string(f[sep + 1]) + " " + joined +
                " 0 0";
     }
-    return {};
+    return std::unexpected("mount id " + id + " not found in /proc/self/mountinfo");
 }
 
 } // namespace
@@ -398,23 +399,22 @@ int check_quota_mount_main(const std::vector<std::string> &args) {
     if (*enabled) {
         return 0;
     }
-    const std::string line = fstab_with_quota(path);
-    if (line.empty()) {
-        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=1\n",
-                     slog_time().c_str(),
+    const auto line = fstab_with_quota(path);
+    if (!line) {
+        std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=1\n", slog_time().c_str(),
                      quote_text("check-quota-mount: " + path +
-                                " is not mounted with usrquota, and its fstab line cannot be derived: mount id not found in /proc/self/mountinfo")
+                                " is not mounted with usrquota, and its fstab line cannot be derived: " + line.error())
                          .c_str());
         return 1;
     }
-    const std::vector<std::string_view> f = fields(line);
+    const std::vector<std::string_view> f = fields(*line);
     const std::string remedy = f.size() > 2 && f[2] == "tmpfs"
                                     ? "tmpfs cannot enable usrquota by a remount (the kernel refuses), so it must be among the options " + path +
                                           " is mounted with: put this line in /etc/fstab (or the option in its mount unit's Options=); it takes effect at its next mount, for /dev/shm the next boot (systemd itself mounts /dev/shm with usrquota when the kernel supports tmpfs quotas)"
                                     : "add this line to /etc/fstab and remount " + path + " (mount -o remount " + path + ")";
     std::fprintf(stderr,
                  "check-quota-mount: %s is not mounted with usrquota, so the service's quota cannot be applied (setquota fails) and every build would be refused with 75; %s:\n%s\n",
-                 path.c_str(), remedy.c_str(), line.c_str());
+                 path.c_str(), remedy.c_str(), line->c_str());
     return 1;
 }
 
