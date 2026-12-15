@@ -34,6 +34,15 @@ int status_of(int status) {
     return 1;
 }
 
+std::string errno_text(int err) {
+    const char *raw = std::strerror(err);
+    std::string text = raw == nullptr ? "unknown error" : raw;
+    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
+        text[0] = static_cast<char>(text[0] - 'A' + 'a');
+    }
+    return text;
+}
+
 void write_all(int fd, const std::string &text) {
     for (size_t at = 0; at < text.size();) {
         const ssize_t n = ::write(fd, text.data() + at, text.size() - at);
@@ -132,7 +141,7 @@ std::string look_path(const char *name) {
     if (::pipe2(ready, O_CLOEXEC) != 0) _exit(1);
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, nullptr));
     if (child == 0) { ::close(ready[1]); char go; (void)::read(ready[0], &go, 1); inner(seconds, extra, command); }
-    if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", std::strerror(errno)); _exit(1); }
+    if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str()); _exit(1); }
     ::close(ready[0]);
     const std::string base = "/proc/" + std::to_string(child) + "/";
     const std::string uid = "0 " + std::to_string(::getuid()) + " 1\n";
@@ -145,7 +154,7 @@ std::string look_path(const char *name) {
 } // namespace
 
 int supervise_request(int argc, char **argv) {
-    if (argc < 5) { std::fprintf(stderr, "request-supervisor SECONDS EXTRA COMMAND...\n"); return 2; }
+    if (argc < 4) { std::fprintf(stderr, "request-supervisor SECONDS EXTRA COMMAND...\n"); return 2; }
     char *end1 = nullptr; char *end2 = nullptr;
     const long seconds = std::strtol(argv[1], &end1, 10), extra = std::strtol(argv[2], &end2, 10);
     if (*argv[1] == '\0' || *end1 != '\0' || *argv[2] == '\0' || *end2 != '\0' || seconds < 1 || extra < 0) { std::fprintf(stderr, "request-supervisor: bad SECONDS or EXTRA\n"); return 2; }

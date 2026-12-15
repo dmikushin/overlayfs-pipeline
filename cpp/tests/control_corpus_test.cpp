@@ -14,10 +14,14 @@
 #include "support.hpp"
 
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -882,6 +886,49 @@ TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
     EXPECT_EQ(parsed->field("error")->str(),
               "read request: read unix " + server.sock() + "->@: i/o timeout");
     EXPECT_EQ(parsed->field("request")->str().size(), 12u);
+}
+
+TEST(ControlCorpus, SupervisorCloneFailureReportsGoTextAndExit) {
+    int err_pipe[2] = {-1, -1};
+    ASSERT_EQ(::pipe2(err_pipe, O_CLOEXEC), 0) << std::strerror(errno);
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0) << std::strerror(errno);
+    if (pid == 0) {
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        const sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        const sock_fprog program = {static_cast<unsigned short>(std::size(filter)), const_cast<sock_filter *>(filter)};
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) {
+            ::_exit(127);
+        }
+        const char *argv[] = {WS_CONTROL, "request-supervisor", "1", "0", "/bin/true", nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    ::close(err_pipe[1]);
+    std::string stderr_text;
+    char buf[256];
+    for (;;) {
+        const ssize_t n = ::read(err_pipe[0], buf, sizeof buf);
+        if (n > 0) {
+            stderr_text.append(buf, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(err_pipe[0]);
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+    EXPECT_EQ(stderr_text, "request-supervisor: start the request's namespace: operation not permitted\n");
 }
 
 TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {

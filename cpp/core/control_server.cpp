@@ -671,7 +671,6 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
-    argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
     // The server's values replace any inherited entry of the same name: an
     // appended duplicate is shadowed by the first one getenv finds (W7A review:
@@ -705,13 +704,6 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         argv_p.push_back(arg.data());
     }
     argv_p.push_back(nullptr);
-    std::vector<char *> env_p;
-    env_p.reserve(env.size() + 1);
-    for (std::string &item : env) {
-        env_p.push_back(item.data());
-    }
-    env_p.push_back(nullptr);
-
     int report[2] = {-1, -1};
     int exec_error[2] = {-1, -1};
     if (::pipe2(report, O_CLOEXEC) != 0 || ::pipe2(exec_error, O_CLOEXEC) != 0) {
@@ -721,7 +713,13 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         if (exec_error[1] >= 0) ::close(exec_error[1]);
         return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
     }
-    set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(3 + static_cast<int>(fds.size()) - 3));
+    set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(static_cast<int>(fds.size())));
+    std::vector<char *> env_p;
+    env_p.reserve(env.size() + 1);
+    for (std::string &item : env) {
+        env_p.push_back(item.data());
+    }
+    env_p.push_back(nullptr);
     const pid_t pid = ::fork();
     if (pid < 0) {
         const int err = errno;
