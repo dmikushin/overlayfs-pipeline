@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "core/audit.hpp"
 #include "core/journal.hpp"
 #include "sys/mod.hpp"
 
@@ -99,6 +100,9 @@ struct OverlayConfig {
     /// Empty shadow_root uses Go's default: projects, or <dir(root)>/shadow
     /// when root is not a tmpfs.
     std::string shadow_root;
+    /// The request child's slog writer. overlay_seed emits publication's
+    /// lifecycle records through this callback, in the same order as Go.
+    std::function<void(std::string_view, std::vector<Attr>)> info;
 };
 
 std::string overlay_base_dir(const OverlayConfig &cfg, std::string_view name);

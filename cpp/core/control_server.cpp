@@ -7,6 +7,8 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 
+#include "core/request_updown.hpp"
+
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -17,7 +19,6 @@
 #include "core/store_loss.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
-#include "sys/stdfs.hpp"
 
 #include <cstddef>
 #include <fcntl.h>
@@ -633,8 +634,14 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
+    // status/ps/list/head and up/down run in the request child when the child
+    // has a document to run them with (options.config_path): Go's dispatch
+    // needs -config or $BUILD_SNAPSHOTTER_CONFIG for both groups, and says so
+    // otherwise (config.go loadConfig's "no config"). The sweep below is the
+    // one command dispatched without it.
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
-                        commands::domain_command(request.argv[0]);
+                        (commands::domain_command(request.argv[0]) ||
+                         ws::request::handles(request.argv[0]));
     // The sweep runs in the request child whether or not this server was
     // started with --config: the child reads its config from
     // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
@@ -849,6 +856,20 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
         reply_refused(kExitUsage, why, {});
         return;
+    }
+    // daemon.go:1228-1249: the daemon owns an up's first project-file read,
+    // so oversize, idle and I/O refusals are reply errors and the child has no
+    // client stderr. It replaces fd 3 with a seekable identical copy; YAML
+    // errors deliberately remain for the child to report.
+    if (!options.config_path.empty()) {
+        auto config = commands::load_config(options.config_path);
+        if (config) {
+            const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
+            if (!precheck.error.empty()) {
+                reply_refused(precheck.exit, precheck.error, {});
+                return;
+            }
+        }
     }
     // The document this daemon was given does not load (Go's config loader
     // refuses it in every request). The request still runs, as it does in Go:
@@ -1122,6 +1143,20 @@ int serve(const ServerOptions &options) {
         return 1;
     }
 
+    // Go's daemon loads the document before it creates its control listener.
+    // Any loader refusal is one stderr slog record and exit 1, so no socket is
+    // ever bound for a configuration validate rejects. A document rewritten
+    // after this successful start is still loaded by each request child.
+    std::optional<ws::commands::EngineConfig> serving_config;
+    if (!options.config_path.empty()) {
+        auto cfg = commands::load_serving_config(options.config_path);
+        if (!cfg || !cfg->error.empty()) {
+            std::fputs(commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
+            return 1;
+        }
+        serving_config = std::move(*cfg);
+    }
+
     std::string error;
     const int listen_fd = listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
@@ -1129,40 +1164,11 @@ int serve(const ServerOptions &options) {
         return 1;
     }
     // Store recovery and the recovery pass write Go's logger lines (slog
-    // text: journal.go, storeloss.go) to the daemon's stderr, which Go's
-    // service unit discards. This server's stderr is the stream a test reads
-    // as the server's own log, and nothing of a start belongs there
-    // (StatusParity: "the request child wrote it, and it ended when the reply
-    // did"). So note() writes to its own stream while the start runs; with no
-    // --lines it is discarded, as Go's unit does with its stderr.
-    auto lines = ovl::sys::stdfs::open(options.lines_path.empty() ? "/dev/null" : options.lines_path,
-                                       O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0644);
-    if (!lines) {
-        std::fprintf(stderr, "control: --lines %s: %s\n", options.lines_path.c_str(),
-                     ovl::sys::stdfs::io_error_text(lines.error()).c_str());
-        ::close(listen_fd);
-        return 1;
-    }
-    ws::set_note_fd(lines->as_raw_fd());
-    struct NotesRestore {
-        ~NotesRestore() { ws::set_note_fd(-1); }
-    } notes_restore;
-    // The serving document, kept for the start-time store recovery and the
-    // recovery pass (daemon.go startAttempt / startMaintenance).
-    std::optional<ws::commands::EngineConfig> serving_config;
-    if (!options.config_path.empty()) {
-        // daemon.go start: a document the loader REFUSES (validate's sentence)
-        // does not stop the daemon; Go reads it again in every request and
-        // answers that request with the refusal. Measured the same way here: a
-        // C++ server told user_quota=required, then rewritten to sometimes,
-        // keeps serving and answers exit 1.
-        auto cfg = commands::load_serving_config(options.config_path);
-        if (!cfg) {
-            // The file cannot be read at all, which stops Go's start too.
-            std::fputs(commands::config_refusal_text(cfg.error()).c_str(), stderr);
-            ::close(listen_fd);
-            return 1;
-        }
+    // text: journal.go, storeloss.go) to the daemon's stderr (ops.go: the
+    // logger's handler is os.Stderr), and this server's stderr is where they
+    // go, exactly as Go's. note() already writes there (path_util.cpp); this
+    // start keeps no second stream for them.
+    if (serving_config) {
         // Store recovery before the daemon serves (daemon.go startAttempt,
         // R7). Go's order inside one start: loadRestores follows
         // recoverStore (daemon.go:704, 707). A failed recovery is Go's
@@ -1171,10 +1177,10 @@ int serve(const ServerOptions &options) {
         // refuses the start and names the cause.
         {
             ws::Layout store_layout;
-            store_layout.root = cfg->root;
-            store_layout.state = cfg->state;
-            store_layout.projects = cfg->projects;
-            store_layout.control = cfg->socket;
+            store_layout.root = serving_config->root;
+            store_layout.state = serving_config->state;
+            store_layout.projects = serving_config->projects;
+            store_layout.control = serving_config->socket;
             if (auto recovered = ws::recover_store(store_layout); !recovered) {
                 std::fprintf(stderr, "daemon: store recovery: %s\n", recovered.error().to_string().c_str());
                 ::close(listen_fd);
@@ -1188,10 +1194,9 @@ int serve(const ServerOptions &options) {
         // logged, exactly as Go logs it.
         {
             ws::Layout restore_layout;
-            restore_layout.state = cfg->state;
+            restore_layout.state = serving_config->state;
             (void)ws::load_restores(restore_layout);
         }
-        serving_config = std::move(*cfg);
         if (auto prepared = commands::prepare_serving(*serving_config); !prepared) {
             std::fprintf(stderr, "%s\n", prepared.error().c_str());
             ::close(listen_fd);
@@ -1206,6 +1211,12 @@ int serve(const ServerOptions &options) {
             (void)n;
             ::close(ready);
         }
+    }
+    // daemon.go's startMaintenance starts the ledger after serving begins.
+    // Its owner stays in serve() and joins its ticker at shutdown.
+    std::unique_ptr<SpaceLoopRunner> space_loop;
+    if (serving_config) {
+        space_loop = commands::start_space_loop(*serving_config);
     }
     // The daemon's audit log: opened once, before the first request is
     // handled, and closed after the last worker has returned (daemon.go
@@ -1328,12 +1339,20 @@ int serve(const ServerOptions &options) {
     // reads the serving_config duplicate, so it outlives this function's
     // view of it; it is stopped and joined before the session closes.
     // The ticker is reap_interval_seconds, the config's value: one second in
-    // a test's document, a minute in the service's. The guard stops and joins
-    // the runner before this function's scopes end, which is before stop()
-    // closes the pipes the panic callback writes to and before the session
-    // the pass records into is destroyed.
+    // a test's document, a minute in the service's. A document validate
+    // refuses (including one whose reap_interval_seconds is missing or below
+    // 1) never reaches Go's startMaintenance: Go's start loads it through
+    // loadConfig, and validate's "reap_interval_seconds must be at least 1"
+    // stops the daemon before it serves (measured: the Go daemon exits 1
+    // with the unclipped logger record; see
+    // LoaderRefusalsExitBeforeListeningAndRunNoRecoveryPass in
+    // daemon_recovery_test.cpp). serve() has already exited on such a
+    // document (R19), so the runner only starts on a loaded config.
+    // The guard stops and joins the runner before this function's scopes end,
+    // which is before stop() closes the pipes the panic callback writes to and
+    // before the session the pass records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
-    if (serving_config) {
+    if (serving_config && recovery_has_config) {
         recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
         recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
                         std::chrono::seconds{serving_config->reap_interval_seconds});

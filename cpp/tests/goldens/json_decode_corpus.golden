@@ -1,0 +1,126 @@
+config 00  config loader: parse P/config-00.json: EOF
+project 00  project decode-00: parse its record: unexpected end of JSON input
+config 01 20 config loader: parse P/config-01.json: EOF
+project 01 20 project decode-01: parse its record: unexpected end of JSON input
+config 02 5b config loader: parse P/config-02.json: unexpected EOF
+project 02 5b project decode-02: parse its record: unexpected end of JSON input
+config 03 7b config loader: parse P/config-03.json: unexpected EOF
+project 03 7b project decode-03: parse its record: unexpected end of JSON input
+config 04 5b31 config loader: parse P/config-04.json: unexpected EOF
+project 04 5b31 project decode-04: parse its record: unexpected end of JSON input
+config 05 7b2261223a31 config loader: parse P/config-05.json: unexpected EOF
+project 05 7b2261223a31 project decode-05: parse its record: unexpected end of JSON input
+config 06 78 config loader: parse P/config-06.json: invalid character 'x' looking for beginning of value
+project 06 78 project decode-06: parse its record: invalid character 'x' looking for beginning of value
+config 07 6e756c6c78 config loader: P/config-07.json: root must be an absolute canonical path other than /, got ""; socket must be an absolute canonical path other than /, got ""; state must be an absolute canonical path other than /, got ""; view must be an absolute canonical path other than /, got ""; control must be an absolute canonical path other than /, got ""; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got ""; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1
+project 07 6e756c6c78 project decode-07: parse its record: invalid character 'x' after top-level value
+config 08 5b5d78 config loader: parse P/config-08.json: json: cannot unmarshal array into Go value of type engine.Config
+project 08 5b5d78 project decode-08: parse its record: invalid character 'x' after top-level value
+config 09 7b7d78 config loader: P/config-09.json: root must be an absolute canonical path other than /, got ""; socket must be an absolute canonical path other than /, got ""; state must be an absolute canonical path other than /, got ""; view must be an absolute canonical path other than /, got ""; control must be an absolute canonical path other than /, got ""; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got ""; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1
+project 09 7b7d78 project decode-09: parse its record: invalid character 'x' after top-level value
+config 10 22610a6222 config loader: parse P/config-10.json: invalid character '\n' in string
+project 10 22610a6222 project decode-10: parse its record: invalid character '\n' in string
+config 11 2261016222 config loader: parse P/config-11.json: invalid character '\x01' in string
+project 11 2261016222 project decode-11: parse its record: invalid character '\x01' in string
+config 12 22615c7122 config loader: parse P/config-12.json: invalid escape sequence `\q` in string
+project 12 22615c7122 project decode-12: parse its record: invalid escape sequence `\q` in string
+config 13 22615c75313222 config loader: parse P/config-13.json: invalid escape sequence `\u12"` in string
+project 13 22615c75313222 project decode-13: parse its record: invalid escape sequence `\u12"` in string
+config 14 22615c753132673422 config loader: parse P/config-14.json: invalid escape sequence `\u12g4` in string
+project 14 22615c753132673422 project decode-14: parse its record: invalid escape sequence `\u12g4` in string
+config 15 22615c755a5a5a5a22 config loader: parse P/config-15.json: invalid escape sequence `\uZZZZ` in string
+project 15 22615c755a5a5a5a22 project decode-15: parse its record: invalid escape sequence `\uZZZZ` in string
+config 16 22615c22 config loader: parse P/config-16.json: unexpected EOF
+project 16 22615c22 project decode-16: parse its record: unexpected end of JSON input
+config 17 2261 config loader: parse P/config-17.json: unexpected EOF
+project 17 2261 project decode-17: parse its record: unexpected end of JSON input
+config 18 2d config loader: parse P/config-18.json: unexpected EOF
+project 18 2d project decode-18: parse its record: unexpected end of JSON input
+config 19 5b2d5d config loader: parse P/config-19.json: invalid character ']' in numeric literal
+project 19 5b2d5d project decode-19: parse its record: invalid character ']' in numeric literal
+config 20 5b312e5d config loader: parse P/config-20.json: invalid character ']' in numeric literal
+project 20 5b312e5d project decode-20: parse its record: invalid character ']' in numeric literal
+config 21 5b312e655d config loader: parse P/config-21.json: invalid character 'e' in numeric literal
+project 21 5b312e655d project decode-21: parse its record: invalid character 'e' in numeric literal
+config 22 5b31655d config loader: parse P/config-22.json: invalid character ']' in numeric literal
+project 22 5b31655d project decode-22: parse its record: invalid character ']' in numeric literal
+config 23 5b31652b5d config loader: parse P/config-23.json: invalid character ']' in numeric literal
+project 23 5b31652b5d project decode-23: parse its record: invalid character ']' in numeric literal
+config 24 5b31652d5d config loader: parse P/config-24.json: invalid character ']' in numeric literal
+project 24 5b31652d5d project decode-24: parse its record: invalid character ']' in numeric literal
+config 25 5b3165785d config loader: parse P/config-25.json: invalid character 'x' in numeric literal
+project 25 5b3165785d project decode-25: parse its record: invalid character 'x' in numeric literal
+config 26 5b30315d config loader: parse P/config-26.json: invalid character '1' after array element
+project 26 5b30315d project decode-26: parse its record: invalid character '1' after array element
+config 27 5b312e2e325d config loader: parse P/config-27.json: invalid character '.' in numeric literal
+project 27 5b312e2e325d project decode-27: parse its record: invalid character '.' in numeric literal
+config 28 5b312e7d5d config loader: parse P/config-28.json: invalid character '}' in numeric literal
+project 28 5b312e7d5d project decode-28: parse its record: invalid character '}' in numeric literal
+config 29 5b7472755d config loader: parse P/config-29.json: invalid character ']' in literal true (expecting 'e')
+project 29 5b7472755d project decode-29: parse its record: invalid character ']' in literal true (expecting 'e')
+config 30 5b66616c5d config loader: parse P/config-30.json: invalid character ']' in literal false (expecting 's')
+project 30 5b66616c5d project decode-30: parse its record: invalid character ']' in literal false (expecting 's')
+config 31 5b6e756c5d config loader: parse P/config-31.json: invalid character ']' in literal null (expecting 'l')
+project 31 5b6e756c5d project decode-31: parse its record: invalid character ']' in literal null (expecting 'l')
+config 32 5b747275652066616c73655d config loader: parse P/config-32.json: invalid character 'f' after array element
+project 32 5b747275652066616c73655d project decode-32: parse its record: invalid character 'f' after array element
+config 33 5b3120325d config loader: parse P/config-33.json: invalid character '2' after array element
+project 33 5b3120325d project decode-33: parse its record: invalid character '2' after array element
+config 34 5b2c205d config loader: parse P/config-34.json: invalid character ',' looking for beginning of value
+project 34 5b2c205d project decode-34: parse its record: invalid character ',' looking for beginning of value
+config 35 5b312c5d config loader: parse P/config-35.json: invalid character ']' looking for beginning of value
+project 35 5b312c5d project decode-35: parse its record: invalid character ']' looking for beginning of value
+config 36 7b613a317d config loader: parse P/config-36.json: invalid character 'a' looking for beginning of object key string
+project 36 7b613a317d project decode-36: parse its record: invalid character 'a' looking for beginning of object key string
+config 37 7b2261227d config loader: parse P/config-37.json: invalid character '}' after object key
+project 37 7b2261227d project decode-37: parse its record: invalid character '}' after object key
+config 38 7b22612220317d config loader: parse P/config-38.json: invalid character '1' after object key
+project 38 7b22612220317d project decode-38: parse its record: invalid character '1' after object key
+config 39 7b2261223a7d config loader: parse P/config-39.json: invalid character '}' looking for beginning of value
+project 39 7b2261223a7d project decode-39: parse its record: invalid character '}' looking for beginning of value
+config 40 7b2261223a31202262223a327d config loader: parse P/config-40.json: invalid character '"' after object key:value pair
+project 40 7b2261223a31202262223a327d project decode-40: parse its record: invalid character '"' after object key:value pair
+config 41 7b2261223a312c7d config loader: parse P/config-41.json: invalid character '}' looking for beginning of object key string
+project 41 7b2261223a312c7d project decode-41: parse its record: invalid character '}' looking for beginning of object key string
+config 42 5b2261222c5d config loader: parse P/config-42.json: invalid character ']' looking for beginning of value
+project 42 5b2261222c5d project decode-42: parse its record: invalid character ']' looking for beginning of value
+config 43 5b226122202262225d config loader: parse P/config-43.json: invalid character '"' after array element
+project 43 5b226122202262225d project decode-43: parse its record: invalid character '"' after array element
+config 44 7b2261223a205b7d config loader: parse P/config-44.json: invalid character '}' looking for beginning of value
+project 44 7b2261223a205b7d project decode-44: parse its record: invalid character '}' looking for beginning of value
+config 45 7b2261223a20225c7530303030227d config loader: parse P/config-45.json: json: unknown field "a"
+project 45 7b2261223a20225c7530303030227d stored file of project decode-45: project file: EOF
+config 46 5b225c7544383030225d config loader: parse P/config-46.json: json: cannot unmarshal array into Go value of type engine.Config
+project 46 5b225c7544383030225d project decode-46: parse its record: json: cannot unmarshal array into Go value of type engine.projectState
+config 47 5b225c75443830305c7544433030225d config loader: parse P/config-47.json: json: cannot unmarshal array into Go value of type engine.Config
+project 47 5b225c75443830305c7544433030225d project decode-47: parse its record: json: cannot unmarshal array into Go value of type engine.projectState
+config 48 5b225c75443830305c755a5a5a5a225d config loader: parse P/config-48.json: invalid escape sequence `\uZZZZ` in string
+project 48 5b225c75443830305c755a5a5a5a225d project decode-48: parse its record: invalid escape sequence `\uZZZZ` in string
+config 49 5b5d config loader: parse P/config-49.json: json: cannot unmarshal array into Go value of type engine.Config
+project 49 5b5d project decode-49: parse its record: json: cannot unmarshal array into Go value of type engine.projectState
+config 50 7b7d config loader: P/config-50.json: root must be an absolute canonical path other than /, got ""; socket must be an absolute canonical path other than /, got ""; state must be an absolute canonical path other than /, got ""; view must be an absolute canonical path other than /, got ""; control must be an absolute canonical path other than /, got ""; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got ""; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1
+project 50 7b7d stored file of project decode-50: project file: EOF
+config 51 74727565 config loader: parse P/config-51.json: json: cannot unmarshal bool into Go value of type engine.Config
+project 51 74727565 project decode-51: parse its record: json: cannot unmarshal bool into Go value of type engine.projectState
+config 52 66616c7365 config loader: parse P/config-52.json: json: cannot unmarshal bool into Go value of type engine.Config
+project 52 66616c7365 project decode-52: parse its record: json: cannot unmarshal bool into Go value of type engine.projectState
+config 53 227322 config loader: parse P/config-53.json: json: cannot unmarshal string into Go value of type engine.Config
+project 53 227322 project decode-53: parse its record: json: cannot unmarshal string into Go value of type engine.projectState
+config 54 3432 config loader: parse P/config-54.json: json: cannot unmarshal number into Go value of type engine.Config
+project 54 3432 project decode-54: parse its record: json: cannot unmarshal number into Go value of type engine.projectState
+config 55 312e35 config loader: parse P/config-55.json: json: cannot unmarshal number into Go value of type engine.Config
+project 55 312e35 project decode-55: parse its record: json: cannot unmarshal number into Go value of type engine.projectState
+config 56 6e756c6c config loader: P/config-56.json: root must be an absolute canonical path other than /, got ""; socket must be an absolute canonical path other than /, got ""; state must be an absolute canonical path other than /, got ""; view must be an absolute canonical path other than /, got ""; control must be an absolute canonical path other than /, got ""; log_max_bytes must be at least 4096; log_keep must be at least 1; checkpoint_depth must be at least 2; user_quota must be auto, required or off, got ""; maintenance_every must be at least 1; lock_timeout_seconds must be at least 1; publication_wait_seconds must be at least 1; max_clients must be at least 1; sweep_timeout_seconds must be at least 1; reap_interval_seconds must be at least 1; request_timeout_seconds must be at least 1; cleanup_timeout_seconds must be at least 1
+project 56 6e756c6c stored file of project decode-56: project file: EOF
+config 57 5b315d config loader: parse P/config-57.json: json: cannot unmarshal array into Go value of type engine.Config
+project 57 5b315d project decode-57: parse its record: json: cannot unmarshal array into Go value of type engine.projectState
+config 58 7b2266696c65223a317d config loader: parse P/config-58.json: json: unknown field "file"
+project 58 7b2266696c65223a317d project decode-58: parse its record: json: cannot unmarshal number into Go struct field projectState.file of type string
+config 59 7b227a7a7a223a317d config loader: parse P/config-59.json: json: unknown field "zzz"
+project 59 7b227a7a7a223a317d stored file of project decode-59: project file: EOF
+config 60 7b226d696e5f667265655f6279746573223a31383434363734343037333730393535313631367d config loader: parse P/config-60.json: json: cannot unmarshal number 18446744073709551616 into Go struct field Config.min_free_bytes of type uint64
+project 60 7b226d696e5f667265655f6279746573223a31383434363734343037333730393535313631367d stored file of project decode-60: project file: EOF
+config 61 7b22646f776e223a317d config loader: parse P/config-61.json: json: unknown field "down"
+project 61 7b22646f776e223a317d project decode-61: parse its record: json: cannot unmarshal number into Go struct field projectState.down of type bool
+config 62 7b2270726f6a6563745f7061746873223a7b7d7d config loader: parse P/config-62.json: json: cannot unmarshal object into Go struct field Config.project_paths of type []string
+project 62 7b2270726f6a6563745f7061746873223a7b7d7d stored file of project decode-62: project file: EOF

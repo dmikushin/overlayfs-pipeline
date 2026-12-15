@@ -1,0 +1,17 @@
+argv: explain 222222222222
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 00000000000c
+reply.exit: 0
+reply.error: 
+stdout: |
+  request     222222222222
+  when        t10 .. t10
+  phase       admission
+  outcome     refused
+  cause       paused by operator
+  processes   refuse/up
+  log         workspaced logs 222222222222 (1 audit records)
+stderr: |
+  workspaced: request 00000000000c (explain: workspaced explain 00000000000c)

@@ -367,7 +367,7 @@ std::string json_float(double value) {
            all.substr(static_cast<std::size_t>(point));
 }
 
-std::string now_rfc3339() {
+std::string local_audit_rfc3339_now() {
     const sysx::Realtime ts = sysx::realtime_clock();
     const sysx::LocalTime local = sysx::local_time(ts.sec);
     if (!local.ok) {
@@ -534,7 +534,7 @@ std::string drop_note(int lost, std::string_view component, int pid) {
     // dropNote's %q of an RFC3339Nano stamp is the same bytes as a JSON string:
     // the stamp has no quote, backslash or control character.
     std::string out = "{\"time\":";
-    out += json_string(now_rfc3339(), false);
+    out += json_string(audit_rfc3339_now(), false);
     out += ",\"level\":\"WARN\",\"msg\":\"audit records dropped\",\"component\":";
     out += json_string(component, false);
     out += ",\"audit_dropped_before\":";
@@ -570,6 +570,8 @@ constexpr int kKeptLines = 64;
 
 } // namespace
 
+std::string audit_rfc3339_now() { return local_audit_rfc3339_now(); }
+
 // One line of the argv file (argv.go argvSink.write): the full words, the
 // key they were redacted under, the ref, the request and the time. NO_WORDS
 // is a request line that could not be read, whose argv Go holds as a nil
@@ -585,7 +587,7 @@ std::string argv_line(const std::vector<std::string> &words, bool no_words, std:
     line += ",\"request\":";
     line += json_string(request, true);
     line += ",\"time\":";
-    line += json_string(now_rfc3339(), true);
+    line += json_string(audit_rfc3339_now(), true);
     line += "}\n";
     return line;
 }
@@ -1043,6 +1045,39 @@ void AuditSession::enqueue(Item item) {
     impl_->cv.notify_one();
 }
 
+std::string audit_json_record(const LogIdentity &identity, Level level, std::string_view message,
+                              const std::vector<Attr> &attrs) {
+    std::string line = "{\"time\":";
+    line += json_string(audit_rfc3339_now(), false);
+    line += ",\"level\":";
+    line += json_string(level_string(level), false);
+    line += ",\"msg\":";
+    line += json_string(message, false);
+    line += ",\"component\":";
+    line += json_string(identity.component, false);
+    line += ",\"op\":";
+    line += json_string(identity.op, false);
+    if (identity.has_request) {
+        line += ",\"request\":";
+        line += json_string(identity.request, false);
+    }
+    line += ",\"invocation\":";
+    line += json_string(identity.invocation, false);
+    line += ",\"pid\":";
+    line += std::to_string(identity.pid);
+    for (const Attr &attr : attrs) {
+        if (attr.key.empty()) {
+            continue;
+        }
+        line.push_back(',');
+        line += json_string(attr.key, false);
+        line.push_back(':');
+        line += encode_attr(attr);
+    }
+    line += "}\n";
+    return line;
+}
+
 void AuditSession::record(Level level, std::string_view message, std::vector<Attr> attrs) {
     // Why an argv line names the request: Go writes requestID, the id the
     // environment gave THAT process (argv.go argvSink.write), on every line.
@@ -1075,48 +1110,14 @@ void AuditSession::record(Level level, std::string_view message, std::vector<Att
                 argv_item.line = argv_line(words, false, attr.key, ref, argv_request);
                 enqueue(std::move(argv_item));
             }
-            // '\x01' marks text as an already-encoded JSON value (the redacted
-            // group). A string attribute is quoted; this one must be inlined.
-            Attr group = Attr::str(attr.key, std::string(1, '\x01') + redacted_group(words, ref, with_command));
+            Attr group = Attr::json(attr.key, redacted_group(words, ref, with_command));
             rendered.push_back(std::move(group));
             continue;
         }
         rendered.push_back(std::move(attr));
     }
-    std::string line = "{\"time\":";
-    line += json_string(now_rfc3339(), false);
-    line += ",\"level\":";
-    line += json_string(level_string(level), false);
-    line += ",\"msg\":";
-    line += json_string(message, false);
-    line += ",\"component\":";
-    line += json_string(identity_.component, false);
-    line += ",\"op\":";
-    line += json_string(identity_.op, false);
-    if (identity_.has_request) {
-        line += ",\"request\":";
-        line += json_string(identity_.request, false);
-    }
-    line += ",\"invocation\":";
-    line += json_string(identity_.invocation, false);
-    line += ",\"pid\":";
-    line += std::to_string(identity_.pid);
-    for (const Attr &attr : rendered) {
-        if (attr.key.empty()) {
-            continue;
-        }
-        line.push_back(',');
-        line += json_string(attr.key, false);
-        line.push_back(':');
-        if (!attr.text.empty() && attr.text[0] == '\x01') {
-            line.append(attr.text, 1);
-        } else {
-            line += encode_attr(attr);
-        }
-    }
-    line += "}\n";
     Item item;
-    item.line = std::move(line);
+    item.line = audit_json_record(identity_, level, message, rendered);
     enqueue(std::move(item));
 }
 

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,5 +71,24 @@ struct ControlConfig {
 /// The error text is Go's: a usage sentence without a config path, else
 /// "config loader: ..." naming the operation that failed.
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path);
+
+/// One member of a JSON document decoded by Go's encoding/json contract.
+struct JsonMember {
+    std::string kind;
+    std::string text;
+    bool boolean = false;
+};
+
+/// json.Unmarshal one document into an object-like Go struct. OUT preserves
+/// member order and ERROR is encoding/json's full refusal sentence.
+bool go_json_members(std::string_view text, std::string_view go_type,
+                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error);
+
+/// encoding/json's refusal at a named Go struct field.
+std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,
+                                     std::string_view go_type);
+
+bool go_json_int64_takes(std::string_view text);
+int64_t go_json_int64(std::string_view text);
 
 } // namespace ws

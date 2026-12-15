@@ -20,6 +20,10 @@
 #include "sys/stdfs.hpp"
 
 namespace ws {
+
+std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                           std::string_view level);
+
 namespace {
 
 // Converts to the caller's std::expected<T, IoError>. mkdir_all returns
@@ -254,20 +258,15 @@ std::string utc_rfc3339() {
 
 void warn_line(std::string_view msg, std::string_view project, std::string_view key1 = {},
                std::string_view val1 = {}, std::string_view key2 = {}, std::string_view val2 = {}) {
-    // slog's text handler names the program. This slice has no slog logger;
-    // the line still names the component that decided, so a reader of stderr
-    // can tell finish_ups from a later slice.
-    std::fprintf(stderr, "component=workspaced level=WARN msg=\"%.*s\" project=%.*s",
-                 static_cast<int>(msg.size()), msg.data(), static_cast<int>(project.size()), project.data());
+    std::vector<std::pair<std::string, std::string>> attrs = {
+        {"component", "workspaced"}, {"project", std::string(project)}};
     if (!key1.empty()) {
-        std::fprintf(stderr, " %.*s=%.*s", static_cast<int>(key1.size()), key1.data(),
-                     static_cast<int>(val1.size()), val1.data());
+        attrs.emplace_back(key1, val1);
     }
     if (!key2.empty()) {
-        std::fprintf(stderr, " %.*s=%.*s", static_cast<int>(key2.size()), key2.data(),
-                     static_cast<int>(val2.size()), val2.data());
+        attrs.emplace_back(key2, val2);
     }
-    std::fprintf(stderr, "\n");
+    std::fputs(ws::slog_text_line(msg, attrs, "WARN").c_str(), stderr);
 }
 
 // Go's auditLogger.Info(msg, project) and the same line on the stderr logger
