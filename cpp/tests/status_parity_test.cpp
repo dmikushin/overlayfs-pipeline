@@ -872,9 +872,9 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
 
 // The config loader's refusal (probe6.py badquota). Go reads the configuration
 // inside every request (daemon.go runRequestRaw -> runtimeGate ->
-// loadRuntimeConfig), so a daemon given a document validate refuses keeps
-// serving: each request answers exit 1 with the loader's sentence as ONE slog
-// text record, the WHOLE sentence as the message.
+// loadRuntimeConfig), so a document rewritten after a successful daemon start
+// is refused by that request: it answers exit 1 with the loader's sentence as
+// ONE slog text record, the WHOLE sentence as the message.
 //
 // The record is not clipped, and that is measured: the Go daemon on the
 // probe's badquota fixture prints the sentence from its first byte to its last
@@ -888,15 +888,14 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
 TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    const std::string config = make_fixture(dir, "sometimes");
+    const std::string config = make_fixture(dir, "off");
     // The sentence's first 64 bytes reach past the fixed wording into the
     // path, so a clip of any part of it (the whole error, the path alone)
     // shows as "...(N more bytes)".
     ASSERT_GT(std::string("config loader: ").size() + config.size(), 64u) << config;
     Server server(dir.path());
-    // A document the loader refuses does not stop the daemon: Go serves and
-    // refuses each request, with the loader's sentence as the reply's error.
     ASSERT_TRUE(server.start(config)) << server.log();
+    write_file(config, config_doc(dir.path(), "sometimes"));
     EXPECT_EQ(round_trip_status(dir.path()), 1);
     // The server's stderr is the daemon's own log (Go's stream): the request
     // wrote nothing there, and the start's records are what it holds.

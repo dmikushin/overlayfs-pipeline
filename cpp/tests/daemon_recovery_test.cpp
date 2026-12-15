@@ -279,8 +279,9 @@ bool exists(const std::string &path) {
 
 void mkdirs(const std::string &path) { ::mkdir(path.c_str(), 0700); }
 
-// The value of the "KEY": <number> pair of a config document replaced with
-// VALUE, the one place its text changes.
+// Replace the JSON value of KEY with VALUE, leaving every other byte of the
+// fixture document unchanged. VALUE is either the numeric reap/lock value or
+// the quoted user_quota value of one loader-refusal case.
 std::string replace_value(std::string doc, const std::string &key, const std::string &value) {
     const std::string prefix = "\"" + key + "\": ";
     const auto at = doc.find(prefix);
@@ -288,9 +289,9 @@ std::string replace_value(std::string doc, const std::string &key, const std::st
         return {};
     }
     const auto begin = at + prefix.size();
-    auto end = begin;
-    while (end < doc.size() && (std::isdigit(static_cast<unsigned char>(doc[end])) || doc[end] == '-')) {
-        ++end;
+    const auto end = doc.find_first_of(",}", begin);
+    if (end == std::string::npos) {
+        return {};
     }
     doc.replace(begin, end - begin, value);
     return doc;
@@ -590,49 +591,55 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     EXPECT_NE(::kill(was, 0), 0) << "the server outlived its stop";
 }
 
-// reap_interval_seconds below 1 is a document Go's loader refuses: validate
-// says "reap_interval_seconds must be at least 1" (config.go:399-400), and
-// Go's start loads the document with loadConfig before it serves (main.go:366),
-// so its daemon exits 1 and writes the loader's record on stderr; no recovery
-// pass runs. (measured, go-probe/probe_reap0.json: exit 1, stderr is ONE record
-// "config loader: <dir>/config.json: reap_interval_seconds must be at least 1"
-// component=workspaced exit=1, and no state/ directory is made.)
-// The C++ server follows that start boundary: it exits before it accepts a
-// request and therefore runs no pass. A 0-second ticker would otherwise spin.
-TEST(DaemonRecovery, ReapIntervalBelowOneRefusesStartAndRunsNoRecoveryPass) {
-    ws::test::TempDir dir;
-    ASSERT_FALSE(dir.path().empty());
-    const Fixture f = make_fixture(dir);
-    // The fixture's config.json is the document Go's init writes, and its
-    // text is fixed; a second document is the copy with ONE value replaced,
-    // the way Go's own 0 s probe (go-probe/probe_reap0.py) wrote its config.
-    const std::string doc = replace_value(ws::test::read_file(f.config), "reap_interval_seconds", "0");
-    const std::string zero = f.s("config-zero.json");
-    put(zero, doc);
-    const std::string sock = f.s("s/control.sock");
-    mkdirs(f.s("s"));
-    Log log(f.s("zero.err"));
-    ASSERT_GE(log.fd(), 0);
-    const std::string ready = f.s("ready-zero");
-    Started server;
-    EXPECT_FALSE(server.start({"--control", sock, "--ready", ready, "--config", zero, "--request-timeout-seconds", "20"},
-                              log, ready));
-    // Go's sentence is on the server's stderr, as Go's own log carries it, and
-    // the daemon's program names it (ops.go newLogger: component=workspaced).
-    const std::string started = log.take();
-    EXPECT_NE(started.find("level=ERROR "), std::string::npos) << started;
-    EXPECT_NE(started.find("component=workspaced exit=1"), std::string::npos) << started;
-    EXPECT_NE(started.find("reap_interval_seconds must be at least 1"), std::string::npos) << started;
-    EXPECT_FALSE(exists(ready));
-    EXPECT_EQ(request_exit(sock, f.root, {"status"}), -1);
-    // No pass ran: every leftover the pass owns is still there.
-    EXPECT_TRUE(exists(f.state() + "/.alpha.json-123"));
-    EXPECT_TRUE(exists(f.state() + "/ups/alpha.json"));
-    EXPECT_TRUE(exists(f.state() + "/ups/beta.json"));
-    EXPECT_TRUE(exists(f.state() + "/archives/a1.json"));
-    EXPECT_TRUE(exists(f.state() + "/releases/gone"));
-    EXPECT_TRUE(exists(f.projects() + "/.incoming/sp1"));
-    server.stop();
+// loadConfig runs before Go creates the daemon, so every validate refusal exits
+// 1 on stderr before a control socket exists. The three values below were
+// measured against the Go daemon in wire2r: reap_interval_seconds=0,
+// lock_timeout_seconds=0, and user_quota=sometimes.
+TEST(DaemonRecovery, LoaderRefusalsExitBeforeListeningAndRunNoRecoveryPass) {
+    struct Case {
+        const char *name;
+        const char *key;
+        const char *value;
+        const char *reason;
+    };
+    const std::vector<Case> cases{{"reap-zero", "reap_interval_seconds", "0", "reap_interval_seconds must be at least 1"},
+                                  {"lock-zero", "lock_timeout_seconds", "0", "lock_timeout_seconds must be at least 1"},
+                                  {"quota-sometimes", "user_quota", "\"sometimes\"",
+                                   "user_quota must be auto, required or off, got \\\"sometimes\\\""}};
+    for (const Case &c : cases) {
+        SCOPED_TRACE(c.name);
+        ws::test::TempDir dir;
+        ASSERT_FALSE(dir.path().empty());
+        const Fixture f = make_fixture(dir);
+        const std::string doc = replace_value(ws::test::read_file(f.config), c.key, c.value);
+        ASSERT_FALSE(doc.empty());
+        const std::string config = f.s(std::string("config-") + c.name + ".json");
+        put(config, doc);
+        const std::string sock = f.s("s/control.sock");
+        mkdirs(f.s("s"));
+        Log log(f.s(std::string(c.name) + ".err"));
+        ASSERT_GE(log.fd(), 0);
+        const std::string ready = f.s(std::string("ready-") + c.name);
+        Started server;
+        EXPECT_FALSE(server.start({"--control", sock, "--ready", ready, "--config", config, "--request-timeout-seconds", "20"},
+                                  log, ready));
+        const std::string started = log.take();
+        EXPECT_NE(started.find("level=ERROR "), std::string::npos) << started;
+        EXPECT_NE(started.find("component=workspaced exit=1"), std::string::npos) << started;
+        EXPECT_NE(started.find(c.reason), std::string::npos) << started;
+        EXPECT_EQ(static_cast<int>(std::count(started.begin(), started.end(), '\n')), 1) << started;
+        EXPECT_FALSE(exists(ready));
+        EXPECT_FALSE(exists(sock));
+        EXPECT_EQ(request_exit(sock, f.root, {"status"}), -1);
+        // No start pass ran: every leftover the pass owns remains.
+        EXPECT_TRUE(exists(f.state() + "/.alpha.json-123"));
+        EXPECT_TRUE(exists(f.state() + "/ups/alpha.json"));
+        EXPECT_TRUE(exists(f.state() + "/ups/beta.json"));
+        EXPECT_TRUE(exists(f.state() + "/archives/a1.json"));
+        EXPECT_TRUE(exists(f.state() + "/releases/gone"));
+        EXPECT_TRUE(exists(f.projects() + "/.incoming/sp1"));
+        server.stop();
+    }
 }
 
 } // namespace

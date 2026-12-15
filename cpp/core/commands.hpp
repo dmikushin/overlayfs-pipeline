@@ -156,12 +156,10 @@ int request_main(int argc, char **argv);
 /// plain line. Called by the request child and by the server's own start.
 std::string config_refusal_text(const std::string &error);
 
-/// load_serving_config reads the daemon's document at PATH the way the Go
-/// daemon's start does: a document that does not parse, or that validate
-/// refuses, does not stop the daemon (Go reads the file again in every
-/// request and refuses the request instead). Only a file that cannot be read
-/// at all is returned as an error; otherwise the config carries the loader's
-/// refusal in `error` and every request answers exit 1 with the record.
+/// load_serving_config reads the daemon's document at PATH. The server refuses
+/// its start for any returned error or a config whose `error` is non-empty,
+/// before it binds its control socket. After a successful start, each request
+/// still reloads PATH and reports a later loader refusal with exit 1.
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path);
 
 } // namespace ws::commands

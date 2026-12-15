@@ -1121,6 +1121,20 @@ int serve(const ServerOptions &options) {
         return 1;
     }
 
+    // Go's daemon loads the document before it creates its control listener.
+    // Any loader refusal is one stderr slog record and exit 1, so no socket is
+    // ever bound for a configuration validate rejects. A document rewritten
+    // after this successful start is still loaded by each request child.
+    std::optional<ws::commands::EngineConfig> serving_config;
+    if (!options.config_path.empty()) {
+        auto cfg = commands::load_serving_config(options.config_path);
+        if (!cfg || !cfg->error.empty()) {
+            std::fputs(commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
+            return 1;
+        }
+        serving_config = std::move(*cfg);
+    }
+
     std::string error;
     const int listen_fd = listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
@@ -1132,22 +1146,7 @@ int serve(const ServerOptions &options) {
     // logger's handler is os.Stderr), and this server's stderr is where they
     // go, exactly as Go's. note() already writes there (path_util.cpp); this
     // start keeps no second stream for them.
-    //
-    // The serving document, kept for the start-time store recovery and the
-    // recovery pass (daemon.go startAttempt / startMaintenance).
-    std::optional<ws::commands::EngineConfig> serving_config;
-    if (!options.config_path.empty()) {
-        // Go's daemon refuses a missing or sub-one reap interval before it
-        // starts maintenance or accepts a request. That rejection is its
-        // stderr record and exit 1; it never starts a recovery ticker. Other
-        // loader refusals retain this server's established request-time
-        // handling, where the request child reports the refusal.
-        auto cfg = commands::load_serving_config(options.config_path);
-        if (!cfg || cfg->reap_interval_seconds < 1) {
-            std::fputs(commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
-            ::close(listen_fd);
-            return 1;
-        }
+    if (serving_config) {
         // Store recovery before the daemon serves (daemon.go startAttempt,
         // R7). Go's order inside one start: loadRestores follows
         // recoverStore (daemon.go:704, 707). A failed recovery is Go's
@@ -1156,10 +1155,10 @@ int serve(const ServerOptions &options) {
         // refuses the start and names the cause.
         {
             ws::Layout store_layout;
-            store_layout.root = cfg->root;
-            store_layout.state = cfg->state;
-            store_layout.projects = cfg->projects;
-            store_layout.control = cfg->socket;
+            store_layout.root = serving_config->root;
+            store_layout.state = serving_config->state;
+            store_layout.projects = serving_config->projects;
+            store_layout.control = serving_config->socket;
             if (auto recovered = ws::recover_store(store_layout); !recovered) {
                 std::fprintf(stderr, "daemon: store recovery: %s\n", recovered.error().to_string().c_str());
                 ::close(listen_fd);
@@ -1173,10 +1172,9 @@ int serve(const ServerOptions &options) {
         // logged, exactly as Go logs it.
         {
             ws::Layout restore_layout;
-            restore_layout.state = cfg->state;
+            restore_layout.state = serving_config->state;
             (void)ws::load_restores(restore_layout);
         }
-        serving_config = std::move(*cfg);
         if (auto prepared = commands::prepare_serving(*serving_config); !prepared) {
             std::fprintf(stderr, "%s\n", prepared.error().c_str());
             ::close(listen_fd);
