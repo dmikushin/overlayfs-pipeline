@@ -496,8 +496,8 @@ TEST(DaemonRecovery, StoreRecoveryLeavesWhatGoLeaves) {
     EXPECT_TRUE(exists(f.state() + "/archives/a1.json"));
 }
 
-// checkRuntimes' first step, recorded from a Go daemon over the same state:
-// a lease that names no snapshot and is older than one minute is dropped; a
+// checkRuntimes' first step: a lease that names no snapshot and is older than
+// one minute is dropped; a
 // fresh, held, and snapshot-backed lease remain. Go logs the drop to both its
 // audit logger and daemon logger. This direct test isolates the ticker step;
 // RecoveryRunner wires it on each later reap tick.
@@ -634,6 +634,73 @@ TEST(CheckRuntimes, ProjectLoopShowsPresentAndMissingRuntimeAsGo) {
     EXPECT_TRUE(restores.series[0].second.failed.empty());
     // startRestore would now call superviseRestore. C++ intentionally stops at
     // this boundary until that Go runner has a C++ counterpart.
+}
+
+TEST(CheckRuntimes, RestoreSeriesSurvivesTwoTicksAndForgetsCompletedRuntime) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    const std::string present = dir("present");
+    ASSERT_EQ(::mkdir(root.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(projects.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(present.c_str(), 0700), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    cfg.socket = dir("run/plugin.sock");
+    cfg.project_paths = {dir.path()};
+    ws::ProjectConfig project_cfg;
+    project_cfg.layout = {root, state, projects, cfg.socket};
+    project_cfg.project_paths = cfg.project_paths;
+    for (const auto &[name, path] : std::vector<std::pair<std::string, std::string>>{{"present", present}, {"missing", dir("gone")}, {"no-restart", dir("no-gone")}}) {
+        ws::ProjectRecord record;
+        record.name = name;
+        record.kind = "overlay";
+        record.epoch = 1;
+        record.file_text = "version: 1\nproject: " + name + "\npath: " + path + "\n" +
+                           (name == "no-restart" ? "restart: no\n" : "");
+        ASSERT_TRUE(ws::save_project_state(project_cfg, record));
+    }
+    ws::OverlayConfig overlay;
+    overlay.layout = project_cfg.layout;
+    for (const char *name : {"present", "missing", "no-restart"}) {
+        ws::OverlayVersions versions;
+        versions.versions_null = false;
+        versions.versions.push_back({1, std::string(name) + ".1.dir-1", "", 0});
+        ASSERT_TRUE(ws::save_overlay_versions(overlay, name, versions));
+    }
+    auto store = ws::SnapshotStore::open_meta(root);
+    ASSERT_TRUE(store) << store.error().text;
+    ASSERT_TRUE(store->prepare("seed", ""));
+    ASSERT_TRUE(store->commit("present.1.dir-1", "seed"));
+
+    ws::RestoreState complete;
+    complete.since = 1000;
+    complete.attempts = 2;
+    ASSERT_TRUE(ws::persist_restore(project_cfg.layout, "present", &complete));
+    ws::RestoreState backed_off;
+    backed_off.since = 1000;
+    backed_off.attempts = 3;
+    backed_off.failed = "boom";
+    backed_off.next = 4102444800;
+    ASSERT_TRUE(ws::persist_restore(project_cfg.layout, "missing", &backed_off));
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+    EXPECT_FALSE(exists(state + "/restore/present.json"));
+    const std::string backed_off_after_first = ws::test::read_file(state + "/restore/missing.json");
+    EXPECT_EQ(backed_off_after_first, ws::marshal_restore_record(backed_off));
+    const auto no_restart = ws::read_runtime_state(project_cfg.layout, "no-restart");
+    ASSERT_TRUE(no_restart) << no_restart.error().to_string();
+    EXPECT_EQ(no_restart->state, "down (runtime missing)");
+    EXPECT_NE(no_restart->detail.find("restart policy is no"), std::string::npos);
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+    EXPECT_EQ(ws::test::read_file(state + "/restore/missing.json"), backed_off_after_first);
 }
 
 TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {

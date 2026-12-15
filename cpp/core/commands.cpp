@@ -4366,6 +4366,30 @@ void enforce_git_fsync(const EngineConfig &cfg) {
     }
 }
 
+namespace {
+
+// project.go skipBrokenProject: a missing record is a normal concurrent purge;
+// other unchanged load errors are announced only once per project.
+std::mutex broken_project_errors_mutex;
+std::map<std::string, std::string> broken_project_errors;
+
+bool skip_broken_project(std::string_view pass, std::string_view name, const IoError &error) {
+    if (error.errno_value == ENOENT) {
+        return true;
+    }
+    std::lock_guard lock(broken_project_errors_mutex);
+    auto [at, inserted] = broken_project_errors.emplace(std::string(name), error.to_string());
+    if (!inserted && at->second == error.to_string()) {
+        return true;
+    }
+    at->second = error.to_string();
+    std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served\" project=%.*s pass=%.*s error=%s\n",
+                 static_cast<int>(name.size()), name.data(), static_cast<int>(pass.size()), pass.data(), error.to_string().c_str());
+    return true;
+}
+
+} // namespace
+
 void check_adoption(const EngineConfig &cfg) {
     Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
     const std::string mark = read_trim(adopt_pending_path(layout));
@@ -4381,8 +4405,7 @@ void check_adoption(const EngineConfig &cfg) {
     for (const std::string &name : projects_up(layout)) {
         auto project = load_project(project_cfg, name);
         if (!project) {
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load\" project=%s pass=adoption-check error=%s\n",
-                         name.c_str(), project.error().to_string().c_str());
+            skip_broken_project("adoption check", name, project.error());
             continue;
         }
         if (project->file.path.empty()) {
@@ -4439,7 +4462,6 @@ struct RestoreSeries {
 std::mutex restore_series_mutex;
 std::map<std::string, std::map<std::string, RestoreSeries>> restore_series;
 std::set<std::string> restore_series_loaded;
-std::map<std::string, std::string> broken_project_errors;
 
 void adopt_restore_series(const Layout &layout) {
     std::lock_guard lock(restore_series_mutex);
@@ -4487,21 +4509,6 @@ RestoreState start_restore_series(const Layout &layout, std::string_view name, i
     ++series.state.attempts;
     (void)persist_restore(layout, name, &series.state);
     return series.state;
-}
-
-bool skip_broken_project(std::string_view pass, std::string_view name, const IoError &error) {
-    if (error.errno_value == ENOENT) {
-        return true;
-    }
-    std::lock_guard lock(restore_series_mutex);
-    auto [at, inserted] = broken_project_errors.emplace(std::string(name), error.to_string());
-    if (!inserted && at->second == error.to_string()) {
-        return true;
-    }
-    at->second = error.to_string();
-    std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served\" project=%.*s pass=%.*s error=%s\n",
-                 static_cast<int>(name.size()), name.data(), static_cast<int>(pass.size()), pass.data(), error.to_string().c_str());
-    return true;
 }
 
 } // namespace
