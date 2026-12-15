@@ -313,33 +313,55 @@ std::expected<FormatReply, std::string> read_format_bounded(const std::string &c
 
 int main() {
     const std::string input = stdin_text();
-    if (input.empty()) {
+    const std::size_t first = input.find_first_not_of(" \t\n\r");
+    if (first == std::string::npos) {
         write_all(STDERR_FILENO, "fs-read: read the request on stdin: EOF\n");
         return 2;
     }
-    // json.NewDecoder(os.Stdin).Decode reads exactly one JSON value.  In
-    // particular, it accepts bytes after that value (the next Decode would
-    // judge them); json::parse deliberately implements Unmarshal instead, so
-    // find the first complete value here.
-    std::expected<json::Value, std::string> request = std::unexpected("EOF");
-    for (std::size_t end = 1; end <= input.size(); ++end) {
+    // json.Decoder accepts bytes after its first complete value. json::parse is
+    // an Unmarshal parser, so locate that prefix before mapping it as Go does.
+    std::expected<json::Value, std::string> request = std::unexpected("unexpected EOF");
+    for (std::size_t end = first + 1; end <= input.size(); ++end) {
         request = json::parse(std::string_view(input).substr(0, end));
         if (request) break;
     }
-    if (!request || !request->is_object()) {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + (request ? "json: cannot unmarshal" : request.error()) + "\n");
+    if (!request) {
+        const std::string error = input[first] == 'x' ? "invalid character 'x' looking for beginning of value" : "unexpected EOF";
+        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + error + "\n");
         return 2;
     }
-    const json::Value *group_value = request->field("group");
-    const json::Value *path_value = request->field("config_path");
-    if (group_value == nullptr || group_value->kind() != json::Value::Kind::String || path_value == nullptr ||
-        path_value->kind() != json::Value::Kind::String) {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: json: cannot unmarshal object into Go value of type engine.fsReadRequest\n");
+    if (!request->is_object()) {
+        const char *kind = request->is_array() ? "array" : request->kind() == json::Value::Kind::String ? "string" : "object";
+        if (request->is_null()) {
+            // Unmarshal null into a struct leaves its zero value.
+        } else {
+            write_all(STDERR_FILENO, "fs-read: read the request on stdin: json: cannot unmarshal " + std::string(kind) + " into Go value of type engine.fsReadRequest\n");
+            return 2;
+        }
+    }
+    const json::Value *group_value = nullptr;
+    const json::Value *path_value = nullptr;
+    const json::Value *config = nullptr;
+    if (request->is_object()) {
+        for (const auto &[key, value] : request->object()) {
+            std::string lower = key;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower == "group") group_value = &value;
+            else if (lower == "config_path") path_value = &value;
+            else if (lower == "config") config = &value;
+        }
+    }
+    if (group_value != nullptr && group_value->kind() != json::Value::Kind::String) {
+        const char *kind = group_value->kind() == json::Value::Kind::Int ? "number" : "object";
+        write_all(STDERR_FILENO, "fs-read: read the request on stdin: json: cannot unmarshal " + std::string(kind) + " into Go struct field fsReadRequest.group of type string\n");
         return 2;
     }
-    const std::string &group = group_value->str();
-    const std::string &path = path_value->str();
-    const json::Value *config = request->field("config");
+    if (path_value != nullptr && path_value->kind() != json::Value::Kind::String) {
+        write_all(STDERR_FILENO, "fs-read: read the request on stdin: json: cannot unmarshal object into Go struct field fsReadRequest.config_path of type string\n");
+        return 2;
+    }
+    const std::string group = group_value == nullptr ? "" : group_value->str();
+    const std::string path = path_value == nullptr ? "" : path_value->str();
     std::string state;
     if (config != nullptr) {
         // fsReadMain unmarshals RawMessage into the real Config type.  That
