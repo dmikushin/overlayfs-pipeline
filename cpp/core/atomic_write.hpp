@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -15,6 +16,31 @@
 #include <vector>
 
 namespace ws {
+
+/// Typed sweep attribute, retained until control_sweep writes the audit record.
+struct GcSweepAttr {
+    enum class Kind { String, Int, Bool };
+
+    std::string key;
+    Kind kind = Kind::String;
+    std::string text;
+    int64_t i = 0;
+    bool b = false;
+
+    static GcSweepAttr str(std::string key, std::string value) {
+        return {std::move(key), Kind::String, std::move(value)};
+    }
+    static GcSweepAttr integer(std::string key, int64_t value) {
+        GcSweepAttr attr{std::move(key), Kind::Int, ""};
+        attr.i = value;
+        return attr;
+    }
+    static GcSweepAttr boolean(std::string key, bool value) {
+        GcSweepAttr attr{std::move(key), Kind::Bool, ""};
+        attr.b = value;
+        return attr;
+    }
+};
 
 /// One log record an operation makes as it runs, in order: gc.go's sweep's
 /// (gc_sweep.hpp) "sweep planned" (gc.go:266), "sweep keeps a snapshot that
@@ -27,7 +53,7 @@ namespace ws {
 struct GcSweepLog {
     std::string level; ///< "INFO", "WARN" or "ERROR"
     std::string msg;
-    std::vector<std::pair<std::string, std::string>> attrs; ///< slog's own order
+    std::vector<GcSweepAttr> attrs; ///< slog's own order and Go attribute kinds
 };
 
 /// A filesystem failure of this core: the errno of the call that failed.

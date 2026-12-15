@@ -396,7 +396,9 @@ std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vect
             // Abandoned transients of a dead build, checkpoint, archive or
             // restore are eligible; a folder record's view was kept above;
             // anything else is a snapshot this plan does not understand.
-            // The caller logs the Warn Go logs here (gc.go:170).
+            plan.logs.push_back(GcSweepLog{"WARN", "unmanaged non-committed snapshot kept",
+                                           {GcSweepAttr::str("snapshot", name),
+                                            GcSweepAttr::str("kind", std::string(kind_label(info.kind)))}});
             if (auto err = protect(name, std::string("unmanaged ") + kind_label(info.kind))) {
                 return std::unexpected(std::move(*err));
             }
