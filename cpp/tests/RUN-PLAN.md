@@ -23,7 +23,7 @@ The expected command path is:
 | Go responsibility | C++ status | Location / next step |
 | --- | --- | --- |
 | `run` flag parsing and dispatch | missing | `commands::request_main` has no `run`; add after independent helpers have a public interface. |
-| `checkName` | missing | port with Go value tests before dispatch. |
+| `checkName` | ported | Go probe records exact `managedName` matching (only `build|ckpt|arch|rest-` followed by 32 lowercase hex), `%q` and `clipClient`; project reserved prefixes such as `flat-` remain valid. |
 | destination/parent depth resolution | missing | `SnapshotStore::{stat,prepare,commit,remove}` exist; implement `resolve_build` without mounting. |
 | `-protect`, parent, destination leases | partly present | `project_flock` and lease machinery exist in `project.cpp`; the run-specific ownership/cleanup protocol is missing. |
 | admission | partly present | `count_admission` is in `publication.cpp`; pause, space sampling, and maintenance request wiring are not a standalone Go-equivalent `admit` yet. |
@@ -35,12 +35,12 @@ The expected command path is:
 
 ## Ordered testable steps
 
-1. `check_name` and `resolve_build`: Go-recorded table tests including reserved
-   names, duplicate destination, missing/non-committed parent, flat checkpoint,
-   and checkpoint-depth boundary. These do not need a namespace.
-2. `build-exec-gate`: Go-recorded usage and closed-gate refusal tests. The
-   successful exec handoff test is deferred until `swarm/ARCH` lands because the
-   worker owns fd 3 and namespace entry.
+1. `check_name` and `resolve_build`: Go-probe tables cover managed names,
+   clipping, duplicate destination, missing/non-committed parent, invalid flat
+   checkpoint, and checkpoint-depth boundary. These do not need a namespace.
+2. `build-exec-gate`: Go `workspaced` recordings cover usage, closed gate,
+   PATH lookup, permission, exec-format refusal, and the fd-3 exec handoff.
+   Its namespace-producing caller remains deferred until `swarm/ARCH` lands.
 3. After `swarm/ARCH` lands, compose preparation, worker execution, abort and
    commit as `runBuild`; then expose `run` dispatch and test the source seed
    request path.
