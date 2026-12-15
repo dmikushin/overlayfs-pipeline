@@ -774,6 +774,257 @@ TEST(ControlCorpus, UpDownCommands) {
 
 } // namespace
 
+#include "core/control_sweep.hpp"
+#include "core/request_updown.hpp"
+
+// The busy up lock: while another up holds the project's up journal the
+// command refuses with Go's refusal (journal.go:177), and exitCode
+// (main.go:185-200) makes that exit 75. Before this test the port answered 1
+// for every refusal: its kind_of mapped only EINVAL to a usage error. The
+// sentence is Go's, from a probe of both daemons.
+TEST(RequestUpDown, BusyUpLockIsRefusedWithExitSevenFive) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string cfg_path = ws::test::write_corpus_config(dir.path());
+    auto loaded = ws::commands::load_config(cfg_path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    const ws::commands::EngineConfig cfg = *loaded;
+    const std::string body_path = dir.path() + "/project-file";
+    {
+        std::ofstream out(body_path, std::ios::binary);
+        out << "version: 1\nproject: alpha\n";
+    }
+    // A project path under the pipeline's own directory is refused by the
+    // project file's checks (pipelineDirs); its sentence never varies with a
+    // run, so the expectation is fixed.
+    const std::string journal = dir.path() + "/state/ups/alpha.json";
+    std::filesystem::create_directories(dir.path() + "/state/ups");
+    const int holder = ::open(journal.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    ASSERT_GE(holder, 0);
+    ASSERT_EQ(lockf(holder, F_TLOCK, 0), 0) << std::strerror(errno);
+    // The child in a process of its own: the command writes stdout and stderr
+    // as the process's own, which this test process does not own.
+    auto run = [&](const std::string &stderr_path) {
+        std::fflush(nullptr);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            const int in = ::open(body_path.c_str(), O_RDONLY);
+            const int out = ::open((dir.path() + "/stdout").c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+            const int err = ::open(stderr_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+            ::dup2(in, 0);
+            ::dup2(out, 1);
+            ::dup2(err, 2);
+            ::dup2(in, 3);
+            ::_exit(ws::request::run_updown({"up", "-file-fd", "3"}, cfg, 0));
+        }
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    };
+    const std::string busy = dir.path() + "/stderr-journal";
+    // Go's journal refusal (journal.go:177), the port's own class: a kill of
+    // an up leaves its journal, and that is another up, exit 75.
+    EXPECT_EQ(run(busy), 75);
+    const std::string busy_text = read_file(busy);
+    EXPECT_NE(busy_text.find("msg=\"project alpha: another up is running (journal " + journal +
+                             "): resource temporarily unavailable\""),
+              std::string::npos)
+        << busy_text;
+    EXPECT_NE(busy_text.find("exit=75\n"), std::string::npos) << busy_text;
+    lockf(holder, F_ULOCK, 0);
+    ::close(holder);
+}
+
+// The streams a client sends are bounded as Go bounds them: readClientFile
+// (maxRequest, daemon.go:1656-1675) for the project file and spool
+// (maxSpoolBytes, modules.go:241-274) for objects and modules. Before these
+// cases the command read all three into RAM with no bound and no idle cut.
+// Each sentence is Go's, from a probe of both daemons; the config carries a
+// one-second request_timeout_seconds so a stalled stream is cut in a second.
+TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string cfg_path = ws::test::write_corpus_config(dir.path());
+    auto loaded = ws::commands::load_config(cfg_path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    const ws::commands::EngineConfig cfg = *loaded;
+    ASSERT_EQ(cfg.request_timeout_seconds, 1);
+    const std::string project = "version: 1\nproject: alpha\n";
+    const std::string kOverSizeFile = "over-size-project-file";
+    const std::string kIdleFile = "idle-project-file";
+    struct Pipes {
+        int read_end = -1;
+        int write_end = -1;
+        /// TestProcess: this process's end of the pipe, never CLOEXEC. The
+        /// command's own end is a duplicate (CommandEnd), so nothing here
+        /// depends on the order the command's descriptors were made in.
+        int command_end() const {
+            int dup = ::fcntl(read_end, F_DUPFD_CLOEXEC, 10);
+            EXPECT_GE(dup, 0);
+            return dup;
+        }
+    };
+    auto make_pipe = [](const std::string &bytes) {
+        int fds[2] = {-1, -1};
+        EXPECT_EQ(::pipe2(fds, 0), 0);
+        if (!bytes.empty()) {
+            EXPECT_EQ(::write(fds[1], bytes.data(), bytes.size()), static_cast<ssize_t>(bytes.size()));
+        }
+        return Pipes{fds[0], fds[1]};
+    };
+    struct Answer {
+        int code = -1;
+        std::string stderr_text;
+        std::int64_t sent = 0;
+    };
+    // The command in a process of its own, its stdout and stderr on pipes
+    // this process reads: the command writes them as the process's own. A
+    // BURST is sent on the last descriptor from this process while the
+    // command runs, so a pipe's capacity does not bound what a client may
+    // send; the command's own refusal breaks the pipe and ends the burst.
+    auto run = [&](const std::vector<std::string> &argv, const std::vector<int> &fds,
+                   const std::int64_t burst = 0, const std::vector<int> &burst_fds = {}) {
+        std::fflush(nullptr);
+        int out_pipe[2] = {-1, -1};
+        int err_pipe[2] = {-1, -1};
+        EXPECT_EQ(::pipe2(out_pipe, 0), 0);
+        EXPECT_EQ(::pipe2(err_pipe, 0), 0);
+        Answer answer;
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            for (std::size_t i = 0; i < fds.size(); ++i) {
+                ::dup2(fds[i], static_cast<int>(i) + 3);
+            }
+            ::dup2(out_pipe[1], 1);
+            ::dup2(err_pipe[1], 2);
+            ::_exit(ws::request::run_updown(argv, cfg, 0));
+        }
+        ::close(out_pipe[1]);
+        ::close(err_pipe[1]);
+        std::thread sender;
+            if (burst > 0) {
+            // The pipe here is not O_CLOEXEC: the descriptor reaches the
+            // command, or the command sees EOF before the burst begins.
+            const int last = burst_fds.empty() ? fds.back() : burst_fds.back();
+            sender = std::thread([&answer, last, burst] {
+                const std::string chunk(1 << 20, '\0');
+                std::int64_t sent = 0;
+                // The burst's descriptor is this thread's own copy: the
+                // test's main thread closes its copy once the caller has
+                // forked, and a copy shared with it would close too.
+                std::fflush(nullptr);
+                const int mine = ::dup(last);
+                std::fprintf(stderr, "t: thread start fd %d mine %d\n", last, mine);
+                std::fflush(nullptr);
+                while (sent < burst) {
+                    const ssize_t n = ::write(mine, chunk.data(), chunk.size());
+                    if (sent == 0) {
+                        std::fprintf(stderr, "t: first write %zd %s\n", n, n < 0 ? std::strerror(errno) : ""); std::fflush(nullptr); raise(SIGSTOP);
+                        std::fflush(nullptr);
+                    }
+                    if (n <= 0) {
+                        break;
+                    }
+                    sent += n;
+                }
+                answer.sent = sent;
+                ::close(mine);
+            });
+        }
+        char buf[4096];
+        while (::read(out_pipe[0], buf, sizeof buf) > 0) {
+        }
+        for (;;) {
+            const ssize_t n = ::read(err_pipe[0], buf, sizeof buf);
+            if (n <= 0) {
+                break;
+            }
+            answer.stderr_text.append(buf, static_cast<std::size_t>(n));
+        }
+        ::close(out_pipe[0]);
+        ::close(err_pipe[0]);
+        if (sender.joinable()) {
+            sender.join();
+        }
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        answer.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        return answer;
+    };
+    struct Sigpipe {
+        void (*was)(int);
+        Sigpipe() : was(::signal(SIGPIPE, SIG_IGN)) {}
+        ~Sigpipe() { ::signal(SIGPIPE, was); }
+    } sigpipe;
+
+    {
+        // readClientFile: more than maxRequest (io.LimitReader(file, maxRequest+1));
+        // the bytes come from a file because a pipe takes 64 KiB at most unread.
+        const std::string bytes(64 * 1024 + 1, 'x');
+        const std::string path = dir(kOverSizeFile);
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+        const int in = ::open(path.c_str(), O_RDONLY);
+        ASSERT_GE(in, 0);
+        const Answer got = run({"up", "-file-fd", "3"}, {in});
+        ::close(in);
+        EXPECT_EQ(got.code, 2) << got.stderr_text;
+        EXPECT_NE(got.stderr_text.find("msg=\"up: project file larger than 65536 bytes\""), std::string::npos)
+            << got.stderr_text;
+    }
+    {
+        // readClientFile: errIdle after request_timeout_seconds.
+        const Pipes idle = make_pipe("");
+        const auto start = std::chrono::steady_clock::now();
+        const Answer got = run({"up", "-file-fd", "3"}, {idle.command_end()});
+        const long elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        ::close(idle.read_end);
+        ::close(idle.write_end);
+        EXPECT_EQ(got.code, 75) << got.stderr_text;
+        EXPECT_NE(got.stderr_text.find("msg=\"up: the client sent no project file bytes for 1s "
+                                       "(request_timeout_seconds); cut off\""),
+                  std::string::npos)
+            << got.stderr_text;
+        EXPECT_GE(elapsed, 900) << "the idle cut is request_timeout_seconds";
+    }
+    {
+        // spool: no byte for request_timeout_seconds is a refusal (75).
+        const Pipes file = make_pipe(project);
+        ::close(file.write_end);
+        const Pipes objects = make_pipe("");
+        const Answer got =
+            run({"up", "-file-fd", "3", "-objects-fd", "4"}, {file.command_end(), objects.command_end()});
+        ::close(file.read_end);
+        ::close(objects.read_end);
+        ::close(objects.write_end);
+        EXPECT_EQ(got.code, 75) << got.stderr_text;
+        EXPECT_NE(got.stderr_text.find("msg=\"receive objects: the client sent nothing for 1s "
+                                       "(request_timeout_seconds); cut off\""),
+                  std::string::npos)
+            << got.stderr_text;
+    }
+    {
+        // spool: more than maxSpoolBytes is a usage error (2); the client
+        // reaches the whole bound and one byte before the command refuses.
+        const Pipes file = make_pipe(project);
+        ::close(file.write_end);
+        const Pipes objects = make_pipe("");
+        const std::int64_t total = (16LL << 30) + 1;
+        const int file_end = file.command_end();
+        const Answer got = run({"up", "-file-fd", "3", "-objects-fd", "4"}, {file_end, objects.command_end()}, total,
+                               {objects.read_end});
+        std::fprintf(stderr, "t: sent %lld code %d\n", static_cast<long long>(got.sent), got.code);
+        std::fflush(nullptr);
+        ::close(file.read_end);
+        ::close(objects.read_end);
+        ::close(objects.write_end);
+        EXPECT_EQ(got.code, 2) << got.stderr_text;
+        EXPECT_NE(got.stderr_text.find("msg=\"receive objects: more than 17179869184 bytes\""), std::string::npos)
+            << got.stderr_text;
+        EXPECT_EQ(got.sent, total) << "the client sent " << got.sent << " of " << total;
+    }
+}
+
 TEST(ControlProtocol, SyntaxErrorsMatchGoUnmarshal) {
     const std::pair<const char *, const char *> rows[] = {
         {"{not json}", "parse request: invalid character 'n' looking for beginning of object key string"},
