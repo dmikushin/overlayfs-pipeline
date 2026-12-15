@@ -12,18 +12,21 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -43,12 +46,14 @@
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
+#include "core/lock.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
+#include "core/request_updown.hpp"
 #include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
@@ -82,6 +87,16 @@ constexpr int kExitTemporary = 75;
 // (usage_error, or main.go's audit.recorded state for a usage error: Go's
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
+volatile sig_atomic_t g_pin_child = -1;
+volatile sig_atomic_t g_pin_cancelled = 0;
+
+void pin_cancel(int) {
+    g_pin_cancelled = 1;
+    const sig_atomic_t child = g_pin_child;
+    if (child > 0) {
+        (void)::kill(static_cast<pid_t>(child), SIGTERM);
+    }
+}
 
 // logger.Error(err, "exit", code): main.go's deferred func, the record on the
 // client's stderr in slog's text format and in the audit log in slog's JSON
@@ -125,10 +140,6 @@ std::string json_string(const json::Value *field) {
         return {};
     }
     return field->str();
-}
-
-bool has_flag(const std::vector<std::string> &args, std::string_view name) {
-    return std::find(args.begin(), args.end(), name) != args.end();
 }
 
 json::Value sorted_object(std::vector<std::pair<std::string, json::Value>> fields) {
@@ -1330,29 +1341,20 @@ const std::string &invocation_id() {
 // them) before it exits. The error is the record's message, rendered as %v
 // of the interface holding the string: its bytes, - not Go's quote.
 void log_failure(std::string_view command, std::string_view message, int code) {
-    const std::string name(kProgramName);
-    const std::string clock = utc_rfc3339(sysx::realtime_clock().sec);
-    std::string line = "time=" + clock + " level=ERROR msg=\"";
-    for (char c : message) {
-        if (c == '\\' || c == '"') {
-            line.push_back('\\');
-            line.push_back(c);
-        } else if (c == '\n') {
-            line += "\\n";
-        } else {
-            line.push_back(c);
-        }
-    }
     // ops.go setupLogging: every record carries the invocation before the
     // pid, so the request's failure line reads
-    // "... component= workspaced op= head request= R invocation= I pid= P
-    // exit= N". This process is the invocation (it runs one request), and
-    // the invocation id is kept once per process, as Go's global is.
-    line += "\" component=" + name + " op=" + std::string(command) +
-            " request=" + sysx::get_env(control::kRequestEnv) + " invocation=" + invocation_id() +
-            " pid=" + std::to_string(sysx::get_pid()) + " exit=" + std::to_string(code) + "\n";
-    write_fd(STDERR_FILENO, line);
+    // "... component=workspaced op=head request=R invocation=I pid=P exit=N".
+    const std::string invocation = invocation_id();
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"op", std::string(command)},
+                                            {"request", sysx::get_env(control::kRequestEnv)},
+                                            {"invocation", invocation},
+                                            {"pid", std::to_string(sysx::get_pid())},
+                                            {"exit", std::to_string(code)}}));
 }
+
+std::string flag_usage(std::string_view command);
+int command_usage_error(std::string_view command, std::string_view message);
 
 int cmd_head(const EngineConfig &cfg) {
     auto head = read_head(cfg);
@@ -1365,7 +1367,15 @@ int cmd_head(const EngineConfig &cfg) {
 }
 
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const bool usage = has_flag(args, "-usage");
+    const RequestFlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("list"));
+        return 0;
+    }
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
+    }
+    const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
@@ -1478,7 +1488,15 @@ int cmd_ps(const EngineConfig &cfg) {
 }
 
 int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const bool as_json = has_flag(args, "-json");
+    const RequestFlagSet flags = parse_flags(args, {"config", "json"}, {"json"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("status"));
+        return 0;
+    }
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("status", flags.error.empty() ? "status takes no positional arguments" : flags.error);
+    }
+    const bool as_json = flags.bools.count("json") != 0 && flags.bools.at("json");
     std::vector<std::pair<std::string, json::Value>> fields;
     std::vector<std::pair<std::string, json::Value>> errs;
 
@@ -1813,42 +1831,7 @@ void fill_spares(const std::string &dir) {
 
 std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                       std::string_view level = "ERROR") {
-    auto value = [](std::string_view v) {
-        const auto printable = [](unsigned char c) { return c >= 0x20 && c != 0x7f; };
-        bool quote = v.empty();
-        for (const char ch : v) {
-            const unsigned char c = static_cast<unsigned char>(ch);
-            if (c == '"' || c == '=' || c == ' ' || !printable(c)) {
-                quote = true;
-                break;
-            }
-        }
-        if (!v.empty() && v.front() == '!') {
-            quote = true;
-        }
-        return quote ? go_quote(v) : std::string(v);
-    };
-    std::string line = "time=" + utc_rfc3339(sysx::realtime_clock().sec) + " level=" + std::string(level) +
-                       " msg=" + value(message);
-    for (const auto &[key, text] : attrs) {
-        line += " " + key + "=" + value(text);
-    }
-    line.push_back('\n');
-    return line;
-}
-
-// handler at level=ERROR, the WHOLE loader sentence as the message, the
-// program as "component" and exit=1. The loader's error reaches main.go:134's
-// final logger.Error(err.Error(), "exit", code) unclipped: clipClient is
-// argv.go's redaction of a command line, and a loader path is not one
-// (measured: the Go daemon on probe6.py's badquota fixture prints
-// msg="config loader: <path>: user_quota must be auto, required or off, got
-// \"sometimes\"" in full, probe6-review.log status-json-badquota). Go's loader
-// logs through the package logger before dispatch runs, so there is no op,
-// request or invocation.
-std::string config_loader_record(const EngineConfig &cfg, std::string_view sentence) {
-    (void)cfg;
-    return slog_text(sentence, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+    return slog_text_line(message, attrs, level);
 }
 
 // The Go error's text of a command that failed: the deferred func's record
@@ -2015,52 +1998,41 @@ std::string g_invocation;
 std::string g_op;
 EngineConfig *g_log_cfg = nullptr;
 
-std::string now_rfc3339() {
-    const auto clock = sysx::realtime_clock();
-    return rfc3339_nano(clock.sec, static_cast<int32_t>(clock.nsec));
-}
-
-// slog's TextHandler value: bare when every byte is 0x21..0x7E and none is '=',
-// otherwise the JSON-quoted form (NEEDS_QUOTE in log/slog/handler.go). An empty
-// value is quoted.
-std::string text_value(std::string_view text) {
-    bool quote = text.empty();
-    for (unsigned char c : text) {
-        if (c < 0x21 || c > 0x7E || c == '=') {
-            quote = true;
-            break;
-        }
-    }
-    return quote ? slog_json_string(text) : std::string(text);
-}
-
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
+void log_info(std::string_view message, std::string_view snapshot) {
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, {"snapshot", std::string(snapshot)}},
+                                           "INFO"));
+}
+
+void log_cancelled(int exit_code) {
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO, slog_text_line("cancelled",
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, {"after", g_last_error},
+                                            {"exit", std::to_string(exit_code)}},
+                                           "INFO"));
+}
+
 void log_error(int exit_code) {
-    const std::string when = now_rfc3339();
     const int pid = sysx::get_pid();
     const std::vector<std::pair<std::string, std::string>> base = {
-        {"component", std::string(kProgramName)},
-        {"op", g_op},
-        {"request", g_request_id},
-        {"invocation", g_invocation},
-        {"pid", std::to_string(pid)},
+        {"component", std::string(kProgramName)}, {"op", g_op},       {"request", g_request_id},
+        {"invocation", g_invocation},            {"pid", std::to_string(pid)}, {"exit", std::to_string(exit_code)},
     };
-    std::string text = "time=" + text_value(when) + " level=ERROR msg=" + text_value(g_last_error);
-    for (const auto &item : base) {
-        text += " " + item.first + "=" + text_value(item.second);
-    }
-    text += " exit=" + std::to_string(exit_code) + "\n";
-    write_fd(STDERR_FILENO, text);
+    write_fd(STDERR_FILENO, slog_text_line(g_last_error, base));
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"ERROR\",\"msg\":" + slog_json_string(g_last_error);
-    for (const auto &item : base) {
-        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
-    }
-    line += ",\"exit\":" + std::to_string(exit_code) + "}\n";
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Error, g_last_error,
+                                               {Attr::integer("exit", exit_code)});
     auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
                                  static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                  std::chrono::milliseconds{5000});
@@ -2093,21 +2065,8 @@ const json::Value *field_of(const RecordFields &fields, std::string_view key) {
     return nullptr;
 }
 
-/// The flags of one command line as main.go's flag package parses them.
-struct FlagSet {
-    std::map<std::string, std::string> values;
-    std::vector<std::string> positional;
-    std::string error;
-    bool help = false;
-};
-
-/// parse_flags parses ARGV as Go's flag package does for a flag set that
-/// defines only DEFINED (those in BOOLS take no value): -NAME VALUE,
-/// -NAME=VALUE, --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is
-/// ErrHelp; a flag the set does not define and a flag given twice are errors
-/// (the set is the command's, so both are its usage errors).
-FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
-                    const std::vector<std::string> &bools);
+/// parse_flags is declared in commands.hpp so control_sweep uses the same Go
+/// flag semantics as every request-child command.
 
 /// usageError for one command (main.go:560-561, ops.go:35): the message Go
 /// returned, which main.go's deferred func records.
@@ -3163,6 +3122,15 @@ std::string shown_command(const RequestSummary &summary, bool full) {
     return out + " (" + go_sprint(count == nullptr ? null : *count) + " arguments; -full-argv shows them)";
 }
 
+// Go queues full-argv's disclosure to its asynchronous audit sink before
+// readAudit. That read cannot observe the just-queued item; this C++ writer
+// appends synchronously, so both readers must explicitly exclude this process's
+// disclosure record.
+bool own_full_argv_disclosure(const RecordFields &fields, bool full, std::string_view subject) {
+    return full && field_str(fields, "msg") == "full argv disclosed" && field_str(fields, "event") == "full_argv" &&
+           field_str(fields, "subject") == subject && field_str(fields, "invocation") == g_invocation;
+}
+
 /// logsOfRequest (explain.go): every audit record of request ID (command
 /// lines redacted unless FULL), then its transcript.
 int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
@@ -3180,7 +3148,7 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
     }
     std::vector<RecordFields> records;
     auto read = read_audit(cfg, [&](const RecordFields &fields) {
-        if (field_str(fields, "request") == id) {
+        if (field_str(fields, "request") == id && !own_full_argv_disclosure(fields, full, id)) {
             records.push_back(fields);
         }
     });
@@ -3339,24 +3307,60 @@ int show_config(const EngineConfig &cfg, const std::string &name) {
 /// usageError for one command (main.go:560-561, ops.go:35): the message alone,
 /// which main.go's deferred func records. Measured on the daemon: a bad
 /// positional answers with the message only, no usage text.
+std::string flag_usage(std::string_view command) {
+    if (command == "config") {
+        return "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "logs") {
+        return "Usage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "status") {
+        return "Usage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -json\n    \tprint one JSON object\n";
+    }
+    if (command == "list") {
+        return "Usage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -usage\n    \tadd size and inode columns (scans active uppers)\n";
+    }
+    if (command == "explain") {
+        return "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n";
+    }
+    return {};
+}
+
 int command_usage_error(std::string_view command, std::string_view message) {
     (void)command;
     g_last_error = std::string(message);
     return kExitUsage;
 }
 
-/// parse_flags parses ARGV as Go's flag package does for a flag set DEFINING
-/// only DEFINED (those in BOOLS take no value): -NAME VALUE, -NAME=VALUE,
-/// --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is ErrHelp; a flag the
-/// set does not define and a flag given twice are errors, as the set is the
-/// command's and has no other.
-FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
+/// parse_flags implements flag.RequestFlagSet.Parse with ContinueOnError for the
+/// supplied definitions. Go accepts one or two leading dashes, stops at the
+/// first positional argument, and lets a defined flag be set repeatedly.
+} // namespace
+
+RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                     const std::vector<std::string> &bools) {
-    FlagSet out;
-    const auto is_defined = [&defined](const std::string &n) {
-        return std::find(defined.begin(), defined.end(), n) != defined.end();
+    RequestFlagSet out;
+    const auto is_defined = [&defined](const std::string &name) {
+        return std::find(defined.begin(), defined.end(), name) != defined.end();
     };
-    std::set<std::string> seen;
+    const auto is_bool = [&bools](const std::string &name) {
+        return std::find(bools.begin(), bools.end(), name) != bools.end();
+    };
+    const auto parse_bool = [](std::string_view value) -> std::optional<bool> {
+        if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
+            return true;
+        }
+        if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") {
+            return false;
+        }
+        return std::nullopt;
+    };
     std::size_t i = 0;
     for (; i < argv.size(); ++i) {
         const std::string &arg = argv[i];
@@ -3364,85 +3368,70 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
             ++i;
             break;
         }
-        if (arg.size() < 2 || arg[0] != '-') {
+        if (arg.size() < 2 || arg[0] != '-' || arg == "-") {
             break;
         }
         std::string name = arg.substr(1);
-        bool dashed = false;
         if (!name.empty() && name[0] == '-') {
-            dashed = true;
             name.erase(0, 1);
-            if (name.empty()) {
-                break; // "--" alone was handled above; a lone "--x" is a flag
-            }
-            if (!is_defined(name) && name.find('=') == std::string::npos) {
-                break;
-            }
+        }
+        if (name.empty() || name[0] == '-' || name[0] == '=') {
+            out.error = "bad flag syntax: " + arg;
+            return out;
         }
         std::string value;
         bool has_value = false;
-        const auto eq = name.find('=');
-        if (eq != std::string::npos) {
-            value = name.substr(eq + 1);
-            name = name.substr(0, eq);
+        if (const std::size_t equal = name.find('=', 1); equal != std::string::npos) {
+            value = name.substr(equal + 1);
+            name.resize(equal);
             has_value = true;
         }
         if (!is_defined(name)) {
-            if (!dashed && !has_value && (name == "h" || name == "help")) {
+            if (name == "h" || name == "help") {
                 out.help = true;
                 return out;
             }
             out.error = "flag provided but not defined: -" + name;
             return out;
         }
-        if (seen.count(name) != 0) {
-            out.error = "flag redefined: " + name;
-            return out;
-        }
-        seen.insert(name);
-        const bool is_bool = std::find(bools.begin(), bools.end(), name) != bools.end();
-        if (!has_value) {
-            if (is_bool) {
-                value = "true";
-            } else {
-                if (i + 1 >= argv.size()) {
-                    out.error = "flag needs an argument: -" + name;
-                    return out;
-                }
-                value = argv[++i];
+        if (is_bool(name)) {
+            const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
+            if (!parsed) {
+                out.error = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error";
+                return out;
             }
+            out.bools[name] = *parsed;
+            continue;
         }
-        out.values[name] = value;
+        if (!has_value) {
+            if (i + 1 == argv.size()) {
+                out.error = "flag needs an argument: -" + name;
+                return out;
+            }
+            value = argv[++i];
+        }
+        out.values[name] = std::move(value);
     }
-    for (; i < argv.size(); ++i) {
-        out.positional.push_back(argv[i]);
-    }
+    out.positional.insert(out.positional.end(), argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
     return out;
 }
+
+namespace {
 
 /// logger_warn: a WARN record through auditLogger after the request's own
 /// attributes (component, op, request, invocation, pid). auditLogger is not
 /// the client logger, so this writes JSONL only.
 void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
-    const std::string when = now_rfc3339();
-    const std::vector<std::pair<std::string, std::string>> base = {
-        {"component", std::string(kProgramName)},
-        {"op", g_op},
-        {"request", g_request_id},
-        {"invocation", g_invocation},
-        {"pid", std::to_string(sysx::get_pid())},
-    };
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"WARN\",\"msg\":" + slog_json_string(message);
-    for (const auto &item : base) {
-        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
-    }
+    std::vector<Attr> record_attrs;
+    record_attrs.reserve(attrs.size());
     for (const auto &item : attrs) {
-        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
+        record_attrs.push_back(Attr::str(item.first, item.second));
     }
-    line += "}\n";
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, sysx::get_pid(), true};
+    const std::string line = audit_json_record(identity, Level::Warn, message, record_attrs);
     auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
                                  static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                  std::chrono::milliseconds{5000});
@@ -3458,11 +3447,14 @@ void logger_warn(std::string_view message, const std::vector<std::pair<std::stri
 // when there is no record), or every stored project's file in name order,
 // each named on stderr when it does not load.
 int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const FlagSet flags = parse_flags(args, {"config", "project"}, {});
+    const RequestFlagSet flags = parse_flags(args, {"config", "project"}, {});
     if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("config"));
+        g_recorded = true;
         return 0;
     }
     if (!flags.error.empty()) {
+        write_fd(STDERR_FILENO, flags.error + "\n" + flag_usage("config"));
         return command_usage_error("config", flags.error);
     }
     if (!flags.positional.empty()) {
@@ -3475,11 +3467,11 @@ int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // request and its transcript (logsOfRequest); logs -project P, the log's last
 // 200 records about P (git_source.go logs); logs, all of the last 200.
 int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const FlagSet flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+    const RequestFlagSet flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
     if (flags.help) {
         return 0;
     }
-    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    const bool full = flags.bools.count("full-argv") != 0 && flags.bools.at("full-argv");
     // main.go gives a read-only logs request no audit logger, except that
     // -full-argv must audit both its disclosure and a possible failure.
     if (full) {
@@ -3507,18 +3499,12 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // whose records mention one full commit id. It is read-only unless -full-argv
 // deliberately discloses service-only argv data.
 int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const FlagSet flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
-    if (flags.help) {
-        return 0;
-    }
-    if (!flags.error.empty()) {
-        return command_usage_error("explain", flags.error);
-    }
+    const RequestFlagSet flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
     if (flags.positional.size() != 1 || !(request_id_ok(flags.positional[0]) || oid_pattern(flags.positional[0]))) {
         return command_usage_error("explain", "explain takes one request id (12 hex digits), or one full commit id");
     }
     const std::string key = flags.positional[0];
-    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    const bool full = flags.bools.count("full-argv") != 0 && flags.bools.at("full-argv");
     std::map<std::string, std::vector<std::string>> full_args;
     if (full) {
         // explain.go records disclosure before attempting to read the protected
@@ -3536,7 +3522,7 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
     std::vector<std::string> carried;
     auto read = read_audit(cfg, [&](const RecordFields &fields) {
         const std::string id = field_str(fields, "request");
-        if (id.empty()) {
+        if (id.empty() || own_full_argv_disclosure(fields, full, key)) {
             return;
         }
         by_id[id].push_back(fields);
@@ -3630,6 +3616,113 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // dropped here: the same child, one line. It is Go's line for the request,
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
+int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
+    // request_main parsed pin's flags before setupLogging, as Go does.
+    // flag.Parse consumes the first -- before dispatch gives pin its positionals.
+    if (flags.positional.size() < 3 || flags.positional[1] != "--") {
+        g_last_error = "pin requires NAME -- command [args...]";
+        return kExitUsage;
+    }
+    const std::string &name = flags.positional[0];
+    static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
+    static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
+    if (!std::regex_match(name, snapshot_name) || std::regex_search(name, managed_name)) {
+        g_last_error = "snapshot name \"" + clip_client(name) +
+                       "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
+                       "prefix (build-, ckpt-, arch-, rest-)";
+        return kExitUsage;
+    }
+    struct sigaction action {};
+    struct sigaction old_term {};
+    struct sigaction old_int {};
+    action.sa_handler = pin_cancel;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (::sigaction(SIGTERM, &action, &old_term) < 0 || ::sigaction(SIGINT, &action, &old_int) < 0) {
+        g_last_error = "sigaction: " + std::string(std::strerror(errno));
+        return kExitFailure;
+    }
+    g_pin_cancelled = 0;
+    const auto restore_signals = [&] {
+        (void)::sigaction(SIGTERM, &old_term, nullptr);
+        (void)::sigaction(SIGINT, &old_int, nullptr);
+    };
+    const std::string lease_dir = join_path(cfg.state, "leases");
+    if (auto made = mkdir_all_0700(lease_dir); !made) {
+        restore_signals();
+        g_last_error = "mkdir " + lease_dir + ": " + made.error().to_string();
+        return kExitFailure;
+    }
+    const std::string lease = join_path(lease_dir, name + ".lease");
+    log_info("pinned", name);
+    auto held = lock_verified(lease, LockMode::Shared, std::chrono::seconds{cfg.lock_timeout_seconds}, "lease " + name);
+    if (g_pin_cancelled != 0) {
+        restore_signals();
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    if (!held) {
+        restore_signals();
+        g_last_error = held.error().to_string();
+        return held.error().errno_value == ETIMEDOUT ? 75 : kExitFailure;
+    }
+    std::vector<std::string> command(flags.positional.begin() + 2, flags.positional.end());
+    if (g_pin_cancelled != 0) {
+        restore_signals();
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
+    if (!child) {
+        restore_signals();
+        std::string reason = std::strerror(child.error());
+        std::transform(reason.begin(), reason.end(), reason.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        g_last_error = "fork/exec " + command[0] + ": " + reason;
+        return kExitFailure;
+    }
+    g_pin_child = static_cast<sig_atomic_t>(*child);
+    int status = 0;
+    bool killed_after_delay = false;
+    std::optional<std::chrono::steady_clock::time_point> cancel_at;
+    for (;;) {
+        const pid_t waited = ::waitpid(*child, &status, WNOHANG);
+        if (waited == *child || (waited < 0 && errno != EINTR)) {
+            break;
+        }
+        if (g_pin_cancelled != 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!cancel_at.has_value()) {
+                cancel_at = now;
+            } else if (now - *cancel_at >= std::chrono::seconds{cfg.cleanup_timeout_seconds}) {
+                (void)::kill(*child, SIGKILL);
+                killed_after_delay = true;
+            }
+        }
+        const timespec pause{0, 10'000'000};
+        (void)::nanosleep(&pause, nullptr);
+    }
+    g_pin_child = -1;
+    restore_signals();
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        if (g_pin_cancelled != 0) {
+            g_last_error = "exit status " + std::to_string(WEXITSTATUS(status));
+        }
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        const int signal = WTERMSIG(status);
+        const char *name = signal == SIGKILL ? "killed" : signal == SIGTERM ? "terminated" : ::strsignal(signal);
+        g_last_error = "signal: " + std::string(name);
+        return kExitFailure;
+    }
+    if (g_pin_cancelled != 0 || killed_after_delay) {
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : kExitFailure;
+}
+
 int cmd_sweep(const std::vector<std::string> &argv) {
     const std::string id = sysx::get_env(control::kRequestEnv);
     const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
@@ -3652,17 +3745,17 @@ std::string remove_usage() {
 
 int remove_usage_error(std::string_view message) {
     write_fd(STDERR_FILENO, std::string(message) + "\n" + remove_usage());
-    const std::string when = now_rfc3339();
-    write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
-                             " component=" + std::string(kProgramName) + " exit=2\n");
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"exit", "2"}}));
     return kExitUsage;
 }
 
-int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
+int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     if (flags.positional.size() != 1) {
-        return command_usage_error("remove", "remove requires exactly one snapshot name");
+        g_last_error = "remove requires exactly one snapshot name";
+        return kExitUsage;
     }
-    const bool apply = flags.values.count("apply") != 0 && flags.values.at("apply") == "true";
+    const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
@@ -3677,21 +3770,19 @@ int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
         write_fd(STDOUT_FILENO, "would remove " + snapshot + " (committed leaf, unprotected); rerun with -apply\n");
         return 0;
     }
-    const std::string when = now_rfc3339();
     const std::string invocation = g_invocation;
-    const std::string pid = std::to_string(sysx::get_pid());
-    const std::string text = "time=" + text_value(when) + " level=INFO msg=\"snapshot removed\" component=" +
-                             std::string(kProgramName) + " op=remove request=" + g_request_id +
-                             " invocation=" + invocation + " pid=" + pid + " snapshot=" + text_value(removed->name) +
-                             " parent=" + text_value(removed->parent) + "\n";
-    write_fd(STDERR_FILENO, text);
+    write_fd(STDERR_FILENO, slog_text_line("snapshot removed",
+                                           {{"component", std::string(kProgramName)}, {"op", "remove"},
+                                            {"request", g_request_id}, {"invocation", invocation},
+                                            {"pid", std::to_string(sysx::get_pid())}, {"snapshot", removed->name},
+                                            {"parent", removed->parent}},
+                                           "INFO"));
     if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
-        const std::string line = "{\"time\":" + slog_json_string(when) +
-                                 ",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"" +
-                                 std::string(kProgramName) + "\",\"op\":\"remove\",\"request\":" +
-                                 slog_json_string(g_request_id) + ",\"invocation\":" + slog_json_string(invocation) +
-                                 ",\"pid\":" + slog_json_string(pid) + ",\"snapshot\":" +
-                                 slog_json_string(removed->name) + ",\"parent\":" + slog_json_string(removed->parent) + "}\n";
+        const LogIdentity identity{std::string(kProgramName), "remove", g_request_id, invocation,
+                                   sysx::get_pid(), true};
+        const std::string line = audit_json_record(identity, Level::Info, "snapshot removed",
+                                                   {Attr::str("snapshot", removed->name),
+                                                    Attr::str("parent", removed->parent)});
         auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
                                      static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                      std::chrono::milliseconds{5000});
@@ -3721,61 +3812,89 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // main.go parses remove's flags before loadConfig and setupLogging. Flag
-    // refusals therefore have neither a request banner nor a request-id record;
-    // -h/-help prints only Go flag's usage and exits successfully.
-    FlagSet remove_flags;
+    // main.go parses every command's flag set before loadConfig and
+    // setupLogging. A flag refusal therefore prints no request banner.
+    RequestFlagSet early_flags;
+    std::string early_usage;
     if (command == "remove") {
-        remove_flags = parse_flags(args, {"apply", "config"}, {"apply"});
-        if (remove_flags.help) {
-            write_fd(STDERR_FILENO, remove_usage());
-            return 0;
-        }
-        if (!remove_flags.error.empty()) {
-            return remove_usage_error(remove_flags.error);
-        }
+        early_flags = parse_flags(args, {"apply", "config"}, {"apply"});
+        early_usage = remove_usage();
+    } else if (command == "sweep") {
+        early_flags = parse_flags(args, {"config", "apply", "everything"}, {"apply", "everything"});
+        early_usage = "Usage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
+                      "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+                      "  -everything\n    \tallow a sweep with no roots at all\n";
+    } else if (command == "config") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage("config");
+    } else if (command == "logs") {
+        early_flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+        early_usage = flag_usage("logs");
+    } else if (command == "status") {
+        early_flags = parse_flags(args, {"config", "json"}, {"json"});
+        early_usage = flag_usage("status");
+    } else if (command == "list") {
+        early_flags = parse_flags(args, {"config", "usage"}, {"usage"});
+        early_usage = flag_usage("list");
+    } else if (command == "explain") {
+        early_flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
+        early_usage = flag_usage("explain");
     }
+    if (command == "pin") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
+    if (!early_usage.empty() && early_flags.help) {
+        write_fd(STDERR_FILENO, early_usage);
+        return 0;
+    }
+    if (!early_usage.empty() && !early_flags.error.empty()) {
+        if (command == "remove") {
+            return remove_usage_error(early_flags.error);
+        }
+        write_fd(STDERR_FILENO, early_flags.error + "\n" + early_usage);
+        write_fd(STDERR_FILENO, slog_text_line(early_flags.error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
+    const RequestFlagSet &remove_flags = early_flags;
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
-                                        ? remove_flags.values.at("config")
+    const std::string config_path = early_flags.values.count("config") != 0 &&
+                                            !early_flags.values.at("config").empty()
+                                        ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
-    auto cfg = load_config_or_refusal(config_path);
+    auto cfg = load_config(config_path);
+    // main.go's status plus readOnlyHelped commands load through
+    // loadConfigBounded. That helper adds exactly one outer "config loader:"
+    // only when its fs-read operation could not read the file; parseConfig's
+    // refusal remains unchanged.
+    const bool bounded_config = command == "status" || command == "ps" || command == "list" ||
+                                command == "head" || command == "config" || command == "logs" || command == "explain";
     if (!cfg) {
-        // Go's config loader returns its original os.PathError through main's
-        // deferred logger. The older request-child wording is retained for the
-        // other commands; remove now follows its Go flag/config sequence.
-        if (command == "remove" && cfg.error().starts_with("commands: read config ") &&
-            cfg.error().ends_with(": no such file")) {
-            const std::string message = "config loader: read " + config_path + ": open " + config_path +
-                                        ": no such file or directory";
-            write_fd(STDERR_FILENO, slog_text(message, {{"component", std::string(kProgramName)},
-                                                        {"exit", std::to_string(kExitFailure)}}));
-        } else {
-            write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        std::string error = cfg.error();
+        if (bounded_config && error.starts_with("config loader: read ")) {
+            error = "config loader: " + error;
         }
-        return kExitFailure;
-    }
-    if (!cfg->error.empty()) {
-        write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
+        write_fd(STDERR_FILENO, config_refusal_text(error));
         return kExitFailure;
     }
     // main.go keeps setupLogging on its discard logger for every read-only
     // command. logs -full-argv enables its audit sink in cmd_logs because
     // revealing argv is itself an audited disclosure.
     g_log_cfg = nullptr;
-    const bool read_only = command == "status" || command == "ps" || command == "list" ||
-                           command == "head" || command == "config" || command == "logs" || command == "explain";
+    const bool read_only = bounded_config;
     if (!read_only) {
         g_log_cfg = &*cfg;
     }
     // main.go enables the audit sink before dispatch for any -full-argv
     // request, so even an argument or service-only-file refusal is recorded.
     if (command == "logs" || command == "explain") {
-        const FlagSet disclosure = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
-        if (disclosure.values.count("full-argv") != 0 && disclosure.values.at("full-argv") == "true") {
+        const RequestFlagSet disclosure = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+        if (disclosure.bools.count("full-argv") != 0 && disclosure.bools.at("full-argv")) {
             g_log_cfg = &*cfg;
         }
     }
@@ -3803,6 +3922,8 @@ int request_main(int argc, char **argv) {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
         code = cmd_logs(*cfg, args);
+    } else if (command == "pin") {
+        code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
     } else if (command == "sweep") {
@@ -3814,15 +3935,22 @@ int request_main(int argc, char **argv) {
         request.insert(request.end(), args.begin(), args.end());
         code = cmd_sweep(request);
         g_recorded = true;
+    } else if (ws::request::handles(command)) {
+        std::vector<std::string> updown_argv;
+        updown_argv.push_back(command);
+        updown_argv.insert(updown_argv.end(), args.begin(), args.end());
+        return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // explain's usageError is returned to main.go's deferred logger and must
-    // reach the client and audit sink; remove keeps its own usage record.
-    if (code == kExitUsage && command != "remove" && command != "explain") {
-        g_recorded = true;
-    }
+    // Flag-parser refusals returned before setupLogging. Command argument
+    // refusals reach main.go's deferred logger; pin has its own audited usage
+    // error path through the same deferred record.
     if (code != 0 && !g_recorded) {
+        if (g_pin_cancelled != 0) {
+            log_cancelled(code);
+            return code;
+        }
         // A command that failed without naming its error leaves main.go's
         // dispatch no error of its own, so the deferred func's record carries
         // the exit status (logger.Error(err, "exit", code)). A command that
@@ -3841,178 +3969,47 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "explain" || name == "sweep" || name == "remove";
+           name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "pin";
 }
 
-// fill_config reads the fields of PARSED into a config at PATH and says whether
-// the document is complete enough to run a command. The flow below is one
-// sequence: load_config raises the whole floor on top of it, and
-// load_config_or_refusal returns it with the loader's own refusal inside.
-struct Filled {
+EngineConfig engine_config(const ControlConfig &source) {
     EngineConfig cfg;
-    /// Every field a request needs (the paths, the thresholds) was present and
-    /// of its type, so a command can run even though validate refuses the
-    /// document for a value it does not accept (user_quota=sometimes).
-    bool complete = false;
-};
-
-Filled fill_config(const json::Value &parsed, std::string path) {
-    EngineConfig cfg;
-    cfg.path = std::move(path);
-    cfg.root = json_string(parsed.field("root"));
-    cfg.socket = json_string(parsed.field("socket"));
-    cfg.state = json_string(parsed.field("state"));
-    cfg.view = json_string(parsed.field("view"));
-    cfg.projects = json_string(parsed.field("projects"));
-    cfg.log_file = json_string(parsed.field("log_file"));
-    cfg.previous_log_file = json_string(parsed.field("previous_log_file"));
-    cfg.user_quota = json_string(parsed.field("user_quota"));
-    const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
-    const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
-    cfg.min_free_bytes = min_free < 0 ? 0 : static_cast<uint64_t>(min_free);
-    cfg.max_backend_bytes = max_backend < 0 ? 0 : static_cast<uint64_t>(max_backend);
-    if (const json::Value *paths = parsed.field("project_paths");
-        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
-        for (const json::Value &item : paths->array()) {
-            if (item.kind() == json::Value::Kind::String) {
-                cfg.project_paths.push_back(item.str());
-            }
-        }
-    }
-    cfg.log_max_bytes = static_cast<uint64_t>(json_int(parsed.field("log_max_bytes"), 0));
-    cfg.log_keep = static_cast<uint64_t>(json_int(parsed.field("log_keep"), 0));
-    // The recovery pass's two timers (journal.go). A key the file does not
-    // name is Go's struct zero, which validate refuses (< 1) exactly as it
-    // refuses any other zero, so no default is invented here.
-    const int64_t reap = json_int(parsed.field("reap_interval_seconds"), 0);
-    cfg.reap_interval_seconds = reap < 0 ? 0 : static_cast<int>(reap);
-    const int64_t lock_timeout = json_int(parsed.field("lock_timeout_seconds"), 0);
-    cfg.lock_timeout_seconds = lock_timeout < 0 ? 0 : static_cast<int>(lock_timeout);
-    const auto string_field = [&parsed](const char *name) {
-        const json::Value *field = parsed.field(name);
-        return field == nullptr || field->kind() == json::Value::Kind::String;
-    };
-    const auto int_field = [&parsed](const char *name) {
-        const json::Value *field = parsed.field(name);
-        return field == nullptr || field->kind() == json::Value::Kind::Int;
-    };
-    bool complete = true;
-    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "previous_log_file", "user_quota"}) {
-        complete = complete && string_field(name);
-    }
-    for (const char *name : {"min_free_bytes", "max_backend_bytes", "log_max_bytes", "log_keep"}) {
-        complete = complete && int_field(name);
-    }
-    if (const json::Value *paths = parsed.field("project_paths");
-        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
-        for (const json::Value &item : paths->array()) {
-            complete = complete && item.kind() == json::Value::Kind::String;
-        }
-    }
-    return Filled{std::move(cfg), complete};
-}
-
-
-std::expected<EngineConfig, std::string> load_config(std::string path) {
-    bool missing = false;
-    const std::string body = read_file(path, &missing);
-    if (missing || body.empty()) {
-        return std::unexpected("commands: read config " + path + ": " +
-                               (missing ? std::string("no such file") : std::string("empty")));
-    }
-    auto parsed = json::parse(body);
-    if (!parsed || !parsed->is_object()) {
-        return std::unexpected("commands: parse config " + path + ": " +
-                               (parsed ? std::string("not an object") : parsed.error()));
-    }
-    EngineConfig cfg = fill_config(*parsed, std::move(path)).cfg;
-    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
-        return std::unexpected("commands: config " + cfg.path + ": min_free_bytes and max_backend_bytes must be >= 0");
-    }
-    // Config.validate (config.go): user_quota is one of the three values.
-    // Refused here, as Go's config loader refuses it.
-    if (cfg.user_quota != "auto" && cfg.user_quota != "required" && cfg.user_quota != "off") {
-        // The sentence is not clipped here nor in config_loader_record: the
-        // record carries the whole loader error.
-        EngineConfig refused = cfg;
-        refused.error = "config loader: " + cfg.path +
-                        ": user_quota must be auto, required or off, got " + go_quote(cfg.user_quota);
-        refused.error_record = config_loader_record(cfg, refused.error);
-        return refused;
-    }
-    if (cfg.root.empty() || cfg.state.empty() || cfg.socket.empty() || cfg.view.empty()) {
-        return std::unexpected("commands: config " + cfg.path + " is missing root, socket, state or view");
-    }
+    cfg.path = source.path;
+    cfg.root = source.root;
+    cfg.socket = source.socket;
+    cfg.state = source.state;
+    cfg.view = source.view;
+    cfg.projects = source.projects;
+    cfg.log_file = source.log_file;
+    cfg.previous_log_file = source.previous_log_file;
+    cfg.user_quota = source.user_quota;
+    cfg.min_free_bytes = source.min_free_bytes;
+    cfg.max_backend_bytes = source.max_backend_bytes;
+    cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
+    cfg.log_keep = static_cast<uint64_t>(source.log_keep);
+    cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
+    cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
+    cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
+    cfg.project_paths = source.project_paths;
+    cfg.control = source.control;
+    cfg.line_max_bytes = source.line_max_bytes;
+    cfg.request_timeout_seconds = source.request_timeout_seconds;
     return cfg;
 }
 
-std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path) {
-    // load_config without the raised floor: a document validate refuses still
-    // carries every path the request needs, so the loader's error goes into
-    // EngineConfig::error instead of replacing the document. The document is
-    // read ONCE here (field by field), so a file that changes underneath a run
-    // cannot make the document and its refusal disagree.
-    bool missing = false;
-    const std::string body = read_file(path, &missing);
-    if (missing || body.empty()) {
-        return std::unexpected("commands: read config " + path + ": " +
-                               (missing ? std::string("no such file") : std::string("empty")));
+std::expected<EngineConfig, std::string> load_config(std::string path) {
+    auto loaded = load_control_config(path);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
     }
-    auto parsed = json::parse(body);
-    if (!parsed || !parsed->is_object()) {
-        return std::unexpected("commands: parse config " + path + ": " +
-                               (parsed ? std::string("not an object") : parsed.error()));
-    }
-    Filled filled = fill_config(*parsed, std::move(path));
-    if (!filled.complete) {
-        // A field a command reads has the wrong type: Go's encoding/json fails
-        // the load, and there is no document to run that command with.
-        return std::unexpected("config loader: " + filled.cfg.path + ": a field has the wrong type");
-    }
-    // The two numeric fields validate refuses at their floor (config.go
-    // validate): Go's loader returns validate's sentence, and Go's daemon
-    // start (loadConfig) exits with it before it serves. The refusal goes into
-    // the document like the quota's, so a server started over this document
-    // has the reason for its stderr and runs no pass (serve()).
-    std::vector<std::string> numeric;
-    if (filled.cfg.lock_timeout_seconds < 1) {
-        numeric.push_back("lock_timeout_seconds must be at least 1");
-    }
-    if (filled.cfg.reap_interval_seconds < 1) {
-        numeric.push_back("reap_interval_seconds must be at least 1");
-    }
-    if (!numeric.empty()) {
-        std::string sentence;
-        for (const std::string &problem : numeric) {
-            sentence += sentence.empty() ? problem : "; " + problem;
-        }
-        filled.cfg.error = "config loader: " + filled.cfg.path + ": " + sentence;
-        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
-        return filled.cfg;
-    }
-    // The refusal in the order validate checks it (config.go validate).
-    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
-        return std::unexpected("commands: config " + filled.cfg.path +
-                               ": min_free_bytes and max_backend_bytes must be >= 0");
-    }
-    const std::string &quota = filled.cfg.user_quota;
-    if (quota != "auto" && quota != "required" && quota != "off") {
-        filled.cfg.error = "config loader: " + filled.cfg.path +
-                           ": user_quota must be auto, required or off, got " + go_quote(quota);
-        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
-    } else if (filled.cfg.root.empty() || filled.cfg.state.empty() || filled.cfg.socket.empty() ||
-               filled.cfg.view.empty()) {
-        return std::unexpected("commands: config " + filled.cfg.path + " is missing root, socket, state or view");
-    }
-    return filled.cfg;
+    return engine_config(*loaded);
 }
 
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
     // Go's dispatch runs loadConfig (validate included) before daemon(), so any
-    // refusal stops the start; serve() exits 1 on this error (ruling R19). A
-    // document rewritten under a running server is re-read by each request
-    // child and refused per request, as Go's request child does.
-    return load_config_or_refusal(path);
+    // refusal stops the start; serve() exits 1 on this error. A request child
+    // uses this same loader again when it reads a changed document.
+    return load_config(path);
 }
 
 namespace {
@@ -4724,5 +4721,3 @@ void RecoveryRunner::stop() {
 }
 
 } // namespace ws::commands
-
-

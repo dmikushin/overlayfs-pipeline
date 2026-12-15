@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "remove",
+    "---x"
+  ],
+  "audit": "",
+  "exit": 2,
+  "stderr": "bad flag syntax: ---x\nUsage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=<time> level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+  "stdout": ""
+}

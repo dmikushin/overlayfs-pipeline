@@ -79,6 +79,11 @@ std::string json_float_text(double value);
 /// A 12-hex id (ops.go newID()[:12]), for an argv record's ref.
 std::string new_short_id();
 
+/// The local civil RFC3339Nano timestamp slog's JSONHandler writes for a
+/// record. setupLogging does not force UTC, so an audit record carries the
+/// machine's local offset (or Z only when that offset is zero).
+std::string audit_rfc3339_now();
+
 /// redactedArgv (argv.go): the object the audit log holds in place of a
 /// command line, as JSON text — {"command","project","args","commits","ref"}.
 /// WITH_COMMAND is argv/peer_cmdline/caller_cmdline; false is args.
@@ -184,6 +189,12 @@ struct LogConfig {
 /// Test seam: the append thread calls FN after taking a batch and before
 /// writing. Null in production. A test blocks here to make flush time out.
 void set_audit_append_block(void (*fn)());
+
+/// Encode one slog JSONHandler record. The field order is time, level, msg,
+/// setupLogging's identity fields, then ATTRS. Callers use this one encoder for
+/// all audit JSONL records, including request-child WARN and ERROR records.
+std::string audit_json_record(const LogIdentity &identity, Level level, std::string_view message,
+                              const std::vector<Attr> &attrs);
 
 /// Where an audit record goes, as Go's auditLogger: finishUps writes through it
 /// (journal.go:230, 266). AuditSession is the production sink; a test hands a

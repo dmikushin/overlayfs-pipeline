@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "config",
+    "-h"
+  ],
+  "audit": "",
+  "exit": 0,
+  "stderr": "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\n",
+  "stdout": ""
+}

@@ -15,6 +15,7 @@
 #include <string>
 
 #include "core/killpoint.hpp"
+#include "core/path_util.hpp"
 #include "sys/io.hpp"
 #include "sys/mod.hpp"
 #include "sys/stdfs.hpp"
@@ -23,7 +24,9 @@ namespace ws {
 
 namespace {
 
-std::expected<void, IoError> fail(int errno_value) { return std::unexpected(IoError{errno_value}); }
+std::expected<void, IoError> fail(int errno_value, std::string text = {}) {
+    return std::unexpected(IoError{errno_value, std::move(text)});
+}
 
 // The temporary's suffix: kTempDigits random decimal digits.
 //
@@ -52,7 +55,7 @@ std::expected<ovl::sys::UniqueFd, IoError> create_temp(std::string &name) {
             return std::move(*fd);
         }
         if (fd.error() != EEXIST) {
-            return std::unexpected(IoError{fd.error()});
+            return std::unexpected(IoError{fd.error(), go_path_error("open", name, fd.error())});
         }
         name.resize(stem);
     }
@@ -107,23 +110,23 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
     // Every failure below removes the temporary: a leftover would be
     // indistinguishable from a kill's leftover, which the sweep keeps for a
     // minute before removing it.
-    auto abandon = [&name, &fd](int errno_value) -> std::expected<void, IoError> {
+    auto abandon = [&name, &fd](std::string_view operation, int errno_value) -> std::expected<void, IoError> {
         fd.reset();
         (void)ovl::sys::stdfs::remove_file(name);
-        return fail(errno_value);
+        return fail(errno_value, go_path_error(operation, name, errno_value));
     };
 
     // Mode: the temp file is created 0600, as os.CreateTemp does; a wider mode
     // is only for a file two processes of the same project read (the copy under
     // the lock).
     if (::fchmod(fd.as_raw_fd(), static_cast<mode_t>(mode)) != 0) {
-        return abandon(errno);
+        return abandon("write", errno);
     }
     if (auto w = ovl::sys::stdfs::write_all(fd.as_raw_fd(), bytes); !w) {
-        return abandon(w.error());
+        return abandon("write", w.error());
     }
     if (auto s = ovl::sys::fsync(fd.as_raw_fd()); !s) {
-        return abandon(s.error().err);
+        return abandon("sync", s.error().err);
     }
     // Closed before the rename, as Go's file.Close(): a temporary still open
     // across the rename would be one nobody writes.
@@ -131,7 +134,7 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
     if (::close(raw) != 0) {
         const int close_errno = errno;
         (void)ovl::sys::stdfs::remove_file(name);
-        return fail(close_errno);
+        return fail(close_errno, go_path_error("close", name, close_errno));
     }
 
     WS_KILL_POINT("atomic-temp");
@@ -143,12 +146,15 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
     ::ws::testhook::die(per_base);
 
     if (auto r = ovl::sys::stdfs::rename(name, path); !r) {
-        return abandon(r.error());
+        fd.reset();
+        (void)ovl::sys::stdfs::remove_file(name);
+        return fail(r.error(), go_path_error("rename", name, r.error()));
     }
     // The rename is published. A failed directory fsync is still reported: a
     // crash now may lose the name, although the file itself is the new one.
     if (auto d = ovl::sys::sync_dir(dir); !d) {
-        return std::unexpected(IoError{d.error().err});
+        const int error = d.error().err;
+        return std::unexpected(IoError{error, go_path_error("sync", dir, error)});
     }
     return {};
 }

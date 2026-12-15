@@ -1,3 +1,5 @@
+//go:build testhooks
+
 package engine
 
 // W9G probe (a copy of internal/engine under ~/scratch/wst/w9g/probe, never

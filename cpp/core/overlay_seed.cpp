@@ -560,10 +560,21 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     const std::string active = "build-" + *id;
     // The version is a snapshot of its own, not a layer over the version
     // before it: no parent (Go's overlaySeed calls run -commit with KEY alone).
+    if (cfg.info) {
+        // overlaySeed invokes `run -commit`; run's admission logs this before
+        // publication.go's build lifecycle records.
+        cfg.info("automatic maintenance",
+                 {Attr::str("reason", "scheduled"), Attr::str("where", "background")});
+        cfg.info("preparing build", {Attr::str("build", active), Attr::str("parent", ""), Attr::str("layer", "")});
+    }
     auto prepared = store.prepare(active, "");
     if (!prepared) {
         return std::unexpected(err_text(prepared.error().errno_value, what + ": prepare the snapshot: " +
                                                                            prepared.error().text));
+    }
+    if (cfg.info) {
+        cfg.info("build prepared", {Attr::str("build", active), Attr::str("parent", ""), Attr::str("layer", ""),
+                                    Attr::str("commit", std::string(key))});
     }
     // The snapshot's own tree: snapshots/<id>/fs, the upper the commit measures.
     std::string upper;
@@ -716,6 +727,10 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     // Marked before the measurement below: from here a failure removes the
     // snapshot this call committed, so nothing it validated is left committed.
     committed = true;
+    if (cfg.info) {
+        cfg.info("snapshot committed", {Attr::str("build", active), Attr::str("snapshot", std::string(key)),
+                                        Attr::str("parent", "")});
+    }
     // The commit stores the tree's usage; a committed snapshot without it
     // fails usage, and the version is then a committed tree the next attempt
     // finds under KEY. Measured against the extraction, not assumed.

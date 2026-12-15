@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "logs",
+    "-missing"
+  ],
+  "audit": "",
+  "exit": 2,
+  "stderr": "flag provided but not defined: -missing\nUsage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\ntime=<time> level=ERROR msg=\"flag provided but not defined: -missing\" component=workspaced exit=2\n",
+  "stdout": ""
+}
