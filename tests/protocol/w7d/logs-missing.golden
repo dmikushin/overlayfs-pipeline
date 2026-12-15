@@ -1,0 +1,11 @@
+argv: logs 5f5f5f5f5f5f
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 000000000004
+reply.exit: 1
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request 000000000004 (explain: workspaced explain 000000000004)
+  time=<time> level=ERROR msg="logs: no audit record of request 5f5f5f5f5f5f in /home/marcusmae/scratch/wst/w7d/serv/f/audit.jsonl and no transcript (open /home/marcusmae/scratch/wst/w7d/serv/f/requests/5f5f5f5f5f5f.log: no such file or directory)" component=workspaced op=logs request=000000000004 invocation=<invocation> pid=<pid> exit=1
