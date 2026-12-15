@@ -3,6 +3,8 @@
 
 #include "core/mount_worker.hpp"
 
+#include "core/json_go.hpp"
+
 #include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
@@ -123,6 +125,35 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+}
+
+int mount_worker_main(int argc, char **argv) {
+    // mounted(ctx,args), Go main.go:938: PATH, json []Mount, json nil isolation,
+    // then command and arguments. archiveSnapshot and restoreSnapshot always
+    // pass nil isolation, so another JSON value is not accepted by this slice.
+    if (argc < 4 || argv[0][0] != '/') return 2;
+    auto parsed = json::parse(argv[1]);
+    if (!parsed || !parsed->is_array() || std::string_view(argv[2]) != "null") return 1;
+    std::vector<SnapMount> mounts;
+    for (const json::Value &row : parsed->array()) {
+        if (!row.is_object()) return 1;
+        const json::Value *type = row.field("Type");
+        const json::Value *source = row.field("Source");
+        const json::Value *options = row.field("Options");
+        if (type == nullptr || source == nullptr || options == nullptr || type->kind() != json::Value::Kind::String ||
+            source->kind() != json::Value::Kind::String || options->kind() != json::Value::Kind::Array) return 1;
+        SnapMount mount;
+        mount.type = type->str();
+        mount.source = source->str();
+        for (const json::Value &option : options->array()) {
+            if (option.kind() != json::Value::Kind::String) return 1;
+            mount.options.push_back(option.str());
+        }
+        mounts.push_back(std::move(mount));
+    }
+    std::vector<std::string> command;
+    for (int i = 3; i < argc; ++i) command.emplace_back(argv[i]);
+    return run_mount_worker(argv[0], mounts, command);
 }
 
 } // namespace ws
