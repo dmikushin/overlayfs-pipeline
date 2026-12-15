@@ -154,6 +154,10 @@ std::string look_path(const char *name) {
         inner(seconds, extra, command);
     }
     if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str()); _exit(1); }
+    // The inner owns the report pipe; retaining it here would make the daemon
+    // wait for this namespace init and its stuck descendants before replying.
+    const int report = report_fd(extra);
+    if (report >= 0) ::close(report);
     // Forward daemon cancellation to the PID-namespace init, which gives its
     // command the cleanup interval before killing the namespace.
     g_terminated = 0;
