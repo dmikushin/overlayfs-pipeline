@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Run the production Go agent client and a passed C++ workspaced binary against
+# the same private agent-channel peer. The Go test source stays outside
+# internal/ so production Go sources are never edited by this differential test.
+set -euo pipefail
+
+if [ "$#" -ne 3 ]; then
+    printf 'usage: %s REPOSITORY CPP_WORKSPACED OUTPUT_DIRECTORY\n' "$0" >&2
+    exit 2
+fi
+repo=$1
+cpp=$2
+out=$3
+[ -x "$cpp" ] || { printf 'agent-channel: C++ client is not executable: %s\n' "$cpp" >&2; exit 2; }
+mkdir -p "$out"
+work=$(mktemp -d "$out/source-XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+git -C "$repo" archive --format=tar HEAD | tar -xf - -C "$work"
+cp "$repo/tests/agent_channel/agent_channel_test.go" "$work/internal/engine/agent_channel_test.go"
+(
+    cd "$work"
+    GO111MODULE=on go build -o "$out/workspaced-go" ./cmd/workspaced
+)
+run_one() {
+    local label=$1 client=$2 root="$out/$label"
+    mkdir -p "$root"
+    (
+        cd "$work"
+        AGENT_CHANNEL_CLIENT="$client" AGENT_CHANNEL_ROOT="$root" GO111MODULE=on \
+            go test ./internal/engine -run '^TestAgentChannelTranscript$' -count=1
+    )
+    mv "$root/result.json" "$out/$label.json"
+}
+run_one go "$out/workspaced-go"
+run_one cpp "$cpp"
