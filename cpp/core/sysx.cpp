@@ -132,6 +132,62 @@ int quotactl_fd_getquota(int fd, uint32_t uid, Dqblk &q) noexcept {
     return 0;
 }
 
+std::expected<pid_t, int> spawn_inherited_session(std::string_view program,
+                                                   const std::vector<std::string> &args) {
+    int status_pipe[2] = {-1, -1};
+    if (::pipe2(status_pipe, O_CLOEXEC) < 0) {
+        return std::unexpected(errno);
+    }
+    const std::string program_str(program);
+    std::vector<std::string> argv_strings;
+    argv_strings.reserve(args.size() + 1);
+    argv_strings.push_back(program_str);
+    for (const std::string &arg : args) {
+        argv_strings.push_back(arg);
+    }
+    std::vector<char *> argv = pointers_of(argv_strings);
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int err = errno;
+        ::close(status_pipe[0]);
+        ::close(status_pipe[1]);
+        return std::unexpected(err);
+    }
+    if (pid == 0) {
+        ::close(status_pipe[0]);
+        if (::setsid() < 0) {
+            const int err = errno;
+            (void)::write(status_pipe[1], &err, sizeof(err));
+            ::_exit(127);
+        }
+        ::execvp(program_str.c_str(), argv.data());
+        const int err = errno;
+        (void)::write(status_pipe[1], &err, sizeof(err));
+        ::_exit(127);
+    }
+    ::close(status_pipe[1]);
+    int child_err = 0;
+    ssize_t got = 0;
+    do {
+        got = ::read(status_pipe[0], &child_err, sizeof(child_err));
+    } while (got < 0 && errno == EINTR);
+    ::close(status_pipe[0]);
+    if (got == static_cast<ssize_t>(sizeof(child_err))) {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return std::unexpected(child_err);
+    }
+    if (got < 0) {
+        const int err = errno;
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return std::unexpected(err);
+    }
+    return pid;
+}
+
 std::expected<ovl::sys::Spawned, int>
 spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
                     const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd) {

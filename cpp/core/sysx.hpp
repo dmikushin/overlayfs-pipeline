@@ -86,6 +86,12 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
                     const std::vector<std::pair<std::string, std::string>> &env_add,
                     std::string_view cwd);
 
+/// Start PROGRAM in a session of its own while retaining this process's stdin,
+/// stdout and stderr. The child reports a setsid or exec failure over a private
+/// status pipe before exiting 127; success returns its pid for waitpid.
+std::expected<pid_t, int> spawn_inherited_session(std::string_view program,
+                                                  const std::vector<std::string> &args);
+
 /// folder_repo's service_git_run and folder_shadow's shadow_exec_capture.
 /// ENV is the child's entire environment, not a merge with environ. CWD is
 /// chdir'd when non-empty. stdin, stdout and stderr are pipes. setsid runs
