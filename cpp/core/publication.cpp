@@ -11,6 +11,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
+#include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"
 
@@ -107,6 +109,65 @@ std::expected<std::string, IoError> read_head(std::string_view state) {
                            " is empty; restore it with `restore -head` or remove it to reseed"});
     }
     return head;
+}
+
+std::expected<void, IoError> check_snapshot_name(std::string_view kind, std::string_view name) {
+    const bool first = !name.empty() && ((name.front() >= 'A' && name.front() <= 'Z') ||
+                                         (name.front() >= 'a' && name.front() <= 'z') ||
+                                         (name.front() >= '0' && name.front() <= '9'));
+    const bool body = name.size() <= 201 && std::all_of(name.begin(), name.end(), [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+    });
+    const bool managed = name.starts_with("build-") || name.starts_with("ckpt-") || name.starts_with("arch-") ||
+                         name.starts_with("rest-") || name.starts_with("flat-");
+    if (!first || !body || managed) {
+        return std::unexpected(IoError{EINVAL, std::string(kind) + " \"" + std::string(name) +
+                                                  "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed prefix (build-, ckpt-, arch-, rest-)"});
+    }
+    return {};
+}
+
+std::expected<BuildResolution, IoError> resolve_build(SnapshotStore &store, std::string_view name,
+                                                       std::string_view parent, int checkpoint_depth) {
+    auto destination = store.stat(name);
+    if (destination) {
+        return std::unexpected(IoError{EEXIST, "snapshot \"" + std::string(name) + "\" already exists; refusing to run build"});
+    }
+    if (!destination.error().is_not_found()) {
+        return std::unexpected(IoError{destination.error().errno_value, "inspect destination \"" + std::string(name) +
+                                                                    "\": " + destination.error().text});
+    }
+    BuildResolution out;
+    out.parent = parent;
+    if (!parent.empty()) {
+        const std::string flat = "flat-" + std::string(parent);
+        auto checkpoint = store.stat(flat);
+        if (checkpoint) {
+            if (checkpoint->kind != SnapKind::Committed || !checkpoint->parent.empty()) {
+                return std::unexpected(IoError{EINVAL, "invalid checkpoint \"" + flat + "\""});
+            }
+            out.physical = flat;
+            return out;
+        }
+        if (!checkpoint.error().is_not_found()) {
+            return std::unexpected(IoError{checkpoint.error().errno_value, "inspect checkpoint \"" + flat +
+                                                                         "\": " + checkpoint.error().text});
+        }
+    }
+    int depth = 0;
+    for (std::string key(parent); !key.empty(); ++depth) {
+        auto info = store.stat(key);
+        if (!info) {
+            return std::unexpected(IoError{info.error().errno_value, "inspect parent \"" + key + "\": " + info.error().text});
+        }
+        if (info->kind != SnapKind::Committed) {
+            return std::unexpected(IoError{EINVAL, "parent \"" + key + "\" is not committed"});
+        }
+        key = info->parent;
+    }
+    out.physical = parent;
+    out.compact = depth >= checkpoint_depth;
+    return out;
 }
 
 std::expected<bool, IoError> count_admission(std::string_view state, int maintenance_every,

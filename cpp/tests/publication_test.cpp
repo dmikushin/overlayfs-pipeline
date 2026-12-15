@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/publication.hpp"
+#include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 #include "support.hpp"
 
@@ -54,6 +55,55 @@ std::string admission_golden(int after) { return "admission-counter-after-" + st
 constexpr std::chrono::milliseconds kLockWait{5000};
 
 } // namespace
+
+TEST(Publication, CheckSnapshotNameMatchesGoRules) {
+    for (const std::string &name : std::vector<std::string>{"generation", "x.1-2_3", std::string(201, 'a')}) {
+        EXPECT_TRUE(ws::check_snapshot_name("snapshot name", name)) << name;
+    }
+    for (const std::string &name : std::vector<std::string>{"", ".hidden", "has/slash", "build-id", "ckpt-id", "arch-id", "rest-id", "flat-id",
+                                                             std::string(202, 'a')}) {
+        auto refused = ws::check_snapshot_name("snapshot name", name);
+        ASSERT_FALSE(refused) << name;
+        EXPECT_EQ(refused.error().text, "snapshot name \"" + name +
+                                            "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed prefix (build-, ckpt-, arch-, rest-)");
+    }
+}
+
+TEST(Publication, ResolveBuildMatchesGoParentRules) {
+    ws::test::TempDir dir;
+    auto opened = ws::SnapshotStore::open_meta(dir.path());
+    ASSERT_TRUE(opened) << opened.error().text;
+    ws::SnapshotStore store = std::move(*opened);
+    ASSERT_TRUE(store.prepare("active-root", ""));
+    ASSERT_TRUE(store.commit("root", "active-root"));
+    ASSERT_TRUE(store.prepare("active-child", "root"));
+    ASSERT_TRUE(store.commit("child", "active-child"));
+
+    auto root = ws::resolve_build(store, "next", "root", 2);
+    ASSERT_TRUE(root) << root.error().to_string();
+    EXPECT_EQ(root->physical, "root");
+    EXPECT_EQ(root->parent, "root");
+    EXPECT_FALSE(root->compact);
+
+    auto deep = ws::resolve_build(store, "next", "child", 2);
+    ASSERT_TRUE(deep) << deep.error().to_string();
+    EXPECT_EQ(deep->physical, "child");
+    EXPECT_TRUE(deep->compact);
+
+    ASSERT_TRUE(store.prepare("active-flat", ""));
+    ASSERT_TRUE(store.commit("flat-child", "active-flat"));
+    auto flattened = ws::resolve_build(store, "next", "child", 2);
+    ASSERT_TRUE(flattened) << flattened.error().to_string();
+    EXPECT_EQ(flattened->physical, "flat-child");
+    EXPECT_FALSE(flattened->compact);
+
+    auto duplicate = ws::resolve_build(store, "root", "", 2);
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(duplicate.error().text, "snapshot \"root\" already exists; refusing to run build");
+    auto missing = ws::resolve_build(store, "next", "absent", 2);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().text, "inspect parent \"absent\": snapshot: not found");
+}
 
 TEST(Publication, CounterAfterEveryAdmissionMatchesGoGolden) {
     ws::test::TempDir dir;
