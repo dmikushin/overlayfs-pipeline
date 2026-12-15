@@ -1327,8 +1327,15 @@ int serve(const ServerOptions &options) {
     }
     ovl::sys::ignore_sigpipe();
     int pipes[2] = {-1, -1};
-    if (::pipe2(pipes, O_CLOEXEC | O_NONBLOCK) != 0) {
-        std::fprintf(stderr, "control: pipe: %s\n", errno_text(errno).c_str());
+    int starter_stop[2] = {-1, -1};
+    if (::pipe2(pipes, O_CLOEXEC | O_NONBLOCK) != 0 ||
+        ::pipe2(starter_stop, O_CLOEXEC | O_NONBLOCK) != 0) {
+        const int err = errno;
+        if (pipes[0] >= 0) ::close(pipes[0]);
+        if (pipes[1] >= 0) ::close(pipes[1]);
+        if (starter_stop[0] >= 0) ::close(starter_stop[0]);
+        if (starter_stop[1] >= 0) ::close(starter_stop[1]);
+        std::fprintf(stderr, "control: pipe: %s\n", errno_text(err).c_str());
         return 1;
     }
     g_stop_pipe.store(pipes[1], std::memory_order_release);
@@ -1400,11 +1407,13 @@ int serve(const ServerOptions &options) {
                 std::atomic<int> count = 0;
                 int stop_fd = -1;
             };
-            const int refuse_stop = ::fcntl(pipes[0], F_DUPFD_CLOEXEC, 3);
+            const int refuse_stop = ::fcntl(starter_stop[0], F_DUPFD_CLOEXEC, 3);
             if (refuse_stop < 0) {
                 ::close(listen_fd);
                 ::close(pipes[0]);
                 ::close(pipes[1]);
+                ::close(starter_stop[0]);
+                ::close(starter_stop[1]);
                 g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
                 return 1;
             }
@@ -1415,7 +1424,20 @@ int serve(const ServerOptions &options) {
                     continue;
                 }
                 if ((waits[1].revents & POLLIN) != 0) {
-                    break;
+                    char bytes[64];
+                    const ssize_t count = ::read(pipes[0], bytes, sizeof bytes);
+                    bool stop = false;
+                    for (ssize_t i = 0; i < count; ++i) {
+                        if (bytes[i] == 'h') {
+                            log_ignored_hup(daemon_invocation);
+                        } else if (bytes[i] == 'i' || bytes[i] == 't') {
+                            log_stopping(bytes[i], daemon_invocation);
+                            stop = true;
+                        }
+                    }
+                    if (stop) {
+                        break;
+                    }
                 }
                 if ((waits[0].revents & POLLIN) == 0) {
                     continue;
@@ -1453,6 +1475,8 @@ int serve(const ServerOptions &options) {
             ::close(listen_fd);
             ::close(pipes[0]);
             ::close(pipes[1]);
+            ::close(starter_stop[0]);
+            ::close(starter_stop[1]);
             g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
             log_stopped(daemon_invocation);
             return 0;
@@ -1593,7 +1617,7 @@ int serve(const ServerOptions &options) {
                     attempt_inflight = true;
                 }
                 std::string failure;
-                pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {pipes[0], POLLIN, 0}};
+                pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {starter_stop[0], POLLIN, 0}};
                 const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
                 if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
                     return;
@@ -1756,6 +1780,9 @@ int serve(const ServerOptions &options) {
                     if (bytes[i] == 'i' || bytes[i] == 't') {
                         log_stopping(bytes[i], daemon_invocation);
                         stopping.store(true);
+                        const char stop = 1;
+                        const ssize_t wrote = ::write(starter_stop[1], &stop, 1);
+                        (void)wrote;
                     }
                 }
             }
@@ -1860,6 +1887,8 @@ int serve(const ServerOptions &options) {
     g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
     ::close(pipes[0]);
     ::close(pipes[1]);
+    ::close(starter_stop[0]);
+    ::close(starter_stop[1]);
     // On return, every worker has been joined (on_exit): slot_clear goes first
     // (declared after the session, so destroyed before it), and the session's
     // destructor appends what it still holds, as daemon.go's audit.Close does.
