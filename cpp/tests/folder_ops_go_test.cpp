@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "support.hpp"
+#include "core/folder_lifecycle.hpp"
 
 #ifndef WS_CONTROL
 #error "WS_CONTROL must name wscore_control"
@@ -45,6 +46,16 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
              << "\",\"log_file\":\"" << dir("audit.jsonl")
              << "\",\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\"}\n";
     }
+    if (command.size() >= 4 && command[1] == "lease" && command[3] == "leased") {
+        ws::FolderRecord record;
+        record.id = "leased";
+        record.project = "p";
+        record.owner_uid = ::geteuid();
+        record.owner_gid = ::getegid();
+        record.kind = "overlay";
+        const auto saved = ws::save_folder(ws::Layout{dir("root"), state, dir("projects"), dir("control.sock")}, record);
+        if (!saved) return {-1, {}, saved.error().text};
+    }
     const std::string out_path = dir("stdout"), err_path = dir("stderr");
     const pid_t parent = ::getpid();
     const pid_t pid = ::fork();
@@ -69,6 +80,8 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
 TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
     const std::vector<std::pair<std::string, std::vector<std::string>>> cases{
         {"lease-no-pid", {"-op", "lease", "-id", "missing"}},
+        {"lease-acquire", {"-op", "lease", "-id", "leased", "-pid", std::to_string(::getpid()), "-label", "go-holder"}},
+        {"lease-missing-holder", {"-op", "lease", "-id", "leased", "-pid", "999999999"}},
         {"unlease-missing", {"-op", "unlease", "-id", "missing"}},
     };
     const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-lease-refusals.golden");
@@ -77,9 +90,18 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
         const Result run = folder_refusal(dir, command);
         const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
                                    "\nstderr=" + fold(run.err) + "\n";
-        EXPECT_EQ(actual.find("exit=2\n"), 0u) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
-        EXPECT_TRUE(run.out.empty()) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
-        const auto marker = name == "lease-no-pid" ? "folder lease missing needs -pid" : "folder missing does not exist";
+        if (name == "lease-acquire") {
+            EXPECT_EQ(actual.find("exit=0\n"), 0u) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+            EXPECT_NE(run.out.find("leased leased by pid " + std::to_string(::getpid())), std::string::npos)
+                << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+        } else {
+            EXPECT_EQ(actual.find("exit=2\n"), 0u) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+            EXPECT_TRUE(run.out.empty()) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+        }
+        const std::string marker = name == "lease-no-pid" ? "folder lease missing needs -pid" :
+                                   name == "lease-acquire" ? "folder leased" :
+                                   name == "lease-missing-holder" ? "folder lease leased refused: holder pid 999999999 does not exist" :
+                                   "folder missing does not exist";
         EXPECT_NE(want.find(marker), std::string::npos) << name;
         EXPECT_NE(fold(run.err).find(marker), std::string::npos) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
     }

@@ -30,9 +30,14 @@ def main() -> int:
     binary = out / "workspaced"
     env = os.environ | {"GO111MODULE": "on"}
     subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=env, check=True)
+    folder_dir = state / "folders"
+    folder_dir.mkdir()
+    (folder_dir / "leased.json").write_text(json.dumps({"id": "leased", "project": "p", "owner_uid": os.geteuid(), "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}) + "\n")
     cases = {
         "status-missing": ["-op", "status", "-id", "missing"],
         "lease-no-pid": ["-op", "lease", "-id", "missing"],
+        "lease-acquire": ["-op", "lease", "-id", "leased", "-pid", str(os.getpid()), "-label", "go-holder"],
+        "lease-missing-holder": ["-op", "lease", "-id", "leased", "-pid", "999999999"],
         "unlease-missing": ["-op", "unlease", "-id", "missing"],
     }
     lines = []

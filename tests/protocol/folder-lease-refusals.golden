@@ -1,14 +1,24 @@
 [status-missing]
 exit=2
 stdout=''
-stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=649693686954 invocation=649693686954 pid=1320682 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=649693686954 invocation=649693686954 pid=1320682 exit=2\n'
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=47baf89a260a invocation=47baf89a260a pid=1437565 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=47baf89a260a invocation=47baf89a260a pid=1437565 exit=2\n'
 
 [lease-no-pid]
 exit=2
 stdout=''
-stderr='time=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=bd064383412a invocation=bd064383412a pid=1320735 exit=2\ntime=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=bd064383412a invocation=bd064383412a pid=1320735 exit=2\n'
+stderr='time=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=e100a73c2d90 invocation=e100a73c2d90 pid=1437624 exit=2\ntime=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=e100a73c2d90 invocation=e100a73c2d90 pid=1437624 exit=2\n'
+
+[lease-acquire]
+exit=0
+stdout='leased leased by pid 1436921 (uid 1000, label "go-holder", leased 2026-12-15T23:08:58Z)\n'
+stderr='time=<time> level=INFO msg="folder leased" component=workspaced op=folder request=d093f8744d09 invocation=d093f8744d09 pid=1437680 folder=leased holder_pid=1436921 holder_uid=1000 label=go-holder\n'
+
+[lease-missing-holder]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease leased refused: holder pid 999999999 does not exist" component=workspaced op=folder request=ae4535e3d31a invocation=ae4535e3d31a pid=1438099 exit=2\ntime=<time> level=ERROR msg="folder lease leased refused: holder pid 999999999 does not exist" component=workspaced op=folder request=ae4535e3d31a invocation=ae4535e3d31a pid=1438099 exit=2\n'
 
 [unlease-missing]
 exit=2
 stdout=''
-stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=f279443e0611 invocation=f279443e0611 pid=1320791 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=f279443e0611 invocation=f279443e0611 pid=1320791 exit=2\n'
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=3e25bb5c4a63 invocation=3e25bb5c4a63 pid=1438155 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=3e25bb5c4a63 invocation=3e25bb5c4a63 pid=1438155 exit=2\n'

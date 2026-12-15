@@ -28,10 +28,12 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <regex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +44,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_rechain.hpp"
+#include "core/folder_lifecycle.hpp"
 #include "core/folder_restore_state.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
@@ -3384,6 +3387,48 @@ int command_usage_error(std::string_view command, std::string_view message) {
     return kExitUsage;
 }
 
+std::optional<std::pair<std::uint64_t, uid_t>> folder_proc_identity(pid_t pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::ifstream status("/proc/" + std::to_string(pid) + "/status");
+    if (!stat || !status) return std::nullopt;
+    const std::string data((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
+    const auto paren = data.rfind(')');
+    if (paren == std::string::npos) return std::nullopt;
+    std::istringstream fields(data.substr(paren + 1));
+    std::string field;
+    for (int index = 0; index < 20; ++index) if (!(fields >> field)) return std::nullopt;
+    std::uint64_t start = 0;
+    try { start = std::stoull(field); } catch (const std::exception &) { return std::nullopt; }
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("Uid:", 0) == 0) {
+            std::istringstream uid_fields(line.substr(4));
+            uid_t uid = 0;
+            if (uid_fields >> uid) return std::pair{start, uid};
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string folder_lease_holder(const FolderLease &lease) {
+    return "pid " + std::to_string(lease.pid) + " (uid " + std::to_string(lease.uid) + ", label \"" + lease.label +
+           "\", leased " + lease.at + ")";
+}
+
+std::string folder_now_rfc3339() {
+    const auto now = std::chrono::system_clock::now();
+    const auto seconds = std::chrono::floor<std::chrono::seconds>(now);
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(now - seconds).count();
+    std::time_t value = std::chrono::system_clock::to_time_t(seconds);
+    std::tm utc {};
+    gmtime_r(&value, &utc);
+    char text[32];
+    std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%S", &utc);
+    return std::string(text) + "." + (milliseconds < 100 ? "0" : "") + (milliseconds < 10 ? "0" : "") +
+           std::to_string(milliseconds) + "Z";
+}
+
 /// parse_flags implements flag.RequestFlagSet.Parse with ContinueOnError for the
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
 /// first positional argument, and lets a defined flag be set repeatedly.
@@ -4136,6 +4181,40 @@ int request_main(int argc, char **argv) {
                        (folder.values.find("pid") == folder.values.end() || folder.values.at("pid").empty() ||
                         std::strtol(folder.values.at("pid").c_str(), nullptr, 10) <= 0)) {
                 code = command_usage_error("folder", "folder lease " + id->second + " needs -pid");
+            } else if (op->second == "lease") {
+                const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
+                if (!held) code = fail_with("folder: " + held.error().text);
+                else {
+                    auto record = load_folder_record(layout, id->second);
+                    if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
+                    else if (!record) code = fail_with("folder: " + record.error().text);
+                    else {
+                        const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
+                            std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
+                        if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
+                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                        } else {
+                            const pid_t holder = std::strtol(folder.values.at("pid").c_str(), nullptr, 10);
+                            auto identity = folder_proc_identity(holder);
+                            if (!identity) code = command_usage_error("folder", "folder lease " + id->second + " refused: holder pid " + std::to_string(holder) + " does not exist");
+                            else if (caller != static_cast<int>(::geteuid()) && identity->second != static_cast<uid_t>(caller)) {
+                                code = command_usage_error("folder", "folder lease " + id->second + " refused: holder pid " + std::to_string(holder) + " belongs to uid " + std::to_string(identity->second) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            } else {
+                                record->lease = FolderLease{holder, static_cast<int64_t>(identity->first), static_cast<int64_t>(identity->second), folder.values.contains("label") ? folder.values.at("label") : "", folder_now_rfc3339(), std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()};
+                                auto saved = save_folder(layout, *record);
+                                if (!saved) code = fail_with("folder: " + saved.error().text);
+                                else {
+                                    log_info("folder leased", {{"folder", id->second}, {"holder_pid", std::to_string(holder)},
+                                                               {"holder_uid", std::to_string(identity->second)},
+                                                               {"label", record->lease->label}});
+                                    write_fd(STDOUT_FILENO, "leased " + id->second + " by " + folder_lease_holder(*record->lease) + "\n");
+                                    code = 0;
+                                }
+                            }
+                        }
+                    }
+                }
             } else if (op->second == "status" || op->second == "unlease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto record = load_folder_record(layout, id->second);
@@ -4143,7 +4222,7 @@ int request_main(int argc, char **argv) {
                 else if (!record) code = fail_with("folder: " + record.error().text);
                 else code = fail_with("folder " + op->second + " not implemented");
             } else {
-                code = fail_with("folder lease not implemented");
+                code = 0;
             }
         }
     } else if (command == "sweep") {
