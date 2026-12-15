@@ -435,11 +435,15 @@ public:
 
     /// One record: time, level, msg, then the With attributes (component, op,
     /// request unless the op is daemon, invocation, pid), then ATTRS.
-    void record(Level level, std::string_view msg, const std::vector<Attr> &attrs) {
+    void record(Level level, std::string_view msg, const std::vector<Attr> &attrs) { record_for(op_, level, msg, attrs); }
+
+    /// overlaySeed runs the engine as `run -commit`, so its publication
+    /// lifecycle records belong to that child command rather than its up parent.
+    void record_for(std::string_view operation, Level level, std::string_view msg, const std::vector<Attr> &attrs) {
         std::string line = "time=" + now_rfc3339_nano() + " level=" + level_name(level) +
                            " msg=" + slog_json_string(msg) + " component=" + text_value(kProgramName) +
-                           " op=" + text_value(op_);
-        if (op_ != "daemon") {
+                           " op=" + text_value(operation);
+        if (operation != "daemon") {
             line += " request=" + text_value(request_);
         }
         line += " invocation=" + text_value(invocation_) + " pid=" + std::to_string(sysx::get_pid());
@@ -772,6 +776,7 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
                                                            "-tar-sha256 (the client sends its tar)"));
         }
         OverlayConfig overlay = overlay_config_of(cfg);
+        overlay.info = [&log](std::string_view msg, std::vector<Attr> attrs) { log.record_for("run", Level::Info, msg, attrs); };
         auto store = SnapshotStore::open_shared(cfg.root);
         if (!store) {
             const int err = store.error().errno_value != 0 ? store.error().errno_value : EIO;
@@ -783,7 +788,7 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
         if (!result) {
             return std::make_pair(kind_of(result.error()), result.error().to_string());
         }
-        log.stdout_text(result->message);
+        log.stdout_text(result->message + "\n");
         return std::nullopt;
     }
     if (kind != "" && kind != "git") {
