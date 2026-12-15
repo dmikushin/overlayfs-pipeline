@@ -1332,6 +1332,7 @@ int serve(const ServerOptions &options) {
         return 1;
     }
     g_stop_pipe.store(pipes[1], std::memory_order_release);
+    const std::string daemon_invocation = new_short_id();
     struct sigaction action {};
     action.sa_handler = on_stop_signal;
     ::sigaction(SIGTERM, &action, nullptr);
@@ -1475,7 +1476,6 @@ int serve(const ServerOptions &options) {
     // handled, and closed after the last worker has returned (daemon.go
     // setupLogging's audit.Close in the command's defer). A server given no
     // log file and no sink keeps no audit session, as Go's logCfg nil does.
-    const std::string daemon_invocation = new_short_id();
     std::unique_ptr<AuditSession> session;
     if (!options.log_file.empty()) {
         LogConfig log_config;
@@ -1603,7 +1603,7 @@ int serve(const ServerOptions &options) {
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
-                    recovery->start([] { return false; }, period);
+                    recovery->start(period);
                     space_loop = commands::start_space_loop(*serving_config);
                     start_gate.open();
                     if (!options.ready_path.empty()) {
