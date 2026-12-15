@@ -15,6 +15,7 @@
 #include "core/snapserve.hpp"
 #include "core/supervisor.hpp"
 
+#include <chrono>
 #include <csignal>
 #include <cerrno>
 #include <cstdio>
@@ -85,11 +86,22 @@ int main(int argc, char **argv) {
                 report(ws::Level::Error, error, code);
                 return code;
             }
+            // serveOn fills the reserve before accepting and starts the store
+            // maintenance pass for this server lifetime.
+            auto prepared = ws::commands::prepare_serving(*cfg);
+            if (!prepared) {
+                report(ws::Level::Error, prepared.error(), 1);
+                return 1;
+            }
             serve_stopped = 0;
             ::signal(SIGPIPE, SIG_IGN);
             ::signal(SIGTERM, stop_serve);
             ::signal(SIGINT, stop_serve);
+            ws::commands::RecoveryRunner maintenance(*cfg, audit->get(), true);
+            maintenance.start([] { return serve_stopped != 0; },
+                              std::chrono::seconds(cfg->reap_interval_seconds));
             auto served = ws::serve_plugin(cfg->root, cfg->socket, cfg->path, [] { return serve_stopped != 0; });
+            maintenance.stop();
             if (!served) {
                 report(ws::Level::Error, served.error(), 1);
                 return 1;
