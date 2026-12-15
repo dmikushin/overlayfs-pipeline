@@ -319,21 +319,25 @@ std::expected<void, std::string> check_release(const std::string &path) {
     } else if (errno != ENOENT) {
         return std::unexpected("release " + dir + ": " + errno_text(errno) + "; refusing to start it");
     }
-    int pipefd[2] = {-1, -1};
-    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+    // The pipe is owned here for the whole of this function: each end is a
+    // UniqueFd that closes it exactly once, on every path (the fork failure
+    // included), so no number a local still holds can be closed twice. The
+    // child gets the numbers and exits through _exit, which closes nothing.
+    int raw[2] = {-1, -1};
+    if (::pipe2(raw, O_CLOEXEC) != 0) {
         return std::unexpected(std::string("pipe: ") + errno_text(errno));
     }
+    ovl::sys::UniqueFd rd(raw[0]);
+    ovl::sys::UniqueFd wr(raw[1]);
     const pid_t pid = ::fork();
     if (pid < 0) {
-        ::close(pipefd[0]);
-        ::close(pipefd[1]);
         return std::unexpected(std::string("fork: ") + errno_text(errno));
     }
     if (pid == 0) {
         ::prctl(PR_SET_PDEATHSIG, 0);
         ::setsid();
-        ::dup2(pipefd[1], STDOUT_FILENO);
-        ::dup2(pipefd[1], STDERR_FILENO);
+        ::dup2(wr, STDOUT_FILENO);
+        ::dup2(wr, STDERR_FILENO);
         const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (devnull >= 0) {
             ::dup2(devnull, STDIN_FILENO);
@@ -347,11 +351,11 @@ std::expected<void, std::string> check_release(const std::string &path) {
         ::execv(exe.c_str(), argv);
         _exit(127);
     }
-    ::close(pipefd[1]);
+    wr.reset();
     std::string out;
     char buf[1024];
     for (;;) {
-        const ssize_t n = ::read(pipefd[0], buf, sizeof buf);
+        const ssize_t n = ::read(rd, buf, sizeof buf);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -369,7 +373,7 @@ std::expected<void, std::string> check_release(const std::string &path) {
             break;
         }
     }
-    ::close(pipefd[0]);
+    rd.reset();
     int status = 0;
     ::waitpid(pid, &status, 0);
     if (out.find("workspaced handover PREFIX") == std::string::npos) {

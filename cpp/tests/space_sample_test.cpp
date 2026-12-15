@@ -572,11 +572,27 @@ TEST(SpaceSample, CheckedQuotaFreeIsGoHeadroom) {
 // 2026-12-16 on a /dev/shm store: Free = f_bavail exactly, quota=false
 // (go-w9c.out line "w9c shmSample", and w9c_diff.cpp runs the same on C++).
 // The header once claimed Go's Free was 0 here; it is f_bavail.
+//
+// The statfs reading is injected (3000, as the sibling quota cases inject), so
+// the property is "the sample's Free is the one statfs answer the sample was
+// built from". It used to call statfs a second time beside the sample, on the
+// test's temporary directory, and compare the two numbers: anything writing
+// that filesystem between the reads moved f_bavail and failed the case while
+// the code was right.
 TEST(SpaceSample, UncheckedQuotaKeepsStatfsFree) {
-    const ws::test::TempDir dir;
-    std::filesystem::create_directories(dir("store"));
-    const std::string store = dir("store");
-    Sampler s = Sampler::on_this_host();
+    Sampler s = Sampler::on_this_host(); // replaced below: statfs is injected
+    int statfs_calls = 0;
+    s.stat_device = [](std::string_view) { return std::optional<uint64_t>(10); };
+    s.statfs = [&statfs_calls](std::string_view path) {
+        EXPECT_EQ(path, "/s") << "the store is the path sampled";
+        ++statfs_calls;
+        FsView v;
+        v.size = 4096;
+        v.free = 3000;
+        v.inodes = 100;
+        v.free_inodes = 50;
+        return v;
+    };
     int quota_reads = 0;
     s.quota.mount_has_quota = [&quota_reads](std::string_view) -> std::expected<bool, std::string> {
         ++quota_reads;
@@ -587,16 +603,15 @@ TEST(SpaceSample, UncheckedQuotaKeepsStatfsFree) {
         return std::make_pair(uint64_t{0}, uint64_t{0});
     };
     s.quota.uid = [] { return 1000u; };
-    const FsView raw = s.statfs(store);
-    const SpaceSample sample = ws::take_space_sample({store}, store, QuotaSettings{"auto", 0}, "", s);
+    const SpaceSample sample = ws::take_space_sample({"/s"}, "/s", QuotaSettings{"auto", 0}, "", s);
     ASSERT_EQ(sample.filesystems.size(), 1u);
     const FsView &v = sample.filesystems[0];
     EXPECT_EQ(quota_reads, 1);
+    EXPECT_EQ(statfs_calls, 1) << "the sample reads each filesystem's statfs once";
     EXPECT_FALSE(v.quota);
     EXPECT_EQ(v.quota_limit, 0u);
     EXPECT_EQ(v.quota_used, 0u);
-    EXPECT_EQ(v.free, raw.free) << "Go's Free is the statfs reading when the quota is not checked";
-    EXPECT_GT(v.free, 0u);
+    EXPECT_EQ(v.free, 3000u) << "Go's Free is the statfs reading when the quota is not checked";
     EXPECT_TRUE(v.error.empty());
 }
 
