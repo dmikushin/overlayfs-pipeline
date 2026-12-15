@@ -1275,7 +1275,7 @@ bool AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
     ::close(in[1]);
     (void)::fcntl(out[0], F_SETFL, ::fcntl(out[0], F_GETFL) | O_NONBLOCK);
     std::string reply;
-    const auto deadline = std::chrono::steady_clock::now() + std::max(std::chrono::milliseconds(1), impl.config.append_bound - std::chrono::seconds(2));
+    const auto deadline = std::chrono::steady_clock::now() + impl.config.helper_bound;
     int status = 0;
     for (;;) {
         char buf[4096];

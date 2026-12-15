@@ -441,6 +441,8 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
             log_config.log_max_bytes = cfg->log_max_bytes;
             log_config.log_keep = static_cast<int>(cfg->log_keep);
             log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
+            log_config.helper_bound = std::chrono::seconds(cfg->request_timeout_seconds);
+            log_config.append_bound = log_config.helper_bound + std::chrono::seconds(2);
             if (auto audit = AuditSession::open(std::move(log_config), "sweep")) {
                 (*audit)->record(Level::Error, fault.text, {Attr::integer("exit", code)});
                 (*audit)->flush();

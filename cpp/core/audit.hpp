@@ -177,8 +177,10 @@ struct LogConfig {
     int64_t log_max_bytes = 16LL << 20;
     int log_keep = 4;
     std::chrono::milliseconds lock_timeout{5000};
-    /// How long flush and the destructor wait for an append. Go's flushAudit
-    /// and Close wait fsTimeout()+2s (auditbound.go); 5s+2s is the corpus bound.
+    /// Go Config.RequestTimeoutSeconds: audit-append's exact runHelper bound
+    /// (auditbound.go cfg.fsTimeout()).
+    std::chrono::milliseconds helper_bound{5000};
+    /// Go's flushAudit and Close wait helper_bound+2s.
     std::chrono::milliseconds append_bound{7000};
 };
 

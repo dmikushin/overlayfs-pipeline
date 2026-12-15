@@ -602,7 +602,8 @@ TEST(Audit, HungAuditFifoDropsWithinTheBound) {
     ScratchDir dir;
     auto cfg = corpus_config(dir);
     cfg.log_file = dir("audit.fifo");
-    cfg.append_bound = 150ms;
+    cfg.helper_bound = 150ms;
+    cfg.append_bound = cfg.helper_bound + 2s;
     ASSERT_EQ(::mkfifo(cfg.log_file.c_str(), 0600), 0) << std::strerror(errno);
     auto session = ws::AuditSession::open(cfg, "corpus");
     ASSERT_TRUE(session) << session.error().to_string();
