@@ -351,14 +351,14 @@ int main() {
         FILE *file = std::fopen(path.c_str(), "rb");
         std::string bytes;
         if (file == nullptr) {
-            error = "read " + path + ": open " + path + ": " + go_errno(errno);
+            error = "config loader: read " + path + ": open " + path + ": " + go_errno(errno);
         } else {
             char buf[4096];
             for (;;) {
                 const std::size_t n = std::fread(buf, 1, sizeof buf, file);
                 bytes.append(buf, n);
                 if (n < sizeof buf) {
-                    if (std::ferror(file)) error = "read " + path + ": read " + path + ": " + go_errno(errno);
+                    if (std::ferror(file)) error = "config loader: read " + path + ": read " + path + ": " + go_errno(errno);
                     break;
                 }
             }
