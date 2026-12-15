@@ -214,6 +214,22 @@
     "stderr": "",
     "stdout": "cache ../victim removed\n"
   },
+  "root-empty": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "usage: workspace up -f FILE --name NAME [--bwrap BIN]\n       workspace git create NAME DIRECTORY [--git-root DIR]\n       workspace git ls\n       workspace git rm NAME\n       workspace overlay create NAME DIRECTORY [--git-root DIR]\n       workspace overlay ls\n       workspace overlay rm NAME\n       workspace cache create NAME SOCKET\n       workspace cache rm NAME\n       workspace ps\n       workspace down NAME\n       workspace rm NAME [--discard]\n       workspace logs NAME\ntime=TIME level=ERROR msg=\"no workspace command given\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "root-help": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "",
+    "stdout": "usage: workspace up -f FILE --name NAME [--bwrap BIN]\n       workspace git create NAME DIRECTORY [--git-root DIR]\n       workspace git ls\n       workspace git rm NAME\n       workspace overlay create NAME DIRECTORY [--git-root DIR]\n       workspace overlay ls\n       workspace overlay rm NAME\n       workspace cache create NAME SOCKET\n       workspace cache rm NAME\n       workspace ps\n       workspace down NAME\n       workspace rm NAME [--discard]\n       workspace logs NAME\n"
+  },
   "root-userns": {
     "exit": 2,
     "state": [

@@ -62,6 +62,21 @@ void report_cache_error(const ws::IoError &error, int exit_code = 1) {
     report_workspace_error(error.text.empty() ? error.to_string() : error.text, exit_code);
 }
 
+constexpr std::string_view kWorkspaceUsage =
+    "usage: workspace up -f FILE --name NAME [--bwrap BIN]\n"
+    "       workspace git create NAME DIRECTORY [--git-root DIR]\n"
+    "       workspace git ls\n"
+    "       workspace git rm NAME\n"
+    "       workspace overlay create NAME DIRECTORY [--git-root DIR]\n"
+    "       workspace overlay ls\n"
+    "       workspace overlay rm NAME\n"
+    "       workspace cache create NAME SOCKET\n"
+    "       workspace cache rm NAME\n"
+    "       workspace ps\n"
+    "       workspace down NAME\n"
+    "       workspace rm NAME [--discard]\n"
+    "       workspace logs NAME\n";
+
 int workspace_cache_command(const std::vector<std::string> &argv) {
     if (argv.size() < 2) {
         report_workspace_error("missing argument 2 (see the usage)", 2);
@@ -184,12 +199,23 @@ int main(int argc, char **argv) {
         }
     }
     rewrite_client_argv(request.argv);
-    if (::getuid() == 0 || ::getuid() != ::geteuid()) {
-        report_workspace_error("workspace runs with the caller's own, ordinary credentials", 2);
-        return 2;
-    }
-    if (!request.argv.empty() && request.argv[0] == "cache") {
-        return workspace_cache_command(request.argv);
+    if (request.program == ws::control::Program::Workspace) {
+        if (request.argv.empty()) {
+            std::fputs(kWorkspaceUsage.data(), stderr);
+            report_workspace_error("no workspace command given", 2);
+            return 2;
+        }
+        if (request.argv[0] == "-h" || request.argv[0] == "--help" || request.argv[0] == "help") {
+            std::fputs(kWorkspaceUsage.data(), stdout);
+            return 0;
+        }
+        if (::getuid() == 0 || ::getuid() != ::geteuid()) {
+            report_workspace_error("workspace runs with the caller's own, ordinary credentials", 2);
+            return 2;
+        }
+        if (request.argv[0] == "cache") {
+            return workspace_cache_command(request.argv);
+        }
     }
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {

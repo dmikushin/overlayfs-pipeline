@@ -60,6 +60,8 @@ CASES = [
     ("usage-rm-extra", ["cache", "rm", "r", "x\"y"], {}, None, None, []),
     ("usage-unknown", ["cache", "ls"], {}, None, None, []),
     ("usage-unknown-q", ["cache", "a b"], {}, None, None, []),
+    ("root-empty", [], {}, None, None, ["unshare", "-r"]),
+    ("root-help", ["--help"], {}, None, None, ["unshare", "-r"]),
     ("root-userns", ["cache", "create", "r", "ROOT/s/c.sock"], {}, None, None, ["unshare", "-r"]),
     ("root-userns-rm", ["cache", "rm", "r"], {}, None, None, ["unshare", "-r"]),
 ]
@@ -108,6 +110,10 @@ def cases(program, cpp):
     if not parent:
         raise RuntimeError("OVERLAYFS_PIPELINE_SCRATCH is required")
     root_base = tempfile.mkdtemp(prefix="cache-record-", dir=parent)
+    socket_path = os.path.join(root_base, "root-userns-rm", "s", "x<y&z", "h.sock")
+    if len(os.fsencode(socket_path)) > 107:
+        shutil.rmtree(root_base, ignore_errors=True)
+        raise RuntimeError(f"workspace cache recorder requires Unix socket paths <=107 bytes; scratch root {parent!r} produces {len(os.fsencode(socket_path))} bytes")
     results = {}
     try:
         for name, args, env_over, setup, cwd, wrap in CASES:
@@ -146,10 +152,10 @@ def main():
         return 0
     expected = json.load(open(ns.golden))
     actual = cases(ns.verify, True)
-    failed = [name for name in expected if actual.get(name) != expected[name]]
+    failed = [name for name in sorted(set(expected) | set(actual)) if actual.get(name) != expected.get(name)]
     if failed:
         for name in failed:
-            print(f"{name}: expected={expected[name]!r} actual={actual[name]!r}")
+            print(f"{name}: expected={expected.get(name)!r} actual={actual.get(name)!r}")
         return 1
     print(f"workspace cache golden: {len(actual)}/{len(expected)} equal")
     return 0
