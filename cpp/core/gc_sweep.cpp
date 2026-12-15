@@ -16,6 +16,8 @@
 // in Go.
 
 #include "core/gc_sweep.hpp"
+#include "core/control_protocol.hpp"
+#include "core/lock.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -651,6 +653,88 @@ std::expected<GcSweepResult, IoError> gc_sweep(const GcSweepConfig &cfg, std::ve
                                                std::chrono::milliseconds lock_timeout) {
     return sweep_impl(cfg, std::move(extra_roots), apply, everything, stop_at, sweep_timeout_seconds, lock_timeout,
                       kernel_probe, true);
+}
+
+std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, std::string_view name, bool apply,
+                                                      std::chrono::milliseconds lock_timeout) {
+    auto lock = gc_lock_maintenance(cfg, lock_timeout);
+    if (!lock) {
+        return std::unexpected(lock.error());
+    }
+    auto store = SnapshotStore::open_meta(cfg.root);
+    if (!store) {
+        return std::unexpected(IoError{0, "open the snapshot store " + cfg.root + ": " + snap_text(store.error())});
+    }
+    std::map<std::string, SnapInfo> records;
+    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        records[info.name] = info;
+        return {};
+    });
+    if (!walked) {
+        return std::unexpected(IoError{0, "walk snapshots: " + snap_text(walked.error())});
+    }
+    const auto found = records.find(std::string(name));
+    if (found == records.end()) {
+        return std::unexpected(IoError{0, "remove: snapshot " + control::go_quote(name) + " does not exist"});
+    }
+    const SnapInfo info = found->second;
+    if (info.kind != SnapKind::Committed) {
+        return std::unexpected(IoError{0, "remove refuses non-committed snapshot " + control::go_quote(name) + " (" +
+                                         std::string(snap_kind_label(info.kind)) +
+                                         "); abandoned transients are reclaimed by sweep"});
+    }
+    auto roots = root_names(cfg, {});
+    if (!roots) {
+        return std::unexpected(IoError{0, std::move(roots.error())});
+    }
+    OverlayConfig overlay;
+    overlay.layout.root = cfg.root;
+    overlay.layout.state = cfg.state;
+    overlay.layout.projects = cfg.projects;
+    auto generations = project_root_generations(overlay, records);
+    if (!generations) {
+        return std::unexpected(IoError{0, std::move(generations.error())});
+    }
+    roots->insert(roots->end(), generations->begin(), generations->end());
+    for (const std::string &root : *roots) {
+        if (name == root || name == gc_resolve_root(records, root)) {
+            return std::unexpected(IoError{0, "remove refuses " + control::go_quote(name) + ": it is protected root " +
+                                             control::go_quote(root) +
+                                             " (head, config protect, named root or project generation)"});
+        }
+    }
+    for (const auto &[other_name, other] : records) {
+        if (other.parent == name) {
+            return std::unexpected(IoError{0, "remove refuses " + control::go_quote(name) + ": it is the parent of " +
+                                             control::go_quote(other_name) + "; remove leaves first or use sweep"});
+        }
+    }
+    const std::string path = gc_sweep_lease_path(cfg, name);
+    GcLeaseProbe lease = gc_probe_lease(path, true);
+    if (lease.err != 0) {
+        return std::unexpected(IoError{lease.err});
+    }
+    if (lease.held) {
+        auto opened = ovl::sys::stdfs::open(path, O_RDONLY | O_CLOEXEC, 0);
+        const Holders holders = opened ? lock_holders(opened->as_raw_fd()) : Holders{"", "unknown"};
+        const std::string listed = !holders.why.empty() ? holders.why : (holders.pids.empty() ? "unknown" : holders.pids);
+        return std::unexpected(IoError{0, "remove refuses " + control::go_quote(name) + ": lease " + path +
+                                         " is held by pids " + listed});
+    }
+    if (!apply) {
+        return GcRemoveResult{std::string(name), info.parent, false};
+    }
+    auto removed = backend_remove(*store, name);
+    if (!removed) {
+        return std::unexpected(IoError{0, "remove snapshot " + control::go_quote(name) + ": " + snap_text(removed.error())});
+    }
+    if (lease.fd.is_valid()) {
+        (void)::unlink(path.c_str());
+    }
+    if (auto cleaned = cleanup_backend(*store); !cleaned) {
+        return std::unexpected(IoError{0, std::move(cleaned.error())});
+    }
+    return GcRemoveResult{std::string(name), info.parent, true};
 }
 
 std::expected<GcSweepResult, IoError>

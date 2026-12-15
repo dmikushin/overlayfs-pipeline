@@ -33,6 +33,7 @@
 #include "core/audit.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -2320,6 +2321,38 @@ int cmd_sweep(const std::vector<std::string> &argv) {
     return run.code;
 }
 
+int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    bool apply = false;
+    std::vector<std::string> positional;
+    for (const std::string &arg : args) {
+        if (arg == "-apply") {
+            apply = true;
+        } else if (arg.starts_with("-")) {
+            return usage_error("flag provided but not defined: " + arg);
+        } else {
+            positional.push_back(arg);
+        }
+    }
+    if (positional.size() != 1) {
+        return usage_error("remove requires exactly one snapshot name");
+    }
+    GcSweepConfig remove_cfg;
+    remove_cfg.root = cfg.root;
+    remove_cfg.state = cfg.state;
+    remove_cfg.projects = cfg.projects;
+    auto removed = gc_safe_remove(remove_cfg, positional[0], apply,
+                                  std::chrono::milliseconds(static_cast<long long>(cfg.lock_timeout_seconds) * 1000));
+    if (!removed) {
+        return fail_with(removed.error().to_string());
+    }
+    if (!apply) {
+        write_fd(STDOUT_FILENO, "would remove " + positional[0] + " (committed leaf, unprotected); rerun with -apply\n");
+        return 0;
+    }
+    write_fd(STDOUT_FILENO, "removed " + positional[0] + "\n");
+    return 0;
+}
+
 } // namespace
 
 // `--request <command> [flags...]`: the request child of the control server,
@@ -2382,6 +2415,8 @@ int request_main(int argc, char **argv) {
         request.insert(request.end(), args.begin(), args.end());
         code = cmd_sweep(request);
         g_recorded = true;
+    } else if (command == "remove") {
+        code = cmd_remove(*cfg, args);
     }
     if (code != 0 && !g_recorded) {
         // A command that failed without naming its error leaves main.go's
@@ -2402,7 +2437,7 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "sweep";
+           name == "logs" || name == "sweep" || name == "remove";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
