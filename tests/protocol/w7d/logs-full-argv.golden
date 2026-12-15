@@ -2,7 +2,7 @@ argv: logs -full-argv 0123456789ab
 fds: stdin stdout stderr
 quiet: false
 framing: 
-reply.request: aaaaaaaaaaa1
+reply.request: 000000000007
 reply.exit: 0
 reply.error: 
 stdout: |
@@ -13,4 +13,5 @@ stdout: |
   {"level":"INFO","msg":"not picked: taskfile","request":"0123456789ab","time":"t4","train":"alphabet"}
   {"error":"exit 1 after echo s3cret","level":"ERROR","msg":"failed: echo s3cret","project":"alpha","request":"0123456789ab","snapshot":"alpha.1.git-x","time":"t5"}
   # the command's output went to the client and is not retained
-stderr: workspaced: request aaaaaaaaaaa1 (explain: workspaced explain aaaaaaaaaaa1)
+stderr: |
+  workspaced: request 000000000007 (explain: workspaced explain 000000000007)

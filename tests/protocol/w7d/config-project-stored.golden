@@ -2,11 +2,12 @@ argv: config -project alpha
 fds: stdin stdout stderr
 quiet: false
 framing: 
-reply.request: aaaaaaaaaaad
+reply.request: 000000000003
 reply.exit: 0
 reply.error: 
 stdout: |
   version: 1
   project: alpha
-  path: <tmpdir>/src/alpha
-stderr: workspaced: request aaaaaaaaaaad (explain: workspaced explain aaaaaaaaaaad)
+  path: /home/marcusmae/scratch/wst/w7d/serv/src/alpha
+stderr: |
+  workspaced: request 000000000003 (explain: workspaced explain 000000000003)
