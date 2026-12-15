@@ -4028,6 +4028,8 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.max_backend_bytes = source.max_backend_bytes;
     cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
     cfg.log_keep = static_cast<uint64_t>(source.log_keep);
+    cfg.service_memory_max_bytes = source.service_memory_max_bytes == 0 ? (uint64_t{16} << 30)
+                                                                        : static_cast<uint64_t>(source.service_memory_max_bytes);
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
@@ -4087,18 +4089,9 @@ std::vector<std::string> engine_project_paths(const EngineConfig &cfg) {
     return paths;
 }
 
-/// serviceCgroup (spaceloop.go:758): the daemon's delegated cgroup, "" when
-/// none (the sampler then reads selfCgroup, as Go's sampleSpace does). This
-/// daemon joins no cgroup of its own (setupJobCgroups is jobcgroup.go), so
-/// Go's package variable stays empty and the sample reads the cgroup the
-/// daemon was started in.
-std::string service_cgroup() { return {}; }
-
 /// Under what service Cgroups.service would be after setupJobCgroups
 /// (jobcgroup.go): OWN, or its parent when OWN is already the leaf.
 std::string service_cgroup_of(const std::string &own) {
-    // Go's filepath.Base(own) == "daemon". Test the complete suffix rather
-    // than retaining a view into a temporary substring.
     if (!own.ends_with("/daemon")) {
         return own;
     }
@@ -4142,38 +4135,30 @@ bool has_fields_word(const std::string &text, std::string_view want) {
 
 } // namespace
 
-/// cgroup_delegation_check_of, defined below its own description with the rest
-/// of setupJobCgroups' check.
-std::string cgroup_delegation_check_of(const EnginePaths &paths);
-
 /// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
 /// Config and the package variables before the ledger exists.
-SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
+SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgroups) {
     SpaceLoopInputs inputs;
     inputs.engine_paths = engine_paths(cfg.root, cfg.state, cfg.projects, engine_project_paths(cfg));
     inputs.root = cfg.root;
     inputs.quota.user_quota = cfg.user_quota;
     inputs.folder_state_dir = join_path(cfg.state, "folders");
-    inputs.service_cgroup = service_cgroup();
-    // setupJobCgroups' refusal, read under inputs.cgroup_paths (/sys/fs/cgroup
-    // unless the caller stands the host in a fixture), which is also the root
-    // a sampler measuring these inputs reads.
-    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
+    inputs.service_cgroup = cgroups.service;
+    inputs.delegation_error = cgroups.error;
     return inputs;
 }
 
-/// setupJobCgroups' check and cgroup.subtree_control write
-/// (jobcgroup.go:35-80). This process does not move itself to the daemon leaf,
-/// but otherwise preserves Go's branch order and failure frames.
-std::string cgroup_delegation_check_of(const EnginePaths &paths) {
-    const std::string own = self_cgroup(paths);
+/// setupJobCgroups (jobcgroup.go:35-88). Go names these host paths directly;
+/// this port deliberately does the same, rather than accepting test paths.
+JobCgroups setup_job_cgroups() {
+    const std::string own = self_cgroup(EnginePaths{});
     if (own.empty()) {
-        return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
+        return {{}, "the daemon's cgroup v2 is unknown (/proc/self/cgroup)"};
     }
     const std::string service = service_cgroup_of(own);
     const auto failing = [&](const std::string &why) {
-        return "per-job cgroups unavailable under " + service + ": " + why +
-               "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
+        return JobCgroups{service, "per-job cgroups unavailable under " + service + ": " + why +
+                                       "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)"};
     };
     const auto path_error = [](std::string_view operation, const std::string &path, int error) {
         std::string text = std::strerror(error);
@@ -4191,14 +4176,16 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
         return std::string(bytes->begin(), bytes->end());
     };
     const auto write = [&](const std::string &path, std::string_view bytes) -> std::expected<void, std::string> {
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        // os.WriteFile(path, data, 0): O_WRONLY|O_CREAT|O_TRUNC with mode 0, so
+        // a missing cgroup knob fails EACCES as in Go (cgroupfs refuses create).
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0);
         if (fd < 0) {
             return std::unexpected(path_error("open", path, errno));
         }
         const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
         const int error = errno;
         ::close(fd);
-        if (wrote < 0) {
+        if (wrote != static_cast<ssize_t>(bytes.size())) {
             return std::unexpected(path_error("write", path, error));
         }
         return {};
@@ -4231,36 +4218,54 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
             return failing("the cgroup also holds pids " + others);
         }
     }
+    if (service == own) {
+        const std::string leaf = join_path(service, "daemon");
+        if (::mkdir(leaf.c_str(), 0755) != 0 && errno != EEXIST) {
+            return failing(path_error("mkdir", leaf, errno));
+        }
+        auto moved = write(join_path(leaf, "cgroup.procs"), std::to_string(::getpid()));
+        if (!moved) {
+            return failing("move the daemon to " + leaf + ": " + moved.error());
+        }
+    }
     const std::string subtree_path = join_path(service, "cgroup.subtree_control");
     auto wrote = write(subtree_path, "+memory");
     if (!wrote) {
         return failing("enable +memory in cgroup.subtree_control: " + wrote.error());
     }
-    return {};
+    std::error_code listing_error;
+    std::filesystem::directory_iterator at(service, listing_error);
+    for (; !listing_error && at != std::filesystem::directory_iterator{}; at.increment(listing_error)) {
+        std::error_code type_error;
+        if (at->is_directory(type_error) && !type_error && at->path().filename().string().starts_with("job-")) {
+            std::error_code ignored;
+            std::filesystem::remove(at->path(), ignored);
+        }
+    }
+    return {service, {}};
 }
 
-std::string cgroup_delegation_check(const SpaceLoopInputs &inputs) {
-    return cgroup_delegation_check_of(inputs.cgroup_paths);
-}
-
-std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
-    // startSpaceLoop: the ledger's folders, one sample of the engine's
-    // filesystems and the host, and the view written to <state>/space.json,
-    // which status reads back. The daemon then starts the loop goroutine, which
-    // waits one interval before its first iteration: this call is
-    // startSpaceLoop's own sample and publish, not the first tick.
-    SpaceLoopInputs inputs = space_loop_inputs(cfg);
-    SpaceLoopState state = space_loop_start(inputs, Sampler::on_this_host());
-    auto once = space_loop_once(state, inputs, Sampler::on_this_host(), join_path(cfg.state, "space.json"));
-    if (!once) {
-        // publish logs its write failure and the daemon goes on (Go).
-        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+std::expected<void, std::string> limit_daemon_leaf(const std::string &service, uint64_t limit) {
+    const std::string leaf = join_path(service, "daemon");
+    for (const auto &[name, value] : std::array<std::pair<std::string, std::string>, 2>{{
+             {"memory.max", std::to_string(limit)}, {"memory.swap.max", "0"}}}) {
+        const std::string path = join_path(leaf, name);
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0);
+        if (fd < 0) {
+            return std::unexpected(path + ": open " + path + ": " + go_errno_text(errno));
+        }
+        const ssize_t written = ::write(fd, value.data(), value.size());
+        const int error = errno;
+        ::close(fd);
+        if (written != static_cast<ssize_t>(value.size())) {
+            return std::unexpected(path + ": write " + path + ": " + go_errno_text(error));
+        }
     }
     return {};
 }
 
-std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg) {
-    SpaceLoopInputs inputs = space_loop_inputs(cfg);
+std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const JobCgroups &cgroups) {
+    SpaceLoopInputs inputs = space_loop_inputs(cfg, cgroups);
     const Sampler sampler = Sampler::on_this_host();
     SpaceLoopState state = space_loop_start(inputs, sampler);
     auto once = space_loop_once(state, inputs, sampler, join_path(cfg.state, "space.json"));
@@ -4302,7 +4307,7 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     store->close();
     (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
     fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
-    return publish_space_loop(cfg);
+    return {};
 }
 
 std::string config_refusal_text(const std::string &error) {
