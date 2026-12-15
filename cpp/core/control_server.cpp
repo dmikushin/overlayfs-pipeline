@@ -635,25 +635,13 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     std::vector<std::string> argv;
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
                         commands::domain_command(request.argv[0]);
-    // The sweep runs in the request child whether or not this server was
-    // started with --config: the child reads its config from
-    // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
-    // in its own environment (write_corpus_config), and main.go's dispatch
-    // gates only status/ps/list/head/config/logs on the server's config.
-    // Before this, a sweep through a --config-less server fell to the stub's
-    // stateless report and the corpus golden (ControlCorpus.Refusals...) could
-    // never match.
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
-    // The corpus server reaches sweep through its inherited config environment,
-    // while production servers pass their explicit config path.
-    const std::string config_path = options.config_path.empty() ? sysx::get_env("BUILD_SNAPSHOTTER_CONFIG") : options.config_path;
+    const std::string config_path = options.config_path;
     // daemon.go runRequest: this outer child is one request supervisor.  Its
     // inner PID-namespace init receives the previous request-child argv.
     argv.push_back(options.stub_path);
     argv.push_back("request-supervisor");
-    // Go validates cleanup_timeout_seconds at config load; corpus servers without
-    // an EngineConfig use one second so their hangup path remains deterministic.
-    const int cleanup_timeout_seconds = options.cleanup_timeout_seconds > 0 ? options.cleanup_timeout_seconds : 1;
+    const int cleanup_timeout_seconds = options.cleanup_timeout_seconds;
     argv.push_back(std::to_string(cleanup_timeout_seconds));
     argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
     argv.push_back(options.stub_path);
