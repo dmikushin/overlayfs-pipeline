@@ -403,4 +403,74 @@ std::string git_state_own(const GitStateRepo &repo, const std::vector<std::strin
     return {};
 }
 
+std::expected<void, IoError> git_state_submodules(const GitStateRepo &top, std::string_view view,
+                                                  std::vector<GitStateParent> &parents,
+                                                  std::vector<std::string> &work) {
+    auto listed = top.git({}, {}, {"ls-files", "-s", "-z"});
+    if (!listed) {
+        return std::unexpected(listed.error());
+    }
+    for (const std::string &line : split_nul(*listed)) {
+        if (!line.starts_with("160000 ")) {
+            continue;
+        }
+        const std::size_t tab = line.find('\t');
+        if (tab == std::string::npos) {
+            continue;
+        }
+        const std::vector<std::string> meta = fields(std::string_view(line).substr(0, tab));
+        if (meta.size() < 2) {
+            continue;
+        }
+        const std::string path = line.substr(tab + 1);
+        const std::string gitlink = meta[1];
+        struct stat st {};
+        if (::lstat((std::string(view) + "/" + path + "/.git").c_str(), &st) != 0 && errno == ENOENT) {
+            continue;
+        }
+        const std::string gitdir = top.gitdir + "/modules/" + path;
+        if (::stat((gitdir + "/HEAD").c_str(), &st) != 0) {
+            work.push_back("the submodule " + path + " is checked out but its repository is not in the folder's");
+            continue;
+        }
+        std::vector<std::string> alternates = {gitdir + "/objects"};
+        alternates.insert(alternates.end(), top.alternates.begin(), top.alternates.end());
+        GitStateRepo sub{top.folder, gitdir, std::string(view) + "/" + path, top.objects, std::move(alternates)};
+        const std::string head = sub.rev("HEAD^{commit}");
+        if (head != gitlink) {
+            work.push_back("the submodule " + path + " is at " + git_state_first_n(head, 12) +
+                           ", not at its recorded " + git_state_first_n(gitlink, 12));
+        }
+        const std::string status = sub.optional({"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all"});
+        if (!status.empty()) {
+            std::size_t count = 1;
+            count += static_cast<std::size_t>(std::count(status.begin(), status.end(), '\n'));
+            work.push_back(std::to_string(count) + " changed or untracked paths in the submodule " + path);
+        }
+        const std::vector<std::string> stash = sub.stash();
+        for (const std::string &oid : stash) {
+            parents.push_back({oid, "stash:" + path});
+        }
+        if (!stash.empty()) {
+            work.push_back("a stash in the submodule " + path);
+        }
+        if (!sub.notes().empty()) {
+            work.push_back("notes in the submodule " + path);
+        }
+        for (const std::string_view marker : {"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer"}) {
+            if (::lstat((gitdir + "/" + std::string(marker)).c_str(), &st) == 0) {
+                work.push_back("an operation in progress in the submodule " + path + " (" + std::string(marker) + ")");
+            }
+        }
+        auto edits = git_state_hidden(sub, view, path);
+        if (!edits) {
+            return std::unexpected(edits.error());
+        }
+        if (!edits->empty()) {
+            work.push_back(std::to_string(edits->size()) + " hidden edits in the submodule " + path);
+        }
+    }
+    return {};
+}
+
 } // namespace ws

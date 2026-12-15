@@ -683,6 +683,31 @@ TEST(GitState, OwnCommitExcludesLandedPatch) {
     EXPECT_EQ(ws::git_state_own(state, {unlanded}, published), unlanded);
 }
 
+TEST(GitState, SubmoduleMissingRepositoryMatchesGoReason) {
+    ws::test::TempDir dir;
+    const std::string work = dir("work");
+    std::filesystem::create_directories(work + "/sub/.git");
+    git_id(work, {"init", "-q", "-b", "main"});
+    write_file(work + "/a", "a\n", 0644);
+    git_id(work, {"add", "a"});
+    git_id(work, {"commit", "-qm", "base"});
+    const std::string link = git_id(work, {"rev-parse", "HEAD"});
+    git_id(work, {"update-index", "--add", "--cacheinfo", "160000," + link + ",sub"});
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = work + "/.git";
+    folder.git->canonical = work + "/.git";
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, folder.git->repo, work, folder.git->repo + "/objects", {}};
+    std::vector<ws::GitStateParent> parents;
+    std::vector<std::string> actual;
+    auto result = ws::git_state_submodules(state, work, parents, actual);
+    ASSERT_TRUE(result) << result.error().to_string();
+    EXPECT_TRUE(parents.empty());
+    EXPECT_EQ(actual, std::vector<std::string>({"the submodule sub is checked out but its repository is not in the folder's"}));
+}
+
 TEST(FolderShadow, ExcludesPublishedLineNotTheBase) {
     require_fuse();
     ws::test::TempDir dir;

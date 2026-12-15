@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/folder_repo.hpp"
+#include "core/folder_shadow.hpp"
 
 namespace ws {
 
@@ -36,6 +37,12 @@ std::vector<std::string> git_state_unique_strings(const std::vector<std::string>
 std::string git_state_first_n(std::string_view text, std::size_t n);
 std::string git_state_waiting(std::string_view what);
 
+struct GitStateParent {
+    std::string oid;
+    std::string role;
+    bool operator==(const GitStateParent &) const = default;
+};
+
 struct GitStateEdit {
     std::string path;
     std::string mode;
@@ -54,5 +61,15 @@ std::vector<std::string> git_state_missing(const GitStateRepo &repo, const std::
                                            std::string_view published);
 
 std::string git_state_own(const GitStateRepo &repo, const std::vector<std::string> &tips, std::string_view published);
+
+/// gitStateSubmodules: classify each checked-out submodule's state and append
+/// its referenced objects to PARENTS. Objects come only through the folder's
+/// lowers, shadow repository and canonical alternates.
+std::expected<void, IoError> git_state_submodules(const GitStateRepo &top, std::string_view view,
+                                                  std::vector<GitStateParent> &parents,
+                                                  std::vector<std::string> &work);
+
+/// folderGitState: read and record the Git state alongside a folder shadow.
+std::expected<GitStateResult, IoError> folder_git_state(const FolderRecord &folder, std::string_view fuse_bin);
 
 } // namespace ws
