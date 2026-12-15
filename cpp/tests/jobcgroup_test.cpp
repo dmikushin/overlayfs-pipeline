@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,53 @@ ws::json::Value snapshot(const std::string &service) {
         }
     }
     return ws::json::Value::object(std::move(values));
+}
+
+std::map<std::string, std::string> values_of(const ws::json::Value &record, const char *key) {
+    std::map<std::string, std::string> values;
+    const ws::json::Value *object = record.field(key);
+    if (object == nullptr || !object->is_object()) return values;
+    for (const auto &[name, value] : object->object()) {
+        if (value.kind() == ws::json::Value::Kind::String) values.emplace(name, value.str());
+    }
+    return values;
+}
+
+std::map<std::string, std::string> delta_of(const ws::json::Value &record) {
+    const auto before = values_of(record, "before_values");
+    const auto after = values_of(record, "after_values");
+    std::map<std::string, std::string> delta;
+    for (const auto &[name, value] : after) {
+        if (const auto prior = before.find(name); prior == before.end() || prior->second != value) {
+            delta.emplace(name, value);
+        }
+    }
+    return delta;
+}
+
+std::string masked_delta(const ws::json::Value &record) {
+    auto delta = delta_of(record);
+    auto pid = delta.find("daemon/cgroup.procs");
+    if (pid != delta.end()) pid->second = "<pid>\n";
+    std::vector<std::pair<std::string, ws::json::Value>> fields;
+    for (const auto &[name, value] : delta) fields.emplace_back(name, ws::json::Value::string(value));
+    return ws::json::Value::object(std::move(fields)).dump();
+}
+
+ws::json::Value parse_record(const std::string &path) {
+    auto record = ws::json::parse(read_file(path));
+    EXPECT_TRUE(record.has_value()) << path << ": " << (record ? "" : record.error());
+    return record ? std::move(*record) : ws::json::Value::null();
+}
+
+TEST(JobCgroup, HostDeltaMatchesGoGolden) {
+    const std::string host = std::string(WS_REPO) + "/tests/jobcgroup/host/";
+    for (const char *name : {"go", "go-deleg"}) {
+        const ws::json::Value go = parse_record(host + name + ".json");
+        const std::string cpp_name = std::string(name) == "go" ? "cpp" : "cpp-deleg";
+        const ws::json::Value cpp = parse_record(host + cpp_name + ".json");
+        EXPECT_EQ(masked_delta(cpp), masked_delta(go)) << name;
+    }
 }
 
 TEST(JobCgroup, RealScopeRecorder) {
