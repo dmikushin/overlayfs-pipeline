@@ -286,7 +286,11 @@ public:
     static std::unique_ptr<Server> start_in(ws::test::TempDir &dir, bool hold = false, int cleanup = 1,
                                             int request_timeout = 1, ServerSetup setup = {}) {
         auto server = std::make_unique<Server>(dir.path(), hold, cleanup, request_timeout, std::move(setup));
-        return server->start() ? std::move(server) : nullptr;
+        if (server->start()) {
+            return server;
+        }
+        ADD_FAILURE() << "server did not start; stderr:\n" << server->log();
+        return nullptr;
     }
 
     bool start() {
