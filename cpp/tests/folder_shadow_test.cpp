@@ -278,6 +278,8 @@ void shadow_fixture(const std::string &root, Fixture &f) {
     f.folder.git = git;
 }
 
+std::string git_stdin(const std::string &git_dir, const std::string &input, const std::vector<std::string> &args);
+
 ws::ShadowRun make_run(const Fixture &f) {
     ws::ShadowRun run;
     run.folder = f.folder;
@@ -523,15 +525,65 @@ TEST(FolderShadow, JobMatchesGoRecordedFixtures) {
         ASSERT_TRUE(result) << result.error().to_string();
         // folderShadowJob records its wall-clock taken timestamp; runShadowGo
         // records its duration.  Both are volatile, unlike every other byte.
-        const std::regex volatile_fields("\\\"(seconds|taken)\\\":[^,}]+", std::regex::ECMAScript);
-        const std::string want_text = std::regex_replace(ws::test::read_file(go_path + "/go-report.json"), volatile_fields, "\"$1\":\"volatile\"");
-        const std::string got_text = std::regex_replace(ws::folder_shadow_job_json(*result), volatile_fields, "\"$1\":\"volatile\"");
+        // `commit` hashes the record's volatile `taken`; the compressed pack
+        // makes refused.bytes vary with that commit. No production hook can
+        // make Go's time.Now deterministic.
+        const std::string raw_want = ws::test::read_file(go_path + "/go-report.json");
+        const std::string raw_got = ws::folder_shadow_job_json(*result);
+        auto original_want = ws::json::parse(raw_want);
+        auto original_got = ws::json::parse(raw_got);
+        ASSERT_TRUE(original_want) << raw_want;
+        ASSERT_TRUE(original_got) << raw_got;
+        if (const auto *want_refused = original_want->field("refused")) {
+            const auto *got_refused = original_got->field("refused");
+            ASSERT_NE(got_refused, nullptr);
+            EXPECT_GT(want_refused->field("bytes")->integer(), want_refused->field("cap")->integer());
+            EXPECT_GT(got_refused->field("bytes")->integer(), got_refused->field("cap")->integer());
+            EXPECT_LE(std::llabs(want_refused->field("bytes")->integer() - got_refused->field("bytes")->integer()), 8);
+        }
+        const std::regex volatile_fields("\\\"(commit|seconds|taken)\\\":[^,}]+", std::regex::ECMAScript);
+        const std::regex refused_bytes("\\\"bytes\\\":[0-9]+", std::regex::ECMAScript);
+        std::string want_text = std::regex_replace(raw_want, volatile_fields, "\"$1\":\"volatile\"");
+        std::string got_text = std::regex_replace(raw_got, volatile_fields, "\"$1\":\"volatile\"");
+        want_text = std::regex_replace(want_text, refused_bytes, "\"bytes\":\"volatile\"");
+        got_text = std::regex_replace(got_text, refused_bytes, "\"bytes\":\"volatile\"");
         auto want = ws::json::parse(want_text);
         auto got = ws::json::parse(got_text);
         ASSERT_TRUE(want) << want_text;
         ASSERT_TRUE(got) << got_text;
         EXPECT_EQ(got->dump(), want->dump());
     }
+}
+
+TEST(FolderShadow, CommitBytesHashToItsRecordedOid) {
+    require_fuse();
+    ws::test::TempDir dir;
+    Fixture fixture;
+    shadow_fixture(dir.path(), fixture);
+    auto job = ws::folder_shadow_job(make_run(fixture));
+    ASSERT_TRUE(job) << job.error().to_string();
+    auto state = ws::read_shadow_commit(fixture.folder);
+    ASSERT_TRUE(state) << state.error().to_string();
+    auto record = ws::json::parse(state->record_json);
+    ASSERT_TRUE(record) << state->record_json;
+    const std::string taken = record->field("taken")->str();
+    const std::string parents = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%P", state->commit});
+    const std::string tree = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%T", state->commit});
+    const std::string epoch = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%at", state->commit});
+    const std::string author_date = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%ai", state->commit});
+    const std::string timezone = author_date.substr(author_date.size() - 5);
+    std::istringstream parent_stream(parents);
+    std::string parent;
+    std::string body = "tree " + tree + "\n";
+    while (parent_stream >> parent) {
+        body += "parent " + parent + "\n";
+    }
+    ASSERT_EQ(taken.size(), 20u);
+    body += "author overlayfs-pipeline <overlayfs-pipeline@localhost> " + epoch + " " + timezone + "\n";
+    body += "committer overlayfs-pipeline <overlayfs-pipeline@localhost> " + epoch + " " + timezone + "\n\n";
+    body += "overlayfs-pipeline folder shadow f\n\n" + state->record_json + "\n";
+    const std::string rebuilt = git_stdin(ws::shadow_repo(fixture.folder), body, {"hash-object", "-t", "commit", "--stdin"});
+    EXPECT_EQ(rebuilt, state->commit);
 }
 
 TEST(FolderShadow, UpperFilesKeepsAFifo) {
