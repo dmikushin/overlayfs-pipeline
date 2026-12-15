@@ -133,6 +133,15 @@ ChildRun request_child(const Fixture &f, const std::string &id, const std::vecto
                "  \"projects\": \"" + f.dir + "/projects\",\n"
                "  \"control\": \"" + f.root + "/s/control.sock\",\n"
                "  \"project_paths\": [\n    \"" + f.root + "/src\"\n  ],\n"
+               "  \"checkpoint_depth\": 2,\n"
+               "  \"maintenance_every\": 1,\n"
+               "  \"lock_timeout_seconds\": 1,\n"
+               "  \"publication_wait_seconds\": 1,\n"
+               "  \"sweep_timeout_seconds\": 1,\n"
+               "  \"reap_interval_seconds\": 1,\n"
+               "  \"cleanup_timeout_seconds\": 1,\n"
+               "  \"max_clients\": 1,\n"
+               "  \"max_clients_per_uid\": 1,\n"
                "  \"request_timeout_seconds\": 1\n"
                "}\n",
                0600);

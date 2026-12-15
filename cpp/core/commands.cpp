@@ -33,6 +33,7 @@
 #include "core/audit.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -3399,6 +3400,66 @@ int cmd_sweep(const std::vector<std::string> &argv) {
     return run.code;
 }
 
+std::string remove_usage() {
+    return "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
+           "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+}
+
+int remove_usage_error(std::string_view message) {
+    write_fd(STDERR_FILENO, std::string(message) + "\n" + remove_usage());
+    const std::string when = now_rfc3339();
+    write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
+                             " component=" + std::string(kProgramName) + " exit=2\n");
+    return kExitUsage;
+}
+
+int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
+    if (flags.positional.size() != 1) {
+        return command_usage_error("remove", "remove requires exactly one snapshot name");
+    }
+    const bool apply = flags.values.count("apply") != 0 && flags.values.at("apply") == "true";
+    const std::string &snapshot = flags.positional[0];
+    GcSweepConfig remove_cfg;
+    remove_cfg.root = cfg.root;
+    remove_cfg.state = cfg.state;
+    remove_cfg.projects = cfg.projects;
+    auto removed = gc_safe_remove(remove_cfg, snapshot, apply,
+                                  std::chrono::milliseconds(static_cast<long long>(cfg.lock_timeout_seconds) * 1000));
+    if (!removed) {
+        return fail_with(removed.error().to_string());
+    }
+    if (!apply) {
+        write_fd(STDOUT_FILENO, "would remove " + snapshot + " (committed leaf, unprotected); rerun with -apply\n");
+        return 0;
+    }
+    const std::string when = now_rfc3339();
+    const std::string invocation = g_invocation;
+    const std::string pid = std::to_string(sysx::get_pid());
+    const std::string text = "time=" + text_value(when) + " level=INFO msg=\"snapshot removed\" component=" +
+                             std::string(kProgramName) + " op=remove request=" + g_request_id +
+                             " invocation=" + invocation + " pid=" + pid + " snapshot=" + text_value(removed->name) +
+                             " parent=" + text_value(removed->parent) + "\n";
+    write_fd(STDERR_FILENO, text);
+    if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
+        const std::string line = "{\"time\":" + slog_json_string(when) +
+                                 ",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"" +
+                                 std::string(kProgramName) + "\",\"op\":\"remove\",\"request\":" +
+                                 slog_json_string(g_request_id) + ",\"invocation\":" + slog_json_string(invocation) +
+                                 ",\"pid\":" + slog_json_string(pid) + ",\"snapshot\":" +
+                                 slog_json_string(removed->name) + ",\"parent\":" + slog_json_string(removed->parent) + "}\n";
+        auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                     static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                     std::chrono::milliseconds{5000});
+        if (fd) {
+            (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+        }
+    }
+    write_fd(STDOUT_FILENO, "removed " + snapshot + "\n");
+    if (auto cleaned = gc_cleanup_backend(remove_cfg); !cleaned) {
+        return fail_with(cleaned.error().to_string());
+    }
+    return 0;
+}
 
 } // namespace
 
@@ -3415,13 +3476,41 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
+    // main.go parses remove's flags before loadConfig and setupLogging. Flag
+    // refusals therefore have neither a request banner nor a request-id record;
+    // -h/-help prints only Go flag's usage and exits successfully.
+    FlagSet remove_flags;
+    if (command == "remove") {
+        remove_flags = parse_flags(args, {"apply", "config"}, {"apply"});
+        if (remove_flags.help) {
+            write_fd(STDERR_FILENO, remove_usage());
+            return 0;
+        }
+        if (!remove_flags.error.empty()) {
+            return remove_usage_error(remove_flags.error);
+        }
+    }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    auto cfg = load_config_or_refusal(sysx::get_env(kConfigEnv));
+    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
+                                        ? remove_flags.values.at("config")
+                                        : sysx::get_env(kConfigEnv);
+    auto cfg = load_config_or_refusal(config_path);
     if (!cfg) {
-        write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        // Go's config loader returns its original os.PathError through main's
+        // deferred logger. The older request-child wording is retained for the
+        // other commands; remove now follows its Go flag/config sequence.
+        if (command == "remove" && cfg.error().starts_with("commands: read config ") &&
+            cfg.error().ends_with(": no such file")) {
+            const std::string message = "config loader: read " + config_path + ": open " + config_path +
+                                        ": no such file or directory";
+            write_fd(STDERR_FILENO, slog_text(message, {{"component", std::string(kProgramName)},
+                                                        {"exit", std::to_string(kExitFailure)}}));
+        } else {
+            write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
+        }
         return kExitFailure;
     }
     if (!cfg->error.empty()) {
@@ -3440,9 +3529,9 @@ int request_main(int argc, char **argv) {
     g_request_id = sysx::get_env(control::kRequestEnv);
     g_invocation = control::new_request_id();
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go): the id line, unless the
-    // client asked not to be told it.
-    if (sysx::get_env(control::kRequestQuietEnv) != "1") {
+    // setupLogging's topOfRequest branch (ops.go): only daemon requests have
+    // a request id and therefore an id line; operator invocations do not.
+    if (!g_request_id.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
@@ -3475,6 +3564,11 @@ int request_main(int argc, char **argv) {
         updown_argv.push_back(command);
         updown_argv.insert(updown_argv.end(), args.begin(), args.end());
         return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
+    } else if (command == "remove") {
+        code = cmd_remove(*cfg, remove_flags);
+    }
+    if (code == kExitUsage && command != "remove") {
+        g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
         // A command that failed without naming its error leaves main.go's
@@ -3495,7 +3589,7 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "sweep";
+           name == "logs" || name == "sweep" || name == "remove";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
@@ -3626,6 +3720,27 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
         // the load, and there is no document to run that command with.
         return std::unexpected("config loader: " + filled.cfg.path + ": a field has the wrong type");
     }
+    // The two numeric fields validate refuses at their floor (config.go
+    // validate): Go's loader returns validate's sentence, and Go's daemon
+    // start (loadConfig) exits with it before it serves. The refusal goes into
+    // the document like the quota's, so a server started over this document
+    // has the reason for its stderr and runs no pass (serve()).
+    std::vector<std::string> numeric;
+    if (filled.cfg.lock_timeout_seconds < 1) {
+        numeric.push_back("lock_timeout_seconds must be at least 1");
+    }
+    if (filled.cfg.reap_interval_seconds < 1) {
+        numeric.push_back("reap_interval_seconds must be at least 1");
+    }
+    if (!numeric.empty()) {
+        std::string sentence;
+        for (const std::string &problem : numeric) {
+            sentence += sentence.empty() ? problem : "; " + problem;
+        }
+        filled.cfg.error = "config loader: " + filled.cfg.path + ": " + sentence;
+        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
+        return filled.cfg;
+    }
     // The refusal in the order validate checks it (config.go validate).
     if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
         return std::unexpected("commands: config " + filled.cfg.path +
@@ -3644,12 +3759,10 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 }
 
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
-    // daemon.go start: the file is read to place the record and the directories
-    // the daemon writes, but a document validate refuses does not stop it (Go
-    // reads the file again in each request child and refuses that request).
-    // Measured: a running Go daemon whose config was rewritten to
-    // user_quota=sometimes answers status with exit 1 and the loader's record.
-    // Only a file the loader cannot read at all keeps Go from starting.
+    // Go's dispatch runs loadConfig (validate included) before daemon(), so any
+    // refusal stops the start; serve() exits 1 on this error (ruling R19). A
+    // document rewritten under a running server is re-read by each request
+    // child and refused per request, as Go's request child does.
     return load_config_or_refusal(path);
 }
 

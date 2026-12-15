@@ -13,6 +13,7 @@
 #include <string>
 
 #include "core/json_go.hpp"
+#include "core/audit.hpp"
 #include "core/path_util.hpp"
 #include "core/runtime_state.hpp"
 #include "sys/stdfs.hpp"
@@ -308,7 +309,7 @@ std::expected<void, IoError> persist_restore(const Layout &layout, std::string_v
         err = wrap(wrote.error(), "restore state " + name_text + ": write " + path + ": ");
     }
     if (!err) {
-        note("ERROR", "restore state not saved: a daemon restart would forget it project=" + name_text +
+        note_from(kProgramName, "ERROR", "restore state not saved: a daemon restart would forget it project=" + name_text +
                           " path=" + path + " error=" + err.error().to_string());
     }
     return err;
@@ -320,7 +321,7 @@ LoadedRestores load_restores(const Layout &layout) {
     auto entries = ovl::sys::stdfs::read_dir(dir);
     if (!entries) {
         if (entries.error() != ENOENT) {
-            note("ERROR", "restore state unreadable path=" + dir + " error=" +
+            note_from(kProgramName, "ERROR", "restore state unreadable path=" + dir + " error=" +
                               ovl::sys::stdfs::io_error_text(entries.error()));
         }
         return out;
@@ -393,7 +394,7 @@ LoadedRestores load_restores(const Layout &layout) {
         } else {
             parse_error = "json: " + ovl::sys::stdfs::io_error_text(data.error());
         }
-        note("ERROR", "restore state unreadable; the series starts again project=" + name + " error=" + parse_error);
+        note_from(kProgramName, "ERROR", "restore state unreadable; the series starts again project=" + name + " error=" + parse_error);
         out.unreadable.push_back(name);
     }
     return out;

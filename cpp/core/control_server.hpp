@@ -53,10 +53,6 @@ struct ServerOptions {
     /// When set, the child is `--request-stub-hold` (ignores SIGTERM, pauses)
     /// instead of a command child.
     bool stub_hold = false;
-    /// Where the start's own logger lines go (store recovery, the recovery
-    /// pass): Go's daemon stderr. Appended. Empty: discarded, as Go's service
-    /// unit does. Never the server's stderr, which tests read as its own log.
-    std::string lines_path;
     /// Engine config. When set, status/ps/list/head run in the request child.
     /// Empty: every allowed request stays the stub (tests that only frame).
     std::string config_path;
