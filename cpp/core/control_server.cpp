@@ -18,6 +18,7 @@
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 #include "core/store_loss.hpp"
+#include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
@@ -1340,6 +1341,11 @@ int serve(const ServerOptions &options) {
         return 1;
     }
 
+    // daemon.go:304-310 runs before any child can exist. The setup result is
+    // retained for the initial space view after the config supplies the limit.
+    supervisor::killable_by_oom();
+    const commands::JobCgroups cgroups = commands::setup_job_cgroups();
+
     // Go's daemon loads the document before it creates its control listener.
     // Any loader refusal is one stderr slog record and exit 1, so no socket is
     // ever bound for a configuration validate rejects. A document rewritten
@@ -1352,6 +1358,16 @@ int serve(const ServerOptions &options) {
             return 1;
         }
         serving_config = std::move(*cfg);
+    }
+    if (serving_config) {
+        if (cgroups.error.empty()) {
+            if (auto capped = commands::limit_daemon_leaf(cgroups.service, serving_config->service_memory_max_bytes); !capped) {
+                std::fprintf(stderr, "daemon memory limit not applied: %s\n", capped.error().c_str());
+            }
+        } else {
+            std::fprintf(stderr, "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes: %s\n",
+                         cgroups.error.c_str());
+        }
     }
 
     // daemon.go writes daemon.json and its reserve after state-format migration
@@ -1578,7 +1594,7 @@ int serve(const ServerOptions &options) {
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
-                    space_loop = commands::start_space_loop(*serving_config);
+                    space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);

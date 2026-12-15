@@ -260,6 +260,36 @@ TEST(SpaceLoop, DelegationCheckFailureBranchesUseGoText) {
                            base + "/cgroup.subtree_control: permission denied" + suffix);
 }
 
+TEST(JobCgroup, SetupMovesLeafEnablesMemoryAndRemovesEmptyLegacyJobs) {
+    ws::test::TempDir dir;
+    const std::string host = dir.path() + "/host";
+    const std::string own = "/user.slice/user@1000.service/w9h.scope";
+    const std::string self = std::to_string(::getpid());
+    ws::EnginePaths paths = cgroup_fixture(host, own, "cpu memory io", self, "");
+    std::filesystem::create_directory(host + "/sys/fs/cgroup" + own + "/job-empty");
+    const auto cgroups = ws::commands::setup_job_cgroups(paths);
+    ASSERT_TRUE(cgroups.error.empty()) << cgroups.error;
+    EXPECT_EQ(cgroups.service, host + "/sys/fs/cgroup" + own);
+    EXPECT_EQ(read_text(cgroups.service + "/daemon/cgroup.procs"), self);
+    EXPECT_EQ(read_text(cgroups.service + "/cgroup.subtree_control"), "+memory");
+    EXPECT_FALSE(std::filesystem::exists(cgroups.service + "/job-empty"));
+}
+
+TEST(JobCgroup, LimitLeafWritesMemoryThenSwapAndReportsTheRefusingLeaf) {
+    ws::test::TempDir dir;
+    const std::string service = dir.path() + "/service";
+    write_text(service + "/daemon/memory.max", "");
+    write_text(service + "/daemon/memory.swap.max", "");
+    ASSERT_TRUE(ws::commands::limit_daemon_leaf(service, uint64_t{3} << 30));
+    EXPECT_EQ(read_text(service + "/daemon/memory.max"), "3221225472");
+    EXPECT_EQ(read_text(service + "/daemon/memory.swap.max"), "0");
+    std::filesystem::remove(service + "/daemon/memory.max");
+    std::filesystem::create_directory(service + "/daemon/memory.max");
+    const auto refused = ws::commands::limit_daemon_leaf(service, uint64_t{1} << 30);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error(), service + "/daemon/memory.max: is a directory");
+}
+
 TEST(SpaceLoop, OneIterationPublishesTheView) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
@@ -547,7 +577,7 @@ TEST(SpaceLoopProbe, OneIterationOnTheFixturesHost) {
     // and setupJobCgroups' refusal from SpaceLoopInputs::cgroup_paths.
     auto cfg = ws::commands::load_serving_config(dir + "/config.json");
     ASSERT_TRUE(cfg.has_value()) << (cfg ? "" : cfg.error());
-    ws::SpaceLoopInputs inputs = ws::commands::space_loop_inputs(*cfg);
+    ws::SpaceLoopInputs inputs = ws::commands::space_loop_inputs(*cfg, {});
     inputs.cgroup_paths.cgroup_root = "/sys/fs/cgroup";
     inputs.cgroup_paths.proc_self_cgroup = data + "/proc/self/cgroup";
     const std::string own = ws::self_cgroup(inputs.cgroup_paths);

@@ -67,6 +67,9 @@ struct EngineConfig {
     /// (Go's LogKeep).
     uint64_t log_max_bytes = 0;
     uint64_t log_keep = 0;
+    /// service_memory_max_bytes (0: Go's 16 GiB default): memory.max of the
+    /// daemon leaf that setup_job_cgroups creates.
+    uint64_t service_memory_max_bytes = 0;
     /// reap_interval_seconds and lock_timeout_seconds (config.go): how often
     /// the recovery pass runs after the start, and the up lock and state lock
     /// its steps wait. 0 is a key the file does not name, which validate
@@ -124,16 +127,29 @@ int run_journal_points(const std::vector<std::string> &args);
 /// Returns the process exit code.
 int run_init(const std::vector<std::string> &args);
 
+/// jobcgroup.go's daemon setup result. An empty error means the daemon joined
+/// SERVICE/daemon and memory was enabled for children.
+struct JobCgroups {
+    std::string service;
+    std::string error;
+};
+
+/// setupJobCgroups and limitDaemonLeaf. The default paths are Go's host paths;
+/// PATHS lets the existing EnginePaths filesystem abstraction exercise a fake
+/// cgroup2 tree without changing the daemon's production path.
+JobCgroups setup_job_cgroups(const EnginePaths &paths = {});
+std::expected<void, std::string> limit_daemon_leaf(const std::string &service, uint64_t limit);
+
 /// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the
 /// store and its quota, the folder records' directory, the delegated service,
 /// setupJobCgroups' refusal (read under inputs.cgroup_paths, the cgroup root a
 /// caller may stand in for /sys/fs/cgroup) and the document's
 /// service_memory_max_bytes.
-ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg);
+ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgroups);
 
 /// startSpaceLoop (spaceloop.go:1039): publish once, then run the ticker until
 /// its owner destroys the returned runner during daemon shutdown.
-std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
+std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const JobCgroups &cgroups);
 
 // --- the recovery pass (journal.go recoveryPass) -----------------------------
 //
