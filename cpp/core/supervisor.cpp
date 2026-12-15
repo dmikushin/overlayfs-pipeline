@@ -156,6 +156,15 @@ std::string look_path(const char *name) {
 }
 
 [[noreturn]] void outer(int seconds, int extra, char **command) {
+    // signal.Notify is installed before exec.Start in supervisor.go.  The
+    // pending bit is checked before every wait so a SIGTERM delivered before
+    // clone, or between waitpid calls, reaches the namespace init exactly once.
+    g_terminated = 0;
+    struct sigaction terminate_action {};
+    terminate_action.sa_handler = on_terminate;
+    ::sigaction(SIGTERM, &terminate_action, nullptr);
+    ::sigaction(SIGINT, &terminate_action, nullptr);
+    ::sigaction(SIGHUP, &terminate_action, nullptr);
     int ready[2];
     if (::pipe2(ready, O_CLOEXEC) != 0) {
         std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str());
@@ -176,12 +185,6 @@ std::string look_path(const char *name) {
     if (report >= 0) ::close(report);
     // Forward daemon cancellation to the PID-namespace init, which gives its
     // command the cleanup interval before killing the namespace.
-    g_terminated = 0;
-    struct sigaction terminate_action {};
-    terminate_action.sa_handler = on_terminate;
-    ::sigaction(SIGTERM, &terminate_action, nullptr);
-    ::sigaction(SIGINT, &terminate_action, nullptr);
-    ::sigaction(SIGHUP, &terminate_action, nullptr);
     ::close(ready[0]);
     const std::string base = "/proc/" + std::to_string(child) + "/";
     const std::string uid = std::to_string(::getuid()) + " " + std::to_string(::getuid()) + " 1\n";
@@ -207,16 +210,17 @@ std::string look_path(const char *name) {
     }
     ::close(ready[1]);
     int status = 0;
+    bool forwarded = false;
     for (;;) {
+        // A signal that arrived before waitpid blocks does not interrupt it;
+        // consume the pending notification before sleeping, like Go's select.
+        if (g_terminated != 0 && !forwarded) {
+            (void)::kill(child, SIGTERM);
+            forwarded = true;
+        }
         const pid_t got = ::waitpid(child, &status, 0);
         if (got == child) break;
-        if (got < 0 && errno == EINTR) {
-            if (g_terminated) {
-                g_terminated = 0;
-                (void)::kill(child, SIGTERM);
-            }
-            continue;
-        }
+        if (got < 0 && errno == EINTR) continue;
         if (got < 0) _exit(1);
     }
     _exit(status_of(status));
