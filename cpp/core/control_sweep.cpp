@@ -161,88 +161,6 @@ std::string slog_line(std::string_view level, const std::string &message, const 
     return slog_text_line(message, all, level);
 }
 
-// strings.TrimSpace: the leading and trailing run of code points
-// unicode.IsSpace. The set is the Go toolchain's (1.27.1) unicode version:
-// the ASCII six, U+0085, U+00A0 and the White_Space ranges. Measured with
-// probe S6.
-std::size_t utf8_len(unsigned char lead) {
-    if (lead < 0x80) {
-        return 1;
-    }
-    if ((lead & 0xe0) == 0xc0) {
-        return 2;
-    }
-    if ((lead & 0xf0) == 0xe0) {
-        return 3;
-    }
-    if ((lead & 0xf8) == 0xf0) {
-        return 4;
-    }
-    return 1; // a byte that starts no code point: RuneError, one byte wide
-}
-
-// The code point at AT and its width; a malformed sequence is U+FFFD, one
-// byte wide (utf8.DecodeRuneInString).
-std::pair<char32_t, std::size_t> decode_rune(std::string_view text, std::size_t at) {
-    const auto lead = static_cast<unsigned char>(text[at]);
-    const std::size_t width = utf8_len(lead);
-    if (width == 1) {
-        return {lead < 0x80 ? static_cast<char32_t>(lead) : 0xfffd, 1};
-    }
-    if (at + width > text.size()) {
-        return {0xfffd, 1};
-    }
-    char32_t rune = lead & (width == 2 ? 0x1f : (width == 3 ? 0x0f : 0x07));
-    for (std::size_t k = 1; k < width; ++k) {
-        const auto cont = static_cast<unsigned char>(text[at + k]);
-        if ((cont & 0xc0) != 0x80) {
-            return {0xfffd, 1};
-        }
-        rune = (rune << 6) | (cont & 0x3f);
-    }
-    return {rune, width};
-}
-
-bool is_go_space(char32_t rune) {
-    switch (rune) {
-    case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x20: // '\t' '\n' '\v' '\f' '\r' ' '
-    case 0x85:  // U+0085 NEXT LINE
-    case 0xa0:  // U+00A0 NO-BREAK SPACE
-        return true;
-    default:
-        break;
-    }
-    return (rune >= 0x1680 && rune <= 0x1680) || (rune >= 0x2000 && rune <= 0x200a) || rune == 0x2028 ||
-           rune == 0x2029 || rune == 0x202f || rune == 0x205f || rune == 0x3000;
-}
-
-std::string trim_space(std::string_view text) {
-    std::size_t begin = 0;
-    while (begin < text.size()) {
-        const auto [rune, width] = decode_rune(text, begin);
-        if (!is_go_space(rune)) {
-            break;
-        }
-        begin += width;
-    }
-    std::size_t end = text.size();
-    while (end > begin) {
-        // The rune that ends at END: walk back to its lead byte.
-        std::size_t start = end - 1;
-        std::size_t back = 0;
-        while (start > begin && back < 3 && (static_cast<unsigned char>(text[start]) & 0xc0) == 0x80) {
-            --start;
-            ++back;
-        }
-        const auto [rune, width] = decode_rune(text, start);
-        if (start + width != end || !is_go_space(rune)) {
-            break;
-        }
-        end = start;
-    }
-    return std::string(text.substr(begin, end - begin));
-}
-
 // strconv.Atoi: optional sign, then digits only, and int64's range (the port
 // is 64-bit like Go on this host). True only then; OUT is the value. Public
 // wrapper below (control_sweep.hpp).
@@ -323,7 +241,7 @@ std::string go_rune_quote_impl(std::string_view text) {
         // format_version of "\xff2" reads \"\\xff2\", w8ar probe
         // s10/ff-2/requests/0123456789ab.log), not the replacement
         // character: only DecodeRune's callers, which replace, see U+FFFD.
-        const auto [rune, width] = decode_rune(text, at);
+        const auto [rune, width] = decode_go_rune(text, at);
         if (width == 1 && rune == 0xfffd) {
             escape("\\x%02x", static_cast<unsigned char>(text[at]));
             at += 1;

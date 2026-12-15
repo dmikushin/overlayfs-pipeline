@@ -109,7 +109,12 @@ TEST(FsRead, HelperRequestFailureCorpus) {
     std::ofstream(state + "/format_version", std::ios::binary | std::ios::trunc) << "\xC2\xA0" "1\n";
     const Reply nbsp_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
     ASSERT_EQ(nbsp_format.exit, 0) << nbsp_format.err;
-    EXPECT_NE(nbsp_format.out.find("state format \\\"\xC2\xA0" "1\\\" is not supported"), std::string::npos);
+    EXPECT_EQ(nbsp_format.out, "{\"value\":1}\n");
+
+    std::ofstream(state + "/format_version", std::ios::binary | std::ios::trunc) << "\xE2\x80\xA8" "1\n";
+    const Reply line_separator_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
+    ASSERT_EQ(line_separator_format.exit, 0) << line_separator_format.err;
+    EXPECT_EQ(line_separator_format.out, "{\"value\":1}\n");
 }
 
 } // namespace

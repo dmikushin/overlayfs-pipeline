@@ -80,34 +80,10 @@ std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
     return {};
 }
 
-std::string trim_space(std::string_view text) {
-    std::size_t begin = 0;
-    while (begin < text.size() &&
-           (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\n' || text[begin] == '\r' ||
-            text[begin] == '\v' || text[begin] == '\f')) {
-        ++begin;
-    }
-    std::size_t end = text.size();
-    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n' ||
-                           text[end - 1] == '\r' || text[end - 1] == '\v' || text[end - 1] == '\f')) {
-        --end;
-    }
-    return std::string(text.substr(begin, end - begin));
-}
-
-// readTrim: a missing file, or a file that is not UTF-8, is "".
-std::string read_trim(std::string_view path) {
-    auto data = ovl::sys::stdfs::read_to_string(path);
-    if (!data) {
-        return {};
-    }
-    return trim_space(*data);
-}
-
 namespace {
 
 // utf8.DecodeRuneInString: invalid encoding consumes exactly one byte.
-std::pair<char32_t, std::size_t> decode_rune(std::string_view s, std::size_t i) {
+std::pair<char32_t, std::size_t> decode_go_rune_impl(std::string_view s, std::size_t i) {
     const unsigned char b0 = static_cast<unsigned char>(s[i]);
     if (b0 < 0x80) {
         return {b0, 1};
@@ -174,6 +150,32 @@ bool go_is_space(char32_t r) {
     return false;
 }
 
+std::string trim_space_impl(std::string_view text) {
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const auto [rune, width] = decode_go_rune_impl(text, begin);
+        if (!go_is_space(rune)) {
+            break;
+        }
+        begin += width;
+    }
+    std::size_t end = text.size();
+    while (end > begin) {
+        std::size_t start = end - 1;
+        std::size_t back = 0;
+        while (start > begin && back < 3 && (static_cast<unsigned char>(text[start]) & 0xc0) == 0x80) {
+            --start;
+            ++back;
+        }
+        const auto [rune, width] = decode_go_rune_impl(text, start);
+        if (start + width != end || !go_is_space(rune)) {
+            break;
+        }
+        end = start;
+    }
+    return std::string(text.substr(begin, end - begin));
+}
+
 void append_hex(std::string &out, char32_t r, int digits) {
     static constexpr char kHex[] = "0123456789abcdef";
     for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
@@ -194,7 +196,7 @@ std::string slog_value(std::string_view value) {
             ++i;
             continue;
         }
-        const auto [r, width] = decode_rune(value, i);
+        const auto [r, width] = decode_go_rune_impl(value, i);
         if (width == 1 || go_is_space(r) || !printable_impl(r)) {
             quote = true;
             break;
@@ -206,7 +208,7 @@ std::string slog_value(std::string_view value) {
     }
     std::string out{"\""};
     for (std::size_t i = 0; i < value.size();) {
-        const auto [r, width] = decode_rune(value, i);
+        const auto [r, width] = decode_go_rune_impl(value, i);
         if (width == 1 && r == 0xfffd && static_cast<unsigned char>(value[i]) >= 0x80) {
             out += "\\x";
             append_hex(out, static_cast<unsigned char>(value[i]), 2);
@@ -262,6 +264,21 @@ std::string slog_time() {
 }
 
 } // namespace
+
+std::pair<char32_t, std::size_t> decode_go_rune(std::string_view text, std::size_t at) {
+    return decode_go_rune_impl(text, at);
+}
+
+std::string trim_space(std::string_view text) { return trim_space_impl(text); }
+
+// readTrim: a missing file, or a file that is not UTF-8, is "".
+std::string read_trim(std::string_view path) {
+    auto data = ovl::sys::stdfs::read_to_string(path);
+    if (!data) {
+        return {};
+    }
+    return trim_space(*data);
+}
 
 std::string slog_text_value(std::string_view value) { return slog_value(value); }
 

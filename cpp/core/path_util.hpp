@@ -33,6 +33,9 @@ std::string go_errno_text(int error);
 /// Go's fs.PathError text: OP PATH: lowercase strerror(ERR).
 std::string go_path_error(std::string_view operation, std::string_view path, int error);
 
+/// utf8.DecodeRuneInString: malformed input is U+FFFD, one byte wide.
+std::pair<char32_t, std::size_t> decode_go_rune(std::string_view text, std::size_t at);
+
 /// strings.TrimSpace: leading and trailing Unicode spaces cut from TEXT.
 std::string trim_space(std::string_view text);
 
