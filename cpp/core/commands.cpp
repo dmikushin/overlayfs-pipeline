@@ -3723,16 +3723,25 @@ int request_main(int argc, char **argv) {
                                         ? remove_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
     auto cfg = load_config(config_path);
+    // main.go's status plus readOnlyHelped commands load through
+    // loadConfigBounded. That helper adds exactly one outer "config loader:"
+    // only when its fs-read operation could not read the file; parseConfig's
+    // refusal remains unchanged.
+    const bool bounded_config = command == "status" || command == "ps" || command == "list" ||
+                                command == "head" || command == "config" || command == "logs" || command == "explain";
     if (!cfg) {
-        write_fd(STDERR_FILENO, config_refusal_text(cfg.error()));
+        std::string error = cfg.error();
+        if (bounded_config && error.starts_with("config loader: read ")) {
+            error = "config loader: " + error;
+        }
+        write_fd(STDERR_FILENO, config_refusal_text(error));
         return kExitFailure;
     }
     // main.go keeps setupLogging on its discard logger for every read-only
     // command. logs -full-argv enables its audit sink in cmd_logs because
     // revealing argv is itself an audited disclosure.
     g_log_cfg = nullptr;
-    const bool read_only = command == "status" || command == "ps" || command == "list" ||
-                           command == "head" || command == "config" || command == "logs" || command == "explain";
+    const bool read_only = bounded_config;
     if (!read_only) {
         g_log_cfg = &*cfg;
     }

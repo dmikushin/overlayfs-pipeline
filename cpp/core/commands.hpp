@@ -84,12 +84,6 @@ bool domain_command(std::string_view name);
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
 
-/// load_config without the raised floor, for a caller that must not lose the
-/// document: a file that does not parse, and a document validate refuses,
-/// become EngineConfig::error with the other fields still read; only a file
-/// that cannot be read is an error.
-std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path);
-
 /// What the Go daemon writes before it serves: daemon.json, the reserve pool
 /// (fillReserve: counter and four spares), an empty snapshot store, the lease
 /// directory, and a space view so status can copy daemon_memory_max out.

@@ -30,6 +30,7 @@
 #include "core/atomic_write.hpp"
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
+#include "sys/stdfs.hpp"
 
 namespace ws {
 
@@ -721,15 +722,22 @@ struct DocReader {
     }
 };
 
-// The document: one value and nothing but whitespace after it. On success the
-// text is syntactically valid for encoding/json's scanner; on failure the
-// error is the scanner's first sentence (Go parses the whole text before it
-// decodes anything).
-bool parse_document(std::string_view text, DocValue &out, std::string &error) {
+// json.Unmarshal consumes one value and rejects any remaining non-space text.
+// json.Decoder.Decode consumes only its first value. CONFIG_DECODER selects the
+// latter contract for loadConfig; project-state parsing keeps Unmarshal's.
+bool parse_document(std::string_view text, DocValue &out, std::string &error, bool config_decoder = false) {
     DocReader reader(text);
     if (!reader.value(out)) {
         error = reader.error;
+        // json.Decoder.Decode reports EOF for an empty document and unexpected
+        // EOF for a partial document, unlike json.Unmarshal's longer sentence.
+        if (config_decoder && error == "unexpected end of JSON input") {
+            error = reader.i == 0 ? "EOF" : "unexpected EOF";
+        }
         return false;
+    }
+    if (config_decoder) {
+        return true;
     }
     reader.space();
     if (reader.i != text.size()) {
@@ -757,7 +765,14 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         // os.ReadFile returns an *os.PathError whose Error includes operation
         // and pathname. Do not use IoError here: its Rust-compatible suffix
         // "(os error N)" is not part of Go's os.PathError text.
-        return std::unexpected("config loader: read " + at + ": open " + at + ": " + std::strerror(err));
+        // syscall.Errno.Error supplies the lowercase text without the fork's
+        // Rust-style "(os error N)" suffix. Existing C++ request paths use
+        // the same first-byte normalization for a Go errno sentence.
+        std::string errno_text = std::strerror(err);
+        if (!errno_text.empty() && errno_text[0] >= 'A' && errno_text[0] <= 'Z') {
+            errno_text[0] = static_cast<char>(errno_text[0] - 'A' + 'a');
+        }
+        return std::unexpected("config loader: read " + at + ": open " + at + ": " + errno_text);
     }
     // json.NewDecoder(...).Decode: the whole text is parsed first, so a
     // syntax error anywhere is reported before any member is judged
@@ -765,7 +780,7 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     // not finish: encoding/json/scanner.go's sentences, this reader's).
     DocValue document;
     std::string syntax_error;
-    if (!parse_document(data, document, syntax_error)) {
+    if (!parse_document(data, document, syntax_error, true)) {
         return std::unexpected("config loader: parse " + at + ": " + syntax_error);
     }
     if (document.kind != Kind::Object) {
