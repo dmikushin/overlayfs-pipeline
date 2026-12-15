@@ -27,7 +27,12 @@ std::string need(int &i, int argc, char **argv, const char *flag) {
     return argv[++i];
 }
 
-std::string control_from_config(const std::string &path) {
+struct ConfigPaths {
+    std::string control;
+    std::string state;
+};
+
+ConfigPaths paths_from_config(const std::string &path) {
     std::ifstream in(path);
     if (!in) {
         std::fprintf(stderr, "handover: open %s: %s\n", path.c_str(), std::strerror(errno));
@@ -39,12 +44,14 @@ std::string control_from_config(const std::string &path) {
         std::fprintf(stderr, "handover: config %s: not a JSON object\n", path.c_str());
         std::exit(1);
     }
-    const ws::json::Value *field = parsed->field("control");
-    if (field == nullptr || field->kind() != ws::json::Value::Kind::String || field->str().empty()) {
-        std::fprintf(stderr, "handover: config %s: no string field control\n", path.c_str());
+    const ws::json::Value *control = parsed->field("control");
+    const ws::json::Value *state = parsed->field("state");
+    if (control == nullptr || control->kind() != ws::json::Value::Kind::String || control->str().empty() ||
+        state == nullptr || state->kind() != ws::json::Value::Kind::String || state->str().empty()) {
+        std::fprintf(stderr, "handover: config %s: no string field control or state\n", path.c_str());
         std::exit(1);
     }
-    return field->str();
+    return {control->str(), state->str()};
 }
 
 } // namespace
@@ -81,8 +88,12 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (options.socket_path.empty() && !config.empty()) {
-        options.socket_path = control_from_config(config);
+    if (!config.empty()) {
+        const ConfigPaths paths = paths_from_config(config);
+        if (options.socket_path.empty()) {
+            options.socket_path = paths.control;
+        }
+        options.state_path = paths.state;
     }
     if (options.socket_path.empty()) {
         std::fprintf(stderr, "handover: --control PATH is required\n");

@@ -112,7 +112,22 @@ std::expected<ProjectFile, IoError> parse_project_file(const ProjectConfig &cfg,
 bool project_name_ok(std::string_view name);
 
 std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std::string_view name);
+
+/// project.go skipBrokenProject/projectLoads: unchanged load errors are logged
+/// once across every maintenance pass; an ENOENT concurrent purge is silent.
+void skip_broken_project(std::string_view pass, std::string_view name, const IoError &error);
+void project_loads(std::string_view name);
+
 std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const ProjectRecord &record);
+
+/// missingRuntime (storeloss.go): the absent landing path and/or generation of
+/// the published line. One call opens and walks the snapshot store, as Go dials
+/// and walks its plugin; callers decide adoption, display, or restore policy.
+struct MissingRuntime {
+    std::string missing;
+    bool generation_missing = false;
+};
+std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project);
 
 /// git_source.go up. FILE is the project file. OBJECTS is the client's pack
 /// (empty: no --source). MODULES is the submodule tar, or nullptr. TIP is the

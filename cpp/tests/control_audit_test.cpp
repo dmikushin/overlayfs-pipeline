@@ -12,6 +12,7 @@
 #include "core/control_client.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_server.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -107,7 +108,11 @@ public:
 
     bool start() {
         ::mkdir((dir_ + "/s").c_str(), 0700);
-        std::vector<std::string> words{WS_CONTROL, "--control", sock(), "--ready", dir_ + "/ready",
+        const std::string config = ws::test::write_corpus_config(dir_);
+        if (config.empty()) {
+            return false;
+        }
+        std::vector<std::string> words{WS_CONTROL, "--control", sock(), "--ready", dir_ + "/ready", "--config", config,
                                        "--request-timeout-seconds", "5", "--max-clients", "4",
                                        "--max-clients-per-uid", "4", "--read-only-clients", "1",
                                        "--cleanup-timeout-seconds", "1"};

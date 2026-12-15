@@ -54,8 +54,7 @@ struct ServerOptions {
     /// When set, the child is `--request-stub-hold` (ignores SIGTERM, pauses)
     /// instead of a command child.
     bool stub_hold = false;
-    /// Engine config. When set, status/ps/list/head run in the request child.
-    /// Empty: every allowed request stays the stub (tests that only frame).
+    /// Engine config for this daemon and every request child.
     std::string config_path;
 };
 

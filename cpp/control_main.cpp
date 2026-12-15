@@ -4,6 +4,7 @@
 // execs for an allowed request. It never binds the live socket; serve() refuses
 // that path before socket().
 
+#include "core/agent_client.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 #include "core/quota.hpp"
@@ -39,7 +40,9 @@ int main(int argc, char **argv) {
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
         }
-        if (ws::commands::domain_command(mode) || ws::request::handles(mode)) {
+        const bool daemon_request = std::getenv("BUILD_SNAPSHOTTER_REQUEST") != nullptr;
+        if (ws::commands::domain_command(mode) || mode == "folder" ||
+            (mode == "project" && daemon_request) || ws::request::handles(mode)) {
             // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
             // command and every following word intact while adapting only the
             // request_main entry marker; in particular, -config is part of the
@@ -58,6 +61,9 @@ int main(int argc, char **argv) {
         std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
             args.emplace_back(argv[i]);
+        }
+        if (mode == "agent") {
+            return ws::agent::main(argc - 1, argv + 1);
         }
         if (mode == "check-quota-mount") {
             return ws::check_quota_mount_main(args);
@@ -123,6 +129,10 @@ int main(int argc, char **argv) {
     }
     if (options.socket_path.empty()) {
         std::fprintf(stderr, "control: --control PATH is required\n");
+        return 2;
+    }
+    if (options.config_path.empty()) {
+        std::fprintf(stderr, "control: --config FILE is required\n");
         return 2;
     }
     return ws::control::serve(options);

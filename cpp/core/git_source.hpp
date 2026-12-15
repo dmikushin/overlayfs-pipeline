@@ -76,8 +76,9 @@ struct GitCaptured {
 };
 
 /// sessionCommand("git", ARGS...). Records argv when git_argv_record is on.
+/// MERGE_STDERR preserves stdout/stderr write order like exec.Cmd.CombinedOutput.
 GitCaptured git_capture(const std::vector<std::string> &args, std::string_view stream = {},
-                        const std::vector<std::pair<std::string, std::string>> &env = {});
+                        const std::vector<std::pair<std::string, std::string>> &env = {}, bool merge_stderr = false);
 
 /// gitIn: git -C DIR ARGS, stdout with trailing newlines removed. The error
 /// text is Go's "git -C DIR ARGS: exit status N: STDERR".

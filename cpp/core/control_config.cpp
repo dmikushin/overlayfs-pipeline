@@ -29,6 +29,7 @@
 
 #include "core/atomic_write.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"
 
@@ -776,14 +777,20 @@ bool go_json_members(std::string_view text, std::string_view go_type,
         error = type_error(document.kind, {}, go_type, go_type, false);
         return false;
     }
-    for (const auto &[key, value] : document.members) {
+    const auto member_of = [&](const auto &self, const DocValue &value) -> JsonMember {
         JsonMember member;
         member.kind = json_type_name(value.kind);
         if (value.kind == Kind::String || value.kind == Kind::Number) {
             member.text = value.text;
         }
         member.boolean = value.boolean;
-        out.emplace_back(key, std::move(member));
+        for (const DocValue &item : value.items) {
+            member.items.push_back(self(self, item));
+        }
+        return member;
+    };
+    for (const auto &[key, value] : document.members) {
+        out.emplace_back(key, member_of(member_of, value));
     }
     return true;
 }
@@ -823,11 +830,7 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         // syscall.Errno.Error supplies the lowercase text without the fork's
         // Rust-style "(os error N)" suffix. Existing C++ request paths use
         // the same first-byte normalization for a Go errno sentence.
-        std::string errno_text = std::strerror(err);
-        if (!errno_text.empty() && errno_text[0] >= 'A' && errno_text[0] <= 'Z') {
-            errno_text[0] = static_cast<char>(errno_text[0] - 'A' + 'a');
-        }
-        return std::unexpected("config loader: read " + at + ": open " + at + ": " + errno_text);
+        return std::unexpected("config loader: read " + at + ": open " + at + ": " + go_errno_text(err));
     }
     // json.NewDecoder(...).Decode: the whole text is parsed first, so a
     // syntax error anywhere is reported before any member is judged
