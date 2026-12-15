@@ -5,7 +5,10 @@
 // concurrency cases fork real children that each run countAdmission on one
 // state directory: the flock is the only thing between them and a lost count.
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <fstream>
 #include <memory>
@@ -22,6 +25,9 @@
 #endif
 #ifndef WS_SELF
 #error "WS_SELF: this test binary"
+#endif
+#ifndef WS_CONTROL
+#error "WS_CONTROL: control binary"
 #endif
 
 namespace {
@@ -55,6 +61,51 @@ std::string admission_golden(int after) { return "admission-counter-after-" + st
 constexpr std::chrono::milliseconds kLockWait{5000};
 
 } // namespace
+
+TEST(Publication, BuildExecGateMatchesGoRefusalsAndHandoff) {
+    ws::test::TempDir dir;
+    const std::string log = dir("gate.log");
+    ws::test::Exec usage(WS_CONTROL, {"build-exec-gate"}, {}, ws::test::ExecEnv::Inherit, log);
+    EXPECT_EQ(usage.wait(), 2);
+    EXPECT_EQ(ws::test::read_file(log), "build-exec-gate -- COMMAND [ARG...]\n");
+
+    int gate[2];
+    ASSERT_EQ(::pipe2(gate, O_CLOEXEC), 0);
+    const pid_t closed = ::fork();
+    ASSERT_NE(closed, -1);
+    if (closed == 0) {
+        ::close(gate[1]);
+        if (::dup2(gate[0], 3) < 0) ::_exit(127);
+        ::close(gate[0]);
+        const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", "/bin/true", nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    ::close(gate[0]);
+    ::close(gate[1]);
+    int status = 0;
+    ASSERT_EQ(::waitpid(closed, &status, 0), closed);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+
+    ASSERT_EQ(::pipe2(gate, O_CLOEXEC), 0);
+    const pid_t opened = ::fork();
+    ASSERT_NE(opened, -1);
+    if (opened == 0) {
+        ::close(gate[1]);
+        if (::dup2(gate[0], 3) < 0) ::_exit(127);
+        ::close(gate[0]);
+        const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", "/bin/true", nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    ::close(gate[0]);
+    ASSERT_EQ(::write(gate[1], "x", 1), 1);
+    ::close(gate[1]);
+    ASSERT_EQ(::waitpid(opened, &status, 0), opened);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
 
 TEST(Publication, CheckSnapshotNameMatchesGoRules) {
     for (const std::string &name : std::vector<std::string>{"generation", "x.1-2_3", std::string(201, 'a')}) {

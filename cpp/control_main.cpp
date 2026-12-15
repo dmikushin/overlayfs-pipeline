@@ -4,6 +4,7 @@
 // execs for an allowed request. It never binds the live socket; serve() refuses
 // that path before socket().
 
+#include "core/build_exec_gate.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 #include "core/quota.hpp"
@@ -38,6 +39,9 @@ int main(int argc, char **argv) {
         }
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
+        }
+        if (mode == "build-exec-gate") {
+            return ws::build_exec_gate_main(argc - 1, argv + 1);
         }
         if (ws::commands::domain_command(mode) || ws::request::handles(mode)) {
             // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
