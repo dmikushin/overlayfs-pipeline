@@ -37,6 +37,8 @@
 #include "support.hpp"
 
 #include <fcntl.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -46,8 +48,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <dirent.h>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -56,7 +58,6 @@
 
 namespace {
 
-namespace fs = std::filesystem;
 using ws::slurp;
 using ws::round_trip_status;
 
@@ -489,46 +490,73 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
     return make_fixture_at(dir.path(), user_quota, leases);
 }
 
-class ScratchFixture {
+class QuotaLessTmpfs {
 public:
-    ScratchFixture() {
-        const char *scratch = ::getenv("OVERLAYFS_PIPELINE_SCRATCH");
-        EXPECT_NE(scratch, nullptr) << "StatusParity: OVERLAYFS_PIPELINE_SCRATCH must name the quota fixture filesystem";
-        if (scratch == nullptr || scratch[0] == '\0') {
+    QuotaLessTmpfs() {
+        const uid_t uid = ::getuid();
+        const gid_t gid = ::getgid();
+        if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 || !write_proc("/proc/self/setgroups", "deny\n") ||
+            !write_proc("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
+            !write_proc("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n") ||
+            ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+            error_ = std::strerror(errno);
             return;
         }
-        fs::path base(scratch);
-        std::error_code ec;
-        fs::create_directories(base, ec);
-        EXPECT_FALSE(ec) << "StatusParity: create scratch root " << base << ": " << ec.message();
-        if (ec) {
+        char pattern[] = "/dev/shm/status-quota-XXXXXX";
+        char *made = ::mkdtemp(pattern);
+        if (made == nullptr) {
+            error_ = std::strerror(errno);
             return;
         }
-        std::string pattern = (base / "status-quota-XXXXXX").string();
-        char *made = ::mkdtemp(pattern.data());
-        EXPECT_NE(made, nullptr) << "StatusParity: mkdtemp " << pattern << ": " << std::strerror(errno);
-        if (made != nullptr) {
-            path_ = made;
+        path_ = made;
+        if (::mount("tmpfs", path_.c_str(), "tmpfs", 0, "size=8m,mode=0700") != 0) {
+            error_ = std::strerror(errno);
+            return;
         }
+        mounted_ = true;
     }
-    ~ScratchFixture() {
+    ~QuotaLessTmpfs() {
+        if (mounted_) {
+            ::umount2(path_.c_str(), 0);
+        }
         if (!path_.empty()) {
-            std::error_code ec;
-            fs::remove_all(path_, ec);
+            ::rmdir(path_.c_str());
         }
     }
-    ScratchFixture(const ScratchFixture &) = delete;
-    ScratchFixture &operator=(const ScratchFixture &) = delete;
+    QuotaLessTmpfs(const QuotaLessTmpfs &) = delete;
+    QuotaLessTmpfs &operator=(const QuotaLessTmpfs &) = delete;
     const std::string &path() const { return path_; }
+    const std::string &error() const { return error_; }
 
 private:
+    static bool write_proc(const char *path, const std::string &text) {
+        const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        const bool wrote = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+        ::close(fd);
+        return wrote;
+    }
+
+    bool mounted_ = false;
     std::string path_;
+    std::string error_;
 };
 
 // The pids whose parent is ROOT and which have not exited.
 std::vector<pid_t> children_of(pid_t root) {
     std::vector<pid_t> out;
-    for (int pid = 1; pid < 1 << 22; ++pid) {
+    DIR *const proc = ::opendir("/proc");
+    if (proc == nullptr) {
+        return out;
+    }
+    while (dirent *const entry = ::readdir(proc)) {
+        char *end = nullptr;
+        const long pid = std::strtol(entry->d_name, &end, 10);
+        if (*entry->d_name == '\0' || *end != '\0' || pid <= 0) {
+            continue;
+        }
         std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
         std::string line;
         if (!std::getline(stat, line)) {
@@ -546,6 +574,7 @@ std::vector<pid_t> children_of(pid_t root) {
             out.push_back(static_cast<pid_t>(pid));
         }
     }
+    ::closedir(proc);
     return out;
 }
 
@@ -841,10 +870,10 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
     // cannot live under TMPDIR: /dev/shm may have usrquota. Server sockets and
     // all other disposable fixture files remain in the short TMPDIR tree.
     ws::test::TempDir dir;
-    ScratchFixture scratch_store;
+    QuotaLessTmpfs quota_less_store;
     ASSERT_FALSE(dir.path().empty());
-    ASSERT_FALSE(scratch_store.path().empty());
-    const std::string root = scratch_store.path();
+    ASSERT_FALSE(quota_less_store.path().empty()) << "StatusParity: create quota-less tmpfs: " << quota_less_store.error();
+    const std::string root = quota_less_store.path();
     const std::string config = make_fixture_at(dir.path(), "required", false, root);
     const ws::QuotaReads reads = ws::QuotaReads::on_this_host();
     const auto quota = reads.user_quota(root);
