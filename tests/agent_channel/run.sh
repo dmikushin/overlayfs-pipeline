@@ -43,3 +43,12 @@ run_one() {
 }
 run_one go "$out/workspaced-go"
 run_one cpp "$cpp"
+# Slog timestamps, request ids and client process ids are deliberately fresh per
+# run. Every remaining byte is a Go/C++ protocol difference.
+normalize() {
+    sed -E 's/time=[^ ]*//; s/request=[0-9a-f]{12} invocation=[0-9a-f]{12} pid=[0-9]+//; s#/(go|cpp)/#/<client>/#g'
+}
+if ! diff -u <(normalize < "$out/go.json") <(normalize < "$out/cpp.json"); then
+    printf 'agent-channel: Go and C++ transcripts differ\n' >&2
+    exit 1
+fi
