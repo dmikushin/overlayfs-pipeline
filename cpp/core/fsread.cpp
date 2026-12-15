@@ -65,6 +65,13 @@ std::string go_duration(int milliseconds) {
     return std::to_string(milliseconds) + "ms";
 }
 
+std::string elapsed_duration(std::chrono::steady_clock::time_point started) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    // time.Since(start).Round(100*time.Millisecond): round the measured
+    // duration, not the requested deadline.
+    return go_duration(static_cast<int>((elapsed + 50) / 100) * 100);
+}
+
 std::string self_path() {
     std::array<char, 4096> buf{};
     const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
@@ -157,12 +164,9 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
         if (elapsed >= bound_ms) {
             ::close(mark); ::close(abandon);
-            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started);
             return std::unexpected("filesystem unresponsive: " + op +
-                                   ": the helper of an earlier command has not returned for " +
-                                   go_duration(static_cast<int>((elapsed + 50) / 100) * 100) + " (bound " +
-                                   go_duration(bound_ms) + "; one in flight per group)");
+                                   ": the helper of an earlier command has not returned for " + elapsed_duration(started) +
+                                   " (bound " + go_duration(bound_ms) + "; one in flight per group)");
         }
         ::poll(nullptr, 0, 20);
     }
@@ -229,8 +233,6 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
         if (!err_closed) stderr_text += read_ready(err[0], err_closed);
         if (!exited && ::waitpid(pid, &status, WNOHANG) == pid) exited = true;
         if (std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(bound_ms) && (!out_closed || !err_closed || !exited)) {
-            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started);
             ::kill(-pid, SIGKILL);
             sockaddr_un abandon_addr{};
             socklen_t abandon_len = 0;
@@ -238,9 +240,8 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
                 (void)::listen(abandon, 1);
             }
             close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); ::close(mark); ::close(abandon);
-            const auto rounded = std::chrono::duration_cast<std::chrono::milliseconds>(waited).count();
             return std::unexpected("filesystem unresponsive: " + op +
-                                   " has not returned for " + go_duration(static_cast<int>((rounded + 50) / 100) * 100) +
+                                   " has not returned for " + elapsed_duration(started) +
                                    " (bound " + go_duration(bound_ms) + "); its helper pid " + std::to_string(pid) +
                                    " is killed and left to die when its I/O returns");
         }
