@@ -755,7 +755,8 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
             continue;
         }
         const Wire wire = round_trip(server, c);
-        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\n" << server.log();
+        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\nreply=" << wire.raw
+                                         << "\nstderr=" << wire.stderr_text << "\nserver=" << server.log();
         if (!c.domain) {
             const std::string got =
                 corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
@@ -808,7 +809,8 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
             continue;
         }
         const Wire wire = round_trip(server, c);
-        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\n" << server.log();
+        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\nreply=" << wire.raw
+                                         << "\nstderr=" << wire.stderr_text << "\nserver=" << server.log();
         const std::string got =
             corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
         const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
@@ -967,7 +969,8 @@ TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
         err_text = read_file(err_path);
         ::usleep(5000);
     }
-    ASSERT_NE(err_text.find("ready"), std::string::npos) << server.log();
+    ASSERT_NE(err_text.find("ready"), std::string::npos)
+        << "request-stderr=" << err_text << "\nserver=" << server.log();
     ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
     const std::string reply = read_line(fd);
     ::close(fd);

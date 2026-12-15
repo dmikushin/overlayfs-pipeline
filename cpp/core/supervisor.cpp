@@ -138,18 +138,46 @@ std::string look_path(const char *name) {
 
 [[noreturn]] void outer(int seconds, int extra, char **command) {
     int ready[2];
-    if (::pipe2(ready, O_CLOEXEC) != 0) _exit(1);
+    if (::pipe2(ready, O_CLOEXEC) != 0) {
+        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str());
+        _exit(1);
+    }
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, nullptr));
     if (child == 0) { ::close(ready[1]); char go; (void)::read(ready[0], &go, 1); inner(seconds, extra, command); }
     if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str()); _exit(1); }
+    // The daemon signals this supervisor's process group on client hangup.
+    // Go's outer process stays alive to wait for the inner PID-namespace init,
+    // which turns that SIGTERM into SIGKILL after its cleanup interval.
+    ::signal(SIGTERM, SIG_IGN);
+    ::signal(SIGINT, SIG_IGN);
+    ::signal(SIGHUP, SIG_IGN);
     ::close(ready[0]);
     const std::string base = "/proc/" + std::to_string(child) + "/";
     const std::string uid = "0 " + std::to_string(::getuid()) + " 1\n";
     const std::string gid = "0 " + std::to_string(::getgid()) + " 1\n";
     auto put = [&](const char *leaf, const std::string &value) { int fd = ::open((base + leaf).c_str(), O_WRONLY); if (fd < 0) return false; const bool ok = ::write(fd, value.data(), value.size()) == static_cast<ssize_t>(value.size()); ::close(fd); return ok; };
-    if (!put("uid_map", uid) || !put("setgroups", "deny\n") || !put("gid_map", gid)) { ::kill(child, SIGKILL); int status; ::waitpid(child, &status, 0); _exit(1); }
-    const char go = 1; (void)::write(ready[1], &go, 1); ::close(ready[1]);
-    int status = 0; while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {} _exit(status_of(status));
+    if (!put("uid_map", uid) || !put("setgroups", "deny\n") || !put("gid_map", gid)) {
+        const int err = errno;
+        ::kill(child, SIGKILL);
+        int status;
+        ::waitpid(child, &status, 0);
+        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(err).c_str());
+        _exit(1);
+    }
+    const char go = 1;
+    if (::write(ready[1], &go, 1) != 1) {
+        const int err = errno;
+        ::close(ready[1]);
+        ::kill(child, SIGKILL);
+        int status;
+        ::waitpid(child, &status, 0);
+        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(err).c_str());
+        _exit(1);
+    }
+    ::close(ready[1]);
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    _exit(status_of(status));
 }
 } // namespace
 
@@ -157,7 +185,10 @@ int supervise_request(int argc, char **argv) {
     if (argc < 4) { std::fprintf(stderr, "request-supervisor SECONDS EXTRA COMMAND...\n"); return 2; }
     char *end1 = nullptr; char *end2 = nullptr;
     const long seconds = std::strtol(argv[1], &end1, 10), extra = std::strtol(argv[2], &end2, 10);
-    if (*argv[1] == '\0' || *end1 != '\0' || *argv[2] == '\0' || *end2 != '\0' || seconds < 1 || extra < 0) { std::fprintf(stderr, "request-supervisor: bad SECONDS or EXTRA\n"); return 2; }
+    if (*argv[1] == '\0' || *end1 != '\0' || *argv[2] == '\0' || *end2 != '\0' || seconds < 1 || extra < 0) {
+        std::fprintf(stderr, "request-supervisor: bad SECONDS or EXTRA: <nil>\n");
+        return 2;
+    }
     if (std::getenv(kInitEnv) != nullptr) inner(static_cast<int>(seconds), static_cast<int>(extra), argv + 3);
     outer(static_cast<int>(seconds), static_cast<int>(extra), argv + 3);
 }
