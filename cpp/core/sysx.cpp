@@ -190,7 +190,8 @@ std::expected<pid_t, int> spawn_inherited_session(std::string_view program,
 
 std::expected<ovl::sys::Spawned, int>
 spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
-                    const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd) {
+                    const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd,
+                    bool merge_stderr) {
     int stdin_pipe[2] = {-1, -1};
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
@@ -254,7 +255,7 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
         }
         ::dup2(stdin_pipe[0], 0);
         ::dup2(stdout_pipe[1], 1);
-        ::dup2(stderr_pipe[1], 2);
+        ::dup2(merge_stderr ? stdout_pipe[1] : stderr_pipe[1], 2);
         close_if_not_std(stdin_pipe[0]);
         close_if_not_std(stdin_pipe[1]);
         close_if_not_std(stdout_pipe[0]);
