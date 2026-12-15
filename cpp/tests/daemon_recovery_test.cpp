@@ -873,6 +873,24 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     Started server;
     ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
                              log, ready, false));
+    // Race only after listen_socket has bound the path, the same boundary as
+    // startrace: a signal before exec would exercise the test child's default
+    // disposition rather than the daemon handler.
+    bool bound = false;
+    for (int i = 0; i < 200; ++i) {
+        if (::access(sock.c_str(), F_OK) == 0) {
+            bound = true;
+            break;
+        }
+        ::usleep(5000);
+    }
+    ASSERT_TRUE(bound);
+    // HUP races the initial start attempt before the test waits for its first
+    // refusal. The old shared-pipe implementation stopped the starter here;
+    // Go's signal goroutine leaves runStart alive.
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_EQ(::kill(server.pid(), SIGHUP), 0) << std::strerror(errno);
+    }
     // startGate has four states. The recorded oracle is the initial running
     // attempt, but its scheduling is deliberately unconstrained by Go. Wait
     // for the deterministic state after this failed attempt instead: Go
