@@ -1049,6 +1049,13 @@ int serve(const ServeOptions &options) {
                 // drains (daemon.go:447, 515-525).
                 break;
             }
+            // A handover thread remains joinable until serve() drains and joins
+            // it. Do not emplace another thread over that object: std::thread's
+            // destructor terminates for a joinable thread. Go likewise has one
+            // handover goroutine reading its request channel at a time.
+            if (handover.has_value()) {
+                continue;
+            }
             StartRequest request;
             request.path = options.argv.empty() ? std::string() : options.argv[0];
             for (std::size_t i = 1; i < options.argv.size(); ++i) {
