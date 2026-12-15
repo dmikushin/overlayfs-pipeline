@@ -28,19 +28,19 @@ they must not connect to `/run`.
 | --- | --- | --- |
 | `checkMetadata` | `ws::check_metadata` in `cpp/core/snapstore.*` | present |
 | `lostMetadata` | `ws::check_metadata` | present |
-| `lockBoot` | `SnapshotStore::open_shared` contains shared side only | exclusive-to-shared boot transition missing |
+| `lockBoot` | `SnapshotStore::open_plugin` | done: exclusive-to-shared transition |
 | `openMeta` | `SnapshotStore::open_meta` | present |
 | `backend.{Stat,Usage,Prepare,View,Commit,Remove,Walk,Cleanup}` | `SnapshotStore` methods | present |
-| `pluginListen` | none | missing |
-| `serve` | none | missing |
-| `serveOn` | none | missing |
-| `serveReadiness` / `answerReadiness` | none | missing |
-| `acceptSilently` | none | deferred: Go test hook only |
-| `fillReserve` / `startStoreMaintenance` | existing workspace service paths, not plugin listener | outside the first server slices; map before integration |
+| `pluginListen` | `ws::plugin_listen` | done |
+| `serve` | `wscore_control serve` -> `ws::serve_plugin` | done |
+| `serveOn` | `ws::serve_plugin` | done: plugin lock, boot/open, readiness |
+| `serveReadiness` / `answerReadiness` | `ws::serve_readiness` | done |
+| `acceptSilently` | `ws::serve_plugin` testhooks path | done: retains accepted FDs until stop |
+| `fillReserve` / `startStoreMaintenance` | existing workspace service paths, not plugin listener | remains outside this slice; not invoked by the standalone Go `serve` path |
 
 ## Ordered, independently testable steps
 
-1. **Plugin listener acquisition.** Add a `snapserve` core boundary that checks
+1. **Plugin listener acquisition. Done in `66bb65f`.** Added a `snapserve` core boundary that checks
    its pre-existing socket directory for directory type, mode private from group
    and other, and effective-UID ownership; opens `<socket>.lock` at 0600;
    takes nonblocking exclusive `flock`; replaces only a stale socket after the
@@ -48,29 +48,27 @@ they must not connect to `/run`.
    effects with a small Go probe invoking `pluginListen` through existing
    engine tests or an in-package Go fixture. C++ tests cover private owner/mode,
    held lock, stale replacement, and successful bind.
-2. **Open sequence and boot-lock lifetime.** Add the exclusive boot lock,
-   `open_meta`, cleanup, and downgrade to shared before readiness is served.
-   C++ tests run two local processes/stores and prove a successor cannot open
-   before predecessor close, while Go records the same ordering on the fixture.
-   Reuse existing `check_metadata`, `open_meta`, `cleanup`, and `SnapshotStore`
-   operations; do not add a second metadata implementation.
-3. **Readiness accept loop.** Serve the exact line protocol on the listener;
-   terminate cleanly when the supplied cancellation/stop source closes the
-   listener; one worker per connection. Test `STAT readiness`, malformed line,
-   a lost-metadata refusal before listen, and a non-notfound `Stat` error.
-   Run Go's `probeSnapshotter` against both Go and C++ local servers on the
-   same fixture, recording replies and exit status.
-4. **`serve` composition.** Compose listener acquisition with the boot/open and
-   readiness steps; ensure socket lock and listener descriptors are released in
-   Go order. Compare stale-socket restart and lock-conflict results against Go.
-5. **Daemon integration.** Identify the C++ start-attempt owner and connect the
-   composed service without changing control-server behavior. Add a local
-   startup/readiness/restart test. This step also maps `fillReserve` and
-   `startStoreMaintenance` to already-porting service ownership before calling
-   either; neither is guessed into the plugin listener.
-6. **Go-only test hooks.** Only if an existing C++ testhook architecture needs
-   equivalent coverage, port `PLUGIN_SILENT` and store-open delay as configured
-   testhooks. Production code remains hook-free in release builds.
+2. **Open sequence and boot-lock lifetime. Done in `95c0f7c`.** The C++ store
+   holds exclusive `boot.lock` through open/recovery and cleanup, then downgrades
+   shared until close. The test proves a contender is blocked until close;
+   `GO111MODULE=on go test ./internal/engine -run TestOpenMetaRefusesVersion1DocumentThatNamesNothing -count=1`
+   passed all 5 Go cases.
+3. **Readiness accept loop. Done in `bb0631f`, corrected by `cbaaf0b`.** The
+   C++ loop serves `stat\n`, one client worker per accepted connection, and
+   closes malformed requests. A live Go `workspaced serve` fixture established
+   the exact replies: `stat\n` -> `notfound\n`; `STAT readiness\n` -> EOF.
+4. **`serve` composition. Done in `be6ce45`.** Listener, boot/open sequence,
+   and readiness loop share descriptor lifetime; close removes the socket but
+   retains `<socket>.lock`, as Go does.
+5. **Daemon integration. Done in `abd545e`.** `wscore_control serve -config`
+   loads the service config and runs the composed plugin server. The same local
+   client observed the Go and C++ replies above; each process was stopped by
+   its own recorded PID.
+6. **Go-only test hooks. Done.** The testhooks build alone reads Go's
+   `BUILD_SNAPSHOTTER_TEST_PLUGIN_SILENT` and config-sibling
+   `test-hooks/STORE_OPEN_DELAY_SECONDS`; release hook implementations do not
+   read them. `PLUGIN_SILENT` retains accepted client FDs without replying until
+   stop; the delay occurs after listener acquisition and before store open.
 
 Each step runs
 `cpp/run-tests.sh -R '<its tests>|Snap|Lock|Identity|StoreLoss'` in release and

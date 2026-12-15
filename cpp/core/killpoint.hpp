@@ -84,6 +84,11 @@ void die_store(std::string_view point) noexcept;
 /// is always no delay.
 void publish_delay();
 
+/// The two serve-only Go test hooks. Their implementations are selected with
+/// the existing hook source, so a release contains neither hook name.
+bool snapserve_silent();
+void snapserve_open_delay(std::string_view config_path);
+
 } // namespace testhook
 } // namespace ws
 

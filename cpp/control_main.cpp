@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
             serve_stopped = 0;
             ::signal(SIGTERM, stop_serve);
             ::signal(SIGINT, stop_serve);
-            auto served = ws::serve_plugin(cfg->root, cfg->socket, [] { return serve_stopped != 0; });
+            auto served = ws::serve_plugin(cfg->root, cfg->socket, cfg->path, [] { return serve_stopped != 0; });
             if (!served) {
                 std::fprintf(stderr, "%s\n", served.error().c_str());
                 return 1;

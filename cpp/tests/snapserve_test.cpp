@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 
+#include "core/killpoint.hpp"
 #include "core/snapserve.hpp"
 #include "support.hpp"
 
@@ -106,7 +107,8 @@ TEST(Snapserve, CompositionAnswersOnlyAfterItOwnsSocketAndStore) {
     std::atomic<bool> done = false;
     std::string server_error;
     std::thread server([&] {
-        auto served = ws::serve_plugin(dir.path() + "/store", path, [&] { return stop.load(); });
+        auto served = ws::serve_plugin(dir.path() + "/store", path, dir.path() + "/config.json",
+                                       [&] { return stop.load(); });
         if (!served) {
             server_error = served.error();
         }
@@ -130,6 +132,15 @@ TEST(Snapserve, CompositionAnswersOnlyAfterItOwnsSocketAndStore) {
     stop = true;
     server.join();
     EXPECT_TRUE(server_error.empty()) << server_error;
+}
+
+TEST(Snapserve, ReleaseBuildHasNoServeHooks) {
+#if defined(WS_TESTHOOKS)
+    GTEST_SKIP() << "testhooks build carries Go serve hooks";
+#else
+    EXPECT_FALSE(ws::testhook::snapserve_silent());
+    ws::testhook::snapserve_open_delay("/no-config");
+#endif
 }
 
 TEST(Snapserve, LeavesNoSocketWhenDirectoryInspectionFails) {

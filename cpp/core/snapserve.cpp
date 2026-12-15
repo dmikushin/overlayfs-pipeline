@@ -16,7 +16,9 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 #include "sys/stdfs.hpp"
@@ -92,16 +94,31 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 }
 
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
+                                              std::string_view config_path,
                                               const std::function<bool()> &stop) {
     auto listener = plugin_listen(socket);
     if (!listener) {
         return std::unexpected(listener.error());
     }
+    testhook::snapserve_open_delay(config_path);
     auto store = SnapshotStore::open_plugin(root);
     if (!store) {
         return std::unexpected("serve: open snapshot store " + root + ": " + store.error().text);
     }
-    auto served = serve_readiness(listener->socket.as_raw_fd(), *store, stop);
+    if (testhook::snapserve_silent()) {
+        std::vector<ovl::sys::UniqueFd> held;
+        while (!stop()) {
+            pollfd ready {listener->socket.as_raw_fd(), POLLIN, 0};
+            if (::poll(&ready, 1, 20) > 0) {
+                const int client = ::accept4(listener->socket.as_raw_fd(), nullptr, nullptr, SOCK_CLOEXEC);
+                if (client >= 0) {
+                    held.emplace_back(client);
+                }
+            }
+        }
+    }
+    auto served = testhook::snapserve_silent() ? std::expected<void, std::string>{} :
+                                                serve_readiness(listener->socket.as_raw_fd(), *store, stop);
     listener->socket.reset();
     if (::unlink(socket.c_str()) != 0 && errno != ENOENT && served) {
         return std::unexpected("serve: close plugin socket: " + go_errno_text(errno));

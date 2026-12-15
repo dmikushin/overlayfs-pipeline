@@ -16,9 +16,12 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
+#include <thread>
 
 namespace ws::testhook {
 
@@ -119,6 +122,29 @@ void die(std::string_view point) noexcept {
     }
     ::kill(::getpid(), SIGKILL);
     ::_exit(137);
+}
+
+bool snapserve_silent() { return !read_env("BUILD_SNAPSHOTTER_TEST_PLUGIN_SILENT").empty(); }
+
+void snapserve_open_delay(std::string_view config_path) {
+    const std::string path(config_path);
+    const std::size_t slash = path.rfind('/');
+    const std::string hook = (slash == std::string::npos ? "." : path.substr(0, slash)) +
+                             "/test-hooks/STORE_OPEN_DELAY_SECONDS";
+    std::ifstream input(hook);
+    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::size_t begin = text.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos) {
+        return;
+    }
+    const std::size_t end = text.find_last_not_of(" \t\r\n");
+    try {
+        const int seconds = std::stoi(text.substr(begin, end - begin + 1));
+        if (seconds > 0) {
+            std::this_thread::sleep_for(std::chrono::seconds(seconds));
+        }
+    } catch (...) {
+    }
 }
 
 void publish_delay() {
