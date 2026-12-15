@@ -30,6 +30,7 @@ volatile sig_atomic_t g_expired = 0;
 
 void on_terminate(int) { g_terminated = 1; }
 void on_alarm(int) { g_expired = 1; }
+void on_child(int) {}
 
 int status_of(int status) {
     if (WIFEXITED(status)) return WEXITSTATUS(status);
@@ -66,8 +67,14 @@ std::string slog_time() {
 std::string slog_quote(std::string_view text) {
     std::string out{"\""};
     for (char c : text) {
-        if (c == '\\' || c == '\"') out.push_back('\\');
-        out.push_back(c);
+        if (c == '\\' || c == '\"') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (c == '\n') {
+            out += "\\n";
+        } else {
+            out.push_back(c);
+        }
     }
     return out + "\"";
 }
@@ -103,7 +110,11 @@ void killable_by_oom() {
     const ssize_t n = ::read(fd, text, sizeof(text) - 1);
     if (n > 0 && std::strtol(text, nullptr, 10) < 0) {
         if (::pwrite(fd, "0", 1, 0) != 1) {
-            std::fprintf(stderr, "request-supervisor: oom_score_adj stays negative: %s\n", errno_text(errno).c_str());
+            const std::string value(text, static_cast<std::size_t>(n));
+            std::fprintf(stderr,
+                         "time=%s level=WARN msg=\"oom_score_adj stays negative: a memory.max cannot kill this process\" "
+                         "component=workspaced value=%s error=%s\n",
+                         slog_time().c_str(), slog_quote(value).c_str(), slog_quote(errno_text(errno)).c_str());
         }
     }
     ::close(fd);
@@ -158,8 +169,9 @@ std::string look_path(const char *name) {
     }
     const int report = report_fd(extra);
     ::unsetenv(kReportEnv);
-    g_terminated = 0;
-    g_expired = 0;
+    // This clone does not exec before reaching inner(), so a SIGTERM forwarded
+    // while it waits on READY is already recorded in the inherited pending
+    // bits. Do not erase either bit before the child wait loop consumes it.
     struct sigaction terminate_action {};
     terminate_action.sa_handler = on_terminate;
     ::sigaction(SIGTERM, &terminate_action, nullptr);
@@ -168,6 +180,9 @@ std::string look_path(const char *name) {
     struct sigaction alarm_action {};
     alarm_action.sa_handler = on_alarm;
     ::sigaction(SIGALRM, &alarm_action, nullptr);
+    struct sigaction child_action {};
+    child_action.sa_handler = on_child;
+    ::sigaction(SIGCHLD, &child_action, nullptr);
     const pid_t pid = ::fork();
     if (pid == 0) {
         ::setsid();
@@ -186,6 +201,15 @@ std::string look_path(const char *name) {
     int command_status = 1;
     bool command_done = false;
     bool terminating = false;
+    sigset_t watched;
+    sigemptyset(&watched);
+    sigaddset(&watched, SIGTERM);
+    sigaddset(&watched, SIGINT);
+    sigaddset(&watched, SIGHUP);
+    sigaddset(&watched, SIGALRM);
+    sigaddset(&watched, SIGCHLD);
+    sigset_t old_mask;
+    (void)::sigprocmask(SIG_BLOCK, &watched, &old_mask);
     for (;;) {
         if (g_terminated && !terminating) {
             ::kill(pid, SIGTERM);
@@ -194,11 +218,14 @@ std::string look_path(const char *name) {
         }
         if (g_expired) { command_status = 128 + SIGKILL; break; }
         int status = 0;
-        const pid_t got = ::waitpid(-1, &status, 0);
+        const pid_t got = ::waitpid(-1, &status, WNOHANG);
         if (got == pid) { command_status = status_of(status); command_done = true; break; }
-        if (got < 0 && errno == EINTR) continue;
         if (got < 0 && errno == ECHILD) break;
+        // Signals stay blocked from the no-child observation through this
+        // atomic unblock-and-sleep, so none can land in a lost wait window.
+        (void)::sigsuspend(&old_mask);
     }
+    (void)::sigprocmask(SIG_SETMASK, &old_mask, nullptr);
     ::alarm(0);
     ::kill(-1, SIGKILL);
     if (report >= 0) { write_all(report, std::to_string(command_status) + "\n"); ::close(report); }
@@ -269,20 +296,32 @@ std::string look_path(const char *name) {
     // this outer copy lets a client observe EOF as soon as the command closes
     // the descriptor, rather than when the namespace init exits.
     close_extra_fds(extra);
+    struct sigaction child_action {};
+    child_action.sa_handler = on_child;
+    ::sigaction(SIGCHLD, &child_action, nullptr);
+    sigset_t watched;
+    sigemptyset(&watched);
+    sigaddset(&watched, SIGTERM);
+    sigaddset(&watched, SIGINT);
+    sigaddset(&watched, SIGHUP);
+    sigaddset(&watched, SIGCHLD);
+    sigset_t old_mask;
+    (void)::sigprocmask(SIG_BLOCK, &watched, &old_mask);
     int status = 0;
     bool forwarded = false;
     for (;;) {
-        // A signal that arrived before waitpid blocks does not interrupt it;
-        // consume the pending notification before sleeping, like Go's select.
         if (g_terminated != 0 && !forwarded) {
             (void)::kill(child, SIGTERM);
             forwarded = true;
         }
-        const pid_t got = ::waitpid(child, &status, 0);
+        const pid_t got = ::waitpid(child, &status, WNOHANG);
         if (got == child) break;
-        if (got < 0 && errno == EINTR) continue;
         if (got < 0) _exit(1);
+        // sigsuspend atomically restores OLD_MASK and sleeps; a signal cannot
+        // arrive after the WNOHANG probe yet before this wait is armed.
+        (void)::sigsuspend(&old_mask);
     }
+    (void)::sigprocmask(SIG_SETMASK, &old_mask, nullptr);
     _exit(status_of(status));
 }
 } // namespace
@@ -302,8 +341,12 @@ int supervise_request(int argc, char **argv) {
     const auto [seconds, seconds_error] = atoi_go(argv[1]);
     const auto [extra, extra_error] = atoi_go(argv[2]);
     if (seconds_error || extra_error || seconds < 1 || extra < 0) {
-        const std::string joined = seconds_error ? *seconds_error : "<nil>";
-        const std::string errors = extra_error ? joined + "\n" + *extra_error : joined;
+        // errors.Join omits nil operands. Go prints <nil> only when both Atoi
+        // calls succeeded and the subsequent range check caused the refusal.
+        std::string errors;
+        if (seconds_error) errors = *seconds_error;
+        if (extra_error) errors += (errors.empty() ? "" : "\n") + *extra_error;
+        if (errors.empty()) errors = "<nil>";
         log_error("request-supervisor: bad SECONDS or EXTRA: " + errors, 2);
         return 2;
     }
