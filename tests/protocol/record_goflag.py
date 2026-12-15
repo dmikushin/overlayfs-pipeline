@@ -1,10 +1,32 @@
 #!/usr/bin/env python3
-"""Record Go's operator/request dispatch matrix without contacting the daemon."""
-import json, os, pathlib, shutil, subprocess
+"""Record or verify Go's operator/request dispatch matrix without a daemon."""
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+
+
+def normalize(text, root):
+    """Remove values that Go deliberately creates afresh for each process."""
+    text = text.replace(str(root), "<root>")
+    text = re.sub(r"time=[^ ]+", "time=<time>", text)
+    text = re.sub(r'"time":"[^"]+"', '"time":"<time>"', text)
+    text = re.sub(r"(?:request|invocation|pid)=[^ ]+", lambda match: match.group(0).split("=", 1)[0] + "=<value>", text)
+    text = re.sub(r'"(?:request|invocation|pid)":(?:"[^"]+"|[0-9]+)', lambda match: '"' + match.group(0).split('"', 2)[1] + '":"<value>"', text)
+    # The state-format sentence carries the build commit. The recorder and the
+    # C++ test binary cannot share a commit after this golden is committed.
+    return re.sub(r"\([0-9a-f]{12}(?:\+dirty)? reads format ", "(<release> reads format ", text)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--verify", action="store_true", help="fail unless current Go output equals golden")
+cli_args = parser.parse_args()
 
 repo = pathlib.Path(__file__).resolve().parents[2]
 out = pathlib.Path(__file__).with_name("goflag.json")
-root = pathlib.Path("/home/marcusmae/scratch/wst/goflag-record")
+root = pathlib.Path("/home/marcusmae/scratch/overlayfs-pipeline/dispatch3/goflag-record")
 commands = ["pause", "resume", "generation", "project", "status", "ps", "list", "head", "config", "logs", "explain", "pin", "remove", "sweep"]
 valid = {
     "pause": ["-reason", "recorded"], "resume": [], "generation": [], "project": [],
@@ -34,11 +56,20 @@ for number, command in enumerate(commands):
             format_path.mkdir()
         elif format_spec:
             format_path.write_text(format_spec + "\n")
-        env = os.environ | {"BUILD_SNAPSHOTTER_PEER_UID":str(os.getuid()), "BUILD_SNAPSHOTTER_PEER_PID":str(os.getpid())}
+        env = os.environ | {"BUILD_SNAPSHOTTER_PEER_UID":str(os.getuid()), "BUILD_SNAPSHOTTER_PEER_PID":str(os.getpid()),
+                            "BUILD_SNAPSHOTTER_CONTROL":str(root / "missing-control.sock")}
+        # The matrix's missing-config rows must not inherit an operator's
+        # service configuration or contact an externally configured daemon.
+        env.pop("BUILD_SNAPSHOTTER_CONFIG", None)
         if not without_config:
             env["BUILD_SNAPSHOTTER_CONFIG"] = str(cfg)
         run = subprocess.run([str(bin), command, *args], text=True, capture_output=True, env=env)
         rows.append({"argv":[command, *args], "case":label, "format":format_spec or "none", "config":not without_config,
-                     "exit":run.returncode, "stdout":run.stdout, "stderr":run.stderr})
-out.write_text(json.dumps(rows, indent=2) + "\n")
+                     "exit":run.returncode, "stdout":normalize(run.stdout, root), "stderr":normalize(run.stderr, root)})
+recording = json.dumps(rows, indent=2) + "\n"
+if cli_args.verify:
+    if not out.is_file() or out.read_text() != recording:
+        raise SystemExit("record_goflag.py: Go dispatch output differs from tests/protocol/goflag.json")
+else:
+    out.write_text(recording)
 shutil.rmtree(root)

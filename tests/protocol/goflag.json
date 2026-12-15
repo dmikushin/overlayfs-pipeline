@@ -9,7 +9,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of pause:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -reason string\n    \twhy builds are paused (required)\ntime=2026-12-15T23:46:45.126+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of pause:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -reason string\n    \twhy builds are paused (required)\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -34,7 +34,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:45.154+01:00 level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -47,7 +47,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:45.172+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=pause request=9d5c0793e50f invocation=9d5c0793e50f pid=1025113 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=pause request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -60,7 +60,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:45.190+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=pause request=f7e338a40f07 invocation=f7e338a40f07 pid=1025145 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=pause request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -73,7 +73,7 @@
     "config": true,
     "exit": 0,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:46.955+01:00 level=INFO msg=\"admission paused\" component=workspaced op=pause request=abe82fa1d151 invocation=abe82fa1d151 pid=1025179 reason=recorded\n"
+    "stderr": "time=<time> level=INFO msg=\"admission paused\" component=workspaced op=pause request=<value> invocation=<value> pid=<value> reason=recorded\n"
   },
   {
     "argv": [
@@ -85,7 +85,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of resume:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T23:46:46.983+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of resume:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -108,7 +108,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.007+01:00 level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -119,7 +119,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.019+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=resume request=df29dbafc4a9 invocation=df29dbafc4a9 pid=1025386 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=resume request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -130,7 +130,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.032+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=resume request=9d74250f9c86 invocation=9d74250f9c86 pid=1025413 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=resume request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -141,7 +141,7 @@
     "config": true,
     "exit": 0,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.045+01:00 level=INFO msg=\"admission resumed\" component=workspaced op=resume request=2a7ecf87aed0 invocation=2a7ecf87aed0 pid=1025440\n"
+    "stderr": "time=<time> level=INFO msg=\"admission resumed\" component=workspaced op=resume request=<value> invocation=<value> pid=<value>"
   },
   {
     "argv": [
@@ -153,7 +153,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of generation:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=2026-12-15T23:46:47.067+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of generation:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -176,7 +176,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.091+01:00 level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -187,7 +187,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.103+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=generation request=97089a039d01 invocation=97089a039d01 pid=1025578 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=generation request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -198,7 +198,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.115+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=generation request=3998fa60c9d4 invocation=3998fa60c9d4 pid=1025606 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=generation request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -209,7 +209,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.126+01:00 level=ERROR msg=\"project name \\\"\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\" component=workspaced op=generation request=ecce83d74694 invocation=ecce83d74694 pid=1025632 exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"project name \\\"\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\" component=workspaced op=generation request=<value> invocation=<value> pid=<value> exit=2\n"
   },
   {
     "argv": [
@@ -221,7 +221,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of project:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=2026-12-15T23:46:47.148+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of project:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -244,7 +244,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.169+01:00 level=ERROR msg=\"project is the workspace program's command: run `workspace project` as yourself, or set the service's config (workspaced project -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"project is the workspace program's command: run `workspace project` as yourself, or set the service's config (workspaced project -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -255,7 +255,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.180+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=project request=2f71f43be4e7 invocation=2f71f43be4e7 pid=1025769 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=project request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -266,7 +266,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.192+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=project request=67ba7ff974c8 invocation=67ba7ff974c8 pid=1025795 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=project request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -289,7 +289,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -json\n    \tprint one JSON object\ntime=2026-12-15T23:46:47.214+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -json\n    \tprint one JSON object\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -312,7 +312,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.237+01:00 level=ERROR msg=\"status is the workspace program's command: run `workspace status` as yourself, or set the service's config (workspaced status -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"status is the workspace program's command: run `workspace status` as yourself, or set the service's config (workspaced status -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -322,8 +322,8 @@
     "format": "directory",
     "config": true,
     "exit": 1,
-    "stdout": "release=c1adcbf38a35+dirty\nstate_format_version=0\nstate_format_supported=1\nstate_format_error=state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\n",
-    "stderr": "time=2026-12-15T23:46:47.276+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=status request=e3a567ec675c invocation=e3a567ec675c pid=1025964 exit=1\n"
+    "stdout": "release=eb78d502d00d+dirty\nstate_format_version=0\nstate_format_supported=1\nstate_format_error=state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\n",
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=status request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -333,8 +333,8 @@
     "format": "999",
     "config": true,
     "exit": 75,
-    "stdout": "release=c1adcbf38a35+dirty\nstate_format_version=999\nstate_format_supported=1\nstate_format_error=state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\n",
-    "stderr": "time=2026-12-15T23:46:47.318+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=status request=a1f0ce2aa2b4 invocation=a1f0ce2aa2b4 pid=1026097 exit=75\n"
+    "stdout": "release=eb78d502d00d+dirty\nstate_format_version=999\nstate_format_supported=1\nstate_format_error=state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\n",
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=status request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -345,7 +345,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.388+01:00 level=ERROR msg=\"status: walk snapshots: plugin socket /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock is missing or not a socket (is `serve` running?): stat /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock: no such file or directory\" component=workspaced op=status request=230378c58664 invocation=230378c58664 pid=1026190 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"status: walk snapshots: plugin socket <root>/s/plugin.sock is missing or not a socket (is `serve` running?): stat <root>/s/plugin.sock: no such file or directory\" component=workspaced op=status request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -357,7 +357,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T23:46:47.402+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -378,9 +378,9 @@
     "case": "missing-config",
     "format": "none",
     "config": false,
-    "exit": 0,
-    "stdout": "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\tQUEUED\nopenhrs\tup\t1\t09cfc6ef0cffc257aa46dd6308752363ca6104fa\t\t0\n",
-    "stderr": ""
+    "exit": 1,
+    "stdout": "",
+    "stderr": "time=<time> level=ERROR msg=\"client: connect to the pipeline daemon at <root>/missing-control.sock (set $BUILD_SNAPSHOTTER_CONTROL, or pass -config to run locally): dial unix <root>/missing-control.sock: connect: no such file or directory\" component=workspaced op=ps request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -391,7 +391,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.528+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=ps request=72af9f21e74e invocation=72af9f21e74e pid=1026740 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=ps request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -402,7 +402,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.566+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=ps request=b6e30a9dcda5 invocation=b6e30a9dcda5 pid=1026825 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=ps request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -413,7 +413,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.615+01:00 level=ERROR msg=\"plugin socket /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock is missing or not a socket (is `serve` running?): stat /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock: no such file or directory\" component=workspaced op=ps request=4ae712949e04 invocation=4ae712949e04 pid=1026991 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"plugin socket <root>/s/plugin.sock is missing or not a socket (is `serve` running?): stat <root>/s/plugin.sock: no such file or directory\" component=workspaced op=ps request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -425,7 +425,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -usage\n    \tadd size and inode columns (scans active uppers)\ntime=2026-12-15T23:46:47.628+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -usage\n    \tadd size and inode columns (scans active uppers)\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -448,7 +448,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.650+01:00 level=ERROR msg=\"list is the workspace program's command: run `workspace list` as yourself, or set the service's config (workspaced list -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"list is the workspace program's command: run `workspace list` as yourself, or set the service's config (workspaced list -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -459,7 +459,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.686+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=list request=7c81e1a16d29 invocation=7c81e1a16d29 pid=1027109 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=list request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -470,7 +470,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.723+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=list request=5ed2f6f47abe invocation=5ed2f6f47abe pid=1027273 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=list request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -481,7 +481,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.776+01:00 level=ERROR msg=\"plugin socket /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock is missing or not a socket (is `serve` running?): stat /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock: no such file or directory\" component=workspaced op=list request=262f3b72018c invocation=262f3b72018c pid=1027444 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"plugin socket <root>/s/plugin.sock is missing or not a socket (is `serve` running?): stat <root>/s/plugin.sock: no such file or directory\" component=workspaced op=list request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -493,7 +493,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T23:46:47.793+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -516,7 +516,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.820+01:00 level=ERROR msg=\"head is the workspace program's command: run `workspace head` as yourself, or set the service's config (workspaced head -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"head is the workspace program's command: run `workspace head` as yourself, or set the service's config (workspaced head -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -527,7 +527,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.859+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=head request=05877e6f66bb invocation=05877e6f66bb pid=1027558 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=head request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -538,7 +538,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.898+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=head request=c80946b44e08 invocation=c80946b44e08 pid=1027639 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=head request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -561,7 +561,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=2026-12-15T23:46:47.964+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -584,7 +584,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:47.989+01:00 level=ERROR msg=\"config is the workspace program's command: run `workspace config` as yourself, or set the service's config (workspaced config -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"config is the workspace program's command: run `workspace config` as yourself, or set the service's config (workspaced config -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -595,7 +595,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.031+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=config request=eb8d8a13589d invocation=eb8d8a13589d pid=1027918 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=config request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -606,7 +606,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.074+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=config request=15c44ea82cfe invocation=15c44ea82cfe pid=1028006 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=config request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -629,7 +629,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\ntime=2026-12-15T23:46:48.146+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -650,9 +650,9 @@
     "case": "missing-config",
     "format": "none",
     "config": false,
-    "exit": 0,
-    "stdout": "{\"time\":\"2026-12-15T23:01:47.1689218+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.00171122}\n{\"time\":\"2026-12-15T23:01:47.202374329+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"8f6ccf74e4ae\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:01:47.367309122+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"04e8697fcd50\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:01:47.534265567+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"9ca1e9107c22\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:02:47.218299638+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001465935}\n{\"time\":\"2026-12-15T23:02:47.262025738+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"1528addfcd91\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:02:47.493168447+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"eccd1927857d\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:02:47.710446744+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"982d10e78416\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:03:47.21782841+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001419679}\n{\"time\":\"2026-12-15T23:03:47.254133208+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"8e3dbb1f96b7\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:03:47.440150236+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"97b60109ea19\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:03:47.632522591+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"bae7fc3e804b\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:04:47.182898046+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001797706}\n{\"time\":\"2026-12-15T23:04:47.218450748+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c5ba09876833\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:04:47.408688751+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"32ee48c973ed\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:04:47.595185697+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"8a472d779a31\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:05:47.189379227+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001862148}\n{\"time\":\"2026-12-15T23:05:47.22167075+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"a4ee247568a9\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:05:47.406449514+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"aa0a12cfd9c2\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:05:47.601187696+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"104747e0313b\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:06:47.218244445+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001765096}\n{\"time\":\"2026-12-15T23:06:47.253002722+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"4a18cd358d1e\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:06:47.476655493+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"5de50888df3d\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:06:47.65997311+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"0aa34a3d0540\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:07:47.217083996+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001320973}\n{\"time\":\"2026-12-15T23:07:47.258191129+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"dbb4c52176a4\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:07:47.469842112+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"d17c8ab1468a\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:07:47.764084999+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"b82db4e1bc22\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:08:47.217605969+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001688687}\n{\"time\":\"2026-12-15T23:08:47.257282152+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"5bf1671c31b8\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:08:47.478821661+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"497e7a3cc0b0\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:08:47.704202244+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"b8e1f765ab79\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:09:47.217114884+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001292314}\n{\"time\":\"2026-12-15T23:09:47.261522416+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"1bc944fe4322\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:09:47.567059526+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"308d30bdc478\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:09:47.859174434+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"825ca62fd6b8\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:10:47.203240845+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001617937}\n{\"time\":\"2026-12-15T23:10:48.321494478+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c3bf5d8791a3\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:10:54.965276766+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"79ea6a4ea528\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:10:55.201174789+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"59122f373654\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:11:47.192011262+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001939076}\n{\"time\":\"2026-12-15T23:11:47.231508166+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"5abfd5bea83b\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:11:47.441405652+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"d21f8f160cc2\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:11:47.62034926+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"5c0671beeaee\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:12:47.180139296+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001958253}\n{\"time\":\"2026-12-15T23:12:47.217080457+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"8168311de381\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:12:47.417874973+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"874f1e5c49ab\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:12:47.610830999+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"80e846efcb53\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:13:47.188921356+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001617188}\n{\"time\":\"2026-12-15T23:13:47.224047818+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"86ce1b3e4c9d\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:13:47.407539661+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"499875960566\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:13:47.618782549+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"cb12e1198a11\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:14:47.217814644+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001496121}\n{\"time\":\"2026-12-15T23:14:47.252568574+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"db7248f74192\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:14:47.4434132+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"0a97ccb5c77a\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:14:47.629406963+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"d5ec78090ee7\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:15:47.216954021+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001185568}\n{\"time\":\"2026-12-15T23:15:47.260587827+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"3155890e479d\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:15:47.497914462+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"3b265989771a\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:15:47.722230709+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"a0a85c8edbd5\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:16:47.21776491+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001749138}\n{\"time\":\"2026-12-15T23:16:47.249030404+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"37f844477aa2\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:16:47.4230462+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"7be422f65dbe\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:16:47.581825219+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"cb412c24f1bf\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:17:47.182623209+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.00134662}\n{\"time\":\"2026-12-15T23:17:47.216577351+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c4ad2f1875a4\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:17:47.415453774+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"89685e3faa45\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:17:47.588890529+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"1f247c2e6a86\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:18:47.160119801+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.002406795}\n{\"time\":\"2026-12-15T23:18:47.259681622+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"f61c4e6e69fe\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:18:48.034719417+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"91b53785f5e1\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:18:48.36557615+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"718d8dedebe3\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:19:47.215971874+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001199823}\n{\"time\":\"2026-12-15T23:19:47.257673477+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"6a3656141a15\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:19:47.459334449+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"46ff0adae7b1\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:19:47.659792146+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"af3ce351d3b9\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:20:47.159307227+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001472534}\n{\"time\":\"2026-12-15T23:20:47.1942939+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"cabd33c30bf0\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:20:47.369751596+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"7adfae6163c5\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:20:47.541196077+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"d0cdaba0bf72\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:21:47.218231136+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001935768}\n{\"time\":\"2026-12-15T23:21:47.386524829+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"5b520b59c3fd\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:21:48.573395177+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"4572bab226ce\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:21:48.787095145+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"d787981b8506\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:22:47.217373274+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001798925}\n{\"time\":\"2026-12-15T23:22:47.254281597+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"6222495c9249\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:22:47.417261187+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"a373ce3daf31\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:22:47.594621118+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"99adea249db2\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:23:47.219733693+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.002971874}\n{\"time\":\"2026-12-15T23:23:47.316905718+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"bf0a5a15a3c5\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:23:47.817009815+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"6627341f2638\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:23:48.431290481+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ee6901a7d649\",\"pid\":31,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:24:47.216347539+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001583146}\n{\"time\":\"2026-12-15T23:24:47.328839471+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c298eeca5366\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:24:47.966899755+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"3c01bc2de2a2\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:24:48.374652118+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"46c056433c9e\",\"pid\":31,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:25:47.187191632+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001370852}\n{\"time\":\"2026-12-15T23:25:47.2243128+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"15807c39a2e3\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:25:47.459216481+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ef117f257047\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:25:47.68222227+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"485a4e97b5af\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:26:47.159489464+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001128889}\n{\"time\":\"2026-12-15T23:26:47.194033037+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"2bceb952c0e5\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:26:47.389683766+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"aa2db73e5daa\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:26:47.585936814+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"54e681c44267\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:27:47.183051807+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001745294}\n{\"time\":\"2026-12-15T23:27:47.220879829+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"29fe399b36c7\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:27:47.393679952+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"6378fb242264\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:27:47.563667442+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"6500985300d6\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:28:47.161489497+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.003159951}\n{\"time\":\"2026-12-15T23:28:47.195499842+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"9f8ca7cd16fc\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:28:47.378094877+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"fc751e4a1775\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:28:47.560744933+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"a1b5dc078dce\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:29:47.187945627+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.00226519}\n{\"time\":\"2026-12-15T23:29:47.223527503+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"5816914a75d2\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:29:47.400594945+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"4fbf63cd9dc4\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:29:47.571585876+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c9168551f07a\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:30:47.163371357+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.002824322}\n{\"time\":\"2026-12-15T23:30:47.1955189+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"b6f9bf00b96b\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:30:47.385075802+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"42e20f45a2fb\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:30:47.569104247+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"50193eb59ca5\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:31:47.174371526+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001764386}\n{\"time\":\"2026-12-15T23:31:47.281516602+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ac1663e6f717\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:31:48.236056262+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"7212d12d08a8\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:31:48.457236112+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"bd0a8feb0767\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:32:47.165421153+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.002707315}\n{\"time\":\"2026-12-15T23:32:47.201265825+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"d1f841339461\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:32:47.39801012+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"3bb2adec9573\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:32:47.585344784+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"3a434c061c3d\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:33:47.18820713+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001304392}\n{\"time\":\"2026-12-15T23:33:47.226398071+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"7157bfca004e\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:33:47.431219059+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"e25577e4c50b\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:33:47.619690558+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"68b5cb92d133\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:34:47.17152599+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.003725758}\n{\"time\":\"2026-12-15T23:34:47.206561902+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"e98cd0602649\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:34:47.397415252+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"fe70faed2b4b\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:34:47.630308495+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"172adb778e6f\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:35:47.197584468+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001316216}\n{\"time\":\"2026-12-15T23:35:47.234056984+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"b08523081506\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:35:47.402402803+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"e50d1352b494\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:35:47.576199624+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"15e3d128131e\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:36:47.17489226+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.003097176}\n{\"time\":\"2026-12-15T23:36:48.237213392+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"759f9f60dcca\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:36:49.286231924+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"299137a132bb\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:36:49.483464157+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ed6784cfb6ad\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:37:47.188322257+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001448796}\n{\"time\":\"2026-12-15T23:37:47.22293147+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"3fc37a984572\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:37:47.410320363+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c96b8b600cfd\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:37:47.616460215+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"4fb1bdf96a1d\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:37:55.223672731+01:00\",\"level\":\"INFO\",\"msg\":\"client request started\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":958162,\"request\":\"ad355f6f1b4e\",\"argv\":[\"ps\"],\"child\":958211}\n{\"time\":\"2026-12-15T23:37:56.372852057+01:00\",\"level\":\"INFO\",\"msg\":\"client request finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":958162,\"request\":\"ad355f6f1b4e\",\"argv\":[\"ps\"],\"exit\":0}\n{\"time\":\"2026-12-15T23:37:56.374219635+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001211048}\n{\"time\":\"2026-12-15T23:37:56.87188923+01:00\",\"level\":\"INFO\",\"msg\":\"client request started\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":959808,\"request\":\"e88a03f760db\",\"argv\":[\"logs\"],\"child\":959840}\n{\"time\":\"2026-12-15T23:37:59.338922324+01:00\",\"level\":\"INFO\",\"msg\":\"client request finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":959808,\"request\":\"e88a03f760db\",\"argv\":[\"logs\"],\"exit\":0}\n{\"time\":\"2026-12-15T23:37:59.339815495+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.000782947}\n{\"time\":\"2026-12-15T23:38:47.182034282+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.00380225}\n{\"time\":\"2026-12-15T23:38:47.224092489+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"2013b4caa10f\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:38:47.392437871+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"d2a4e111c639\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:38:47.554856082+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ebbe9203b1b6\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:39:47.188668362+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001780476}\n{\"time\":\"2026-12-15T23:39:47.222565485+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"e963a0eb12b4\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:39:47.433183716+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"0f82c52ae594\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:39:47.607857484+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ccdfeaeb314a\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:40:47.186021604+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.003710941}\n{\"time\":\"2026-12-15T23:40:47.219136177+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"27fad6933ad4\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:40:47.398932013+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c533fb5e5083\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:40:47.619482831+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"63a9a7b21ce4\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:41:47.188480873+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.00178651}\n{\"time\":\"2026-12-15T23:41:47.226787167+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"62f2dc31dfdf\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:41:47.417102613+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"267aa80f42b9\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:41:47.59511636+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"a8c2c4f956b9\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:42:47.188710903+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001950045}\n{\"time\":\"2026-12-15T23:42:47.234019022+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"947262b477e4\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:42:47.531301261+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"70f1b50b3dab\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:42:47.563290228+01:00\",\"level\":\"INFO\",\"msg\":\"client request started\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":997004,\"request\":\"56facef445bb\",\"argv\":[\"ps\"],\"child\":997032}\n{\"time\":\"2026-12-15T23:42:47.627290434+01:00\",\"level\":\"INFO\",\"msg\":\"client request finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":997004,\"request\":\"56facef445bb\",\"argv\":[\"ps\"],\"exit\":0}\n{\"time\":\"2026-12-15T23:42:47.628730533+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001267843}\n{\"time\":\"2026-12-15T23:42:47.742575215+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"816e208aaca4\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:42:48.330368436+01:00\",\"level\":\"INFO\",\"msg\":\"client request started\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":998667,\"request\":\"2a52dfd45fcd\",\"argv\":[\"logs\"],\"child\":998693}\n{\"time\":\"2026-12-15T23:42:48.386964019+01:00\",\"level\":\"INFO\",\"msg\":\"client request finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":998667,\"request\":\"2a52dfd45fcd\",\"argv\":[\"logs\"],\"exit\":0}\n{\"time\":\"2026-12-15T23:42:48.38817914+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001036994}\n{\"time\":\"2026-12-15T23:43:47.1875229+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001238896}\n{\"time\":\"2026-12-15T23:43:47.221771469+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"27342b727d1a\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:43:47.412949128+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"042b408483ec\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:43:47.598786335+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"23fe071874cd\",\"pid\":28,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:44:47.168303436+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001993904}\n{\"time\":\"2026-12-15T23:44:47.214552097+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"c2be18decfac\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:44:47.401029214+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"2b331fee1a04\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:44:47.570202957+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"3166c13579f3\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:45:47.218896887+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001896642}\n{\"time\":\"2026-12-15T23:45:47.252887175+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"65ed6c29ec87\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:45:47.454803231+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"928aebc582c3\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:45:47.607736244+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ad1925e2ecd2\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:46:47.216691049+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.000888037}\n{\"time\":\"2026-12-15T23:46:47.258225474+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"95a362c0bd5e\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"extend\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:46:47.425182887+01:00\",\"level\":\"INFO\",\"msg\":\"client request started\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":1026535,\"request\":\"d2ed930efc74\",\"argv\":[\"ps\"],\"child\":1026564}\n{\"time\":\"2026-12-15T23:46:47.481772212+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"bd0ac9fa4f8c\",\"pid\":29,\"project\":\"openhrs\",\"op\":\"compact\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:46:47.489817671+01:00\",\"level\":\"INFO\",\"msg\":\"client request finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":1026535,\"request\":\"d2ed930efc74\",\"argv\":[\"ps\"],\"exit\":0}\n{\"time\":\"2026-12-15T23:46:47.490973347+01:00\",\"level\":\"INFO\",\"msg\":\"reaper: run finished\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"snapshots\":0,\"removed\":0,\"seconds\":0.001021328}\n{\"time\":\"2026-12-15T23:46:47.687476744+01:00\",\"level\":\"INFO\",\"msg\":\"worktree chain operation\",\"component\":\"build-snapshotter\",\"op\":\"wtchain\",\"invocation\":\"ef984383006f\",\"pid\":30,\"project\":\"openhrs\",\"op\":\"gc\",\"base\":\"\",\"name\":\"\",\"peer_uid\":\"959\"}\n{\"time\":\"2026-12-15T23:46:48.171579768+01:00\",\"level\":\"INFO\",\"msg\":\"client request started\",\"component\":\"build-snapshotter\",\"op\":\"daemon\",\"invocation\":\"0d8e807406de\",\"pid\":1628,\"peer_uid\":1000,\"peer_pid\":1028258,\"request\":\"50985db43a52\",\"argv\":[\"logs\"],\"child\":1028286}\n",
-    "stderr": ""
+    "exit": 1,
+    "stdout": "",
+    "stderr": "time=<time> level=ERROR msg=\"client: connect to the pipeline daemon at <root>/missing-control.sock (set $BUILD_SNAPSHOTTER_CONTROL, or pass -config to run locally): dial unix <root>/missing-control.sock: connect: no such file or directory\" component=workspaced op=logs request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -663,7 +663,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.269+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=logs request=70435c139c61 invocation=70435c139c61 pid=1028375 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=logs request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -674,7 +674,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.316+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=logs request=8ec06b2889b9 invocation=8ec06b2889b9 pid=1028459 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=logs request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -684,7 +684,7 @@
     "format": "1",
     "config": true,
     "exit": 0,
-    "stdout": "{\"time\":\"2026-12-15T23:46:46.955234941+01:00\",\"level\":\"INFO\",\"msg\":\"admission paused\",\"component\":\"workspaced\",\"op\":\"pause\",\"request\":\"abe82fa1d151\",\"invocation\":\"abe82fa1d151\",\"pid\":1025179,\"reason\":\"recorded\"}\n{\"time\":\"2026-12-15T23:46:47.045327012+01:00\",\"level\":\"INFO\",\"msg\":\"admission resumed\",\"component\":\"workspaced\",\"op\":\"resume\",\"request\":\"2a7ecf87aed0\",\"invocation\":\"2a7ecf87aed0\",\"pid\":1025440}\n{\"time\":\"2026-12-15T23:46:47.126685031+01:00\",\"level\":\"ERROR\",\"msg\":\"project name \\\"\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\",\"component\":\"workspaced\",\"op\":\"generation\",\"request\":\"ecce83d74694\",\"invocation\":\"ecce83d74694\",\"pid\":1025632,\"exit\":2}\n",
+    "stdout": "{\"time\":\"<time>\",\"level\":\"INFO\",\"msg\":\"admission paused\",\"component\":\"workspaced\",\"op\":\"pause\",\"request\":\"<value>\",\"invocation\":\"<value>\",\"pid\":\"<value>\",\"reason\":\"recorded\"}\n{\"time\":\"<time>\",\"level\":\"INFO\",\"msg\":\"admission resumed\",\"component\":\"workspaced\",\"op\":\"resume\",\"request\":\"<value>\",\"invocation\":\"<value>\",\"pid\":\"<value>\"}\n{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"project name \\\"\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\",\"component\":\"workspaced\",\"op\":\"generation\",\"request\":\"<value>\",\"invocation\":\"<value>\",\"pid\":\"<value>\",\"exit\":2}\n",
     "stderr": ""
   },
   {
@@ -697,7 +697,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\ntime=2026-12-15T23:46:48.394+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -720,7 +720,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.424+01:00 level=ERROR msg=\"explain is the workspace program's command: run `workspace explain` as yourself, or set the service's config (workspaced explain -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"explain is the workspace program's command: run `workspace explain` as yourself, or set the service's config (workspaced explain -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -731,7 +731,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.466+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=explain request=bcd41fc8ea3d invocation=bcd41fc8ea3d pid=1028791 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=explain request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -742,7 +742,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.506+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=explain request=f70226fb0f0d invocation=f70226fb0f0d pid=1028894 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=explain request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -753,7 +753,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.559+01:00 level=ERROR msg=\"explain takes one request id (12 hex digits), or one full commit id\" component=workspaced op=explain request=e45ced8c935e invocation=e45ced8c935e pid=1029092 exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"explain takes one request id (12 hex digits), or one full commit id\" component=workspaced op=explain request=<value> invocation=<value> pid=<value> exit=2\n"
   },
   {
     "argv": [
@@ -765,7 +765,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T23:46:48.573+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -789,7 +789,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.599+01:00 level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -801,7 +801,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.614+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=pin request=aa5a7b68ff42 invocation=aa5a7b68ff42 pid=1029206 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=pin request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -813,7 +813,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.627+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=pin request=e910d464a7a8 invocation=e910d464a7a8 pid=1029233 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=pin request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -825,7 +825,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.640+01:00 level=ERROR msg=\"pin requires NAME -- command [args...]\" component=workspaced op=pin request=dbf60a8edb88 invocation=dbf60a8edb88 pid=1029261 exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"pin requires NAME -- command [args...]\" component=workspaced op=pin request=<value> invocation=<value> pid=<value> exit=2\n"
   },
   {
     "argv": [
@@ -837,7 +837,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T23:46:48.668+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -861,7 +861,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.693+01:00 level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -873,7 +873,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.706+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=remove request=8d7c37f873e7 invocation=8d7c37f873e7 pid=1029399 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=remove request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -885,7 +885,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.720+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=remove request=ab673af22abf invocation=ab673af22abf pid=1029428 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=remove request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -897,7 +897,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.734+01:00 level=ERROR msg=\"plugin socket /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock is missing or not a socket (is `serve` running?): stat /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock: no such file or directory\" component=workspaced op=remove request=8807a26198fd invocation=8807a26198fd pid=1029456 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"plugin socket <root>/s/plugin.sock is missing or not a socket (is `serve` running?): stat <root>/s/plugin.sock: no such file or directory\" component=workspaced op=remove request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -909,7 +909,7 @@
     "config": true,
     "exit": 2,
     "stdout": "",
-    "stderr": "flag provided but not defined: -bad\nUsage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\ntime=2026-12-15T23:46:48.761+01:00 level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
+    "stderr": "flag provided but not defined: -bad\nUsage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\ntime=<time> level=ERROR msg=\"flag provided but not defined: -bad\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -932,7 +932,7 @@
     "config": false,
     "exit": 2,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.788+01:00 level=ERROR msg=\"sweep is the workspace program's command: run `workspace sweep` as yourself, or set the service's config (workspaced sweep -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
+    "stderr": "time=<time> level=ERROR msg=\"sweep is the workspace program's command: run `workspace sweep` as yourself, or set the service's config (workspaced sweep -config FILE) to run it here as the service user\" component=workspaced exit=2\n"
   },
   {
     "argv": [
@@ -943,7 +943,7 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.801+01:00 level=ERROR msg=\"state format: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: read /home/marcusmae/scratch/wst/goflag-record/state/format_version: is a directory\" component=workspaced op=sweep request=d26a09596d6c invocation=d26a09596d6c pid=1029599 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format: read <root>/state/format_version: read <root>/state/format_version: is a directory\" component=workspaced op=sweep request=<value> invocation=<value> pid=<value> exit=1\n"
   },
   {
     "argv": [
@@ -954,7 +954,7 @@
     "config": true,
     "exit": 75,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.813+01:00 level=ERROR msg=\"state format 999 is not supported by this release (c1adcbf38a35+dirty reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=sweep request=a82c97ce98b3 invocation=a82c97ce98b3 pid=1029626 exit=75\n"
+    "stderr": "time=<time> level=ERROR msg=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" component=workspaced op=sweep request=<value> invocation=<value> pid=<value> exit=75\n"
   },
   {
     "argv": [
@@ -965,6 +965,6 @@
     "config": true,
     "exit": 1,
     "stdout": "",
-    "stderr": "time=2026-12-15T23:46:48.827+01:00 level=ERROR msg=\"plugin socket /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock is missing or not a socket (is `serve` running?): stat /home/marcusmae/scratch/wst/goflag-record/s/plugin.sock: no such file or directory\" component=workspaced op=sweep request=d0f44dec68cd invocation=d0f44dec68cd pid=1029653 exit=1\n"
+    "stderr": "time=<time> level=ERROR msg=\"plugin socket <root>/s/plugin.sock is missing or not a socket (is `serve` running?): stat <root>/s/plugin.sock: no such file or directory\" component=workspaced op=sweep request=<value> invocation=<value> pid=<value> exit=1\n"
   }
 ]
