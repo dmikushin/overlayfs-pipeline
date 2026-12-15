@@ -18,6 +18,7 @@
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
+#include "core/reaper.hpp"
 #include "core/store_loss.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
@@ -36,6 +37,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <charconv>
 #include <cctype>
 #include <climits>
 #include <cerrno>
@@ -966,7 +968,7 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
 }
 
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
-                       const StartGate &start_gate) {
+                       const StartGate &start_gate, SnapshotReaper *reaper) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -1184,6 +1186,10 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // on disk before a reader can observe the reply's effect (daemon.go:1338).
     if (sink != nullptr) {
         sink->request_flush();
+    }
+    // daemon.go triggers the shared reaper after the request process ends.
+    if (reaper != nullptr) {
+        reaper->trigger();
     }
     // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
     replied.store(true);
@@ -1554,6 +1560,7 @@ int serve(const ServerOptions &options) {
     // gate. Keep its owner in serve() so shutdown joins it before the audit
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
+    std::unique_ptr<SnapshotReaper> reaper;
     std::atomic<bool> start_stop{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
@@ -1634,6 +1641,51 @@ int serve(const ServerOptions &options) {
                     return;
                 }
                 if (failure.empty()) {
+                    // daemon.go starts the reaper after a successful start and
+                    // before recoveryPass opens the request gate.
+                    Layout reaper_layout;
+                    reaper_layout.root = serving_config->root;
+                    reaper_layout.state = serving_config->state;
+                    reaper = std::make_unique<SnapshotReaper>(
+                        std::move(reaper_layout), period,
+                        [](Level level, std::string_view message, std::vector<Attr> attrs) {
+                            std::vector<std::pair<std::string, std::string>> fields;
+                            fields.emplace_back("component", kProgramName);
+                            for (const Attr &attr : attrs) {
+                                switch (attr.kind) {
+                                case Attr::Kind::String:
+                                case Attr::Kind::Json:
+                                    fields.emplace_back(attr.key, attr.text);
+                                    break;
+                                case Attr::Kind::Int:
+                                case Attr::Kind::Duration:
+                                    fields.emplace_back(attr.key, std::to_string(attr.i));
+                                    break;
+                                case Attr::Kind::Uint:
+                                    fields.emplace_back(attr.key, std::to_string(attr.u));
+                                    break;
+                                case Attr::Kind::Float: {
+                                    char value[64];
+                                    const auto [end, error] = std::to_chars(value, value + sizeof value, attr.f,
+                                                                             std::chars_format::general);
+                                    fields.emplace_back(attr.key, error == std::errc{} ? std::string(value, end)
+                                                                                       : std::to_string(attr.f));
+                                    break;
+                                }
+                                case Attr::Kind::Bool:
+                                    fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                                    break;
+                                case Attr::Kind::List:
+                                    break;
+                                }
+                            }
+                            std::fputs(slog_text_line(message, fields,
+                                                      level == Level::Info ? "INFO" : level == Level::Warn ? "WARN" : "ERROR")
+                                           .c_str(),
+                                       stderr);
+                            std::fflush(stderr);
+                        });
+                    reaper->start();
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
@@ -1830,7 +1882,7 @@ int serve(const ServerOptions &options) {
         try {
             std::lock_guard lock(threads_mu);
             threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate);
+                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get());
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {
@@ -1873,6 +1925,14 @@ int serve(const ServerOptions &options) {
     start_wait.notify_all();
     if (starter.joinable()) {
         starter.join();
+    }
+    // Go cancels its background context then returns from daemon without
+    // joining startReaper's goroutine. Keep the object alive until process exit
+    // while its detached pass observes cancellation; waiting here would permit
+    // another slow Remove before shutdown completes.
+    if (reaper != nullptr) {
+        reaper->abandon();
+        (void)reaper.release();
     }
     recovery.reset();
     if (rc == 0) {
