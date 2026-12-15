@@ -242,7 +242,8 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
             if (errno == EINTR) {
                 continue;
             }
-            return "client: the daemon at " + path + " closed the connection without an exit status: " + errno_text(errno);
+            return "client: the daemon at " + path + " closed the connection without an exit status: read unix @->" +
+                   path + ": read: " + errno_text(errno);
         }
         if (n == 0) {
             return "client: the daemon at " + path + " closed the connection without an exit status: EOF";

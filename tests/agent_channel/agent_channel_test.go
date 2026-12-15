@@ -14,6 +14,7 @@ import (
     "path/filepath"
     "strconv"
     "sync"
+    "syscall"
     "testing"
     "time"
 )
@@ -43,6 +44,7 @@ func TestAgentChannelTranscript(t *testing.T) {
         {"unset-agent-env", []string{"status"}, "none", false, ""},
         {"socket-missing", []string{"status"}, "none", true, ""},
         {"close-after-accept", []string{"status"}, "close", true, ""},
+        {"reset-after-accept", []string{"status"}, "reset", true, ""},
         {"malformed-reply", []string{"status"}, "malformed", true, ""},
     }
     var got []agentChannelCase
@@ -85,6 +87,16 @@ func agentChannelServer(t *testing.T, socket, mode string) (chan agentChannelRun
         if err != nil { result <- agentChannelRun{}; return }
         defer conn.Close()
         if mode == "close" { result <- agentChannelRun{}; return }
+        if mode == "reset" {
+            raw, err := conn.SyscallConn()
+            if err != nil { t.Errorf("SyscallConn: %v", err); result <- agentChannelRun{}; return }
+            controlErr := raw.Control(func(fd uintptr) {
+                _ = syscall.SetsockoptLinger(int(fd), syscall.SOL_SOCKET, syscall.SO_LINGER, &syscall.Linger{Onoff: 1, Linger: 0})
+            })
+            if controlErr != nil { t.Errorf("reset socket: %v", controlErr) }
+            result <- agentChannelRun{}
+            return
+        }
         // readRequest is the production server-side framing implementation.
         req, files, err := readRequest(conn)
         for _, f := range files { defer f.Close() }
