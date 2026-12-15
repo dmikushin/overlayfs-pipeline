@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <map>
 #include <regex>
 #include <set>
@@ -40,6 +41,9 @@
 #include "core/control_sweep.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
+#include "core/folder_lifecycle.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/folder_restore.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/lock.hpp"
@@ -3984,6 +3988,84 @@ int request_main(int argc, char **argv) {
         log_error(code);
     }
     return code;
+}
+
+int run_folder_unit(std::string_view command, const std::vector<std::string> &args, std::string_view self_path) {
+    const RequestFlagSet flags = parse_flags(args, {"config", "id", "git"}, {"git"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return 0;
+    }
+    if (!flags.error.empty()) {
+        write_fd(STDERR_FILENO, flags.error + "\n");
+        return kExitUsage;
+    }
+    const std::string id = flags.values.count("id") != 0 ? flags.values.at("id") : std::string();
+    if (!folder_id_ok(id)) {
+        write_fd(STDERR_FILENO, std::string(command) + ": -id " + control::go_quote(id) + " must match " +
+                                   std::string(kFolderIdPattern) + "\n");
+        return kExitUsage;
+    }
+    const std::string config_path = flags.values.count("config") != 0 ? flags.values.at("config") : std::string();
+    auto cfg = load_control_config(config_path);
+    if (!cfg) {
+        write_fd(STDERR_FILENO, cfg.error() + "\n");
+        return cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure;
+    }
+    Layout layout;
+    layout.state = cfg->state;
+    auto record = load_folder(layout, id);
+    if (!record) {
+        write_fd(STDERR_FILENO, record.error().to_string() + "\n");
+        return record.error().errno_value == ENOENT ? kExitUsage : kExitFailure;
+    }
+    const std::string fuse = !cfg->fuse_overlayfs.empty()
+                                 ? cfg->fuse_overlayfs
+                                 : std::string(std::filesystem::path(self_path).parent_path() / "bin/fuse-overlayfs");
+    if (command == "folder-mount") {
+        const bool git_mount = flags.bools.count("git") != 0 && flags.bools.at("git");
+        if (record->pending && ((!git_mount && record->pending->op != "shadow") ||
+                                (git_mount && record->pending->op != "undelete" && record->pending->op != "shadow"))) {
+            write_fd(STDERR_FILENO, "folder-mount: folder " + record->id + " has an unfinished " + record->pending->op +
+                                       "; not mounting\n");
+            return kExitFailure;
+        }
+        FolderMountRequest request;
+        request.id = record->id; request.store = record->store; request.lowers = record->lowers;
+        request.mountpoint = record->mount; request.owner_uid = static_cast<int>(record->owner_uid);
+        request.owner_gid = static_cast<int>(record->owner_gid); request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
+        request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes); request.build_dirs = record->build_dirs;
+        if (record->git) request.git_repo = record->git->repo;
+        const auto argv = folder_mount_argv(fuse, request);
+        std::vector<char *> raw; raw.reserve(argv.size() + 1);
+        for (const std::string &word : argv) raw.push_back(const_cast<char *>(word.c_str()));
+        raw.push_back(nullptr);
+        ::execv(fuse.c_str(), raw.data());
+        write_fd(STDERR_FILENO, "folder-mount: exec " + fuse + ": " + std::strerror(errno) + "\n");
+        return kExitFailure;
+    }
+    if (!record->pending) {
+        write_fd(STDERR_FILENO, "folder-job: folder " + record->id + " has no pending operation\n");
+        return kExitFailure;
+    }
+    auto held = lock_folder_job(layout, id, std::chrono::milliseconds{0});
+    if (!held) {
+        write_fd(STDERR_FILENO, "folder-job: " + held.error().to_string() + "\n");
+        return kExitFailure;
+    }
+    const std::string &op = record->pending->op;
+    if (op == "remove") {
+        auto done = folder_remove_job(*record);
+        if (!done) { write_fd(STDERR_FILENO, done.error().to_string() + "\n"); return kExitFailure; }
+        return 0;
+    }
+    if (op == "restore") {
+        auto done = run_restore_job(*record, record->pending->old_base);
+        if (!done) { write_fd(STDERR_FILENO, done.error().text); return done.error().status; }
+        write_fd(STDOUT_FILENO, *done); return 0;
+    }
+    write_fd(STDERR_FILENO, "folder-job: unknown operation " + control::go_quote(op) + "\n");
+    return kExitFailure;
 }
 
 bool domain_command(std::string_view name) {

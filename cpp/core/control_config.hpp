@@ -29,6 +29,8 @@ struct ControlConfig {
     std::string control;
     std::string projects;
     std::string shadow_root;
+    std::string folders;
+    std::string fuse_overlayfs;
     std::string previous_log_file;
     std::string log_file;
     std::vector<std::string> project_paths;

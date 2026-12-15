@@ -930,6 +930,8 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     cfg.control = text_of("control");
     cfg.projects = text_of("projects");
     cfg.shadow_root = text_of("shadow_root");
+    cfg.folders = text_of("folders");
+    cfg.fuse_overlayfs = text_of("fuse_overlayfs");
     cfg.previous_log_file = text_of("previous_log_file");
     cfg.log_file = text_of("log_file");
     cfg.user_quota = text_of("user_quota");

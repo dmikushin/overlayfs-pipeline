@@ -39,6 +39,13 @@ int main(int argc, char **argv) {
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
         }
+        if (mode == "folder-mount" || mode == "folder-job") {
+            std::vector<std::string> args;
+            for (int i = 2; i < argc; ++i) {
+                args.emplace_back(argv[i]);
+            }
+            return ws::commands::run_folder_unit(mode, args, argv[0]);
+        }
         if (ws::commands::domain_command(mode) || ws::request::handles(mode)) {
             // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
             // command and every following word intact while adapting only the
