@@ -17,12 +17,17 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+
+#include "core/control_config.hpp"
+#include "core/project.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/json_go.hpp"
 #include "support.hpp"
 
 #ifndef WS_SELF
@@ -474,8 +479,72 @@ std::string hex_of(std::string_view bytes) {
     return out;
 }
 
-// Each line is one input the Go probe (cpp/tests/goldens/json_parity_probe.go)
-// encoded, and the exact bytes go1.27.1 produced.
+// Every row is a production Go loader result recorded by
+// tests/record_json_decode_corpus.py. The C++ side calls the same production
+// loaders and folds only its TempDir path to P before comparing all bytes.
+TEST(Audit, JsonDecodeCorpusIsConsumed) {
+    const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/json_decode_corpus.golden");
+    ASSERT_FALSE(golden.empty());
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string projects = dir("projects");
+    ASSERT_FALSE(std::filesystem::create_directory(projects) == false && !std::filesystem::exists(projects));
+    int checked = 0;
+    std::size_t line_start = 0;
+    while (line_start < golden.size()) {
+        std::size_t line_end = golden.find('\n', line_start);
+        if (line_end == std::string::npos) {
+            line_end = golden.size();
+        }
+        const std::string_view line(golden.data() + line_start, line_end - line_start);
+        line_start = line_end + 1;
+        if (line.empty()) {
+            continue;
+        }
+        const auto sp1 = line.find(' ');
+        const auto sp2 = line.find(' ', sp1 + 1);
+        const auto sp3 = line.find(' ', sp2 + 1);
+        ASSERT_NE(sp1, std::string_view::npos) << std::string(line);
+        ASSERT_NE(sp2, std::string_view::npos) << std::string(line);
+        ASSERT_NE(sp3, std::string_view::npos) << std::string(line);
+        const std::string_view consumer = line.substr(0, sp1);
+        const std::string input = unhex(line.substr(sp2 + 1, sp3 - sp2 - 1));
+        const std::string_view want = line.substr(sp3 + 1);
+        const std::string row = std::string(line.substr(sp1 + 1, sp2 - sp1 - 1));
+        const std::string name = "decode-" + row;
+        const std::string config_path = dir("config-" + row + ".json");
+        std::string got;
+        if (consumer == "config") {
+            std::ofstream out(config_path, std::ios::binary);
+            ASSERT_TRUE(out) << config_path;
+            out.write(input.data(), static_cast<std::streamsize>(input.size()));
+            out.close();
+            const auto decoded = ws::load_control_config(config_path);
+            got = decoded ? "OK" : decoded.error();
+        } else if (consumer == "project") {
+            const std::string record_path = projects + "/" + name + ".json";
+            std::ofstream out(record_path, std::ios::binary);
+            ASSERT_TRUE(out) << record_path;
+            out.write(input.data(), static_cast<std::streamsize>(input.size()));
+            out.close();
+            ws::ProjectConfig cfg;
+            cfg.layout.projects = projects;
+            cfg.project_paths = {dir.path()};
+            const auto decoded = ws::load_project(cfg, name);
+            got = decoded ? "OK" : decoded.error().text;
+        } else {
+            FAIL() << line;
+        }
+        const auto path = got.find(dir.path());
+        if (path != std::string::npos) {
+            got.replace(path, dir.path().size(), "P");
+        }
+        EXPECT_EQ(got, want) << line;
+        ++checked;
+    }
+    EXPECT_EQ(checked, 126);
+}
+
 TEST(Audit, JsonParityMatchesGoProbe) {
     const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/json-parity.golden");
     ASSERT_FALSE(golden.empty());

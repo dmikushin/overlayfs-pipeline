@@ -862,8 +862,8 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // client stderr. It replaces fd 3 with a seekable identical copy; YAML
     // errors deliberately remain for the child to report.
     if (!options.config_path.empty()) {
-        auto config = commands::load_config_or_refusal(options.config_path);
-        if (config && config->error.empty()) {
+        auto config = commands::load_config(options.config_path);
+        if (config) {
             const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
             if (!precheck.error.empty()) {
                 reply_refused(precheck.exit, precheck.error, {});
