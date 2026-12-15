@@ -3,12 +3,15 @@
 #include "core/supervisor.hpp"
 
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/sched.h>
+#include <optional>
 #include <sched.h>
 #include <string>
 #include <sys/mount.h>
@@ -41,6 +44,37 @@ std::string errno_text(int err) {
         text[0] = static_cast<char>(text[0] - 'A' + 'a');
     }
     return text;
+}
+
+std::string slog_time() {
+    const auto now = std::chrono::system_clock::now();
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+    std::tm local {};
+    ::localtime_r(&seconds, &local);
+    char date[64];
+    std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &local);
+    char zone[16];
+    std::strftime(zone, sizeof zone, "%z", &local);
+    std::string offset(zone);
+    if (offset.size() == 5) offset.insert(3, ":");
+    char fraction[8];
+    std::snprintf(fraction, sizeof fraction, ".%03lld", static_cast<long long>(millis));
+    return std::string(date) + fraction + offset;
+}
+
+std::string slog_quote(std::string_view text) {
+    std::string out{"\""};
+    for (char c : text) {
+        if (c == '\\' || c == '\"') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out + "\"";
+}
+
+void log_error(std::string_view message, int code) {
+    std::fprintf(stderr, "time=%s level=ERROR msg=%s component=workspaced exit=%d\n", slog_time().c_str(),
+                 slog_quote(message).c_str(), code);
 }
 
 void write_all(int fd, const std::string &text) {
@@ -79,6 +113,13 @@ void close_extra_fds(int extra) {
     for (int fd = 3; fd < 3 + extra; ++fd) {
         ::close(fd);
     }
+}
+
+std::string self_path() {
+    char path[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n > 0) return std::string(path, static_cast<std::size_t>(n));
+    return {};
 }
 
 std::string look_path(const char *name) {
@@ -187,7 +228,13 @@ std::string look_path(const char *name) {
         (void)::read(ready[0], &go, 1);
         inner(seconds, extra, command);
     }
-    if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str()); _exit(1); }
+    if (child < 0) {
+        const std::string self = self_path();
+        const std::string message = "request-supervisor: start the request's namespace: fork/exec " +
+                                    (self.empty() ? std::string(command[0]) : self) + ": " + errno_text(errno);
+        log_error(message, 1);
+        _exit(1);
+    }
     // The inner owns the report pipe; retaining it here would make the daemon
     // wait for this namespace init and its stuck descendants before replying.
     const int report = report_fd(extra);
@@ -241,21 +288,28 @@ std::string look_path(const char *name) {
 } // namespace
 
 int supervise_request(int argc, char **argv) {
-    if (std::getenv(kInitEnv) == nullptr) killable_by_oom();
-    if (argc < 4) { std::fprintf(stderr, "request-supervisor SECONDS EXTRA COMMAND...\n"); return 2; }
-    char *end1 = nullptr; char *end2 = nullptr;
-    errno = 0;
-    const long seconds = std::strtol(argv[1], &end1, 10);
-    const int seconds_errno = errno;
-    errno = 0;
-    const long extra = std::strtol(argv[2], &end2, 10);
-    const int extra_errno = errno;
-    if (*argv[1] == '\0' || *end1 != '\0' || seconds_errno != 0 || *argv[2] == '\0' || *end2 != '\0' || extra_errno != 0 || seconds < 1 || extra < 0) {
-        std::fprintf(stderr, "request-supervisor: bad SECONDS or EXTRA: invalid syntax\n");
+    if (argc < 4) {
+        log_error("request-supervisor SECONDS EXTRA COMMAND...", 2);
         return 2;
     }
-    if (std::getenv(kInitEnv) != nullptr) inner(static_cast<int>(seconds), static_cast<int>(extra), argv + 3);
-    outer(static_cast<int>(seconds), static_cast<int>(extra), argv + 3);
+    const auto atoi_go = [](std::string_view text) -> std::pair<int, std::optional<std::string>> {
+        int value = 0;
+        const auto [end, error] = std::from_chars(text.begin(), text.end(), value);
+        if (error == std::errc{} && end == text.end()) return {value, std::nullopt};
+        const char *why = error == std::errc::result_out_of_range ? "value out of range" : "invalid syntax";
+        return {0, "strconv.Atoi: parsing " + slog_quote(text) + ": " + why};
+    };
+    const auto [seconds, seconds_error] = atoi_go(argv[1]);
+    const auto [extra, extra_error] = atoi_go(argv[2]);
+    if (seconds_error || extra_error || seconds < 1 || extra < 0) {
+        const std::string joined = seconds_error ? *seconds_error : "<nil>";
+        const std::string errors = extra_error ? joined + "\n" + *extra_error : joined;
+        log_error("request-supervisor: bad SECONDS or EXTRA: " + errors, 2);
+        return 2;
+    }
+    if (std::getenv(kInitEnv) == nullptr) killable_by_oom();
+    if (std::getenv(kInitEnv) != nullptr) inner(seconds, extra, argv + 3);
+    outer(seconds, extra, argv + 3);
 }
 
 } // namespace ws::supervisor

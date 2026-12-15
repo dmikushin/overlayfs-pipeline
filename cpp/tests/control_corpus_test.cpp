@@ -944,7 +944,12 @@ TEST(ControlCorpus, SupervisorCloneFailureReportsGoTextAndExit) {
     ASSERT_EQ(::waitpid(pid, &status, 0), pid);
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 1);
-    EXPECT_EQ(stderr_text, "request-supervisor: start the request's namespace: operation not permitted\n");
+    ASSERT_TRUE(stderr_text.starts_with("time=")) << stderr_text;
+    const std::size_t message = stderr_text.find(" level=ERROR msg=");
+    ASSERT_NE(message, std::string::npos) << stderr_text;
+    EXPECT_EQ(stderr_text.substr(message),
+              " level=ERROR msg=\"request-supervisor: start the request's namespace: fork/exec "
+              + std::string(WS_CONTROL) + ": operation not permitted\" component=workspaced exit=1\n");
 }
 
 TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
