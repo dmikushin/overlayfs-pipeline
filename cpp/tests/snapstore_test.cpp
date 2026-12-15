@@ -9,6 +9,7 @@
 #include <regex>
 #include <string>
 
+#include "core/archive_admission.hpp"
 #include "core/archive_transient.hpp"
 #include "core/snapstore.hpp"
 #include "core/snapshot_chain.hpp"
@@ -228,6 +229,26 @@ TEST(SnapshotChain, RejectsInvalidCheckpointAndActiveParentLikeGo) {
     auto parent = ws::snapshot_depth(store, "tip");
     ASSERT_FALSE(parent);
     EXPECT_EQ(parent.error().text, "parent \"tip\" is not committed");
+}
+
+TEST(ArchiveAdmission, MatchesGoHeadroomAndSameFilesystemShortfall) {
+    const ws::ArchiveAdmissionConfig cfg{"/backend", 100, 500};
+    const ws::ArchiveHeadroom h{80, true, 300, 250, 450, true};
+    EXPECT_EQ(ws::archive_available(h), 50u);
+    EXPECT_EQ(ws::archive_shortfall(h, cfg, 60),
+              "filesystem of /backend has 80 bytes available, need 160; user quota has 50 of 300 bytes left, need 160; "
+              "backend holds 450 bytes (+60 needed), cap max_backend_bytes=500");
+    EXPECT_EQ(ws::archive_space_refusal(h, cfg, 60, true, "/archive", 999),
+              "archive of up to 60 bytes refused (space): filesystem of /backend has 80 bytes available, need 160; "
+              "user quota has 50 of 300 bytes left, need 160; backend holds 450 bytes (+60 needed), cap max_backend_bytes=500");
+}
+
+TEST(ArchiveAdmission, MatchesGoDifferentFilesystemRule) {
+    const ws::ArchiveAdmissionConfig cfg{"/backend", 1000, 1};
+    const ws::ArchiveHeadroom h{0, true, 1, 1, 1, true};
+    EXPECT_EQ(ws::archive_space_refusal(h, cfg, 80, false, "/archive", 79),
+              "archive of up to 80 bytes refused (space): /archive has 79 bytes available");
+    EXPECT_EQ(ws::archive_space_refusal(h, cfg, 80, false, "/archive", 80), "");
 }
 
 TEST(ArchiveTransient, OwnsLeaseMountpointAndTrackedSnapshots) {
