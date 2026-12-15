@@ -177,6 +177,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/commands.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/agent_client.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_config.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/commands_ops.cpp"

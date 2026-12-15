@@ -174,6 +174,19 @@ bool parse_reply(std::string_view raw, Reply &reply, std::string &error) {
         }
         reply.request = request->str();
     }
+    if (const json::Value *head = parsed->field("folder_head"); head != nullptr && !head->is_null()) {
+        if (head->kind() != json::Value::Kind::Array) {
+            error = parse_failure(raw, "folder_head is not an array");
+            return false;
+        }
+        for (const json::Value &item : head->array()) {
+            if (item.kind() != json::Value::Kind::String) {
+                error = parse_failure(raw, "folder_head contains a non-string");
+                return false;
+            }
+            reply.folder_head.push_back(item.str());
+        }
+    }
     return true;
 }
 

@@ -833,7 +833,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         if (sink != nullptr) {
             sink->request_flush();
         }
-        reply(Reply{code, std::move(error), {}});
+        reply(Reply{code, std::move(error), {}, {}});
     };
     if (!read.ok) {
         // daemon.go handle: err from readRequest skips checkRequest and goes
@@ -876,7 +876,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     close_fds(read.fds);
     if (child.pid < 0) {
         // The child never started, so no "client request started" record.
-        reply_admitted(Reply{kExitFailure, child.error, {}});
+        reply_admitted(Reply{kExitFailure, child.error, {}, {}});
         return;
     }
     // daemon.go:1279. The message is: one process now serves the request.
@@ -888,7 +888,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         int status = 0;
         ::waitpid(child.pid, &status, 0);
         untrack_child(child.pid);
-        reply_admitted(Reply{kExitFailure, "pipe: " + errno_text(errno), {}});
+        reply_admitted(Reply{kExitFailure, "pipe: " + errno_text(errno), {}, {}});
         return;
     }
     std::thread killer([&] {
@@ -939,7 +939,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
               Attr::str("supervisor_signal", "")});
-    reply_admitted(Reply{code, {}, {}});
+    reply_admitted(Reply{code, {}, {}, {}});
     // The records this request produced (started/finished, the argv ref) are
     // on disk before a reader can observe the reply's effect (daemon.go:1338).
     if (sink != nullptr) {
@@ -1381,7 +1381,7 @@ int serve(const ServerOptions &options) {
         release_closed_unread();
         Admission::Hold unread = admission.connect(cred->uid);
         if (!unread.why.empty()) {
-            write_reply(fd, Reply{kExitTempfail, unread.why, {}}, 1);
+            write_reply(fd, Reply{kExitTempfail, unread.why, {}, {}}, 1);
             ::close(fd);
             continue;
         }
