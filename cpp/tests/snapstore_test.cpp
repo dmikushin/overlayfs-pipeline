@@ -12,6 +12,7 @@
 #include "core/archive_admission.hpp"
 #include "core/archive_snapshot.hpp"
 #include "core/archive_transient.hpp"
+#include "core/restore_snapshot.hpp"
 #include "core/snapstore.hpp"
 #include "core/snapshot_chain.hpp"
 #include "core/store_loss.hpp"
@@ -230,6 +231,31 @@ TEST(SnapshotChain, RejectsInvalidCheckpointAndActiveParentLikeGo) {
     auto parent = ws::snapshot_depth(store, "tip");
     ASSERT_FALSE(parent);
     EXPECT_EQ(parent.error().text, "parent \"tip\" is not committed");
+}
+
+TEST(RestoreSnapshot, RejectsRelativeInputExistingNameAndShortSpaceLikeGo) {
+    ws::test::TempDir dir;
+    const ws::Layout layout{dir.path() + "/store", dir.path() + "/state", "", ""};
+    auto store = must_open(layout.root);
+    const ws::ArchiveAdmissionConfig admission{layout.root, 100, 0};
+    const ws::ArchiveHeadroom headroom{1000, false, 0, 0, 0, false};
+    auto relative = ws::restore_snapshot(layout, store, admission, headroom, "restored", "in.tar", false, "", std::chrono::milliseconds{100});
+    ASSERT_FALSE(relative);
+    EXPECT_EQ(relative.error().text, "restore requires an absolute -i path");
+
+    const std::string input = dir.path() + "/in.tar";
+    ASSERT_TRUE(ovl::sys::stdfs::write(input, "1234567890"));
+    ASSERT_TRUE(store.prepare("active", ""));
+    ASSERT_TRUE(store.commit("restored", "active"));
+    auto exists = ws::restore_snapshot(layout, store, admission, headroom, "restored", input, false, "", std::chrono::milliseconds{100});
+    ASSERT_FALSE(exists);
+    EXPECT_EQ(exists.error().text, "restore: snapshot \"restored\" already exists");
+
+    auto short_space = ws::restore_snapshot(layout, store, {layout.root, 1000, 0}, {100, false, 0, 0, 0, false},
+                                                    "other", input, false, "", std::chrono::milliseconds{100});
+    ASSERT_FALSE(short_space);
+    EXPECT_EQ(short_space.error().text,
+              "restore of 10-byte archive refused (space): filesystem of " + layout.root + " has 100 bytes available, need 1010");
 }
 
 TEST(ArchiveSnapshot, RejectsRelativeAndExistingOutputLikeGo) {

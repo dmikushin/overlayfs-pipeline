@@ -135,6 +135,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/archive_admission.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/archive_snapshot.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/archive_transient.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/restore_snapshot.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/sysx.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/path_util.cpp"
