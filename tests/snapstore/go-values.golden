@@ -1,0 +1,16 @@
+checkpoint_source=flat-tip
+checkpoint_depth=1
+chain_usage=18
+empty_source=
+empty_depth=0
+invalid_checkpoint=invalid checkpoint "flat-tip"
+active_parent=parent "tip" is not committed
+restore_relative=restore requires an absolute -i path
+restore_exists=restore: snapshot "restored" already exists
+restore_short_space=restore of 10-byte archive refused (space): filesystem of /corpus/store has 100 bytes available, need 1010
+archive_relative=archive requires an absolute -o path
+archive_exists=archive: /corpus/out.tar exists; refusing to overwrite
+archive_available=50
+archive_shortfall=filesystem of /backend has 80 bytes available, need 160; user quota has 50 of 300 bytes left, need 160; backend holds 450 bytes (+60 needed), cap max_backend_bytes=500
+archive_same_fs=archive of up to 60 bytes refused (space): filesystem of /backend has 80 bytes available, need 160; user quota has 50 of 300 bytes left, need 160; backend holds 450 bytes (+60 needed), cap max_backend_bytes=500
+archive_different_fs=archive of up to 80 bytes refused (space): /archive has 79 bytes available

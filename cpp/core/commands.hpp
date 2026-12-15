@@ -61,6 +61,7 @@ struct EngineConfig {
     int64_t request_timeout_seconds = 0;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
+    uint64_t quota_bytes = 0;
     /// log_max_bytes truncates the audit log and one request transcript (Go's
     /// LogMaxBytes); log_keep is how many rotated logs (and, multiplied by
     /// log_max_bytes, the budget of the request transcripts) the reader walks
@@ -97,6 +98,10 @@ struct EngineConfig {
 /// status, ps, list, head, config, logs. The request child runs these; every
 /// other command stays the stub.
 bool domain_command(std::string_view name);
+
+/// State-format gate shared by all operator request children. The caller maps a
+/// format refusal to exit 75 and a state read error to exit 1.
+std::optional<std::string> state_format_error(const EngineConfig &cfg);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);

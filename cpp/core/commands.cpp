@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/archive_snapshot.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -55,6 +56,7 @@
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
 #include "core/request_updown.hpp"
+#include "core/restore_snapshot.hpp"
 #include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
@@ -2014,13 +2016,28 @@ EngineConfig *g_log_cfg = nullptr;
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
-void log_info(std::string_view message, std::string_view snapshot) {
+void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
     const int pid = sysx::get_pid();
-    write_fd(STDERR_FILENO, slog_text_line(message,
-                                           {{"component", std::string(kProgramName)}, {"op", g_op},
-                                            {"request", g_request_id}, {"invocation", g_invocation},
-                                            {"pid", std::to_string(pid)}, {"snapshot", std::string(snapshot)}},
-                                           "INFO"));
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.insert(fields.end(), attrs.begin(), attrs.end());
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    std::vector<Attr> audit_attrs;
+    audit_attrs.reserve(attrs.size());
+    for (const auto &[key, value] : attrs) audit_attrs.push_back(Attr::str(key, value));
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Info, message, audit_attrs);
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
+void log_info(std::string_view message, std::string_view snapshot) {
+    log_info(message, {{"snapshot", std::string(snapshot)}});
 }
 
 void log_cancelled(int exit_code) {
@@ -3348,6 +3365,16 @@ std::string flag_usage(std::string_view command) {
     if (command == "ps") {
         return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    if (command == "archive") {
+        return "Usage of archive:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -o string\n    \tabsolute path of the tar file to create\n";
+    }
+    if (command == "restore") {
+        return "Usage of restore:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -expect string\n    \tcurrent head required by -head (empty: no head)\n"
+               "  -head\n    \tpublish the restored snapshot as head (compare-and-swap)\n"
+               "  -i string\n    \tabsolute path of a tar file written by archive\n";
+    }
     return {};
 }
 
@@ -3769,6 +3796,129 @@ int remove_usage_error(std::string_view message) {
     return kExitUsage;
 }
 
+bool snapshot_name_ok(const std::string &name) {
+    static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
+    static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
+    return std::regex_match(name, snapshot_name) && !std::regex_search(name, managed_name);
+}
+
+std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store) {
+    struct statfs fs {};
+    ArchiveHeadroom out;
+    if (::statfs(cfg.root.c_str(), &fs) != 0) {
+        return std::unexpected(IoError{errno, "space check: statfs " + cfg.root + ": " + go_errno_text(errno)});
+    }
+    out.fs_avail = static_cast<uint64_t>(fs.f_bavail) * static_cast<uint64_t>(fs.f_bsize);
+    const QuotaSettings quota{cfg.user_quota, cfg.quota_bytes};
+    const QuotaObservation observation = measure_quota(quota, cfg.root, out.fs_avail, QuotaReads::on_this_host());
+    if (!observation.error.empty()) {
+        return std::unexpected(IoError{observation.refusal ? 0 : EIO, observation.error});
+    }
+    out.quota_checked = observation.checked;
+    out.quota_limit = observation.limit;
+    out.quota_used = observation.used;
+    if (cfg.max_backend_bytes != 0) {
+        auto usage = backend_usage(store);
+        if (!usage) {
+            return std::unexpected(IoError{usage.error().errno_value,
+                                           "space check: backend usage: " + usage.error().text});
+        }
+        out.backend_bytes = *usage;
+        out.backend_known = true;
+    }
+    return out;
+}
+
+int archive_restore_error(const IoError &error) {
+    g_last_error = error.text.empty() ? error.to_string() : error.text;
+    if (error.errno_value == EINVAL) {
+        return kExitUsage;
+    }
+    if (g_last_error.find("refused (space):") != std::string::npos || error.errno_value == ETIMEDOUT) {
+        return 75;
+    }
+    if (g_last_error.find(": tar: exit status ") != std::string::npos && error.errno_value > 0) {
+        return error.errno_value;
+    }
+    return kExitFailure;
+}
+
+int cmd_archive(const EngineConfig &cfg, const RequestFlagSet &flags) {
+    if (flags.positional.size() != 1) {
+        g_last_error = "archive requires -o FILE and one snapshot name";
+        return kExitUsage;
+    }
+    const auto output = flags.values.find("o");
+    const std::string output_path = output == flags.values.end() ? "" : output->second;
+    auto store = SnapshotStore::open_shared(cfg.root);
+    if (!store) {
+        return fail_with(store.error().text);
+    }
+    const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
+    auto headroom = archive_headroom(cfg, *store);
+    if (!headroom) return archive_restore_error(headroom.error());
+    auto archived = archive_snapshot(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, admission,
+                                     *headroom, flags.positional[0], output_path,
+                                     std::chrono::seconds{cfg.lock_timeout_seconds});
+    if (!archived) {
+        return archive_restore_error(archived.error());
+    }
+    log_info("archived", {{"snapshot", flags.positional[0]}, {"layer", archived->layer},
+                          {"output", archived->output}, {"sha256", archived->sha256}});
+    write_fd(STDOUT_FILENO, archived->sha256 + "  " + archived->output + "\n");
+    return 0;
+}
+
+int cmd_restore(const EngineConfig &cfg, const RequestFlagSet &flags) {
+    if (flags.positional.size() != 1) {
+        g_last_error = "restore requires -i FILE and one snapshot name";
+        return kExitUsage;
+    }
+    const bool set_head = flags.bools.count("head") != 0 && flags.bools.at("head");
+    const std::string expect = flags.values.count("expect") != 0 ? flags.values.at("expect") : "";
+    if (!snapshot_name_ok(flags.positional[0])) {
+        g_last_error = "snapshot name \"" + clip_client(flags.positional[0]) +
+                       "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
+                       "prefix (build-, ckpt-, arch-, rest-)";
+        return kExitUsage;
+    }
+    if (!expect.empty() && !set_head) {
+        g_last_error = "-expect requires -head";
+        return kExitUsage;
+    }
+    const auto input = flags.values.find("i");
+    const std::string input_path = input == flags.values.end() ? "" : input->second;
+    auto store = SnapshotStore::open_shared(cfg.root);
+    if (!store) {
+        return fail_with(store.error().text);
+    }
+    const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
+    if (input_path.empty() || input_path.front() != '/') {
+        return archive_restore_error(IoError{EINVAL, "restore requires an absolute -i path"});
+    }
+    struct stat input_info {};
+    if (::stat(input_path.c_str(), &input_info) != 0) {
+        return archive_restore_error(IoError{errno, "restore: stat " + input_path + ": " + go_errno_text(errno)});
+    }
+    auto headroom = archive_headroom(cfg, *store);
+    if (!headroom) return archive_restore_error(headroom.error());
+    auto restored = restore_snapshot(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, admission,
+                                     *headroom, flags.positional[0], input_path, set_head, expect,
+                                     std::chrono::seconds{cfg.lock_timeout_seconds});
+    if (!restored) {
+        // Go logs the committed snapshot before publishHead. A failed CAS keeps
+        // that snapshot, so its INFO record precedes the request's ERROR.
+        if (restored.error().text.find(" kept but not published: ") != std::string::npos) {
+            log_info("restored", {{"snapshot", flags.positional[0]}, {"input", input_path}});
+        }
+        return archive_restore_error(restored.error());
+    }
+    log_info("restored", {{"snapshot", flags.positional[0]}, {"input", input_path}});
+    if (set_head) log_info("published", {{"snapshot", flags.positional[0]}, {"previous", expect}});
+    write_fd(STDOUT_FILENO, flags.positional[0] + "\n");
+    return 0;
+}
+
 int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     if (flags.positional.size() != 1) {
         g_last_error = "remove requires exactly one snapshot name";
@@ -3877,6 +4027,12 @@ int request_main(int argc, char **argv) {
     } else if (command == "folder") {
         early_flags = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         early_usage = flag_usage("folder");
+    } else if (command == "archive") {
+        early_flags = parse_flags(args, {"config", "o"}, {});
+        early_usage = flag_usage("archive");
+    } else if (command == "restore") {
+        early_flags = parse_flags(args, {"config", "i", "expect", "head"}, {"head"});
+        early_usage = flag_usage("restore");
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -4001,6 +4157,10 @@ int request_main(int argc, char **argv) {
         return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
+    } else if (command == "archive") {
+        code = cmd_archive(*cfg, early_flags);
+    } else if (command == "restore") {
+        code = cmd_restore(*cfg, early_flags);
     }
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
@@ -4027,7 +4187,8 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "pin";
+           name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "archive" ||
+           name == "restore" || name == "pin";
 }
 
 EngineConfig engine_config(const ControlConfig &source) {
@@ -4043,6 +4204,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.user_quota = source.user_quota;
     cfg.min_free_bytes = source.min_free_bytes;
     cfg.max_backend_bytes = source.max_backend_bytes;
+    cfg.quota_bytes = source.quota_bytes;
     cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
     cfg.log_keep = static_cast<uint64_t>(source.log_keep);
     cfg.service_memory_max_bytes = source.service_memory_max_bytes == 0 ? (uint64_t{16} << 30)
