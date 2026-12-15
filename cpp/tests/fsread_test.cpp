@@ -117,6 +117,23 @@ TEST(FsRead, HelperRequestFailureCorpus) {
     const Reply group_number = helper("{\"group\":5}");
     EXPECT_EQ(group_number.exit, 2);
     EXPECT_EQ(group_number.err, "fs-read: read the request on stdin: json: cannot unmarshal number into Go struct field fsReadRequest.group of type string\n");
+    const std::vector<std::pair<std::string, std::string>> extra = {
+        {"y", "invalid character 'y' looking for beginning of value"},
+        {"}", "invalid character '}' looking for beginning of value"},
+        {"{\"a\" x}", "invalid character 'x' after object key"},
+        {"{\"group\":}", "invalid character '}' looking for beginning of value"},
+        {"5", "json: cannot unmarshal number into Go value of type engine.fsReadRequest"},
+        {"true", "json: cannot unmarshal bool into Go value of type engine.fsReadRequest"},
+        {"{\"group\":true}", "json: cannot unmarshal bool into Go struct field fsReadRequest.group of type string"},
+        {"{\"group\":[1]}", "json: cannot unmarshal array into Go struct field fsReadRequest.group of type string"},
+        {"{\"group\":\"config\",\"config_path\":5}", "json: cannot unmarshal number into Go struct field fsReadRequest.config_path of type string"},
+        {"{\"group\":\"config\",\"config_path\":[]}", "json: cannot unmarshal array into Go struct field fsReadRequest.config_path of type string"},
+    };
+    for (const auto &[request, error] : extra) {
+        const Reply reply = helper(request);
+        EXPECT_EQ(reply.exit, 2) << request;
+        EXPECT_EQ(reply.err, "fs-read: read the request on stdin: " + error + "\n") << request;
+    }
     const Reply duplicate = helper("{\"group\":\"zzz\",\"group\":\"config\",\"config_path\":\"/nonexist\"}");
     EXPECT_EQ(duplicate.exit, 0);
     EXPECT_EQ(duplicate.out, "{\"value\":\"\",\"error\":\"config loader: read /nonexist: open /nonexist: no such file or directory\"}\n");

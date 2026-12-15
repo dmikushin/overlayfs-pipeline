@@ -763,10 +763,11 @@ bool parse_document(std::string_view text, DocValue &out, std::string &error, bo
 
 } // namespace
 
-bool go_json_members(std::string_view text, std::string_view go_type,
-                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+bool go_json_members_impl(std::string_view text, std::string_view go_type,
+                          std::vector<std::pair<std::string, JsonMember>> &out, std::string &error,
+                          bool decoder) {
     DocValue document;
-    if (!parse_document(text, document, error)) {
+    if (!parse_document(text, document, error, decoder)) {
         return false;
     }
     if (document.kind == Kind::Null) {
@@ -786,6 +787,16 @@ bool go_json_members(std::string_view text, std::string_view go_type,
         out.emplace_back(key, std::move(member));
     }
     return true;
+}
+
+bool go_json_members(std::string_view text, std::string_view go_type,
+                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+    return go_json_members_impl(text, go_type, out, error, false);
+}
+
+bool go_json_decode_members(std::string_view text, std::string_view go_type,
+                            std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+    return go_json_members_impl(text, go_type, out, error, true);
 }
 
 std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,

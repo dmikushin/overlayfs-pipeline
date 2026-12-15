@@ -91,6 +91,11 @@ struct JsonMember {
 bool go_json_members(std::string_view text, std::string_view go_type,
                      std::vector<std::pair<std::string, JsonMember>> &out, std::string &error);
 
+/// json.Decoder.Decode one object-like Go struct. It consumes only the first
+/// value and emits Decoder's EOF and syntax wording rather than Unmarshal's.
+bool go_json_decode_members(std::string_view text, std::string_view go_type,
+                            std::vector<std::pair<std::string, JsonMember>> &out, std::string &error);
+
 /// encoding/json's refusal at a named Go struct field.
 std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,
                                      std::string_view go_type);
