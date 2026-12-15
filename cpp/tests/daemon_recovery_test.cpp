@@ -652,6 +652,21 @@ TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
 // id (make_fixture's before_start): recoverStore records this boot and keeps
 // the old lease and mount point it cannot know are dead ("no boot id
 // recorded", storeloss.go:238), as it does at Go's first start.
+TEST(DaemonRecovery, EverySuccessfulStartAttemptRefillsTheReserve) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    auto cfg = ws::commands::load_serving_config(f.config);
+    ASSERT_TRUE(cfg) << cfg.error();
+    ASSERT_TRUE(ws::commands::prepare_daemon_record(*cfg)) << "initial reserve failed";
+    const std::string spare = f.state() + "/.reserve/spare-0";
+    ASSERT_TRUE(exists(spare));
+    ASSERT_TRUE(::unlink(spare.c_str()) == 0) << std::strerror(errno);
+    ASSERT_FALSE(exists(spare));
+    ASSERT_TRUE(ws::commands::prepare_serving(*cfg)) << "retry start reserve refill failed";
+    EXPECT_TRUE(exists(spare));
+}
+
 TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());

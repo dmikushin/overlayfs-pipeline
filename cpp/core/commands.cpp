@@ -4418,6 +4418,11 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
     }
     store->close();
+    auto drops = AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    if (!drops) {
+        return std::unexpected("commands: fill reserve counter: " + drops.error().to_string());
+    }
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
     return publish_space_loop(cfg);
 }
 

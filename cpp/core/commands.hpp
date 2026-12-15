@@ -92,12 +92,12 @@ std::expected<EngineConfig, std::string> load_config(std::string path);
 /// that cannot be read is an error.
 std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path);
 
-/// daemon.go writes daemon.json and fills its reserve exactly once, after a
-/// usable state-format migration and before it binds the control listener.
+/// daemon.go writes daemon.json and fills the initial reserve after a usable
+/// state-format migration and before it binds the control listener.
 std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
 
-/// The retryable portion of a start attempt. It opens the snapshot store but
-/// does not rewrite daemon.json or the reserve pool.
+/// The retryable portion of a start attempt. It opens the snapshot store,
+/// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
 /// The operator and client commands this slice added to main.go's dispatch:
