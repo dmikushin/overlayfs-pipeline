@@ -4404,10 +4404,7 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) 
     if (auto wrote = write_daemon_record(layout, record); !wrote) {
         return std::unexpected("commands: write daemon.json: " + wrote.error().to_string());
     }
-    auto drops = AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
-    if (!drops) {
-        return std::unexpected("commands: fill reserve counter: " + drops.error().to_string());
-    }
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
     fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
     return {};
 }
@@ -4418,10 +4415,7 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
     }
     store->close();
-    auto drops = AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
-    if (!drops) {
-        return std::unexpected("commands: fill reserve counter: " + drops.error().to_string());
-    }
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
     fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
     return publish_space_loop(cfg);
 }
