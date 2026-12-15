@@ -1845,7 +1845,14 @@ int serve(const ServerOptions &options) {
     if (starter.joinable()) {
         starter.join();
     }
-    reaper.reset();
+    // Go cancels its background context then returns from daemon without
+    // joining startReaper's goroutine. Keep the object alive until process exit
+    // while its detached pass observes cancellation; waiting here would permit
+    // another slow Remove before shutdown completes.
+    if (reaper != nullptr) {
+        reaper->abandon();
+        (void)reaper.release();
+    }
     recovery.reset();
     g_stop_pipe = -1;
     ::close(pipes[0]);

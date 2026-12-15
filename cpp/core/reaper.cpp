@@ -429,6 +429,13 @@ void SnapshotReaper::trigger() {
 
 void SnapshotReaper::cancel() { cancelled_.store(true); }
 
+void SnapshotReaper::abandon() {
+    cancel();
+    if (thread_.joinable()) {
+        thread_.detach();
+    }
+}
+
 void SnapshotReaper::stop() {
     {
         std::lock_guard lock(mu_);

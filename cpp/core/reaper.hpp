@@ -117,6 +117,9 @@ public:
     void trigger();
     /// The daemon shutdown path cancels a running pass at Go's context checks.
     void cancel();
+    /// Detach after cancellation; serve() then returns and process exit ends the
+    /// pass, as Go returns without joining its reaper goroutine.
+    void abandon();
     void stop();
 
 private:
