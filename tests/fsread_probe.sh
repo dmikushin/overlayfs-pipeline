@@ -81,5 +81,42 @@ for c in $cases; do
         printf '%-10s %-8s %s\n' "$c" "$cmd" "$result"
     done
 done
+# The fs-read helper's stdin decoder is json.Decoder.Decode(&fsReadRequest).
+# These are the review-fsread4 extra corpus requests recorded against Go;
+# fmt-nostate is deliberately absent because that Go binary itself panics.
+helper_cases=(
+    'y'
+    '}'
+    '{"a" x}'
+    '{"group":}'
+    '5'
+    'true'
+    '{"group":true}'
+    '{"group":[1]}'
+    '{"group":"config","config_path":5}'
+    '{"group":"config","config_path":[]}'
+    '{"group":"config"}'
+    '{"group":"zzz"}'
+    '{"group":"config","config_path":"/nonexist","x":1e999}'
+)
+for request in "${helper_cases[@]}"; do
+    out=$base/helper/$total
+    mkdir -p "$out"
+    printf '%s' "$request" | "$GO" fs-read >"$out/go.out" 2>"$out/go.err"
+    echo $? >"$out/go.code"
+    printf '%s' "$request" | "$CPP" fs-read >"$out/cpp.out" 2>"$out/cpp.err"
+    echo $? >"$out/cpp.code"
+    total=$((total + 1))
+    result=SAME
+    for f in out err code; do
+        if ! cmp -s "$out/go.$f" "$out/cpp.$f"; then
+            result="DIFF($f)"
+        fi
+    done
+    if [ "$result" = SAME ]; then
+        same=$((same + 1))
+    fi
+    printf 'helper     %-8s %s\n' "$request" "$result"
+done
 printf 'fsread-probe total=%s same=%s diff=%s\n' "$total" "$same" "$((total - same))"
 [ "$same" -eq "$total" ]
