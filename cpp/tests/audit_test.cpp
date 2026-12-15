@@ -17,7 +17,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+
+#include "core/control_config.hpp"
+#include "core/project.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -475,11 +479,16 @@ std::string hex_of(std::string_view bytes) {
     return out;
 }
 
-// Each line is one input the Go probe (cpp/tests/goldens/json_parity_probe.go)
-// encoded, and the exact bytes go1.27.1 produced.
+// Every row is a production Go loader result recorded by
+// tests/record_json_decode_corpus.py. The C++ side calls the same production
+// loaders and folds only its TempDir path to P before comparing all bytes.
 TEST(Audit, JsonDecodeCorpusIsConsumed) {
     const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/json_decode_corpus.golden");
     ASSERT_FALSE(golden.empty());
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string projects = dir("projects");
+    ASSERT_FALSE(std::filesystem::create_directory(projects) == false && !std::filesystem::exists(projects));
     int checked = 0;
     std::size_t line_start = 0;
     while (line_start < golden.size()) {
@@ -501,51 +510,36 @@ TEST(Audit, JsonDecodeCorpusIsConsumed) {
         const std::string_view consumer = line.substr(0, sp1);
         const std::string input = unhex(line.substr(sp2 + 1, sp3 - sp2 - 1));
         const std::string_view want = line.substr(sp3 + 1);
-        // json.Decoder.Decode accepts a completed first value and leaves bytes
-        // after it unread; json.Unmarshal rejects that suffix. The corpus has
-        // exactly the two successful decoder-only rows below.
-        std::string document = input;
-        const bool decoder_suffix = input == "nullx" || input == "{}x";
-        if (decoder_suffix) {
-            document.pop_back();
+        const std::string row = std::string(line.substr(sp1 + 1, sp2 - sp1 - 1));
+        const std::string name = "decode-" + row;
+        const std::string config_path = dir("config-" + row + ".json");
+        std::string got;
+        if (consumer == "config") {
+            std::ofstream out(config_path, std::ios::binary);
+            ASSERT_TRUE(out) << config_path;
+            out.write(input.data(), static_cast<std::streamsize>(input.size()));
+            out.close();
+            const auto decoded = ws::load_control_config(config_path);
+            got = decoded ? "OK" : decoded.error();
+        } else if (consumer == "project") {
+            const std::string record_path = projects + "/" + name + ".json";
+            std::ofstream out(record_path, std::ios::binary);
+            ASSERT_TRUE(out) << record_path;
+            out.write(input.data(), static_cast<std::streamsize>(input.size()));
+            out.close();
+            ws::ProjectConfig cfg;
+            cfg.layout.projects = projects;
+            cfg.project_paths = {dir.path()};
+            const auto decoded = ws::load_project(cfg, name);
+            got = decoded ? "OK" : decoded.error().text;
+        } else {
+            FAIL() << line;
         }
-        const auto parsed = ws::json::parse(document);
-        // encoding/json skips an unknown member without parsing it as the
-        // destination field type, so this overflowing number remains accepted
-        // by projectState but is intentionally refused by Config's uint64.
-        const bool project_unknown_overflow = input == "{\"min_free_bytes\":18446744073709551616}";
-        bool project_ok = project_unknown_overflow || (parsed && (parsed->is_object() || parsed->kind() == ws::json::Value::Kind::Null));
-        bool config_ok = parsed && (parsed->is_object() || parsed->kind() == ws::json::Value::Kind::Null);
-        if (parsed && parsed->is_object()) {
-            for (const auto &[key, value] : parsed->object()) {
-                if (consumer == "project") {
-                    if ((key == "file" && value.kind() != ws::json::Value::Kind::String) ||
-                        (key == "epoch" && value.kind() != ws::json::Value::Kind::Int) ||
-                        (key == "down" && value.kind() != ws::json::Value::Kind::Bool)) {
-                        project_ok = false;
-                    }
-                    continue;
-                }
-                if (key != "root" && key != "min_free_bytes" && key != "project_paths") {
-                    config_ok = false;
-                } else if ((key == "root" && value.kind() != ws::json::Value::Kind::String) ||
-                           (key == "min_free_bytes" && (value.kind() != ws::json::Value::Kind::Int || value.integer() < 0)) ||
-                           (key == "project_paths" && value.kind() != ws::json::Value::Kind::Array)) {
-                    config_ok = false;
-                } else if (key == "project_paths") {
-                    for (const auto &item : value.array()) {
-                        if (item.kind() != ws::json::Value::Kind::String) {
-                            config_ok = false;
-                        }
-                    }
-                }
-            }
+        const auto path = got.find(dir.path());
+        if (path != std::string::npos) {
+            got.replace(path, dir.path().size(), "P");
         }
-        if (consumer == "project" && decoder_suffix) {
-            project_ok = false; // Unmarshal rejects bytes after its first value.
-        }
-        const bool got_ok = consumer == "project" ? project_ok : config_ok;
-        EXPECT_EQ(got_ok, want == "OK") << std::string(line);
+        EXPECT_EQ(got, want) << line;
         ++checked;
     }
     EXPECT_EQ(checked, 126);
