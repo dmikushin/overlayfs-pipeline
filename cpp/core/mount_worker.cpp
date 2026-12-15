@@ -163,8 +163,8 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
         ::_exit(127);
     }
     ::close(ready[0]);
-    const std::string id = std::to_string(::getuid()) + " 0 1\n";
-    const std::string gid = std::to_string(::getgid()) + " 0 1\n";
+    const std::string id = "0 " + std::to_string(::getuid()) + " 1\n";
+    const std::string gid = "0 " + std::to_string(::getgid()) + " 1\n";
     const std::string base = "/proc/" + std::to_string(child) + "/";
     int setgroups = ::open((base + "setgroups").c_str(), O_WRONLY | O_CLOEXEC);
     if (setgroups >= 0) { (void)write_all(setgroups, "deny\n"); ::close(setgroups); }
