@@ -109,18 +109,29 @@ std::string lease_key(std::string_view name) {
     return std::string(name.substr(0, hex));
 }
 
-bool lease_held(const std::string &path) {
+struct LeaseProbe {
+    bool held = false;
+    ovl::sys::UniqueFd fd;
+};
+
+std::expected<LeaseProbe, int> probe_lease(const std::string &path) {
     auto opened = ovl::sys::stdfs::open(path, O_RDWR, 0);
     if (!opened) {
-        // A missing lease is free. Any other open failure is not a free lease:
-        // the reaper leaves the snapshot for the next sweep (reaper.go).
-        return opened.error() != ENOENT;
+        if (opened.error() == ENOENT) {
+            return LeaseProbe{};
+        }
+        return std::unexpected(opened.error());
     }
     auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, std::chrono::milliseconds{0}, "lease", path);
-    if (!locked && locked.error().errno_value == ETIMEDOUT) {
-        return true;
+    if (!locked) {
+        if (locked.error().errno_value == ETIMEDOUT) {
+            return LeaseProbe{true, {}};
+        }
+        return std::unexpected(locked.error().errno_value);
     }
-    return false;
+    // Keep the descriptor until Remove completes: Go's deferred lease.Close
+    // keeps its exclusive flock across that operation.
+    return LeaseProbe{false, std::move(*opened)};
 }
 
 FolderMountRequest mount_of(const FolderRecord &record) {
@@ -323,7 +334,8 @@ std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderReco
     return folder_reap_impl(world, record, idle, hours, sink);
 }
 
-std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout) {
+std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout,
+                                                                  SnapReapReport report) {
     SnapReapResult result;
     std::vector<std::string> names;
     auto walked = store.walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -339,12 +351,21 @@ std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore 
     const std::string leases = join_path(layout.state, "leases");
     for (const std::string &name : names) {
         const std::string path = join_path(leases, lease_key(name) + ".lease");
-        if (lease_held(path)) {
+        auto probe = probe_lease(path);
+        // Go skips both a busy lock and any non-timeout probe error.
+        if (!probe || probe->held) {
             continue;
         }
         auto removed = store.remove(name);
         if (!removed) {
+            if (report) {
+                report(Level::Warn, "reaper: remove abandoned transient snapshot failed; the next sweep reclaims it",
+                       {Attr::str("snapshot", name), Attr::str("error", removed.error().text)});
+            }
             continue;
+        }
+        if (report) {
+            report(Level::Info, "reaper: removed abandoned transient snapshot", {Attr::str("snapshot", name)});
         }
         ++result.removed;
         ::unlink(path.c_str());
@@ -413,7 +434,7 @@ void SnapshotReaper::run() {
     if (!store) {
         report_(Level::Error, "reaper: dial plugin", {Attr::str("error", store.error().text)});
     } else {
-        auto reaped = reap_abandoned_snapshots(*store, layout_);
+        auto reaped = reap_abandoned_snapshots(*store, layout_, report_);
         if (!reaped) {
             report_(Level::Error, "reaper: list snapshots", {Attr::str("error", reaped.error().text)});
         } else {

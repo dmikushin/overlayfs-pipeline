@@ -89,7 +89,10 @@ struct SnapReapResult {
 /// reaper.reap: remove managed transient snapshots (build-, ckpt-, arch-,
 /// rest- plus 32 hex) whose lease file is free. A held or unreadable lease
 /// is left. The lease file is state/leases/<key>.lease.
-std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout);
+using SnapReapReport = std::function<void(Level, std::string_view, std::vector<Attr>)>;
+
+std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout,
+                                                                  SnapReapReport report = {});
 
 /// startReaper: run once at daemon start, after each request, and every interval.
 /// trigger() is non-blocking and coalesces any number of kicks while a run is
