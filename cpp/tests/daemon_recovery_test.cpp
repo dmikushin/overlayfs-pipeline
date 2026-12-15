@@ -688,10 +688,12 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
         }
         return false;
     };
-    // The Go recording at gorec/reaper.json has four finished records: the
-    // queued start pass, the request and ticker passes in either order, then
-    // the remaining request/ticker pass. Compare those observable records and
-    // their work, rather than wall-clock delays between independent triggers.
+    // gorec/reaper.json has four finished records: queued start, then the
+    // request and ticker passes in either order, then their remaining pass.
+    // Each injected snapshot identifies the trigger that removed it; Go's
+    // one-slot kick channel may coalesce a request with a concurrently-ready
+    // ticker, so the test compares the recorded observable sequence, not a
+    // scheduler-dependent ordering.
     auto has_counts = [](const std::string &line, int snapshots, int removed) {
         return line.find("snapshots=" + std::to_string(snapshots) + " removed=" + std::to_string(removed)) !=
                std::string::npos;
@@ -709,7 +711,8 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
     };
     const std::string after_request = "ckpt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     add(after_request);
-    ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
+    const int request_status = request_exit(sock, f.root, {"status"});
+    ASSERT_EQ(request_status, 0) << "server stderr:\n" << records + log.take() << "\nsnapshots: " << snapshot_names();
     ASSERT_TRUE(wait_for_runs(3)) << "server stderr:\n" << records << "\nsnapshots: " << snapshot_names();
     const std::vector<std::string> middle = lines();
     EXPECT_TRUE((has_counts(middle[1], 1, 1) && has_counts(middle[2], 0, 0)) ||
