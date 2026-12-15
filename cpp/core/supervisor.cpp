@@ -98,18 +98,6 @@ std::string look_path(const char *name) {
     }
     const int report = report_fd(extra);
     ::unsetenv(kReportEnv);
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-        ::setsid();
-        std::string path = look_path(command[0]);
-        ::execvp(path.c_str(), command);
-        std::fprintf(stderr, "request-supervisor: start %s: %s\n", command[0], std::strerror(errno));
-        _exit(127);
-    }
-    if (pid < 0) _exit(1);
-    int command_status = 1;
-    bool command_done = false;
-    bool terminating = false;
     g_terminated = 0;
     g_expired = 0;
     struct sigaction terminate_action {};
@@ -120,6 +108,21 @@ std::string look_path(const char *name) {
     struct sigaction alarm_action {};
     alarm_action.sa_handler = on_alarm;
     ::sigaction(SIGALRM, &alarm_action, nullptr);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::setsid();
+        std::string path = look_path(command[0]);
+        ::execvp(path.c_str(), command);
+        std::fprintf(stderr, "request-supervisor: start %s: fork/exec %s: %s\n", command[0], command[0], errno_text(errno).c_str());
+        _exit(1);
+    }
+    if (pid < 0) {
+        std::fprintf(stderr, "request-supervisor: start %s: fork: %s\n", command[0], errno_text(errno).c_str());
+        _exit(1);
+    }
+    int command_status = 1;
+    bool command_done = false;
+    bool terminating = false;
     for (;;) {
         if (g_terminated && !terminating) {
             ::kill(pid, SIGTERM);
@@ -210,9 +213,14 @@ std::string look_path(const char *name) {
 int supervise_request(int argc, char **argv) {
     if (argc < 4) { std::fprintf(stderr, "request-supervisor SECONDS EXTRA COMMAND...\n"); return 2; }
     char *end1 = nullptr; char *end2 = nullptr;
-    const long seconds = std::strtol(argv[1], &end1, 10), extra = std::strtol(argv[2], &end2, 10);
-    if (*argv[1] == '\0' || *end1 != '\0' || *argv[2] == '\0' || *end2 != '\0' || seconds < 1 || extra < 0) {
-        std::fprintf(stderr, "request-supervisor: bad SECONDS or EXTRA: <nil>\n");
+    errno = 0;
+    const long seconds = std::strtol(argv[1], &end1, 10);
+    const int seconds_errno = errno;
+    errno = 0;
+    const long extra = std::strtol(argv[2], &end2, 10);
+    const int extra_errno = errno;
+    if (*argv[1] == '\0' || *end1 != '\0' || seconds_errno != 0 || *argv[2] == '\0' || *end2 != '\0' || extra_errno != 0 || seconds < 1 || extra < 0) {
+        std::fprintf(stderr, "request-supervisor: bad SECONDS or EXTRA: invalid syntax\n");
         return 2;
     }
     if (std::getenv(kInitEnv) != nullptr) inner(static_cast<int>(seconds), static_cast<int>(extra), argv + 3);
