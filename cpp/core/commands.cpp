@@ -3347,11 +3347,15 @@ std::string flag_usage(std::string_view command) {
     }
     if (command == "status") {
         return "Usage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
-               "  -json\n    \twrite status as JSON\n";
+               "  -json\n    \tprint one JSON object\n";
     }
     if (command == "list") {
         return "Usage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
-               "  -usage\n    \tinclude snapshot usage\n";
+               "  -usage\n    \tadd size and inode columns (scans active uppers)\n";
+    }
+    if (command == "explain") {
+        return "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n";
     }
     return {};
 }
@@ -3533,12 +3537,6 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // deliberately discloses service-only argv data.
 int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const FlagSet flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
-    if (flags.help) {
-        return 0;
-    }
-    if (!flags.error.empty()) {
-        return command_usage_error("explain", flags.error);
-    }
     if (flags.positional.size() != 1 || !(request_id_ok(flags.positional[0]) || oid_pattern(flags.positional[0]))) {
         return command_usage_error("explain", "explain takes one request id (12 hex digits), or one full commit id");
     }
@@ -3685,7 +3683,8 @@ int remove_usage_error(std::string_view message) {
 
 int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
     if (flags.positional.size() != 1) {
-        return command_usage_error("remove", "remove requires exactly one snapshot name");
+        g_last_error = "remove requires exactly one snapshot name";
+        return kExitUsage;
     }
     const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
@@ -3770,6 +3769,9 @@ int request_main(int argc, char **argv) {
     } else if (command == "list") {
         early_flags = parse_flags(args, {"config", "usage"}, {"usage"});
         early_usage = flag_usage("list");
+    } else if (command == "explain") {
+        early_flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
+        early_usage = flag_usage("explain");
     }
     if (!early_usage.empty() && early_flags.help) {
         write_fd(STDERR_FILENO, early_usage);
@@ -3868,12 +3870,8 @@ int request_main(int argc, char **argv) {
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // remove writes its own usage error before this deferred error path. Every
-    // other command, including explain, returns its usage error to main.go's
-    // deferred logger.
-    if (code == kExitUsage && command == "remove") {
-        g_recorded = true;
-    }
+    // remove flag-parser refusals wrote their own error before setupLogging;
+    // command argument refusals instead reach main.go's deferred logger.
     if (code != 0 && !g_recorded) {
         // A command that failed without naming its error leaves main.go's
         // dispatch no error of its own, so the deferred func's record carries

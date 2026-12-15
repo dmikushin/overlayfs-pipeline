@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "config",
+    "-config"
+  ],
+  "audit": "",
+  "exit": 2,
+  "stderr": "flag needs an argument: -config\nUsage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=<time> level=ERROR msg=\"flag needs an argument: -config\" component=workspaced exit=2\n",
+  "stdout": ""
+}
