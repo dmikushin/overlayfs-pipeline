@@ -39,6 +39,9 @@ struct EngineConfig {
     std::string view;
     std::string projects;
     std::string log_file;
+    /// previous_log_file (Go's Config PreviousLogFile): where the audit log was
+    /// before log_file moved; readAudit reads its rotations first.
+    std::string previous_log_file;
     std::string user_quota;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
