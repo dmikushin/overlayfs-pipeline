@@ -2,7 +2,9 @@
 #pragma once
 
 #include <expected>
+#include <map>
 #include <string>
+#include <vector>
 
 namespace ws::fsread {
 
@@ -10,6 +12,21 @@ inline constexpr char kHelperEnv[] = "BUILD_SNAPSHOTTER_FS_READ_HELPER";
 
 /// `fs-read`: one JSON request on stdin, one JSON reply on stdout.
 int main();
+
+struct HelperResult {
+    std::string stdout_text;
+    std::string stderr_text;
+    int exit_status = 0;
+};
+
+/// Run this binary with ARGV in its own session. The caller supplies the
+/// in-flight NAME, stdin bytes and deadline; the runner owns every descriptor.
+/// A timeout kills but deliberately does not wait for the helper, preserving
+/// the abandonment mark until a D-state helper really returns.
+std::expected<HelperResult, std::string> run_helper(const std::string &op, const std::string &name,
+                                                     const std::vector<std::string> &argv,
+                                                     const std::map<std::string, std::string> &env,
+                                                     const std::string &stdin_bytes, int bound_ms);
 
 /// Read PATH through an isolated helper and then parse its returned bytes. No
 /// caller filesystem descriptor reaches the helper, and a stuck read expires

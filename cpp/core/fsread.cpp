@@ -20,10 +20,12 @@
 #include <poll.h>
 #include <signal.h>
 #include <string>
+#include <thread>
 
 #include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 
 namespace ws::fsread {
 namespace {
@@ -106,11 +108,11 @@ std::string read_ready(int fd, bool &closed) {
 
 } // namespace
 
-std::expected<std::string, std::string> read_bounded(const std::string &group, const std::string &path,
-                                                      const std::string &config, const std::string &key, int bound_ms,
-                                                      bool whole_reply = false) {
+std::expected<HelperResult, std::string> run_helper(const std::string &op, const std::string &name,
+                                                     const std::vector<std::string> &argv,
+                                                     const std::map<std::string, std::string> &env,
+                                                     const std::string &stdin_bytes, int bound_ms) {
     const auto started = std::chrono::steady_clock::now();
-    const std::string name = fs_read_name(group, key);
     const std::string abandoned = name + "/abandoned";
     auto listening = [](const std::string &socket_name) {
         sockaddr_un addr{};
@@ -123,8 +125,8 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
         return yes;
     };
     if (listening(abandoned)) {
-        return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                               "): the helper of an earlier command has not returned yet (abandoned past its bound; one in flight per group)");
+        return std::unexpected("filesystem unresponsive: " + op +
+                               ": the helper of an earlier command has not returned yet (abandoned past its bound; one in flight per group)");
     }
     const int mark = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     const int abandon = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -132,33 +134,33 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
         const int err = errno;
         if (mark >= 0) ::close(mark);
         if (abandon >= 0) ::close(abandon);
-        return std::unexpected("fs-read " + group + " (" + path + "): socket for the in-flight mark: " + go_errno(err));
+        return std::unexpected(op + ": socket for the in-flight mark: " + go_errno(err));
     }
     sockaddr_un mark_addr{};
     socklen_t mark_len = 0;
     if (!unix_addr(name, mark_addr, mark_len)) {
         ::close(mark); ::close(abandon);
-        return std::unexpected("fs-read " + group + " (" + path + "): bind the in-flight mark: invalid argument");
+        return std::unexpected(op + ": bind the in-flight mark: invalid argument");
     }
     while (::bind(mark, reinterpret_cast<sockaddr *>(&mark_addr), mark_len) != 0) {
         if (errno != EADDRINUSE) {
             const std::string error = go_errno(errno);
             ::close(mark); ::close(abandon);
-            return std::unexpected("fs-read " + group + " (" + path + "): bind the in-flight mark: " + error);
+            return std::unexpected(op + ": bind the in-flight mark: " + error);
         }
         if (listening(abandoned)) {
             ::close(mark); ::close(abandon);
-            return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                                   "): the helper of an earlier command has not returned yet (abandoned past its bound; one in flight per group)");
+            return std::unexpected("filesystem unresponsive: " + op +
+                                   ": the helper of an earlier command has not returned yet (abandoned past its bound; one in flight per group)");
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
         if (elapsed >= bound_ms) {
             ::close(mark); ::close(abandon);
             const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - started);
-            return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                                   "): the helper of an earlier command has not returned for " +
-                                   go_duration(bound_ms) + " (bound " +
+            return std::unexpected("filesystem unresponsive: " + op +
+                                   ": the helper of an earlier command has not returned for " +
+                                   go_duration(static_cast<int>((elapsed + 50) / 100) * 100) + " (bound " +
                                    go_duration(bound_ms) + "; one in flight per group)");
         }
         ::poll(nullptr, 0, 20);
@@ -168,20 +170,30 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
         const std::string error = go_errno(errno);
         for (int *fd : {&in[0], &in[1], &out[0], &out[1], &err[0], &err[1], &exec[0], &exec[1]}) close_fd(*fd);
         ::close(mark); ::close(abandon);
-        return std::unexpected("fs-read " + group + " (" + path + "): start the helper: " + error);
+        return std::unexpected(op + ": start the helper: " + error);
     }
     const std::string self = self_path();
+    std::vector<std::string> env_text;
+    for (char **entry = environ; *entry != nullptr; ++entry) env_text.emplace_back(*entry);
+    for (const auto &[key, value] : env) env_text.push_back(key + "=" + value);
+    env_text.push_back(std::string(kHelperEnv) + "=1");
+    std::vector<char *> envp;
+    for (auto &entry : env_text) envp.push_back(entry.data());
+    envp.push_back(nullptr);
+    std::vector<std::string> argv_text{self};
+    argv_text.insert(argv_text.end(), argv.begin(), argv.end());
+    std::vector<char *> argvp;
+    for (auto &entry : argv_text) argvp.push_back(entry.data());
+    argvp.push_back(nullptr);
     const pid_t pid = ::fork();
     if (pid == 0) {
         ::setsid();
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (::getppid() == 1) ::_exit(127);
-        ::setenv(kHelperEnv, "1", 1);
         ::dup2(in[0], STDIN_FILENO); ::dup2(out[1], STDOUT_FILENO); ::dup2(err[1], STDERR_FILENO);
         ::fcntl(mark, F_SETFD, 0); ::fcntl(abandon, F_SETFD, 0);
         for (int fd : {in[0], in[1], out[0], out[1], err[0], err[1], exec[0]}) if (fd > STDERR_FILENO) ::close(fd);
-        char *const argv[] = {const_cast<char *>(self.c_str()), const_cast<char *>("fs-read"), nullptr};
-        ::execve(argv[0], argv, environ);
+        ::execve(argvp[0], argvp.data(), envp.data());
         const int why = errno;
         (void)::write(exec[1], &why, sizeof why);
         ::_exit(127);
@@ -190,15 +202,18 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
         const std::string error = go_errno(errno);
         for (int *fd : {&in[0], &in[1], &out[0], &out[1], &err[0], &err[1], &exec[0], &exec[1]}) close_fd(*fd);
         ::close(mark); ::close(abandon);
-        return std::unexpected("fs-read " + group + " (" + path + "): start the helper: " + error);
+        return std::unexpected(op + ": start the helper: " + error);
     }
     close_fd(in[0]); close_fd(out[1]); close_fd(err[1]); close_fd(exec[1]);
-    std::string request = "{\"group\":" + json::Value::string(group).dump() + ",\"config_path\":" +
-                          json::Value::string(path).dump();
-    if (!config.empty()) request += ",\"config\":" + config;
-    request += "}";
-    (void)::write(in[1], request.data(), request.size());
-    close_fd(in[1]);
+    std::thread writer([fd = in[1], input = stdin_bytes] {
+        sigset_t set{};
+        ::sigemptyset(&set);
+        ::sigaddset(&set, SIGPIPE);
+        ::pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        write_all(fd, input);
+        ::close(fd);
+    });
+    writer.detach();
     ::fcntl(out[0], F_SETFL, ::fcntl(out[0], F_GETFL) | O_NONBLOCK);
     ::fcntl(err[0], F_SETFL, ::fcntl(err[0], F_GETFL) | O_NONBLOCK);
     bool out_closed = false, err_closed = false, exited = false;
@@ -222,8 +237,9 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
                 (void)::listen(abandon, 1);
             }
             close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); ::close(mark); ::close(abandon);
-            return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                                   ") has not returned for " + go_duration(bound_ms) +
+            const auto rounded = std::chrono::duration_cast<std::chrono::milliseconds>(waited).count();
+            return std::unexpected("filesystem unresponsive: " + op +
+                                   " has not returned for " + go_duration(static_cast<int>((rounded + 50) / 100) * 100) +
                                    " (bound " + go_duration(bound_ms) + "); its helper pid " + std::to_string(pid) +
                                    " is killed and left to die when its I/O returns");
         }
@@ -233,24 +249,32 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
     const ssize_t exec_n = ::read(exec[0], &exec_error, sizeof exec_error);
     close_fd(exec[0]); ::close(mark); ::close(abandon);
     if (exec_n == static_cast<ssize_t>(sizeof exec_error)) {
-        return std::unexpected("fs-read " + group + " (" + path + "): start the helper: " + go_errno(exec_error));
+        return std::unexpected(op + ": start the helper: " + go_errno(exec_error));
     }
-    const auto reply = json::parse(stdout_text);
-    if (!reply || !reply->is_object()) {
-        return std::unexpected("fs-read " + group + " (" + path + "): the helper gave no reply (invalid character; exit " +
-                               std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)) + "): " + stderr_text);
+    return HelperResult{std::move(stdout_text), std::move(stderr_text),
+                        WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)};
+}
+
+std::expected<std::string, std::string> read_bounded(const std::string &group, const std::string &path,
+                                                      const std::string &config, const std::string &key, int bound_ms,
+                                                      bool whole_reply = false) {
+    std::string request = "{\"group\":" + json::Value::string(group).dump() + ",\"config_path\":" +
+                          json::Value::string(path).dump();
+    if (!config.empty()) request += ",\"config\":" + config;
+    request += "}";
+    const std::string op = "fs-read " + group + " (" + path + ")";
+    auto ran = run_helper(op, fs_read_name(group, key), {"fs-read"}, {}, request, bound_ms);
+    if (!ran) return std::unexpected(ran.error());
+    const auto reply = json::parse(ran->stdout_text);
+    if (!reply || !reply->is_object() || (!whole_reply && reply->field("value") == nullptr)) {
+        return std::unexpected(op + ": the helper gave no reply (" + (reply ? "missing value" : reply.error()) +
+                               "; exit " + std::to_string(ran->exit_status) + "): " + trim_space(ran->stderr_text));
     }
-    const json::Value *value = reply->field("value");
-    const json::Value *error = reply->field("error");
-    if (whole_reply) return stdout_text;
-    if (value == nullptr) {
-        return std::unexpected("fs-read " + group + " (" + path + "): the helper gave no reply (invalid character; exit " +
-                               std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)) + "): " + stderr_text);
-    }
-    if (error != nullptr && error->kind() == json::Value::Kind::String) {
+    if (whole_reply) return ran->stdout_text;
+    if (const json::Value *error = reply->field("error"); error != nullptr && error->kind() == json::Value::Kind::String) {
         return std::unexpected(error->str());
     }
-    return value->dump();
+    return reply->field("value")->dump();
 }
 
 std::expected<std::string, std::string> read_config_bounded(const std::string &path) {
