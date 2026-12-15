@@ -1830,20 +1830,6 @@ std::string slog_text(std::string_view message, const std::vector<std::pair<std:
     return line;
 }
 
-// handler at level=ERROR, the WHOLE loader sentence as the message, the
-// program as "component" and exit=1. The loader's error reaches main.go:134's
-// final logger.Error(err.Error(), "exit", code) unclipped: clipClient is
-// argv.go's redaction of a command line, and a loader path is not one
-// (measured: the Go daemon on probe6.py's badquota fixture prints
-// msg="config loader: <path>: user_quota must be auto, required or off, got
-// \"sometimes\"" in full, probe6-review.log status-json-badquota). Go's loader
-// logs through the package logger before dispatch runs, so there is no op,
-// request or invocation.
-std::string config_loader_record(const EngineConfig &cfg, std::string_view sentence) {
-    (void)cfg;
-    return slog_text(sentence, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
-}
-
 // The Go error's text of a command that failed: the deferred func's record
 // message (fail_with).
 int fail_with(const std::string &message) {
@@ -3497,24 +3483,9 @@ int request_main(int argc, char **argv) {
     const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
                                         ? remove_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
-    auto cfg = load_config_or_refusal(config_path);
+    auto cfg = load_config(config_path);
     if (!cfg) {
-        // Go's config loader returns its original os.PathError through main's
-        // deferred logger. The older request-child wording is retained for the
-        // other commands; remove now follows its Go flag/config sequence.
-        if (command == "remove" && cfg.error().starts_with("commands: read config ") &&
-            cfg.error().ends_with(": no such file")) {
-            const std::string message = "config loader: read " + config_path + ": open " + config_path +
-                                        ": no such file or directory";
-            write_fd(STDERR_FILENO, slog_text(message, {{"component", std::string(kProgramName)},
-                                                        {"exit", std::to_string(kExitFailure)}}));
-        } else {
-            write_fd(STDERR_FILENO, cfg.error().starts_with("time=") ? cfg.error() + "\n" : config_refusal_text(cfg.error()));
-        }
-        return kExitFailure;
-    }
-    if (!cfg->error.empty()) {
-        write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
+        write_fd(STDERR_FILENO, config_refusal_text(cfg.error()));
         return kExitFailure;
     }
     // main.go keeps setupLogging on its discard logger for every read-only
@@ -3587,75 +3558,6 @@ bool domain_command(std::string_view name) {
            name == "logs" || name == "sweep" || name == "remove";
 }
 
-// fill_config reads the fields of PARSED into a config at PATH and says whether
-// the document is complete enough to run a command. The flow below is one
-// sequence: load_config raises the whole floor on top of it, and
-// load_config_or_refusal returns it with the loader's own refusal inside.
-struct Filled {
-    EngineConfig cfg;
-    /// Every field a request needs (the paths, the thresholds) was present and
-    /// of its type, so a command can run even though validate refuses the
-    /// document for a value it does not accept (user_quota=sometimes).
-    bool complete = false;
-};
-
-Filled fill_config(const json::Value &parsed, std::string path) {
-    EngineConfig cfg;
-    cfg.path = std::move(path);
-    cfg.root = json_string(parsed.field("root"));
-    cfg.socket = json_string(parsed.field("socket"));
-    cfg.state = json_string(parsed.field("state"));
-    cfg.view = json_string(parsed.field("view"));
-    cfg.projects = json_string(parsed.field("projects"));
-    cfg.log_file = json_string(parsed.field("log_file"));
-    cfg.previous_log_file = json_string(parsed.field("previous_log_file"));
-    cfg.user_quota = json_string(parsed.field("user_quota"));
-    const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
-    const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
-    cfg.min_free_bytes = min_free < 0 ? 0 : static_cast<uint64_t>(min_free);
-    cfg.max_backend_bytes = max_backend < 0 ? 0 : static_cast<uint64_t>(max_backend);
-    if (const json::Value *paths = parsed.field("project_paths");
-        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
-        for (const json::Value &item : paths->array()) {
-            if (item.kind() == json::Value::Kind::String) {
-                cfg.project_paths.push_back(item.str());
-            }
-        }
-    }
-    cfg.log_max_bytes = static_cast<uint64_t>(json_int(parsed.field("log_max_bytes"), 0));
-    cfg.log_keep = static_cast<uint64_t>(json_int(parsed.field("log_keep"), 0));
-    // The recovery pass's two timers (journal.go). A key the file does not
-    // name is Go's struct zero, which validate refuses (< 1) exactly as it
-    // refuses any other zero, so no default is invented here.
-    const int64_t reap = json_int(parsed.field("reap_interval_seconds"), 0);
-    cfg.reap_interval_seconds = reap < 0 ? 0 : static_cast<int>(reap);
-    const int64_t lock_timeout = json_int(parsed.field("lock_timeout_seconds"), 0);
-    cfg.lock_timeout_seconds = lock_timeout < 0 ? 0 : static_cast<int>(lock_timeout);
-    const auto string_field = [&parsed](const char *name) {
-        const json::Value *field = parsed.field(name);
-        return field == nullptr || field->kind() == json::Value::Kind::String;
-    };
-    const auto int_field = [&parsed](const char *name) {
-        const json::Value *field = parsed.field(name);
-        return field == nullptr || field->kind() == json::Value::Kind::Int;
-    };
-    bool complete = true;
-    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "previous_log_file", "user_quota"}) {
-        complete = complete && string_field(name);
-    }
-    for (const char *name : {"min_free_bytes", "max_backend_bytes", "log_max_bytes", "log_keep"}) {
-        complete = complete && int_field(name);
-    }
-    if (const json::Value *paths = parsed.field("project_paths");
-        paths != nullptr && paths->kind() == json::Value::Kind::Array) {
-        for (const json::Value &item : paths->array()) {
-            complete = complete && item.kind() == json::Value::Kind::String;
-        }
-    }
-    return Filled{std::move(cfg), complete};
-}
-
-
 EngineConfig engine_config(const ControlConfig &source) {
     EngineConfig cfg;
     cfg.path = source.path;
@@ -3685,73 +3587,11 @@ std::expected<EngineConfig, std::string> load_config(std::string path) {
     return engine_config(*loaded);
 }
 
-std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path) {
-    // load_config without the raised floor: a document validate refuses still
-    // carries every path the request needs, so the loader's error goes into
-    // EngineConfig::error instead of replacing the document. The document is
-    // read ONCE here (field by field), so a file that changes underneath a run
-    // cannot make the document and its refusal disagree.
-    bool missing = false;
-    const std::string body = read_file(path, &missing);
-    if (missing || body.empty()) {
-        return std::unexpected("commands: read config " + path + ": " +
-                               (missing ? std::string("no such file") : std::string("empty")));
-    }
-    auto parsed = json::parse(body);
-    if (!parsed || !parsed->is_object()) {
-        return std::unexpected("commands: parse config " + path + ": " +
-                               (parsed ? std::string("not an object") : parsed.error()));
-    }
-    Filled filled = fill_config(*parsed, std::move(path));
-    if (!filled.complete) {
-        // A field a command reads has the wrong type: Go's encoding/json fails
-        // the load, and there is no document to run that command with.
-        return std::unexpected("config loader: " + filled.cfg.path + ": a field has the wrong type");
-    }
-    // The two numeric fields validate refuses at their floor (config.go
-    // validate): Go's loader returns validate's sentence, and Go's daemon
-    // start (loadConfig) exits with it before it serves. The refusal goes into
-    // the document like the quota's, so a server started over this document
-    // has the reason for its stderr and runs no pass (serve()).
-    std::vector<std::string> numeric;
-    if (filled.cfg.lock_timeout_seconds < 1) {
-        numeric.push_back("lock_timeout_seconds must be at least 1");
-    }
-    if (filled.cfg.reap_interval_seconds < 1) {
-        numeric.push_back("reap_interval_seconds must be at least 1");
-    }
-    if (!numeric.empty()) {
-        std::string sentence;
-        for (const std::string &problem : numeric) {
-            sentence += sentence.empty() ? problem : "; " + problem;
-        }
-        filled.cfg.error = "config loader: " + filled.cfg.path + ": " + sentence;
-        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
-        return filled.cfg;
-    }
-    // The refusal in the order validate checks it (config.go validate).
-    if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
-        return std::unexpected("commands: config " + filled.cfg.path +
-                               ": min_free_bytes and max_backend_bytes must be >= 0");
-    }
-    const std::string &quota = filled.cfg.user_quota;
-    if (quota != "auto" && quota != "required" && quota != "off") {
-        filled.cfg.error = "config loader: " + filled.cfg.path +
-                           ": user_quota must be auto, required or off, got " + go_quote(quota);
-        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
-    } else if (filled.cfg.root.empty() || filled.cfg.state.empty() || filled.cfg.socket.empty() ||
-               filled.cfg.view.empty()) {
-        return std::unexpected("commands: config " + filled.cfg.path + " is missing root, socket, state or view");
-    }
-    return filled.cfg;
-}
-
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
     // Go's dispatch runs loadConfig (validate included) before daemon(), so any
-    // refusal stops the start; serve() exits 1 on this error (ruling R19). A
-    // document rewritten under a running server is re-read by each request
-    // child and refused per request, as Go's request child does.
-    return load_config_or_refusal(path);
+    // refusal stops the start; serve() exits 1 on this error. A request child
+    // uses this same loader again when it reads a changed document.
+    return load_config(path);
 }
 
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {

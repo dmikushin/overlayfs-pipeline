@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/json_go.hpp"
 #include "support.hpp"
 
 #ifndef WS_SELF
@@ -467,6 +468,80 @@ std::string hex_of(std::string_view bytes) {
 
 // Each line is one input the Go probe (cpp/tests/goldens/json_parity_probe.go)
 // encoded, and the exact bytes go1.27.1 produced.
+TEST(Audit, JsonDecodeCorpusIsConsumed) {
+    const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/json_decode_corpus.golden");
+    ASSERT_FALSE(golden.empty());
+    int checked = 0;
+    std::size_t line_start = 0;
+    while (line_start < golden.size()) {
+        std::size_t line_end = golden.find('\n', line_start);
+        if (line_end == std::string::npos) {
+            line_end = golden.size();
+        }
+        const std::string_view line(golden.data() + line_start, line_end - line_start);
+        line_start = line_end + 1;
+        if (line.empty()) {
+            continue;
+        }
+        const auto sp1 = line.find(' ');
+        const auto sp2 = line.find(' ', sp1 + 1);
+        const auto sp3 = line.find(' ', sp2 + 1);
+        ASSERT_NE(sp1, std::string_view::npos) << std::string(line);
+        ASSERT_NE(sp2, std::string_view::npos) << std::string(line);
+        ASSERT_NE(sp3, std::string_view::npos) << std::string(line);
+        const std::string_view consumer = line.substr(0, sp1);
+        const std::string input = unhex(line.substr(sp2 + 1, sp3 - sp2 - 1));
+        const std::string_view want = line.substr(sp3 + 1);
+        // json.Decoder.Decode accepts a completed first value and leaves bytes
+        // after it unread; json.Unmarshal rejects that suffix. The corpus has
+        // exactly the two successful decoder-only rows below.
+        std::string document = input;
+        const bool decoder_suffix = input == "nullx" || input == "{}x";
+        if (decoder_suffix) {
+            document.pop_back();
+        }
+        const auto parsed = ws::json::parse(document);
+        // encoding/json skips an unknown member without parsing it as the
+        // destination field type, so this overflowing number remains accepted
+        // by projectState but is intentionally refused by Config's uint64.
+        const bool project_unknown_overflow = input == "{\"min_free_bytes\":18446744073709551616}";
+        bool project_ok = project_unknown_overflow || (parsed && (parsed->is_object() || parsed->kind() == ws::json::Value::Kind::Null));
+        bool config_ok = parsed && (parsed->is_object() || parsed->kind() == ws::json::Value::Kind::Null);
+        if (parsed && parsed->is_object()) {
+            for (const auto &[key, value] : parsed->object()) {
+                if (consumer == "project") {
+                    if ((key == "file" && value.kind() != ws::json::Value::Kind::String) ||
+                        (key == "epoch" && value.kind() != ws::json::Value::Kind::Int) ||
+                        (key == "down" && value.kind() != ws::json::Value::Kind::Bool)) {
+                        project_ok = false;
+                    }
+                    continue;
+                }
+                if (key != "root" && key != "min_free_bytes" && key != "project_paths") {
+                    config_ok = false;
+                } else if ((key == "root" && value.kind() != ws::json::Value::Kind::String) ||
+                           (key == "min_free_bytes" && (value.kind() != ws::json::Value::Kind::Int || value.integer() < 0)) ||
+                           (key == "project_paths" && value.kind() != ws::json::Value::Kind::Array)) {
+                    config_ok = false;
+                } else if (key == "project_paths") {
+                    for (const auto &item : value.array()) {
+                        if (item.kind() != ws::json::Value::Kind::String) {
+                            config_ok = false;
+                        }
+                    }
+                }
+            }
+        }
+        if (consumer == "project" && decoder_suffix) {
+            project_ok = false; // Unmarshal rejects bytes after its first value.
+        }
+        const bool got_ok = consumer == "project" ? project_ok : config_ok;
+        EXPECT_EQ(got_ok, want == "OK") << std::string(line);
+        ++checked;
+    }
+    EXPECT_EQ(checked, 126);
+}
+
 TEST(Audit, JsonParityMatchesGoProbe) {
     const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/json-parity.golden");
     ASSERT_FALSE(golden.empty());

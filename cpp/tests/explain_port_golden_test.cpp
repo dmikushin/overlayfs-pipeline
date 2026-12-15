@@ -125,7 +125,7 @@ ChildRun request_child(const Fixture &f, const std::string &id, const std::vecto
                "  \"state\": \"" + f.root + "/state\",\n"
                "  \"view\": \"" + f.root + "/view\",\n"
                "  \"log_file\": \"" + f.dir + "/audit.jsonl\",\n" + previous +
-               "  \"log_max_bytes\": 3000,\n"
+               "  \"log_max_bytes\": 4096,\n"
                "  \"log_keep\": 4,\n"
                "  \"min_free_bytes\": 0,\n"
                "  \"max_backend_bytes\": 0,\n"

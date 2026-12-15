@@ -22,6 +22,7 @@
 #include "core/control_config.hpp"
 
 #include <cerrno>
+#include <cstring>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -753,7 +754,10 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     int err = 0;
     const std::string data = read_file(at, err);
     if (err != 0) {
-        return std::unexpected("config loader: read " + at + ": " + IoError{err}.to_string());
+        // os.ReadFile returns an *os.PathError whose Error includes operation
+        // and pathname. Do not use IoError here: its Rust-compatible suffix
+        // "(os error N)" is not part of Go's os.PathError text.
+        return std::unexpected("config loader: read " + at + ": open " + at + ": " + std::strerror(err));
     }
     // json.NewDecoder(...).Decode: the whole text is parsed first, so a
     // syntax error anywhere is reported before any member is judged

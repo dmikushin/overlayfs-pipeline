@@ -1,23 +1,23 @@
 project 00  unexpected end of JSON input
-config 00  unexpected end of JSON input
+config 00  EOF
 project 01 20 unexpected end of JSON input
-config 01 20 unexpected end of JSON input
+config 01 20 EOF
 project 02 5b unexpected end of JSON input
-config 02 5b unexpected end of JSON input
+config 02 5b unexpected EOF
 project 03 7b unexpected end of JSON input
-config 03 7b unexpected end of JSON input
+config 03 7b unexpected EOF
 project 04 5b31 unexpected end of JSON input
-config 04 5b31 unexpected end of JSON input
+config 04 5b31 unexpected EOF
 project 05 7b2261223a31 unexpected end of JSON input
-config 05 7b2261223a31 unexpected end of JSON input
+config 05 7b2261223a31 unexpected EOF
 project 06 78 invalid character 'x' looking for beginning of value
 config 06 78 invalid character 'x' looking for beginning of value
 project 07 6e756c6c78 invalid character 'x' after top-level value
-config 07 6e756c6c78 invalid character 'x' after top-level value
+config 07 6e756c6c78 OK
 project 08 5b5d78 invalid character 'x' after top-level value
-config 08 5b5d78 invalid character 'x' after top-level value
+config 08 5b5d78 json: cannot unmarshal array into Go value of type main.config
 project 09 7b7d78 invalid character 'x' after top-level value
-config 09 7b7d78 invalid character 'x' after top-level value
+config 09 7b7d78 OK
 project 10 22610a6222 invalid character '\n' in string
 config 10 22610a6222 invalid character '\n' in string
 project 11 2261016222 invalid character '\x01' in string
@@ -31,11 +31,11 @@ config 14 22615c753132673422 invalid escape sequence `\u12g4` in string
 project 15 22615c755a5a5a5a22 invalid escape sequence `\uZZZZ` in string
 config 15 22615c755a5a5a5a22 invalid escape sequence `\uZZZZ` in string
 project 16 22615c22 unexpected end of JSON input
-config 16 22615c22 unexpected end of JSON input
+config 16 22615c22 unexpected EOF
 project 17 2261 unexpected end of JSON input
-config 17 2261 unexpected end of JSON input
+config 17 2261 unexpected EOF
 project 18 2d unexpected end of JSON input
-config 18 2d unexpected end of JSON input
+config 18 2d unexpected EOF
 project 19 5b2d5d invalid character ']' in numeric literal
 config 19 5b2d5d invalid character ']' in numeric literal
 project 20 5b312e5d invalid character ']' in numeric literal
@@ -89,7 +89,7 @@ config 43 5b226122202262225d invalid character '"' after array element
 project 44 7b2261223a205b7d invalid character '}' looking for beginning of value
 config 44 7b2261223a205b7d invalid character '}' looking for beginning of value
 project 45 7b2261223a20225c7530303030227d OK
-config 45 7b2261223a20225c7530303030227d OK
+config 45 7b2261223a20225c7530303030227d json: unknown field "a"
 project 46 5b225c7544383030225d json: cannot unmarshal array into Go value of type main.projectState
 config 46 5b225c7544383030225d json: cannot unmarshal array into Go value of type main.config
 project 47 5b225c75443830305c7544433030225d json: cannot unmarshal array into Go value of type main.projectState
@@ -115,4 +115,12 @@ config 56 6e756c6c OK
 project 57 5b315d json: cannot unmarshal array into Go value of type main.projectState
 config 57 5b315d json: cannot unmarshal array into Go value of type main.config
 project 58 7b2266696c65223a317d json: cannot unmarshal number into Go struct field projectState.file of type string
-config 58 7b2266696c65223a317d OK
+config 58 7b2266696c65223a317d json: unknown field "file"
+project 59 7b227a7a7a223a317d OK
+config 59 7b227a7a7a223a317d json: unknown field "zzz"
+project 60 7b226d696e5f667265655f6279746573223a31383434363734343037333730393535313631367d OK
+config 60 7b226d696e5f667265655f6279746573223a31383434363734343037333730393535313631367d json: cannot unmarshal number 18446744073709551616 into Go struct field config.min_free_bytes of type uint64
+project 61 7b22646f776e223a317d json: cannot unmarshal number into Go struct field projectState.down of type bool
+config 61 7b22646f776e223a317d json: unknown field "down"
+project 62 7b2270726f6a6563745f7061746873223a7b7d7d OK
+config 62 7b2270726f6a6563745f7061746873223a7b7d7d json: cannot unmarshal object into Go struct field config.project_paths of type []string
