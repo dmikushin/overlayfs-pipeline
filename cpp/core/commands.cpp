@@ -3955,40 +3955,24 @@ int request_main(int argc, char **argv) {
     }
     g_last_error.clear();
     g_recorded = false;
-    // main.go:390-403 gates every command except daemon/check-state. The
-    // seven bounded commands use the isolated reader; the remaining ported
-    // operator commands use their existing state-format reader below.
+    // main.go:390-403 gates every command except daemon/check-state through
+    // the same bounded reader; every operator therefore sees the same result.
     if (command != "daemon" && command != "check-state") {
         std::optional<std::string> format_error;
         int64_t found = kStateFormatVersion;
         bool refusal = false;
-        if (bounded_config) {
-            auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
-            if (!result) {
-                // fsRead leaves OUT unchanged on helper failure. The status
-                // gate therefore reports its initialized format value, zero.
-                found = 0;
-                format_error = "state format: " + result.error();
-                refusal = true;
-            } else {
-                found = result->value;
-                if (!result->error.empty()) {
-                    format_error = result->error;
-                    refusal = result->refusal;
-                }
-            }
+        auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
+        if (!result) {
+            // fsRead leaves OUT unchanged on helper failure. The status gate
+            // therefore reports its initialized format value, zero.
+            found = 0;
+            format_error = "state format: " + result.error();
+            refusal = true;
         } else {
-            auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
-            if (!result) {
-                found = 0;
-                format_error = "state format: " + result.error();
-                refusal = true;
-            } else {
-                found = result->value;
-                if (!result->error.empty()) {
-                    format_error = result->error;
-                    refusal = result->refusal;
-                }
+            found = result->value;
+            if (!result->error.empty()) {
+                format_error = result->error;
+                refusal = result->refusal;
             }
         }
         if (format_error) {
