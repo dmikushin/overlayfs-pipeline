@@ -107,16 +107,21 @@ TEST(Publication, BuildExecGateMatchesGoRefusalsAndHandoff) {
     EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
-TEST(Publication, CheckSnapshotNameMatchesGoRules) {
-    for (const std::string &name : std::vector<std::string>{"generation", "x.1-2_3", std::string(201, 'a')}) {
+TEST(Publication, CheckSnapshotNameMatchesGoProbe) {
+    for (const std::string &name : std::vector<std::string>{"generation", "x.1-2_3", std::string(201, 'a'), "build-id", "ckpt-id", "arch-id", "rest-id", "flat-id", "flat-x"}) {
         EXPECT_TRUE(ws::check_snapshot_name("snapshot name", name)) << name;
     }
-    for (const std::string &name : std::vector<std::string>{"", ".hidden", "has/slash", "build-id", "ckpt-id", "arch-id", "rest-id", "flat-id",
-                                                             std::string(202, 'a')}) {
-        auto refused = ws::check_snapshot_name("snapshot name", name);
-        ASSERT_FALSE(refused) << name;
-        EXPECT_EQ(refused.error().text, "snapshot name \"" + name +
-                                            "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed prefix (build-, ckpt-, arch-, rest-)");
+    const std::string long_name(202, 'a');
+    for (const std::pair<std::string, std::string> &sample : std::vector<std::pair<std::string, std::string>>{
+             {"", "\"\""}, {".hidden", "\".hidden\""}, {"has/slash", "\"has/slash\""},
+             {long_name, "\"" + std::string(64, 'a') + "...(138 more bytes)\""},
+             {"build-0123456789abcdef0123456789abcdef", "\"build-0123456789abcdef0123456789abcdef\""},
+             {"rest-0123456789abcdef0123456789abcdefX", "\"rest-0123456789abcdef0123456789abcdefX\""},
+             {std::string(70, 'b') + "/", "\"" + std::string(64, 'b') + "...(7 more bytes)\""}}) {
+        auto refused = ws::check_snapshot_name("snapshot name", sample.first);
+        ASSERT_FALSE(refused) << sample.first;
+        EXPECT_EQ(refused.error().text, "snapshot name " + sample.second +
+                                            " must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed prefix (build-, ckpt-, arch-, rest-)");
     }
 }
 
@@ -138,7 +143,8 @@ TEST(Publication, ResolveBuildMatchesGoParentRules) {
 
     auto deep = ws::resolve_build(store, "next", "child", 2);
     ASSERT_TRUE(deep) << deep.error().to_string();
-    EXPECT_EQ(deep->physical, "child");
+    EXPECT_EQ(deep->physical, "");
+    EXPECT_EQ(deep->parent, "child");
     EXPECT_TRUE(deep->compact);
 
     ASSERT_TRUE(store.prepare("active-flat", ""));
@@ -147,6 +153,17 @@ TEST(Publication, ResolveBuildMatchesGoParentRules) {
     ASSERT_TRUE(flattened) << flattened.error().to_string();
     EXPECT_EQ(flattened->physical, "flat-child");
     EXPECT_FALSE(flattened->compact);
+
+    ASSERT_TRUE(store.prepare("active-open", ""));
+    auto not_committed = ws::resolve_build(store, "next", "active-open", 2);
+    ASSERT_FALSE(not_committed);
+    EXPECT_EQ(not_committed.error().text, "parent \"active-open\" is not committed");
+
+    ASSERT_TRUE(store.prepare("active-flat-root", "root"));
+    ASSERT_TRUE(store.commit("flat-root", "active-flat-root"));
+    auto bad_checkpoint = ws::resolve_build(store, "next", "root", 2);
+    ASSERT_FALSE(bad_checkpoint);
+    EXPECT_EQ(bad_checkpoint.error().text, "invalid checkpoint \"flat-root\"");
 
     auto duplicate = ws::resolve_build(store, "root", "", 2);
     ASSERT_FALSE(duplicate);
