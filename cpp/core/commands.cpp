@@ -40,6 +40,7 @@
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/folder_rechain.hpp"
 #include "core/folder_restore_state.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
@@ -3964,8 +3965,18 @@ int request_main(int argc, char **argv) {
     } else if (command == "folder") {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
-        if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() || op->second != "ls") {
+        if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() ||
+            (op->second != "ls" && op->second != "status")) {
             return command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
+        }
+        if (op->second == "status") {
+            const auto id = folder.values.find("id");
+            if (id == folder.values.end() || id->second.empty()) return command_usage_error("folder", "folder -op status needs -id");
+            const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+            auto record = load_folder_record(layout, id->second);
+            if (!record && record.error().errno_value == ENOENT) return command_usage_error("folder", "folder " + id->second + " does not exist");
+            if (!record) return fail_with("folder: " + record.error().text);
+            return fail_with("folder status not implemented");
         }
         return 0;
     } else if (command == "sweep") {
