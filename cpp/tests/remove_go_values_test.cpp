@@ -209,6 +209,12 @@ TEST(RemoveGoValues, RequestChildMatchesGoGoldens) {
     run_case("apply-false", {"-apply=false", "free"}, false);
     run_case("double-apply", {"--apply", "free"}, false);
     run_case("config-override", {"-config", "__MISSING_CONFIG__", "free"}, false);
+    run_case("apply-invalid", {"-apply=maybe", "free"}, false);
+    run_case("double-unknown", {"--bad", "free"}, false);
+    run_case("double-help", {"--h"}, false);
+    run_case("apply-true", {"-apply=TRUE", "free"}, false);
+    run_case("apply-zero", {"-apply=0", "free"}, false);
+    run_case("stop-after-positional", {"free", "--bad"}, false);
 }
 
 } // namespace

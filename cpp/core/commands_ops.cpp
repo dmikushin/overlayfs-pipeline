@@ -525,8 +525,6 @@ void early_failure(std::string_view message, int code) {
 
 // ---- state format (identity.go readStateFormat, statefmt.go checkState) ---------
 
-std::string go_path_error(std::string_view operation, const std::string &path, int error);
-
 struct FormatRecord {
     int version = 1;
     bool recorded = false;
@@ -575,14 +573,6 @@ std::string unsupported_format(const std::string &found) {
     return "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
            " reads format " + std::to_string(kStateFormatVersion) +
            " and migrates older ones at the daemon's start): activate a release that supports format " + found;
-}
-
-std::string go_path_error(std::string_view operation, const std::string &path, int error) {
-    std::string text = std::strerror(error);
-    if (!text.empty()) {
-        text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
-    }
-    return std::string(operation) + " " + path + ": " + text;
 }
 
 std::optional<std::string> check_state_format(const EngineConfig &cfg) {
@@ -746,7 +736,6 @@ using commands_detail::FormatRecord;
 using commands_detail::read_state_format;
 using commands_detail::unsupported_format;
 using commands_detail::generation_of;
-using commands_detail::go_path_error;
 using commands_detail::check_state_format;
 
 // ---- pause / resume --------------------------------------------------------------
