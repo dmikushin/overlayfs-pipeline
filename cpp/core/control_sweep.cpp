@@ -123,10 +123,10 @@ std::string flag_usage() { return "Usage of sweep:\n" + flag_defaults(); }
 // flag and config refusals print "component=workspaced exit=N" and no more.
 std::string slog_line_early(std::string_view level, const std::string &message,
                             const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_text_value("time-unavailable") + " level=" + std::string(level) + " msg=" + slog_value(message);
-    out += " component=" + slog_value(kProgram);
+    std::string out = "time=" + slog_text_time() + " level=" + std::string(level) + " msg=" + slog_text_value(message);
+    out += " component=" + slog_text_value(kProgram);
     for (const auto &[key, value] : attrs) {
-        out += " " + key + "=" + slog_value(value);
+        out += " " + key + "=" + slog_text_value(value);
     }
     out += "\n";
     return out;
@@ -140,14 +140,14 @@ std::string slog_line_early(std::string_view level, const std::string &message,
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
                       const std::string &invocation,
                       const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_text_value("time-unavailable") + " level=" + std::string(level) + " msg=" + slog_value(message);
-    out += " component=" + slog_value(kProgram);
-    out += " op=" + slog_value("sweep");
-    out += " request=" + slog_value(request.empty() ? invocation : request);
-    out += " invocation=" + slog_value(invocation);
+    std::string out = "time=" + slog_text_time() + " level=" + std::string(level) + " msg=" + slog_text_value(message);
+    out += " component=" + slog_text_value(kProgram);
+    out += " op=" + slog_text_value("sweep");
+    out += " request=" + slog_text_value(request.empty() ? invocation : request);
+    out += " invocation=" + slog_text_value(invocation);
     out += " pid=" + std::to_string(static_cast<long>(::getpid()));
     for (const auto &[key, value] : attrs) {
-        out += " " + key + "=" + slog_value(value);
+        out += " " + key + "=" + slog_text_value(value);
     }
     out += "\n";
     return out;

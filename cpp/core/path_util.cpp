@@ -6,6 +6,7 @@
 
 #include "core/path_util.hpp"
 #include "core/sysx.hpp"
+#include "core/go_tables.inc"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -228,8 +229,6 @@ std::string slog_value(std::string_view value) {
     return out;
 }
 
-std::string slog_text_value(std::string_view value) { return slog_value(value); }
-
 std::string slog_time() {
     const sysx::Realtime now = sysx::realtime_clock();
     const sysx::LocalTime local = sysx::local_time(now.sec);
@@ -247,6 +246,10 @@ std::string slog_time() {
 }
 
 } // namespace
+
+std::string slog_text_value(std::string_view value) { return slog_value(value); }
+
+std::string slog_text_time() { return slog_time(); }
 
 std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                            std::string_view level) {

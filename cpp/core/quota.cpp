@@ -127,7 +127,15 @@ std::expected<std::string, int> open_read(std::string_view path) {
 } // namespace
 
 std::string go_error_text(std::string_view what, int errno_value) {
-    return std::string(what) + ": " + ovl::sys::stdfs::io_error_text(errno_value);
+    std::string text = ovl::sys::stdfs::io_error_text(errno_value);
+    const std::string suffix = " (os error " + std::to_string(errno_value) + ")";
+    if (text.ends_with(suffix)) {
+        text.erase(text.size() - suffix.size());
+    }
+    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
+        text[0] = static_cast<char>(text[0] - 'A' + 'a');
+    }
+    return std::string(what) + ": " + text;
 }
 
 std::expected<bool, std::string> quota_in_mountinfo(std::string_view data, std::string_view id) {
@@ -359,19 +367,7 @@ int check_quota_mount_main(const std::vector<std::string> &args) {
     const std::string &path = args[0];
     const auto enabled = mount_has_quota(path, "/proc/self/mountinfo", QuotaReads{});
     if (!enabled) {
-        std::string reason = enabled.error();
-        const std::string prefix = "statx " + path + ": ";
-        if (reason.starts_with(prefix)) {
-            reason.erase(0, prefix.size());
-            if (!reason.empty() && reason[0] >= 'A' && reason[0] <= 'Z') {
-                reason[0] = static_cast<char>(reason[0] - 'A' + 'a');
-            }
-            const std::size_t marker = reason.rfind(" (os error ");
-            if (marker != std::string::npos) {
-                reason.erase(marker);
-            }
-        }
-        std::fputs(slog_text_line("check-quota-mount: read the mount options of " + path + ": " + reason,
+        std::fputs(slog_text_line("check-quota-mount: read the mount options of " + path + ": " + enabled.error(),
                                   {{"component", "workspaced"}, {"exit", "1"}})
                        .c_str(),
                    stderr);
