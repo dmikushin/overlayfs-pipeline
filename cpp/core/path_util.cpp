@@ -317,19 +317,45 @@ std::string slog_text_line(std::string_view message, const std::vector<std::pair
     return line;
 }
 
-void note(const char *level, std::string_view msg) { note_from("wscore", level, msg); }
+namespace {
 
-void note_from(std::string_view component, const char *level, std::string_view msg) {
-    // One write(2) of the whole line on stderr, where Go's daemon puts its own
-    // logger lines (ops.go: the handler's writer is os.Stderr). There is no
-    // other destination: Go has none.
-    std::string line = "component=";
-    line.append(component.data(), component.size());
-    line += " level=";
-    line += level;
-    line += " msg=";
-    line.append(msg.data(), msg.size());
-    line.push_back('\n');
+struct DaemonLogIdentity {
+    std::string invocation;
+    int pid = 0;
+};
+
+DaemonLogIdentity &daemon_log_identity() {
+    static DaemonLogIdentity identity;
+    return identity;
+}
+
+} // namespace
+
+void set_daemon_log_identity(std::string_view invocation, int pid) {
+    daemon_log_identity() = {std::string(invocation), pid};
+}
+
+void clear_daemon_log_identity() { daemon_log_identity() = {}; }
+
+void note(const char *level, std::string_view msg) { note_from("wscore", level, msg, {}); }
+
+void note_from(std::string_view component, const char *level, std::string_view msg) { note_from(component, level, msg, {}); }
+
+void note_from(std::string_view component, const char *level, std::string_view msg,
+               const std::vector<std::pair<std::string, std::string>> &attrs) {
+    // ops.go setupLogging writes every engine record through slog's TextHandler.
+    // Startup helpers run before the request loop, so serve supplies its daemon
+    // identity here rather than letting them print an incompatible raw line.
+    std::vector<std::pair<std::string, std::string>> fields;
+    fields.emplace_back("component", component);
+    const DaemonLogIdentity &identity = daemon_log_identity();
+    if (!identity.invocation.empty()) {
+        fields.emplace_back("op", "daemon");
+        fields.emplace_back("invocation", identity.invocation);
+        fields.emplace_back("pid", std::to_string(identity.pid));
+    }
+    fields.insert(fields.end(), attrs.begin(), attrs.end());
+    const std::string line = slog_text_line(msg, fields, level);
     std::size_t at = 0;
     while (at < line.size()) {
         const ssize_t n = ::write(STDERR_FILENO, line.data() + at, line.size() - at);
