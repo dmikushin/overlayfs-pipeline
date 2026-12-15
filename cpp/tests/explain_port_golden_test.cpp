@@ -61,8 +61,10 @@ struct Fixture {
     std::string src;  // the path the stored project file names
     bool unreadable_previous = false;
     bool legacy_ref = false;
-    explicit Fixture(const std::string &tmp, bool unreadable_previous_in = false, bool legacy_ref_in = false)
-        : root(tmp), unreadable_previous(unreadable_previous_in), legacy_ref(legacy_ref_in) {
+    std::string variant;
+    explicit Fixture(const std::string &tmp, std::string variant_in = {})
+        : root(tmp), unreadable_previous(variant_in == "logs-previous-unreadable"),
+          legacy_ref(variant_in == "logs-legacy-ref"), variant(std::move(variant_in)) {
         dir = root + "/f";
         src = root + "/src/alpha";
         make_dirs(dir + "/requests");
@@ -87,9 +89,28 @@ struct Fixture {
                        R"({"time":"t3","level":"INFO","msg":"picked by snapshot","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
                        R"({"time":"t4","level":"INFO","msg":"not picked: taskfile","train":"alphabet","request":"0123456789ab"})" "\n"
                        R"({"time":"t5","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
+                       R"({"time":"t7","level":"INFO","msg":"client request started","request":"111111111111","peer_uid":"1000","peer_pid":"42","argv":{"command":"up","project":"alpha","args":2,"ref":"000000000002"},"invocation":"start","op":"up"})" "\n"
+                       R"({"time":"t8","level":"INFO","msg":"snapshot committed","request":"111111111111","snapshot":"alpha.2.git-finished","invocation":"publish","op":"up"})" "\n"
+                       R"({"time":"t9","level":"INFO","msg":"client request finished","request":"111111111111","exit":0,"invocation":"finish","op":"up"})" "\n"
+                       R"({"time":"t10","level":"ERROR","msg":"client request refused: paused","error":"paused by operator","request":"222222222222","invocation":"refuse","op":"up"})" "\n"
                        "{not json\n"
                        R"({"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"})" "\n",
                        0640);
+            write_text(dir + "/audit-argv.jsonl",
+                       R"({"ref":"000000000002","argv":["up","-project","alpha","token-secret"]})" "\n", 0640);
+            if (variant == "explain-missing-command") {
+                write_text(dir + "/audit.jsonl",
+                           R"({"time":"t11","request":"444444444444","argv":{"project":"alpha","args":2,"ref":"missing"}})" "\n", 0640);
+            } else if (variant == "explain-missing-args") {
+                write_text(dir + "/audit.jsonl",
+                           R"({"time":"t12","request":"555555555555","argv":{"command":"up","project":"alpha","ref":"missing"}})" "\n", 0640);
+            } else if (variant == "explain-empty-argv-redaction") {
+                write_text(dir + "/audit.jsonl",
+                           R"({"time":"t13","request":"666666666666","argv":[]})" "\n"
+                           R"({"time":"t14","level":"ERROR","msg":"the secret s3cret leaked","request":"666666666666","argv":["exec","s3cret"]})" "\n", 0640);
+            } else if (variant == "explain-full-unreadable") {
+                ::chmod((dir + "/audit-argv.jsonl").c_str(), 0000);
+            }
         }
         if (unreadable_previous) {
             write_text(dir + "/previous-audit.jsonl", "unreadable\n", 0000);
@@ -377,7 +398,12 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         {"logs-missing", "aaaaaaaaaaae"},          {"logs-old", "aaaaaaaaaaaf"},
         {"logs-transcript", "aaaaaaaaaaa0"},       {"logs-full-argv", "aaaaaaaaaaa1"},
         {"logs-project", "aaaaaaaaaaa2"},          {"logs-previous-unreadable", "aaaaaaaaaaa3"},
-        {"logs-legacy-ref", "aaaaaaaaaaa4"},
+        {"logs-legacy-ref", "aaaaaaaaaaa4"},        {"explain-finished", "aaaaaaaaaaa5"},
+        {"explain-refused", "aaaaaaaaaaa6"},         {"explain-unknown", "aaaaaaaaaaa7"},
+        {"explain-malformed", "aaaaaaaaaaa8"},       {"explain-full-argv", "aaaaaaaaaaa9"},
+        {"explain-transcript", "aaaaaaaaaa10"},      {"explain-missing-command", "aaaaaaaaaa11"},
+        {"explain-missing-args", "aaaaaaaaaa12"},    {"explain-empty-argv-redaction", "aaaaaaaaaa13"},
+        {"explain-full-unreadable", "aaaaaaaaaa14"}, {"explain-full-malformed", "aaaaaaaaaa15"},
     };
     int equal = 0;
     for (const auto &[name, request_id] : cases) {
@@ -391,7 +417,7 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         ASSERT_FALSE(golden.empty()) << "missing " << harness << name << ".golden";
         const std::vector<std::string> argv = golden_argv(golden);
         ASSERT_FALSE(argv.empty()) << name;
-        const Fixture f(tmp.path(), name == "logs-previous-unreadable", name == "logs-legacy-ref");
+        const Fixture f(tmp.path(), name);
         const ChildRun run = request_child(f, request_id, argv);
         std::string exit = "-1";
         for (const std::string &line : split_lines(golden)) {
@@ -428,11 +454,17 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
             replace_volatile(replace_volatile(want_err, f.dir, golden_id), f.dir, request_id);
         const std::vector<std::string> out_got = replace_volatile(split_lines(run.out), f.dir, request_id);
         const std::vector<std::string> err_got = replace_volatile(split_lines(run.err), f.dir, request_id);
+        const std::vector<std::string> audit_want = replace_volatile(golden_block(golden_text, "audit"), f.dir, request_id);
+        const std::vector<std::string> audit_got = replace_volatile(split_lines(read_text(f.dir + "/audit.jsonl")), f.dir, request_id);
         const int want_exit = std::stoi(exit);
         EXPECT_EQ(run.exit_code, want_exit) << name;
         EXPECT_EQ(out_got, out_want) << name << " stdout\n" << joined(out_got, out_want);
         EXPECT_EQ(err_got, err_want) << name << " stderr\n" << joined(err_got, err_want);
-        if (run.exit_code == want_exit && out_got == out_want && err_got == err_want) {
+        if (!audit_want.empty()) {
+            EXPECT_EQ(audit_got, audit_want) << name << " audit\n" << joined(audit_got, audit_want);
+        }
+        if (run.exit_code == want_exit && out_got == out_want && err_got == err_want &&
+            (audit_want.empty() || audit_got == audit_want)) {
             ++equal;
         }
     }
