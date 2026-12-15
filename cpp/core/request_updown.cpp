@@ -721,21 +721,13 @@ std::optional<std::pair<Kind, std::string>> spool_stream(const EngineConfig &cfg
     }
     // Anonymous, as Go unlinks its CreateTemp name before the copy.
     (void)ovl::sys::stdfs::remove_file(name);
-    bytes.clear();
-    const ReadIdleResult read = read_idle(fd, idle, limit, &bytes);
+    auto copied = spool_bounded(fd, what, idle, limit, bytes);
     created->reset();
-    switch (read.kind) {
-    case ReadIdle::TooLarge:
-        return std::make_pair(Kind::Usage,
-                              "receive " + std::string(what) + ": more than " + std::to_string(limit) + " bytes");
-    case ReadIdle::Idle:
-        return std::make_pair(Kind::Refusal, "receive " + std::string(what) + ": the client sent nothing for " +
-                                                 go_duration(idle) + " (request_timeout_seconds); cut off");
-    case ReadIdle::Io:
-        return std::make_pair(Kind::Other,
-                              "receive " + std::string(what) + ": " + IoError{read.errno_value}.to_string());
-    case ReadIdle::Ok:
-        break;
+    if (!copied) {
+        const Kind kind = copied.error().kind == SpoolFailureKind::Usage
+                              ? Kind::Usage
+                              : copied.error().kind == SpoolFailureKind::Refusal ? Kind::Refusal : Kind::Other;
+        return std::make_pair(kind, std::move(copied.error().text));
     }
     return std::nullopt;
 }
@@ -860,6 +852,30 @@ std::optional<std::pair<Kind, std::string>> command_down(const FlagSet &set, con
 }
 
 } // namespace
+
+std::expected<void, SpoolFailure> spool_bounded(int fd, std::string_view what, std::chrono::milliseconds idle,
+                                                int64_t limit, std::string &bytes) {
+    bytes.clear();
+    const ReadIdleResult read = read_idle(fd, idle, limit, &bytes);
+    switch (read.kind) {
+    case ReadIdle::Ok:
+        return {};
+    case ReadIdle::TooLarge:
+        return std::unexpected(SpoolFailure{SpoolFailureKind::Usage,
+                                            "receive " + std::string(what) + ": more than " +
+                                                std::to_string(limit) + " bytes"});
+    case ReadIdle::Idle:
+        return std::unexpected(SpoolFailure{SpoolFailureKind::Refusal,
+                                            "receive " + std::string(what) + ": the client sent nothing for " +
+                                                go_duration(idle) + " (request_timeout_seconds); cut off"});
+    case ReadIdle::Io:
+        return std::unexpected(SpoolFailure{SpoolFailureKind::Other,
+                                            "receive " + std::string(what) + ": " +
+                                                IoError{read.errno_value}.to_string()});
+    }
+    return std::unexpected(SpoolFailure{SpoolFailureKind::Other,
+                                        "receive " + std::string(what) + ": unknown error"});
+}
 
 bool handles(std::string_view command) { return command == "up" || command == "down"; }
 

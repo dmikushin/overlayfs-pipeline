@@ -19,6 +19,9 @@
 
 #pragma once
 
+#include <chrono>
+#include <cstdint>
+#include <expected>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,6 +32,21 @@ namespace ws::request {
 
 /// True when the request's command is one this file runs.
 bool handles(std::string_view command);
+
+enum class SpoolFailureKind { Usage, Refusal, Other };
+
+struct SpoolFailure {
+    SpoolFailureKind kind;
+    std::string text;
+};
+
+/// spool's bounded, idle-aware stream copy (modules.go:235-265). LIMIT is the
+/// caller's maxSpoolBytes: production supplies Go's 16 GiB constant; tests use
+/// a small value to exercise the same refusal without a multi-GiB transfer.
+/// An empty result means BYTES holds the complete stream.
+std::expected<void, SpoolFailure> spool_bounded(int fd, std::string_view what,
+                                                std::chrono::milliseconds idle, int64_t limit,
+                                                std::string &bytes);
 
 /// `up` (git and overlay) and `down` (incl. -purge). ARGV is the request's
 /// words with the command first; CFG is the loaded engine config, whose path

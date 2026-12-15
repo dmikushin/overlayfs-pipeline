@@ -1057,24 +1057,22 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
                   std::string::npos)
             << got.stderr_text;
     }
-    {
-        // spool: more than maxSpoolBytes is a usage error (2); the client
-        // reaches the whole bound and one byte before the command refuses.
-        const Pipes file = make_pipe(project);
-        ::close(file.write_end);
-        const Pipes objects = make_pipe("");
-        const std::int64_t total = (16LL << 30) + 1;
-        const int file_end = file.command_end();
-        const Answer got = run({"up", "-file-fd", "3", "-objects-fd", "4"}, {file_end, objects.command_end()}, total,
-                               {objects.write_end});
-        ::close(file.read_end);
-        ::close(objects.read_end);
-        ::close(objects.write_end);
-        EXPECT_EQ(got.code, 2) << got.stderr_text;
-        EXPECT_NE(got.stderr_text.find("msg=\"receive objects: more than 17179869184 bytes\""), std::string::npos)
-            << got.stderr_text;
-        EXPECT_EQ(got.sent, total) << "the client sent " << got.sent << " of " << total;
-    }
+}
+
+TEST(RequestUpDown, BoundedSpoolUsesGoLimitRefusal) {
+    int stream[2] = {-1, -1};
+    ASSERT_EQ(::pipe2(stream, O_CLOEXEC), 0);
+    const std::string bytes(17, 'x');
+    ASSERT_EQ(::write(stream[1], bytes.data(), bytes.size()), static_cast<ssize_t>(bytes.size()));
+    ASSERT_EQ(::close(stream[1]), 0);
+    std::string copied;
+    const auto got = ws::request::spool_bounded(stream[0], "objects", std::chrono::seconds(1), 16, copied);
+    ASSERT_FALSE(got.has_value());
+    EXPECT_EQ(got.error().kind, ws::request::SpoolFailureKind::Usage);
+    // modules.go:260 builds this exact sentence from maxSpoolBytes; 16 is the
+    // injected reader bound, so production's 16 GiB constant need not move.
+    EXPECT_EQ(got.error().text, "receive objects: more than 16 bytes");
+    ::close(stream[0]);
 }
 
 TEST(ControlProtocol, SyntaxErrorsMatchGoUnmarshal) {
