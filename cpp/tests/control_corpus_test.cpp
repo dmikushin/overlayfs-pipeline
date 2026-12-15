@@ -867,9 +867,13 @@ TEST(RequestUpDown, BusyUpLockIsRefusedWithExitSevenFive) {
     // an up leaves its journal, and that is another up, exit 75.
     EXPECT_EQ(run(busy), 75);
     const std::string busy_text = read_file(busy);
-    EXPECT_NE(busy_text.find("msg=\"project alpha: another up, down or restore is running (resource temporarily unavailable); retry when it is done\""),
+    // project.go's upLockWithin wraps flockWithin's timeout text, including
+    // the lock path and the separate holder's pid from /proc/locks.
+    EXPECT_NE(busy_text.find("msg=\"project alpha: another up, down or restore is running (lock project alpha (" +
+                                 lock + ") not acquired within 0s; held by pids "),
               std::string::npos)
         << busy_text;
+    EXPECT_NE(busy_text.find("); retry when it is done\""), std::string::npos) << busy_text;
     EXPECT_NE(busy_text.find("exit=75\n"), std::string::npos) << busy_text;
     const char release_signal = '1';
     ASSERT_EQ(::write(release[1], &release_signal, 1), 1);
@@ -893,6 +897,11 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
     auto loaded = ws::commands::load_config(cfg_path);
     ASSERT_TRUE(loaded.has_value()) << loaded.error();
     const ws::commands::EngineConfig cfg = *loaded;
+    // config.go decodes these request-child inputs as Config.Control,
+    // Config.LineMaxBytes (lines 51,94-96), and Config.RequestTimeoutSeconds
+    // (line 125); fill_config must preserve all three.
+    ASSERT_EQ(cfg.control, dir.path() + "/s/control.sock");
+    ASSERT_EQ(cfg.line_max_bytes, 1024);
     ASSERT_EQ(cfg.request_timeout_seconds, 1);
     const std::string project = "version: 1\nproject: alpha\n";
     const std::string kOverSizeFile = "over-size-project-file";
