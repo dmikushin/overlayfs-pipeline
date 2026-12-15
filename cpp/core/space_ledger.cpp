@@ -455,11 +455,49 @@ std::expected<json::Value, std::string> parse_space_view(std::string_view data) 
     if (!normalized) {
         return std::unexpected(normalized.error());
     }
-    auto parsed = json::parse(*normalized);
-    if (!parsed || !parsed->is_object()) {
-        return std::unexpected(parsed ? std::string("space view: not a JSON object") : parsed.error());
+    // json_go intentionally owns typed record documents and rejects floats.
+    // This reader owns the untyped status view, so construct its raw-number
+    // tree without asking the typed parser to interpret fractions.
+    const std::size_t first = normalized->find_first_not_of(" \t\r\n");
+    const std::size_t last = normalized->find_last_not_of(" \t\r\n");
+    if (first == std::string::npos || (*normalized)[first] != '{' || (*normalized)[last] != '}') {
+        return std::unexpected("space view: not a JSON object");
     }
-    return std::move(*parsed);
+    const std::string_view document(*normalized);
+    std::vector<std::pair<std::string, json::Value>> fields;
+    for (std::size_t pos = first + 1; pos < last;) {
+        while (pos < last && (document[pos] == ' ' || document[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= last || document[pos] != '"') {
+            return std::unexpected("space view: expected a key");
+        }
+        const std::size_t key_end = string_token_end(document, pos);
+        const std::string key = std::string(document.substr(pos + 1, key_end - pos - 2));
+        pos = key_end;
+        while (pos < last && document[pos] == ' ') {
+            ++pos;
+        }
+        if (pos >= last || document[pos] != ':') {
+            return std::unexpected("space view: expected ':'");
+        }
+        ++pos;
+        const std::size_t value_start = pos;
+        int depth = 0;
+        for (; pos < last; ++pos) {
+            if (document[pos] == '"') {
+                pos = string_token_end(document, pos) - 1;
+            } else if (document[pos] == '{' || document[pos] == '[') {
+                ++depth;
+            } else if (document[pos] == '}' || document[pos] == ']') {
+                --depth;
+            } else if (document[pos] == ',' && depth == 0) {
+                break;
+            }
+        }
+        fields.emplace_back(key, json::Value::number(std::string(document.substr(value_start, pos - value_start))));
+    }
+    return json::Value::object(std::move(fields));
 }
 
 std::expected<void, IoError> publish_space_view(std::string_view state_path,
