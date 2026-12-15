@@ -29,4 +29,9 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
                                                  const std::function<bool()> &stop);
 
+/// Go serve composition: take the plugin lock, open and clean the store under
+/// its boot lock, then serve readiness requests until STOP returns true.
+std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
+                                              const std::function<bool()> &stop);
+
 } // namespace ws

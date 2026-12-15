@@ -99,6 +99,39 @@ TEST(Snapserve, ReadinessRepliesOnlyToExactProbe) {
     server.join();
 }
 
+TEST(Snapserve, CompositionAnswersOnlyAfterItOwnsSocketAndStore) {
+    ws::test::TempDir dir;
+    const std::string path = socket_path(dir);
+    std::atomic<bool> stop = false;
+    std::atomic<bool> done = false;
+    std::string server_error;
+    std::thread server([&] {
+        auto served = ws::serve_plugin(dir.path() + "/store", path, [&] { return stop.load(); });
+        if (!served) {
+            server_error = served.error();
+        }
+        done = true;
+    });
+    bool bound = false;
+    for (int tries = 0; tries != 10000; ++tries) {
+        if (::access(path.c_str(), F_OK) == 0) {
+            bound = true;
+            break;
+        }
+        if (done.load()) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(bound) << server_error;
+    if (bound) {
+        EXPECT_EQ(probe_exchange(path, "stat\n"), "notfound\n");
+    }
+    stop = true;
+    server.join();
+    EXPECT_TRUE(server_error.empty()) << server_error;
+}
+
 TEST(Snapserve, LeavesNoSocketWhenDirectoryInspectionFails) {
     ws::test::TempDir dir;
     const std::string absent = dir.path() + "/absent/plugin.sock";

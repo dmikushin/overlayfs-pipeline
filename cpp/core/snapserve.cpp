@@ -91,6 +91,19 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
     return out;
 }
 
+std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
+                                              const std::function<bool()> &stop) {
+    auto listener = plugin_listen(socket);
+    if (!listener) {
+        return std::unexpected(listener.error());
+    }
+    auto store = SnapshotStore::open_plugin(root);
+    if (!store) {
+        return std::unexpected("serve: open snapshot store " + root + ": " + store.error().text);
+    }
+    return serve_readiness(listener->socket.as_raw_fd(), *store, stop);
+}
+
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
                                                  const std::function<bool()> &stop) {
     for (;;) {
