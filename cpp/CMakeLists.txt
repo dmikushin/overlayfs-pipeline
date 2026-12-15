@@ -136,6 +136,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/path_util.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/publication.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/build_exec_gate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env.cpp"
     "${WS_CHILD_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
@@ -182,6 +183,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/commands.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/request_updown.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/agent_client.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_config.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/commands_ops.cpp"
@@ -224,11 +226,6 @@ target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>"
 # environment, not a value the test process already cached.
 add_executable(wscore_lifecycle_child "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_child_main.cpp")
 target_link_libraries(wscore_lifecycle_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
-
-# Fresh exec for the restore's kill points (folder-planned, folder-applying,
-# folder-written, folder-applied): the same reason as the rechain child.
-add_executable(wscore_restore_child "${CMAKE_CURRENT_SOURCE_DIR}/core/restore_child_main.cpp")
-target_link_libraries(wscore_restore_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -338,7 +335,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
     "WS_LIFECYCLE_CHILD=\"$<TARGET_FILE:wscore_lifecycle_child>\""
-    "WS_RESTORE_CHILD=\"$<TARGET_FILE:wscore_restore_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_W7D_FIXTURE_ROOT=\"/home/marcusmae/scratch/wst/w7d/serv\""

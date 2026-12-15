@@ -9,11 +9,18 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include "core/audit.hpp"
 #include "core/folder_lifecycle.hpp"
@@ -83,6 +90,52 @@ struct SnapReapResult {
 /// reaper.reap: remove managed transient snapshots (build-, ckpt-, arch-,
 /// rest- plus 32 hex) whose lease file is free. A held or unreadable lease
 /// is left. The lease file is state/leases/<key>.lease.
-std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout);
+using SnapReapReport = std::function<void(Level, std::string_view, std::vector<Attr>)>;
+
+/// CANCELLED is the daemon shutdown token, checked at exactly Go's observable
+/// context checkpoints: before Walk and once before every Remove. A true value
+/// stops the pass without a further removal; Walk callbacks are not cancellation
+/// points in Go.
+std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout,
+                                                                  SnapReapReport report = {},
+                                                                  const std::atomic<bool> *cancelled = nullptr);
+
+/// startReaper: run once at daemon start, after each request, and every interval.
+/// trigger() is non-blocking and coalesces any number of kicks while a run is
+/// pending or active, like reaper.go's one-slot channel. REPORT receives the
+/// Go logger records for each run. At daemon shutdown abandon() cancels the pass
+/// and detaches the thread without waiting, as Go's daemon exits without joining
+/// the reaper goroutine; the thread touches only its own copies.
+class SnapshotReaper {
+public:
+    using Report = std::function<void(Level, std::string_view, std::vector<Attr>)>;
+
+    SnapshotReaper(Layout layout, std::chrono::seconds interval, Report report);
+    ~SnapshotReaper();
+    SnapshotReaper(const SnapshotReaper &) = delete;
+    SnapshotReaper &operator=(const SnapshotReaper &) = delete;
+
+    void start();
+    void trigger();
+    /// The daemon shutdown path cancels a running pass at Go's context checks.
+    void cancel();
+    /// Detach after cancellation; serve() then returns and process exit ends the
+    /// pass, as Go returns without joining its reaper goroutine.
+    void abandon();
+    void stop();
+
+private:
+    void run();
+
+    Layout layout_;
+    std::chrono::seconds interval_;
+    Report report_;
+    std::mutex mu_;
+    std::condition_variable wake_;
+    std::thread thread_;
+    bool kicked_ = false;
+    bool stopping_ = false;
+    std::atomic<bool> cancelled_{false};
+};
 
 } // namespace ws

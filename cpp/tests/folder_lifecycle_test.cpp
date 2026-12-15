@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <fstream>
 #include <future>
 #include <set>
@@ -584,6 +585,75 @@ TEST(Reaper, AbandonedTransientSnapshotGoesAndAHeldLeaseStays) {
     ::flock(fd, LOCK_UN);
     ::close(fd);
     store->close();
+}
+
+// Go store.Remove checks ctx.Err before every removal (snapstore.go:570-575).
+// Cancelling from the first successful removal therefore leaves all later
+// snapshots for a following reaper pass; the Walk itself already enumerated all.
+TEST(Reaper, CancellationStopsAtTheNextRemoveCheckpoint) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/leases");
+    auto store = ws::SnapshotStore::open_meta(dir("snaps"));
+    ASSERT_TRUE(store);
+    const std::string first = "build-" + std::string(32, 'a');
+    const std::string second = "ckpt-" + std::string(32, 'b');
+    ASSERT_TRUE(store->prepare(first, ""));
+    ASSERT_TRUE(store->prepare(second, ""));
+    std::atomic<bool> cancelled{false};
+    auto report = [&](ws::Level level, std::string_view message, std::vector<ws::Attr>) {
+        if (level == ws::Level::Info && message == "reaper: removed abandoned transient snapshot") {
+            cancelled.store(true);
+        }
+    };
+    auto reaped = ws::reap_abandoned_snapshots(*store, layout, report, &cancelled);
+    ASSERT_TRUE(reaped) << reaped.error().text;
+    EXPECT_EQ(reaped->removed, 1);
+    EXPECT_FALSE(store->stat(first));
+    EXPECT_TRUE(store->stat(second));
+    store->close();
+}
+
+// Go's daemon context cancels the pass after this callback's first removal.
+// Its deferred run-finished logger belongs to the unjoined goroutine and is not
+// observable after shutdown; the C++ runner must likewise emit no final record.
+TEST(Reaper, ShutdownDuringPassOmitsFinishedRecord) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.root = dir("snaps");
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/leases");
+    auto store = ws::SnapshotStore::open_meta(layout.root);
+    ASSERT_TRUE(store);
+    ASSERT_TRUE(store->prepare("build-" + std::string(32, 'a'), ""));
+    ASSERT_TRUE(store->prepare("ckpt-" + std::string(32, 'b'), ""));
+    store->close();
+    std::atomic<int> removed{0};
+    std::atomic<int> finished{0};
+    ws::SnapshotReaper *reaper = nullptr;
+    ws::SnapshotReaper runner(layout, std::chrono::seconds(60),
+                              [&](ws::Level, std::string_view message, std::vector<ws::Attr>) {
+                                  if (message == "reaper: removed abandoned transient snapshot" && ++removed == 1) {
+                                      reaper->cancel();
+                                  }
+                                  if (message == "reaper: run finished") {
+                                      ++finished;
+                                  }
+                              });
+    reaper = &runner;
+    runner.start();
+    for (int i = 0; i < 200 && removed.load() == 0; ++i) {
+        ::usleep(5000);
+    }
+    runner.stop();
+    EXPECT_EQ(removed.load(), 1);
+    EXPECT_EQ(finished.load(), 0);
+    auto reopened = ws::SnapshotStore::open_meta(layout.root);
+    ASSERT_TRUE(reopened);
+    EXPECT_FALSE(reopened->stat("build-" + std::string(32, 'a')));
+    EXPECT_TRUE(reopened->stat("ckpt-" + std::string(32, 'b')));
+    reopened->close();
 }
 
 TEST(FolderLifecycle, KillPointsConverge) {

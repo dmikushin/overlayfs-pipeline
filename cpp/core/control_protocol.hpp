@@ -45,6 +45,7 @@ struct Reply {
     int exit_code = 0;
     std::string error;
     std::string request;
+    std::vector<std::string> folder_head;
 };
 
 /// encoding/json.Marshal of controlReply (daemon.go:216-224): field order

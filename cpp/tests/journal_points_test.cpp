@@ -10,13 +10,25 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include "core/journal_points.hpp"
 #include "support.hpp"
+
+#ifndef WS_CONTROL
+#error "WS_CONTROL must name wscore_control"
+#endif
+#ifndef WS_REPO
+#error "WS_REPO must name repository root"
+#endif
 
 #ifndef WS_CPP_DIR
 #error "WS_CPP_DIR: the cpp/ source directory"
@@ -89,8 +101,57 @@ std::vector<std::string> cpp_files() {
     return out;
 }
 
+std::string go_journal_points(const ws::test::TempDir &dir) {
+    const std::string binary = dir("workspaced");
+    const std::string log = dir("go-build.log");
+    const pid_t build = ::fork();
+    if (build == 0) {
+        const int fd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0 || ::dup2(fd, STDOUT_FILENO) < 0 || ::dup2(fd, STDERR_FILENO) < 0 || ::chdir(WS_REPO) != 0) {
+            ::_exit(127);
+        }
+        ::close(fd);
+        ::setenv("GO111MODULE", "on", 1);
+#if defined(WS_TESTHOOKS)
+        char *const argv[] = {const_cast<char *>("go"), const_cast<char *>("build"), const_cast<char *>("-tags"),
+                              const_cast<char *>("testhooks"), const_cast<char *>("-o"), const_cast<char *>(binary.c_str()),
+                              const_cast<char *>("./cmd/workspaced"), nullptr};
+#else
+        char *const argv[] = {const_cast<char *>("go"), const_cast<char *>("build"), const_cast<char *>("-o"),
+                              const_cast<char *>(binary.c_str()), const_cast<char *>("./cmd/workspaced"), nullptr};
+#endif
+        ::execv("/usr/bin/go", argv);
+        ::_exit(127);
+    }
+    int status = 0;
+    if (build == -1 || ::waitpid(build, &status, 0) != build || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        ADD_FAILURE() << "go build ./cmd/workspaced failed:\n" << ws::test::read_file(log);
+        return {};
+    }
+
+    const std::string output = dir("go-journal-points");
+    const pid_t run = ::fork();
+    if (run == 0) {
+        const int fd = ::open(output.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0 || ::dup2(fd, STDOUT_FILENO) < 0 || ::dup2(fd, STDERR_FILENO) < 0) {
+            ::_exit(127);
+        }
+        ::close(fd);
+        char *const argv[] = {const_cast<char *>(binary.c_str()), const_cast<char *>("journal-points"), nullptr};
+        ::execv(binary.c_str(), argv);
+        ::_exit(127);
+    }
+    if (run == -1 || ::waitpid(run, &status, 0) != run || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        ADD_FAILURE() << "workspaced journal-points failed";
+        return {};
+    }
+    return ws::test::read_file(output);
+}
+
 TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
+    const ws::test::TempDir dir;
     const std::string tsv = ws::format_journal_points();
+    ASSERT_EQ(tsv, go_journal_points(dir));
     ASSERT_FALSE(tsv.empty());
     ASSERT_EQ(tsv.back(), '\n');
 
