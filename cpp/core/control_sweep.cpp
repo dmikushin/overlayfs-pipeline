@@ -226,14 +226,21 @@ std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string
             has_value = true;
         }
         if (name == "apply" || name == "everything") {
+            bool parsed = true;
             if (has_value) {
-                // flag.Value.Set's bool error is strconv.ParseBool's
-                // ErrSyntax, whose text is "parse error".
-                flag_stderr = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error\n";
-                return std::unexpected(Fault{ErrorKind::Usage, "invalid boolean value " + control::go_quote(value) +
-                                                                   " for -" + name + ": parse error"});
+                if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
+                    parsed = true;
+                } else if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") {
+                    parsed = false;
+                } else {
+                    // flag.Value.Set's bool error is strconv.ParseBool's
+                    // ErrSyntax, whose text is "parse error".
+                    flag_stderr = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error\n";
+                    return std::unexpected(Fault{ErrorKind::Usage, "invalid boolean value " + control::go_quote(value) +
+                                                                       " for -" + name + ": parse error"});
+                }
             }
-            (name == "apply" ? out.apply : out.everything) = true;
+            (name == "apply" ? out.apply : out.everything) = parsed;
             continue;
         }
         if (name == "config") {

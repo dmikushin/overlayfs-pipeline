@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "state": {
+    "audit": "",
+    "lease_exists": false,
+    "snapshots": [
+      "free"
+    ]
+  },
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n",
+  "stdout": "would remove free (committed leaf, unprotected); rerun with -apply\n"
+}

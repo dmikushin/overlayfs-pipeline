@@ -134,6 +134,9 @@ def record_case(binary: Path, output: Path, case: str) -> None:
                 "positional-after-flag": ["free", "-apply"], "help": ["-h"],
                 "apply-false": ["-apply=false", "free"], "double-apply": ["--apply", "free"],
                 "config-override": ["-config", str(fixture / "missing-config.json"), "free"],
+                "apply-invalid": ["-apply=maybe", "free"], "double-unknown": ["--bad", "free"],
+                "double-help": ["--h"], "apply-true": ["-apply=TRUE", "free"],
+                "apply-zero": ["-apply=0", "free"], "stop-after-positional": ["free", "--bad"],
             }[case]
             result = command(binary, cfg, args, fixture)
             result["state"] = state(fixture, name)
@@ -155,7 +158,8 @@ def main() -> None:
     binary = scratch / "workspaced"
     subprocess.run(["go", "build", "-o", binary, "./cmd/workspaced"], cwd=ROOT, env={**os.environ, "GO111MODULE": "on"}, check=True)
     for case in ("dry-run", "apply", "leased", "unknown", "bad-flags", "positional-after-flag", "help",
-                 "apply-false", "double-apply", "config-override"):
+                 "apply-false", "double-apply", "config-override", "apply-invalid", "double-unknown",
+                 "double-help", "apply-true", "apply-zero", "stop-after-positional"):
         record_case(binary, args.output, case)
 
 

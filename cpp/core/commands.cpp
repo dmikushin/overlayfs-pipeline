@@ -2088,6 +2088,7 @@ const json::Value *field_of(const RecordFields &fields, std::string_view key) {
 /// The flags of one command line as main.go's flag package parses them.
 struct FlagSet {
     std::map<std::string, std::string> values;
+    std::map<std::string, bool> bools;
     std::vector<std::string> positional;
     std::string error;
     bool help = false;
@@ -3217,18 +3218,27 @@ int command_usage_error(std::string_view command, std::string_view message) {
     return kExitUsage;
 }
 
-/// parse_flags parses ARGV as Go's flag package does for a flag set DEFINING
-/// only DEFINED (those in BOOLS take no value): -NAME VALUE, -NAME=VALUE,
-/// --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is ErrHelp; a flag the
-/// set does not define and a flag given twice are errors, as the set is the
-/// command's and has no other.
+/// parse_flags implements flag.FlagSet.Parse with ContinueOnError for the
+/// supplied definitions. Go accepts one or two leading dashes, stops at the
+/// first positional argument, and lets a defined flag be set repeatedly.
 FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                     const std::vector<std::string> &bools) {
     FlagSet out;
-    const auto is_defined = [&defined](const std::string &n) {
-        return std::find(defined.begin(), defined.end(), n) != defined.end();
+    const auto is_defined = [&defined](const std::string &name) {
+        return std::find(defined.begin(), defined.end(), name) != defined.end();
     };
-    std::set<std::string> seen;
+    const auto is_bool = [&bools](const std::string &name) {
+        return std::find(bools.begin(), bools.end(), name) != bools.end();
+    };
+    const auto parse_bool = [](std::string_view value) -> std::optional<bool> {
+        if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
+            return true;
+        }
+        if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") {
+            return false;
+        }
+        return std::nullopt;
+    };
     std::size_t i = 0;
     for (; i < argv.size(); ++i) {
         const std::string &arg = argv[i];
@@ -3236,59 +3246,51 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
             ++i;
             break;
         }
-        if (arg.size() < 2 || arg[0] != '-') {
+        if (arg.size() < 2 || arg[0] != '-' || arg == "-") {
             break;
         }
         std::string name = arg.substr(1);
-        bool dashed = false;
         if (!name.empty() && name[0] == '-') {
-            dashed = true;
             name.erase(0, 1);
-            if (name.empty()) {
-                break; // "--" alone was handled above; a lone "--x" is a flag
-            }
-            if (!is_defined(name) && name.find('=') == std::string::npos) {
-                break;
-            }
+        }
+        if (name.empty() || name[0] == '-' || name[0] == '=') {
+            out.error = "bad flag syntax: " + arg;
+            return out;
         }
         std::string value;
         bool has_value = false;
-        const auto eq = name.find('=');
-        if (eq != std::string::npos) {
-            value = name.substr(eq + 1);
-            name = name.substr(0, eq);
+        if (const std::size_t equal = name.find('=', 1); equal != std::string::npos) {
+            value = name.substr(equal + 1);
+            name.resize(equal);
             has_value = true;
         }
         if (!is_defined(name)) {
-            if (!dashed && !has_value && (name == "h" || name == "help")) {
+            if (!has_value && (name == "h" || name == "help")) {
                 out.help = true;
                 return out;
             }
             out.error = "flag provided but not defined: -" + name;
             return out;
         }
-        if (seen.count(name) != 0) {
-            out.error = "flag redefined: " + name;
-            return out;
-        }
-        seen.insert(name);
-        const bool is_bool = std::find(bools.begin(), bools.end(), name) != bools.end();
-        if (!has_value) {
-            if (is_bool) {
-                value = "true";
-            } else {
-                if (i + 1 >= argv.size()) {
-                    out.error = "flag needs an argument: -" + name;
-                    return out;
-                }
-                value = argv[++i];
+        if (is_bool(name)) {
+            const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
+            if (!parsed) {
+                out.error = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error";
+                return out;
             }
+            out.bools[name] = *parsed;
+            continue;
         }
-        out.values[name] = value;
+        if (!has_value) {
+            if (i + 1 == argv.size()) {
+                out.error = "flag needs an argument: -" + name;
+                return out;
+            }
+            value = argv[++i];
+        }
+        out.values[name] = std::move(value);
     }
-    for (; i < argv.size(); ++i) {
-        out.positional.push_back(argv[i]);
-    }
+    out.positional.insert(out.positional.end(), argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
     return out;
 }
 
@@ -3351,7 +3353,7 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
     if (flags.help) {
         return 0;
     }
-    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    const bool full = flags.bools.count("full-argv") != 0 && flags.bools.at("full-argv");
     // main.go gives a read-only logs request no audit logger, except that
     // -full-argv must audit both its disclosure and a possible failure.
     if (full) {
@@ -3416,7 +3418,7 @@ int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
     if (flags.positional.size() != 1) {
         return command_usage_error("remove", "remove requires exactly one snapshot name");
     }
-    const bool apply = flags.values.count("apply") != 0 && flags.values.at("apply") == "true";
+    const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;

@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "state": {
+    "audit": "",
+    "lease_exists": false,
+    "snapshots": [
+      "free"
+    ]
+  },
+  "stderr": "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+  "stdout": ""
+}
