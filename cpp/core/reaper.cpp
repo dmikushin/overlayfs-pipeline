@@ -427,6 +427,8 @@ void SnapshotReaper::trigger() {
     wake_.notify_one();
 }
 
+void SnapshotReaper::cancel() { cancelled_.store(true); }
+
 void SnapshotReaper::stop() {
     {
         std::lock_guard lock(mu_);
@@ -436,7 +438,7 @@ void SnapshotReaper::stop() {
     // Go's local store observes ctx before Walk and each Remove, never while
     // inside its metadata lock. The token provides those same cancellation
     // points; a syscall already inside the local store still completes.
-    cancelled_.store(true);
+    cancel();
     if (thread_.joinable()) {
         thread_.join();
     }
@@ -446,10 +448,10 @@ void SnapshotReaper::run() {
     const auto started = std::chrono::steady_clock::now();
     int walked = 0;
     int removed = 0;
-    // PORTMAP.md "startReaper": this local metadata handle remains until the
-    // NOT-PORTED plugin serve port supplies the socket dial, Stat readiness
-    // probe, shared boot lock, and cleanup-timeout context. open_meta therefore
-    // deliberately does not take open_shared's boot lock.
+    // The reaper dial waits for the plugin `serve` port: only that port can
+    // provide its socket dial, Stat readiness probe, shared boot lock, and
+    // cleanup-timeout context. open_meta therefore deliberately does not take
+    // open_shared's boot lock.
     auto store = SnapshotStore::open_meta(layout_.root);
     if (!store) {
         report_(Level::Error, "reaper: dial plugin", {Attr::str("error", store.error().text)});
@@ -461,6 +463,12 @@ void SnapshotReaper::run() {
             walked = reaped->walked;
             removed = reaped->removed;
         }
+    }
+    // serve() does not join Go's reaper goroutine. Daemon-context cancellation
+    // ends its deferred logger with the process, so no completed-run record is
+    // observable after shutdown interrupted this pass.
+    if (cancelled_.load()) {
+        return;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     report_(Level::Info, "reaper: run finished",

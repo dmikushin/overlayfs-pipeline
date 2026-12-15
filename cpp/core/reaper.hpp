@@ -115,6 +115,8 @@ public:
 
     void start();
     void trigger();
+    /// The daemon shutdown path cancels a running pass at Go's context checks.
+    void cancel();
     void stop();
 
 private:
