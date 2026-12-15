@@ -18,13 +18,49 @@ import time
 
 
 def wait_for(path: pathlib.Path, proc: subprocess.Popen[str]) -> None:
-    for _ in range(400):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
         if path.exists():
             return
         if proc.poll() is not None:
             raise RuntimeError(f"workspaced exited {proc.returncode}")
-        time.sleep(0.005)
-    raise RuntimeError(f"workspaced did not create {path}")
+        time.sleep(0.05)
+    raise RuntimeError(f"workspaced did not create {path} within 60 s")
+
+
+def reaper_lines(stderr: pathlib.Path) -> list[str]:
+    return [line for line in stderr.read_text().splitlines() if "reaper: run finished" in line]
+
+
+def wait_for_reaper_runs(stderr: pathlib.Path, proc: subprocess.Popen[str], expected: int) -> list[str]:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        lines = reaper_lines(stderr)
+        if len(lines) >= expected:
+            return lines
+        if proc.poll() is not None:
+            raise RuntimeError(f"workspaced exited {proc.returncode} before reaper run {expected}")
+        time.sleep(0.05)
+    raise RuntimeError(f"workspaced did not log reaper run {expected} within 60 s")
+
+
+def request_status(client: pathlib.Path, control: pathlib.Path, repo: pathlib.Path,
+                   env: dict[str, str], proc: subprocess.Popen[str]) -> None:
+    deadline = time.monotonic() + 60
+    last = ""
+    while time.monotonic() < deadline:
+        request = subprocess.run(
+            [str(client), "status"], cwd=repo,
+            env=env | {"BUILD_SNAPSHOTTER_CONTROL": str(control)},
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        if request.returncode == 0:
+            return
+        last = request.stderr
+        if proc.poll() is not None:
+            raise RuntimeError(f"workspaced exited {proc.returncode}: {last}")
+        time.sleep(0.05)
+    raise RuntimeError(f"status did not succeed within 60 s: {last}")
 
 
 def main() -> int:
@@ -53,20 +89,32 @@ def main() -> int:
     config_path = out / "config.json"
     config_path.write_text(json.dumps(config) + "\n")
     binary = out / "workspaced"
+    client = out / "workspace"
     build_env = os.environ | {"GO111MODULE": "on"}
     subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=build_env, check=True)
+    subprocess.run(["go", "build", "-o", str(client), "./cmd/workspace"], cwd=repo, env=build_env, check=True)
     with (out / "daemon.stderr").open("w") as stderr:
         proc = subprocess.Popen([str(binary), "daemon", "-config", str(config_path)], cwd=repo,
                                 stdout=subprocess.DEVNULL, stderr=stderr, text=True)
         try:
             wait_for(control, proc)
-            # One complete interval gives Go's initial reaper kick and its ticker
-            # an opportunity to write their own `reaper: run finished` records.
-            time.sleep(2)
+            # The start kick and ticker are two of Go's three triggers.  The
+            # control request supplies the third after the first run completes.
+            start = wait_for_reaper_runs(out / "daemon.stderr", proc, 1)
+            request_status(client, control, repo, build_env, proc)
+            # The ticker may arrive before the request finishes, so four
+            # completed runs prove all three triggers without assigning order
+            # from elapsed wall time.
+            complete = wait_for_reaper_runs(out / "daemon.stderr", proc, 4)
+            (out / "reaper.json").write_text(json.dumps({
+                "start": start[:1], "after_request_or_interval": complete[1:3],
+                "after_request_and_interval": complete[3:4],
+            }, indent=2) + "\n")
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait()
+    print(out / "reaper.json")
     print(out / "daemon.stderr")
     return 0
 

@@ -1364,6 +1364,7 @@ int serve(const ServerOptions &options) {
                     }
                 }
                 std::fputc('\n', stderr);
+                std::fflush(stderr);
             });
         reaper->start();
     }

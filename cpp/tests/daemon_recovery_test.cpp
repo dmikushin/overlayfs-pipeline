@@ -637,6 +637,30 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
         opened->close();
         return !result;
     };
+    auto snapshot_names = [&] {
+        auto opened = ws::SnapshotStore::open_meta(f.s("root"));
+        if (!opened) {
+            return std::string("<open failed: ") + opened.error().text + ">";
+        }
+        std::vector<std::string> names;
+        auto walked = opened->walk([&](const ws::SnapInfo &info) -> std::expected<void, ws::SnapError> {
+            names.push_back(info.name);
+            return {};
+        });
+        opened->close();
+        if (!walked) {
+            return std::string("<walk failed: ") + walked.error().text + ">";
+        }
+        std::sort(names.begin(), names.end());
+        std::string joined;
+        for (const std::string &name : names) {
+            if (!joined.empty()) {
+                joined += ", ";
+            }
+            joined += name;
+        }
+        return joined.empty() ? "<none>" : joined;
+    };
     std::string records;
     auto runs = [&] {
         std::size_t count = 0;
@@ -652,7 +676,7 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
         }
         return runs() >= expected;
     };
-    ASSERT_TRUE(wait_for_run(1)) << records;
+    ASSERT_TRUE(wait_for_run(1)) << "server stderr:\n" << records << "\nsnapshots: " << snapshot_names();
     EXPECT_TRUE(absent(at_start)) << "start kick left the transient snapshot\n" << records;
 
     auto add = [&](const std::string &name) {
