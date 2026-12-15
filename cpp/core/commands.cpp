@@ -3878,17 +3878,33 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
         return "per-job cgroups unavailable under " + service + ": " + why +
                "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
     };
-    const auto read = [](const std::string &path) -> std::expected<std::string, std::string> {
+    const auto path_error = [](std::string_view operation, const std::string &path, int error) {
+        std::string text = std::strerror(error);
+        if (!text.empty() && text.front() >= 'A' && text.front() <= 'Z') {
+            text.front() = static_cast<char>(text.front() - 'A' + 'a');
+        }
+        return std::string(operation) + " " + path + ": " + text;
+    };
+    const auto read = [&](const std::string &path) -> std::expected<std::string, std::string> {
         auto bytes = ovl::sys::stdfs::read(path);
         if (!bytes) {
-            const char *operation = bytes.error() == EISDIR ? "read " : "open ";
-            std::string text = std::strerror(bytes.error());
-            if (!text.empty() && text.front() >= 'A' && text.front() <= 'Z') {
-                text.front() = static_cast<char>(text.front() - 'A' + 'a');
-            }
-            return std::unexpected(std::string(operation) + path + ": " + text);
+            const char *operation = bytes.error() == EISDIR ? "read" : "open";
+            return std::unexpected(path_error(operation, path, bytes.error()));
         }
         return std::string(bytes->begin(), bytes->end());
+    };
+    const auto write = [&](const std::string &path, std::string_view bytes) -> std::expected<void, std::string> {
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            return std::unexpected(path_error("open", path, errno));
+        }
+        const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
+        const int error = errno;
+        ::close(fd);
+        if (wrote < 0) {
+            return std::unexpected(path_error("write", path, error));
+        }
+        return {};
     };
     const std::string controllers_path = join_path(service, "cgroup.controllers");
     auto controllers = read(controllers_path);
@@ -3919,9 +3935,9 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
         }
     }
     const std::string subtree_path = join_path(service, "cgroup.subtree_control");
-    auto wrote = ovl::sys::stdfs::write(subtree_path, "+memory");
+    auto wrote = write(subtree_path, "+memory");
     if (!wrote) {
-        return failing(std::string("enable +memory in cgroup.subtree_control: ") + std::strerror(wrote.error()));
+        return failing("enable +memory in cgroup.subtree_control: " + wrote.error());
     }
     return {};
 }

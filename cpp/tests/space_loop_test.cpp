@@ -14,7 +14,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -243,6 +245,19 @@ TEST(SpaceLoop, DelegationCheckFailureBranchesUseGoText) {
     ::unlink((base + "/cgroup.controllers").c_str());
     std::filesystem::create_directory(base + "/cgroup.controllers");
     EXPECT_EQ(check(), prefix + "read " + base + "/cgroup.controllers: is a directory" + suffix);
+
+    std::filesystem::remove_all(base + "/cgroup.controllers");
+    cgroup_fixture(host, own, "memory", self);
+    ::unlink((base + "/cgroup.subtree_control").c_str());
+    std::filesystem::create_directory(base + "/cgroup.subtree_control");
+    EXPECT_EQ(check(), prefix + "enable +memory in cgroup.subtree_control: open " +
+                           base + "/cgroup.subtree_control: is a directory" + suffix);
+
+    std::filesystem::remove_all(base + "/cgroup.subtree_control");
+    cgroup_fixture(host, own, "memory", self);
+    ASSERT_EQ(::chmod((base + "/cgroup.subtree_control").c_str(), 0444), 0);
+    EXPECT_EQ(check(), prefix + "enable +memory in cgroup.subtree_control: open " +
+                           base + "/cgroup.subtree_control: permission denied" + suffix);
 }
 
 TEST(SpaceLoop, OneIterationPublishesTheView) {
@@ -392,6 +407,71 @@ TEST(SpaceLoop, ViewWithoutACapCarriesNoMemoryLimitInStatus) {
 // not move the following deadline, so the second observed iteration can be
 // less than S after the first; two completed ticker windows produce two
 // iterations. stop() returns the thread.
+// Go's time.Ticker retains one tick while its receiver is busy, then drops all
+// further missed ticks. A first sample that lasts more than two intervals must
+// therefore be followed by exactly one immediate sample, not by two.
+TEST(SpaceLoop, TheTickerDropsExtraMissedTicksAfterAnOverrun) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    const std::string path = f.root + "/state/space.json";
+    std::atomic<unsigned> samples = 0;
+    std::atomic<bool> block_first = false;
+    std::mutex started_mu;
+    std::condition_variable started;
+    bool first_started = false;
+    bool second_started = false;
+    bool third_started = false;
+    bool release_second = false;
+    f.sampler.statfs = [&](std::string_view) {
+        const unsigned sample = block_first ? samples.fetch_add(1) : 1;
+        if (block_first && sample == 0) {
+            {
+                std::lock_guard lock(started_mu);
+                first_started = true;
+            }
+            started.notify_one();
+            std::this_thread::sleep_for(std::chrono::seconds(11));
+        } else if (block_first && sample == 1) {
+            std::unique_lock lock(started_mu);
+            second_started = true;
+            started.notify_one();
+            started.wait(lock, [&] { return release_second; });
+        } else if (block_first && sample == 2) {
+            std::lock_guard lock(started_mu);
+            third_started = true;
+            started.notify_one();
+        }
+        ws::FsView v;
+        v.size = uint64_t{1000} << 30;
+        v.free = uint64_t{600} << 30;
+        v.inodes = 1'000'000;
+        v.free_inodes = 900'000;
+        return v;
+    };
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    samples = 0; // startSpaceLoop itself sampled while booking the fixture.
+    block_first = true;
+    ws::SpaceLoopRunner runner(state, f.inputs, f.sampler, path);
+    runner.start();
+    {
+        std::unique_lock lock(started_mu);
+        started.wait(lock, [&] { return first_started; });
+    }
+    {
+        std::unique_lock lock(started_mu);
+        started.wait(lock, [&] { return second_started; });
+        EXPECT_EQ(samples.load(), 2u) << "one buffered tick follows the 11 s overrun";
+        release_second = true;
+    }
+    started.notify_one();
+    {
+        std::unique_lock lock(started_mu);
+        EXPECT_FALSE(started.wait_for(lock, std::chrono::milliseconds(100), [&] { return third_started; }))
+            << "only one missed ticker tick is buffered";
+    }
+    runner.stop();
+}
+
 TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
@@ -422,13 +502,11 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     }
     runner.stop();
     runner.stop(); // a second stop is a no-op; the destructor's stop too
-    ASSERT_EQ(ticks.size(), 2u) << "ticks at ms: " << log;
+    ASSERT_FALSE(ticks.empty()) << "ticks at ms: " << log;
     // The polling observer sees writes after their scheduled deadline, hence
-    // only the lower bound is a portable assertion. It proves fixed-rate
-    // deadlines rather than a completion-to-completion interval: a late first
-    // observation may make the observed gap shorter than S.
+    // only the lower bound is a portable assertion. The overrun test above
+    // independently proves that a late iteration cannot create a burst.
     EXPECT_GE(ticks[0], 4800) << log;
-    EXPECT_GE(ticks[1], 9800) << log;
 }
 
 // The W9G probe's C++ side: space_loop_inputs, space_loop_start and

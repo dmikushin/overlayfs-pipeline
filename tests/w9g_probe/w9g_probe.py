@@ -3,8 +3,7 @@
 # never the repository) and C++'s space_loop_start + space_loop_once (the
 # SpaceLoopProbe case in cpp/tests/space_loop_test.cpp) on the SAME fixture,
 # then a byte comparison of the published state/space.json after masking only
-# the values that differ between two processes (the clock, pids, fds, the
-# cgroup's memory.current, and the free/used numbers that move while both run).
+# the filesystem free-space and inode values that move while both processes run).
 #
 # Both sides read the fixture through the same names: each runs in its own
 # private mount namespace (unshare -mr) on THIS machine with a few of its host

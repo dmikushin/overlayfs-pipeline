@@ -123,12 +123,16 @@ void SpaceLoopRunner::run() {
     // time.Ticker maintains its cadence independently of the iteration.
     std::unique_lock lock(mu_);
     auto next = std::chrono::steady_clock::now() + kSpaceSampleInterval;
+    bool buffered_tick = false;
     while (!stopping_) {
-        wake_.wait_until(lock, next, [this] { return stopping_; });
-        if (stopping_) {
-            return;
+        if (!buffered_tick) {
+            wake_.wait_until(lock, next, [this] { return stopping_; });
+            if (stopping_) {
+                return;
+            }
+            next += kSpaceSampleInterval;
         }
-        next += kSpaceSampleInterval;
+        buffered_tick = false;
         lock.unlock();
         // The sample is the loop's own reads of the host: not a member's.
         auto once = space_loop_once(state_, inputs_, sampler_, state_path_);
@@ -137,6 +141,11 @@ void SpaceLoopRunner::run() {
             std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
         }
         lock.lock();
+        const auto now = std::chrono::steady_clock::now();
+        while (next <= now) {
+            next += kSpaceSampleInterval;
+            buffered_tick = true;
+        }
     }
 }
 
