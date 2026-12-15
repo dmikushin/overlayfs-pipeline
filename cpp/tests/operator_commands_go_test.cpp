@@ -41,6 +41,7 @@ Result invoke(const std::vector<std::string> &words, const char *cwd = nullptr) 
         if (cwd != nullptr && ::chdir(cwd) != 0) {
             ::_exit(127);
         }
+        ::setenv("GO111MODULE", "on", 1);
         std::vector<char *> argv;
         for (const std::string &word : words) argv.push_back(const_cast<char *>(word.c_str()));
         argv.push_back(nullptr);
