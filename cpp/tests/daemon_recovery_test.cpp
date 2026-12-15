@@ -54,6 +54,7 @@
 #include "core/atomic_write.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/git_source.hpp"
 #include "core/gc_plan.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
@@ -498,6 +499,27 @@ TEST(DaemonRecovery, StoreRecoveryLeavesWhatGoLeaves) {
 // fresh, held, and snapshot-backed lease remain. Go logs the drop to both its
 // audit logger and daemon logger. This direct test isolates the ticker step;
 // RecoveryRunner wires it on each later reap tick.
+TEST(CheckRuntimes, EnforceGitFsyncMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    std::filesystem::create_directories(root);
+    std::filesystem::create_directories(state);
+    std::filesystem::create_directories(projects);
+    ASSERT_EQ(::system(("git init -q --bare " + projects + "/base.git").c_str()), 0);
+    ASSERT_EQ(::system(("git -C " + projects + "/base.git config core.fsync false").c_str()), 0);
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    ws::commands::run_check_runtimes(cfg, nullptr);
+    const auto got = ws::git_capture({"-C", projects + "/base.git", "config", "--get", "core.fsync"});
+    ASSERT_EQ(got.code, 0) << got.err;
+    EXPECT_EQ(got.out, std::string(ws::kGitFsync) + "\n");
+}
+
 TEST(CheckRuntimes, AdoptionLossMatchesGo) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());

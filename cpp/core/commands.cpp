@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <string>
@@ -3732,6 +3733,68 @@ std::string config_refusal_text(const std::string &error) {
 
 // --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --
 
+bool git_fsync_covers(std::string_view value) {
+    bool reference = false;
+    bool loose_object = false;
+    bool pack = false;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        const std::size_t end = value.find(',', start);
+        std::string part(value.substr(start, (end == std::string_view::npos ? value.size() : end) - start));
+        const auto first = part.find_first_not_of(" \t\r\n");
+        const auto last = part.find_last_not_of(" \t\r\n");
+        part = first == std::string::npos ? "" : part.substr(first, last - first + 1);
+        if (part == "all" || part == "committed") {
+            reference = loose_object = pack = true;
+        } else if (part == "objects" || part == "added") {
+            loose_object = pack = true;
+        } else if (part == "reference") {
+            reference = true;
+        } else if (part == "loose-object") {
+            loose_object = true;
+        } else if (part == "pack") {
+            pack = true;
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return reference && loose_object && pack;
+}
+
+void enforce_git_fsync(const EngineConfig &cfg) {
+    if (cfg.projects.empty() || !std::filesystem::exists(cfg.projects)) {
+        return;
+    }
+    std::vector<std::string> repos;
+    for (const auto &entry : std::filesystem::directory_iterator(cfg.projects)) {
+        if (entry.is_directory() && entry.path().filename().string().ends_with(".git")) {
+            repos.push_back(entry.path().string());
+        }
+        if (entry.is_directory() && entry.path().filename().string().ends_with(".modules")) {
+            for (std::filesystem::recursive_directory_iterator nested(entry.path()), end; nested != end; ++nested) {
+                if (nested->is_directory() && nested->path().filename().string().ends_with(".git")) {
+                    repos.push_back(nested->path().string());
+                    nested.disable_recursion_pending();
+                }
+            }
+        }
+    }
+    std::sort(repos.begin(), repos.end());
+    for (const std::string &repo : repos) {
+        const GitCaptured got = git_capture({"config", "--file", repo + "/config", "--get", "core.fsync"});
+        if (got.code == 0 && git_fsync_covers(got.out)) {
+            continue;
+        }
+        const GitCaptured set = git_capture({"config", "--file", repo + "/config", "core.fsync", std::string(kGitFsync)});
+        if (set.code != 0) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"durability: repository without core.fsync not repaired; retried next period\" repo=%s error=%s\n",
+                         repo.c_str(), set.err.c_str());
+        }
+    }
+}
+
 void check_adoption(const EngineConfig &cfg) {
     Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
     const std::string mark = read_trim(adopt_pending_path(layout));
@@ -3799,6 +3862,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     auto entries = ovl::sys::stdfs::read_dir(leases);
     if (!entries || entries->empty()) {
         check_adoption(cfg);
+        enforce_git_fsync(cfg);
         return;
     }
 
@@ -3807,6 +3871,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
         std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: dial\" error=%s\n",
                      store.error().text.c_str());
         check_adoption(cfg);
+        enforce_git_fsync(cfg);
         return;
     }
     std::set<std::string> keys;
@@ -3852,6 +3917,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
         ::close(fd);
     }
     check_adoption(cfg);
+    enforce_git_fsync(cfg);
 }
 
 void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
