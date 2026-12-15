@@ -431,6 +431,11 @@ void SnapshotReaper::cancel() { cancelled_.store(true); }
 
 void SnapshotReaper::abandon() {
     cancel();
+    {
+        std::lock_guard lock(mu_);
+        stopping_ = true;
+    }
+    wake_.notify_one();
     if (thread_.joinable()) {
         thread_.detach();
     }

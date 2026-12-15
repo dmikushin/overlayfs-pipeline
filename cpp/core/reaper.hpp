@@ -103,7 +103,9 @@ std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore 
 /// startReaper: run once at daemon start, after each request, and every interval.
 /// trigger() is non-blocking and coalesces any number of kicks while a run is
 /// pending or active, like reaper.go's one-slot channel. REPORT receives the
-/// Go logger records for each run; shutdown joins before its sink is destroyed.
+/// Go logger records for each run. At daemon shutdown abandon() cancels the pass
+/// and detaches the thread without waiting, as Go's daemon exits without joining
+/// the reaper goroutine; the thread touches only its own copies.
 class SnapshotReaper {
 public:
     using Report = std::function<void(Level, std::string_view, std::vector<Attr>)>;
