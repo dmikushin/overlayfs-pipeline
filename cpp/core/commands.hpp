@@ -93,7 +93,6 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 /// document with a zero sample, which is enough for the keys status copies.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
-<<<<<<< HEAD
 /// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the
 /// store and its quota, the folder records' directory, the delegated service,
 /// setupJobCgroups' refusal (read under inputs.cgroup_paths, the cgroup root a
