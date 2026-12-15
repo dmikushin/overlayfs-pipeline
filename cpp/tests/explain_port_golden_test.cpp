@@ -87,9 +87,15 @@ struct Fixture {
                        R"({"time":"t3","level":"INFO","msg":"picked by snapshot","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
                        R"({"time":"t4","level":"INFO","msg":"not picked: taskfile","train":"alphabet","request":"0123456789ab"})" "\n"
                        R"({"time":"t5","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
+                       R"({"time":"t7","level":"INFO","msg":"client request started","request":"111111111111","peer_uid":"1000","peer_pid":"42","argv":{"command":"up","project":"alpha","args":2,"ref":"000000000002"},"invocation":"start","op":"up"})" "\n"
+                       R"({"time":"t8","level":"INFO","msg":"snapshot committed","request":"111111111111","snapshot":"alpha.2.git-finished","invocation":"publish","op":"up"})" "\n"
+                       R"({"time":"t9","level":"INFO","msg":"client request finished","request":"111111111111","exit":0,"invocation":"finish","op":"up"})" "\n"
+                       R"({"time":"t10","level":"ERROR","msg":"client request refused: paused","error":"paused by operator","request":"222222222222","invocation":"refuse","op":"up"})" "\n"
                        "{not json\n"
                        R"({"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"})" "\n",
                        0640);
+            write_text(dir + "/audit-argv.jsonl",
+                       R"({"ref":"000000000002","argv":["up","-project","alpha","token-secret"]})" "\n", 0640);
         }
         if (unreadable_previous) {
             write_text(dir + "/previous-audit.jsonl", "unreadable\n", 0000);
@@ -377,7 +383,10 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         {"logs-missing", "aaaaaaaaaaae"},          {"logs-old", "aaaaaaaaaaaf"},
         {"logs-transcript", "aaaaaaaaaaa0"},       {"logs-full-argv", "aaaaaaaaaaa1"},
         {"logs-project", "aaaaaaaaaaa2"},          {"logs-previous-unreadable", "aaaaaaaaaaa3"},
-        {"logs-legacy-ref", "aaaaaaaaaaa4"},
+        {"logs-legacy-ref", "aaaaaaaaaaa4"},        {"explain-finished", "aaaaaaaaaaa5"},
+        {"explain-refused", "aaaaaaaaaaa6"},         {"explain-unknown", "aaaaaaaaaaa7"},
+        {"explain-malformed", "aaaaaaaaaaa8"},       {"explain-full-argv", "aaaaaaaaaaa9"},
+        {"explain-transcript", "aaaaaaaaaa10"},
     };
     int equal = 0;
     for (const auto &[name, request_id] : cases) {

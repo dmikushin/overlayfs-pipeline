@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <regex>
 #include <set>
 #include <string>
 #include <utility>
@@ -66,6 +67,7 @@ constexpr int64_t kDefaultLogMaxBytes = 16LL << 20;
 // usage error (exit 2); anything else that fails is exit 1.
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
+constexpr int kExitTemporary = 75;
 
 // g_recorded: the record of this process's failure has been written already
 // (usage_error, or main.go's audit.recorded state for a usage error: Go's
@@ -3034,6 +3036,121 @@ bool engine_log_line(std::string_view line) {
            line.find(" component=workspace ") != std::string_view::npos;
 }
 
+struct RequestSummary {
+    std::string id, who, start, end, phase, outcome, cause, snapshot, exit;
+    std::vector<std::string> words, invocations;
+    const json::Value *argv_object = nullptr;
+    std::size_t records = 0;
+};
+
+/// summarize (explain.go): derive the request's state from its ordered audit records.
+RequestSummary summarize_request(const std::string &id, const std::vector<RecordFields> &records,
+                                 const std::map<std::string, std::vector<std::string>> &full_args) {
+    RequestSummary out;
+    out.id = id;
+    out.records = records.size();
+    std::string last_error, refused_why, client_gone;
+    bool finished = false;
+    for (const RecordFields &fields : records) {
+        const std::string message = field_str(fields, "msg");
+        if (out.start.empty()) {
+            out.start = field_str(fields, "time");
+        }
+        out.end = field_str(fields, "time");
+        const std::string invocation = field_str(fields, "invocation");
+        const std::string op = field_str(fields, "op");
+        const std::string invocation_op = invocation + "/" + op;
+        if (!invocation.empty() && op != "daemon" &&
+            std::find(out.invocations.begin(), out.invocations.end(), invocation_op) == out.invocations.end()) {
+            out.invocations.push_back(invocation_op);
+        }
+        const std::string peer_uid = field_str(fields, "peer_uid");
+        if (!peer_uid.empty() && out.who.empty()) {
+            out.who = "uid " + peer_uid + " pid " + field_str(fields, "peer_pid");
+        }
+        if (out.words.empty() && out.argv_object == nullptr) {
+            if (auto words = record_argv(fields, "argv", &full_args)) {
+                out.words = std::move(*words);
+            }
+            const json::Value *argv = field_of(fields, "argv");
+            if (argv != nullptr && argv->kind() == json::Value::Kind::Object) {
+                out.argv_object = argv;
+            }
+        }
+        if (message.starts_with("build cancelled")) {
+            out.phase = "build";
+        } else if (message == "snapshot committed") {
+            out.phase = "publish";
+            out.snapshot = field_str(fields, "snapshot");
+        } else if (message == "published") {
+            out.phase = "published";
+            const std::string snapshot = field_str(fields, "snapshot");
+            if (!snapshot.empty()) {
+                out.snapshot = snapshot;
+            }
+        } else if (message.starts_with("client request refused")) {
+            out.phase = "admission";
+            refused_why = field_str(fields, "error");
+            if (refused_why.empty()) {
+                refused_why = message;
+            }
+        } else if (field_str(fields, "event") == "client_gone") {
+            client_gone = "the client went away (its connection to the daemon closed) at " + field_str(fields, "time") +
+                          "; the daemon terminated the command";
+        } else if (message == "client request finished") {
+            finished = true;
+            out.exit = field_str(fields, "exit");
+        }
+        if (field_str(fields, "level") == "ERROR" && op != "daemon" &&
+            !std::regex_match(message, std::regex("^(build command: )?exit status [0-9]+$"))) {
+            last_error = message;
+        }
+    }
+    if (!refused_why.empty()) {
+        out.outcome = "refused";
+        out.cause = refused_why;
+    } else if (!client_gone.empty()) {
+        out.outcome = "cancelled: client gone";
+        out.cause = client_gone;
+        if (!out.phase.empty()) {
+            out.outcome += " during " + out.phase;
+        }
+    } else if (!finished) {
+        out.outcome = "unfinished (no terminal record: running, or its daemon stopped)";
+        out.cause = last_error;
+    } else if (out.exit == "0") {
+        out.outcome = "succeeded";
+    } else if (out.exit == std::to_string(kExitTemporary)) {
+        out.outcome = "refused for now";
+        out.cause = last_error;
+    } else {
+        out.outcome = "failed";
+        out.cause = last_error;
+    }
+    if (!out.exit.empty()) {
+        out.outcome += " (exit " + out.exit + ")";
+    }
+    return out;
+}
+
+/// shownCommand (argv.go): either full arguments, their redacted summary, or
+/// the audit object's command/project/count fields.
+std::string shown_command(const RequestSummary &summary, bool full) {
+    if (!summary.words.empty()) {
+        return command_line(summary.words, full);
+    }
+    if (summary.argv_object == nullptr) {
+        return {};
+    }
+    std::string out = go_sprint(*summary.argv_object->field("command"));
+    if (const json::Value *project = summary.argv_object->field("project");
+        project != nullptr && project->kind() == json::Value::Kind::String) {
+        out += " -project " + project->str();
+    }
+    const json::Value *count = summary.argv_object->field("args");
+    return out + " (" + (count == nullptr ? std::string() : go_sprint(*count)) + " arguments; -full-argv shows them)";
+}
+
 /// logsOfRequest (explain.go): every audit record of request ID (command
 /// lines redacted unless FULL), then its transcript.
 int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
@@ -3374,6 +3491,123 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
 }
 
 
+// explain (main.go:485-486, explain.go): summarize one request, or all requests
+// whose records mention one full commit id. It is read-only unless -full-argv
+// deliberately discloses service-only argv data.
+int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const FlagSet flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
+    if (flags.help) {
+        return 0;
+    }
+    if (!flags.error.empty()) {
+        return command_usage_error("explain", flags.error);
+    }
+    if (flags.positional.size() != 1 || !(request_id_ok(flags.positional[0]) || oid_pattern(flags.positional[0]))) {
+        return command_usage_error("explain", "explain takes one request id (12 hex digits), or one full commit id");
+    }
+    const std::string key = flags.positional[0];
+    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    std::map<std::string, std::vector<std::string>> full_args;
+    if (full) {
+        g_log_cfg = const_cast<EngineConfig *>(&cfg);
+        auto filled = full_argv(cfg);
+        if (!filled) {
+            return fail_with("explain -full-argv: " + filled.error());
+        }
+        full_args = std::move(*filled);
+        logger_warn("full argv disclosed", {{"event", "full_argv"}, {"subject", key}});
+    } else if (auto filled = full_argv(cfg)) {
+        full_args = std::move(*filled);
+    }
+    std::map<std::string, std::vector<RecordFields>> by_id;
+    std::vector<std::string> carried;
+    auto read = read_audit(cfg, [&](const RecordFields &fields) {
+        const std::string id = field_str(fields, "request");
+        if (id.empty()) {
+            return;
+        }
+        by_id[id].push_back(fields);
+        if (key.size() > 12 && value_mentions(json::Value::object(fields), key) &&
+            std::find(carried.begin(), carried.end(), id) == carried.end()) {
+            carried.push_back(id);
+        }
+    });
+    if (!read) {
+        return fail_with("explain: " + read.error());
+    }
+    for (const std::string &note : *read) {
+        write_fd(STDOUT_FILENO, "note: " + note + "\n");
+    }
+    auto redact = [&](std::vector<RecordFields> &records) {
+        if (full) {
+            return;
+        }
+        std::vector<std::string> argv;
+        for (const RecordFields &fields : records) {
+            if (auto words = record_argv(fields, "argv", &full_args)) {
+                argv = std::move(*words);
+                break;
+            }
+        }
+        const auto secrets = dedent_argv(argv);
+        for (RecordFields &fields : records) {
+            for (auto &[name, value] : fields) {
+                if (free_text_field(name)) {
+                    redact_value(value, secrets);
+                }
+            }
+        }
+    };
+    if (key.size() == 12) {
+        auto it = by_id.find(key);
+        if (it == by_id.end()) {
+            return fail_with("explain: no audit record of request " + key + " in " + cfg.log_file + " (rotated files included)");
+        }
+        redact(it->second);
+        const RequestSummary summary = summarize_request(key, it->second, full_args);
+        const auto line = [](std::string_view name, const std::string &value) {
+            if (!value.empty()) {
+                write_fd(STDOUT_FILENO, std::string(name) + std::string(12 - name.size(), ' ') + value + "\n");
+            }
+        };
+        line("request", summary.id);
+        line("who", summary.who);
+        line("when", summary.start + " .. " + summary.end);
+        line("command", shown_command(summary, full));
+        line("phase", summary.phase);
+        line("outcome", summary.outcome);
+        line("cause", summary.cause);
+        line("snapshot", summary.snapshot);
+        std::string invocations;
+        for (const std::string &item : summary.invocations) {
+            if (!invocations.empty()) invocations += " ";
+            invocations += item;
+        }
+        line("processes", invocations);
+        line("log", std::string(kProgramName) + " logs " + summary.id + " (" + std::to_string(summary.records) + " audit records)");
+        return 0;
+    }
+    if (carried.empty()) {
+        return fail_with("explain: no request in " + cfg.log_file + " (rotated files included) carried " + key);
+    }
+    if (carried.size() > 20) {
+        write_fd(STDOUT_FILENO, "commit " + key + ": " + std::to_string(carried.size()) + " requests, the last 20 shown\n");
+        carried.erase(carried.begin(), carried.end() - 20);
+    } else {
+        write_fd(STDOUT_FILENO, "commit " + key + ": " + std::to_string(carried.size()) + " requests\n");
+    }
+    for (const std::string &id : carried) {
+        auto &records = by_id[id];
+        redact(records);
+        const RequestSummary summary = summarize_request(id, records, full_args);
+        std::string line = id + " " + summary.start + " " + summary.who + " | " + shown_command(summary, full) + " | " + summary.outcome;
+        if (!summary.cause.empty()) line += " | cause: " + summary.cause;
+        if (!summary.snapshot.empty()) line += " | snapshot " + summary.snapshot;
+        write_fd(STDOUT_FILENO, line + "\n");
+    }
+    return 0;
+}
+
 // The operator's `sweep` as a request child runs it (control_sweep.hpp): the
 // command line with the daemon's `-config FILE` already in it, its names and
 // result line on stdout, its refusal record on stderr, and its exit code.
@@ -3432,7 +3666,7 @@ int request_main(int argc, char **argv) {
     // revealing argv is itself an audited disclosure.
     g_log_cfg = nullptr;
     const bool read_only = command == "status" || command == "ps" || command == "list" ||
-                           command == "head" || command == "config" || command == "logs";
+                           command == "head" || command == "config" || command == "logs" || command == "explain";
     if (!read_only) {
         g_log_cfg = &*cfg;
     }
@@ -3460,6 +3694,8 @@ int request_main(int argc, char **argv) {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
         code = cmd_logs(*cfg, args);
+    } else if (command == "explain") {
+        code = cmd_explain(*cfg, args);
     } else if (command == "sweep") {
         // The operator's sweep (W8A, control_sweep.hpp): its run writes the
         // request's records itself, so main.go's deferred func logs nothing
@@ -3489,7 +3725,7 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "sweep";
+           name == "logs" || name == "explain" || name == "sweep";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
