@@ -115,6 +115,8 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "store-recovery\treset\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-recovery\tquota\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-recovery\tid\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-adoption\tadopt-recorded\t" + store + "\tcommands.cpp:ws::commands::check_adoption\n"
+        "store-restore\trestore-started\t" + store + "\tcommands.cpp:ws::commands::run_check_runtimes\n"
         "daemon-purge\tstoreid-pending\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tpurge-journaled\t" + env + "\tproject.cpp:ws::project_down\n"

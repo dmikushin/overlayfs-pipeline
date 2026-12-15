@@ -30,6 +30,8 @@ std::vector<JournalPoint> journal_points() {
         {"store-recovery", "reset", store, "store_loss.cpp:ws::recover_store"},
         {"store-recovery", "quota", store, "store_loss.cpp:ws::recover_store"},
         {"store-recovery", "id", store, "store_loss.cpp:ws::recover_store"},
+        {"store-adoption", "adopt-recorded", store, "commands.cpp:ws::commands::check_adoption"},
+        {"store-restore", "restore-started", store, "commands.cpp:ws::commands::run_check_runtimes"},
         {"daemon-purge", "storeid-pending", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "storeid-store", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "purge-journaled", env, "project.cpp:ws::project_down"},

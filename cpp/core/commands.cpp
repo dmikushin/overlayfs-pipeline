@@ -26,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <string>
@@ -43,6 +44,7 @@
 #include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
+#include "core/killpoint.hpp"
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
 #include "core/project.hpp"
@@ -4327,14 +4329,20 @@ void enforce_git_fsync(const EngineConfig &cfg) {
         return;
     }
     std::vector<std::string> repos;
+    auto keep_repo = [&](const std::filesystem::path &repo) {
+        std::error_code error;
+        if (std::filesystem::is_regular_file(repo / "config", error)) {
+            repos.push_back(repo.string());
+        }
+    };
     for (const auto &entry : std::filesystem::directory_iterator(cfg.projects)) {
         if (entry.is_directory() && entry.path().filename().string().ends_with(".git")) {
-            repos.push_back(entry.path().string());
+            keep_repo(entry.path());
         }
         if (entry.is_directory() && entry.path().filename().string().ends_with(".modules")) {
             for (std::filesystem::recursive_directory_iterator nested(entry.path()), end; nested != end; ++nested) {
                 if (nested->is_directory() && nested->path().filename().string().ends_with(".git")) {
-                    repos.push_back(nested->path().string());
+                    keep_repo(nested->path());
                     nested.disable_recursion_pending();
                 }
             }
@@ -4348,9 +4356,13 @@ void enforce_git_fsync(const EngineConfig &cfg) {
         }
         const GitCaptured set = git_capture({"config", "--file", repo + "/config", "core.fsync", std::string(kGitFsync)});
         if (set.code != 0) {
+            const std::string error = "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": " + set.err;
             std::fprintf(stderr, "component=workspaced level=ERROR msg=\"durability: repository without core.fsync not repaired; retried next period\" repo=%s error=%s\n",
-                         repo.c_str(), set.err.c_str());
+                         repo.c_str(), error.c_str());
+            continue;
         }
+        std::fprintf(stderr, "component=workspaced level=WARN msg=\"durability: core.fsync was missing and is now set\" repo=%s core.fsync=%s\n",
+                     repo.c_str(), std::string(kGitFsync).c_str());
     }
 }
 
@@ -4405,13 +4417,94 @@ void check_adoption(const EngineConfig &cfg) {
                              appended.error().to_string().c_str());
                 return;
             }
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"store lost: the store had no id and projects recorded up lack their generation\" time=%s projects=%s\n",
+                         when.c_str(), loss.projects.front().c_str());
         }
     }
+    testhook::die_store("adopt-recorded");
     if (::unlink(adopt_pending_path(layout).c_str()) != 0 && errno != ENOENT) {
         std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=%s\n",
                      ovl::sys::stdfs::io_error_text(errno).c_str());
     }
 }
+
+namespace {
+
+// Go's restorer.state: persisted series are adopted once per daemon state
+// directory, then running/backoff decisions survive later maintenance ticks.
+struct RestoreSeries {
+    RestoreState state;
+    bool running = false;
+};
+std::mutex restore_series_mutex;
+std::map<std::string, std::map<std::string, RestoreSeries>> restore_series;
+std::set<std::string> restore_series_loaded;
+std::map<std::string, std::string> broken_project_errors;
+
+void adopt_restore_series(const Layout &layout) {
+    std::lock_guard lock(restore_series_mutex);
+    if (!restore_series_loaded.insert(layout.state).second) {
+        return;
+    }
+    for (const auto &[name, state] : load_restores(layout).series) {
+        restore_series[layout.state].emplace(name, RestoreSeries{state});
+    }
+}
+
+bool restore_busy(const Layout &layout, std::string_view name, int64_t now) {
+    std::lock_guard lock(restore_series_mutex);
+    const auto state_dir = restore_series.find(layout.state);
+    if (state_dir == restore_series.end()) {
+        return false;
+    }
+    const auto series = state_dir->second.find(std::string(name));
+    return series != state_dir->second.end() &&
+           (series->second.running || (!series->second.state.failed.empty() && now < series->second.state.next));
+}
+
+void forget_restore_series(const Layout &layout, std::string_view name) {
+    bool had = false;
+    {
+        std::lock_guard lock(restore_series_mutex);
+        auto state_dir = restore_series.find(layout.state);
+        if (state_dir != restore_series.end()) {
+            had = state_dir->second.erase(std::string(name)) != 0;
+        }
+    }
+    if (had) {
+        (void)persist_restore(layout, name, nullptr);
+    }
+}
+
+RestoreState start_restore_series(const Layout &layout, std::string_view name, int64_t now, int32_t now_nanos) {
+    std::lock_guard lock(restore_series_mutex);
+    RestoreSeries &series = restore_series[layout.state][std::string(name)];
+    if (series.state.attempts == 0) {
+        series.state.since = now;
+        series.state.since_nanos = now_nanos;
+    }
+    series.running = true;
+    ++series.state.attempts;
+    (void)persist_restore(layout, name, &series.state);
+    return series.state;
+}
+
+bool skip_broken_project(std::string_view pass, std::string_view name, const IoError &error) {
+    if (error.errno_value == ENOENT) {
+        return true;
+    }
+    std::lock_guard lock(restore_series_mutex);
+    auto [at, inserted] = broken_project_errors.emplace(std::string(name), error.to_string());
+    if (!inserted && at->second == error.to_string()) {
+        return true;
+    }
+    at->second = error.to_string();
+    std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served\" project=%.*s pass=%.*s error=%s\n",
+                 static_cast<int>(name.size()), name.data(), static_cast<int>(pass.size()), pass.data(), error.to_string().c_str());
+    return true;
+}
+
+} // namespace
 
 void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     // dropStaleLeases is deliberately before every later checkRuntimes step.
@@ -4481,12 +4574,12 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
         return;
     }
     const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
+    adopt_restore_series(layout);
     const ProjectConfig project_cfg = project_config_of(cfg);
     for (const std::string &name : names) {
         auto project = load_project(project_cfg, name);
         if (!project) {
-            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load\" project=%s pass=runtime-check error=%s\n",
-                         name.c_str(), project.error().to_string().c_str());
+            skip_broken_project("runtime check", name, project.error());
             if (auto shown = show_runtime(layout, name, "state unknown", project.error().to_string(),
                                           std::chrono::system_clock::now());
                 !shown) {
@@ -4496,6 +4589,11 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
             continue;
         }
         if (project->down || project->file.path.empty()) {
+            continue;
+        }
+        const auto check_now = std::chrono::system_clock::now();
+        const auto check_seconds = std::chrono::duration_cast<std::chrono::seconds>(check_now.time_since_epoch()).count();
+        if (restore_busy(layout, name, check_seconds)) {
             continue;
         }
         auto missing = missing_runtime(project_cfg, *project);
@@ -4511,6 +4609,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
             continue;
         }
         if (missing->missing.empty()) {
+            forget_restore_series(layout, name);
             if (auto shown = show_runtime(layout, name, "up", "", std::chrono::system_clock::now()); !shown) {
                 std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=up path=%s error=%s\n",
                              name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
@@ -4520,20 +4619,18 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
         if (project->file.restart == "unless-stopped") {
             const auto now = std::chrono::system_clock::now();
             const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-            RestoreState restoring;
-            restoring.since = since / 1000000000LL;
-            restoring.since_nanos = static_cast<int32_t>(since % 1000000000LL);
-            restoring.attempts = 1;
-            // Go's startRestore persists its series before recording the
-            // restore-started kill point and showing the restoring state.
-            (void)persist_restore(layout, name, &restoring);
+            const RestoreState restoring = start_restore_series(layout, name, since / 1000000000LL,
+                                                                 static_cast<int32_t>(since % 1000000000LL));
+            // Go's startRestore persists its adopted series before this point;
+            // superviseRestore remains intentionally unported after it.
+            testhook::die_store("restore-started");
             if (auto shown = show_runtime(layout, name, "restoring", missing->missing, now);
                 !shown) {
                 std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=restoring path=%s error=%s\n",
                              name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
             }
-            std::fprintf(stderr, "component=workspaced level=WARN msg=\"restoring the project's runtime (restart policy)\" project=%s missing=%s attempt=1\n",
-                         name.c_str(), missing->missing.c_str());
+            std::fprintf(stderr, "component=workspaced level=WARN msg=\"restoring the project's runtime (restart policy)\" project=%s missing=%s attempt=%d\n",
+                         name.c_str(), missing->missing.c_str(), restoring.attempts);
             // Boundary: Go's startRestore now invokes superviseRestore. That
             // function has no C++ port, so this loop deliberately starts none.
             continue;
@@ -4588,6 +4685,9 @@ RecoveryRunner::~RecoveryRunner() { stop(); }
 void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds interval) {
     panic_ = std::move(panic);
     interval_ = interval;
+    // Go's successful start attempt checks runtimes before serving; its
+    // recovery pass starts later in startMaintenance.
+    run_check_runtimes(cfg_, audit_);
     // startMaintenance: recoveryPass(ctx, cfg) before the ticker, then one
     // per tick. The first pass is here, on the caller's thread, so nothing
     // that started after it (a request) can run before it.
