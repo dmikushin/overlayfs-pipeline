@@ -430,21 +430,26 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         run.stderr_text += std::string(kProgram) + ": request " + request + " (explain: " + std::string(kProgram) +
                             " explain " + request + ")\n";
     }
+    std::unique_ptr<AuditSession> audit;
+    if (!cfg->log_file.empty()) {
+        LogConfig log_config;
+        log_config.log_file = cfg->log_file;
+        log_config.state_dir = cfg->state;
+        log_config.log_max_bytes = cfg->log_max_bytes;
+        log_config.log_keep = static_cast<int>(cfg->log_keep);
+        log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
+        LogIdentity identity{std::string(kProgramName), "sweep", request, invocation, sysx::get_pid(), true};
+        if (auto opened = AuditSession::open(std::move(log_config), "sweep", std::move(identity))) {
+            audit = std::move(*opened);
+        }
+    }
     auto fail = [&](const Fault &fault) {
         const int code = exit_code_of(fault);
         run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
                                      {{"exit", std::to_string(code)}});
-        if (!cfg->log_file.empty()) {
-            LogConfig log_config;
-            log_config.log_file = cfg->log_file;
-            log_config.state_dir = cfg->state;
-            log_config.log_max_bytes = cfg->log_max_bytes;
-            log_config.log_keep = static_cast<int>(cfg->log_keep);
-            log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
-            if (auto audit = AuditSession::open(std::move(log_config), "sweep")) {
-                (*audit)->record(Level::Error, fault.text, {Attr::integer("exit", code)});
-                (*audit)->flush();
-            }
+        if (audit) {
+            audit->record(Level::Error, fault.text, {Attr::integer("exit", code)});
+            audit->flush();
         }
         run.code = code;
         return run;
@@ -482,10 +487,32 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         // error record below.
         result.logs = swept.error().logs;
     }
-    // The sweep's own records on stderr, in the order the sweep made them
-    // (gc.go:266, 300, 308, 313, 323, 333, 347), each a full slog line.
+    // The sweep's own records go to stderr and the request audit in the order
+    // gc.go emits them (266, 300, 308, 313, 323, 333, 347).
     for (const GcSweepLog &record : result.logs) {
         run.stderr_text += slog_line(record.level, record.msg, request, invocation, record.attrs);
+        if (audit) {
+            Level level = Level::Info;
+            if (record.level == "WARN") {
+                level = Level::Warn;
+            } else if (record.level == "ERROR") {
+                level = Level::Error;
+            }
+            std::vector<Attr> attrs;
+            attrs.reserve(record.attrs.size());
+            for (const auto &[key, value] : record.attrs) {
+                if (key == "apply") {
+                    attrs.push_back(Attr::boolean(key, value == "true"));
+                } else if (key == "kept" || key == "eligible" || key == "removed" || key == "failed" ||
+                           key == "left" || key == "leases_removed" || key == "count" ||
+                           key == "sweep_timeout_seconds") {
+                    attrs.push_back(Attr::integer(key, std::stoll(value)));
+                } else {
+                    attrs.push_back(Attr::str(key, value));
+                }
+            }
+            audit->record(level, record.msg, std::move(attrs));
+        }
     }
     // main.go:540-544: the first batch's plan names go out first, one per
     // line, whatever the outcome (a refusal that stopped the sweep still
@@ -500,6 +527,9 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
                   flags.bools.count("apply") != 0 && flags.bools.at("apply") ? "true" : "false");
     run.stdout_text += line;
     if (swept) {
+        if (audit) {
+            audit->flush();
+        }
         run.code = 0;
         return run;
     }

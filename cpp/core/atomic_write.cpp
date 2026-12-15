@@ -9,14 +9,13 @@
 #include <fcntl.h>
 
 #include <cerrno>
-#include <cctype>
-#include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <random>
 #include <string>
 
 #include "core/killpoint.hpp"
+#include "core/path_util.hpp"
 #include "sys/io.hpp"
 #include "sys/mod.hpp"
 #include "sys/stdfs.hpp"
@@ -27,14 +26,6 @@ namespace {
 
 std::expected<void, IoError> fail(int errno_value, std::string text = {}) {
     return std::unexpected(IoError{errno_value, std::move(text)});
-}
-
-std::string path_error(std::string_view operation, const std::string &path, int error) {
-    std::string text = std::strerror(error);
-    if (!text.empty()) {
-        text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
-    }
-    return std::string(operation) + " " + path + ": " + text;
 }
 
 // The temporary's suffix: kTempDigits random decimal digits.
@@ -64,7 +55,7 @@ std::expected<ovl::sys::UniqueFd, IoError> create_temp(std::string &name) {
             return std::move(*fd);
         }
         if (fd.error() != EEXIST) {
-            return std::unexpected(IoError{fd.error(), path_error("open", name, fd.error())});
+            return std::unexpected(IoError{fd.error(), go_path_error("open", name, fd.error())});
         }
         name.resize(stem);
     }
@@ -122,7 +113,7 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
     auto abandon = [&name, &fd](std::string_view operation, int errno_value) -> std::expected<void, IoError> {
         fd.reset();
         (void)ovl::sys::stdfs::remove_file(name);
-        return fail(errno_value, path_error(operation, name, errno_value));
+        return fail(errno_value, go_path_error(operation, name, errno_value));
     };
 
     // Mode: the temp file is created 0600, as os.CreateTemp does; a wider mode
@@ -143,7 +134,7 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
     if (::close(raw) != 0) {
         const int close_errno = errno;
         (void)ovl::sys::stdfs::remove_file(name);
-        return fail(close_errno, path_error("close", name, close_errno));
+        return fail(close_errno, go_path_error("close", name, close_errno));
     }
 
     WS_KILL_POINT("atomic-temp");
@@ -157,13 +148,13 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
     if (auto r = ovl::sys::stdfs::rename(name, path); !r) {
         fd.reset();
         (void)ovl::sys::stdfs::remove_file(name);
-        return fail(r.error(), path_error("rename", name, r.error()));
+        return fail(r.error(), go_path_error("rename", name, r.error()));
     }
     // The rename is published. A failed directory fsync is still reported: a
     // crash now may lose the name, although the file itself is the new one.
     if (auto d = ovl::sys::sync_dir(dir); !d) {
         const int error = d.error().err;
-        return std::unexpected(IoError{error, path_error("sync", dir, error)});
+        return std::unexpected(IoError{error, go_path_error("sync", dir, error)});
     }
     return {};
 }
