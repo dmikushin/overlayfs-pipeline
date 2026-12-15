@@ -25,6 +25,7 @@
 #include <cstring>
 #include <fstream>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -482,6 +483,61 @@ Captured run_exec(const std::string &program, const std::vector<std::string> &ar
     return {code, out};
 }
 
+struct RecordedRequest {
+    bool accepted = false;
+    std::vector<std::string> argv;
+};
+
+RecordedRequest record_request(int listen_fd) {
+    RecordedRequest recorded;
+    const int fd = ::accept(listen_fd, nullptr, nullptr);
+    if (fd < 0) {
+        return recorded;
+    }
+    recorded.accepted = true;
+    std::string line;
+    char byte = 0;
+    while (::read(fd, &byte, 1) == 1 && byte != '\n') {
+        line.push_back(byte);
+    }
+    const auto request = ws::json::parse(line);
+    if (request.has_value()) {
+        const ws::json::Value *field = request->field("argv");
+        if (field != nullptr && field->is_array()) {
+            for (const ws::json::Value &arg : field->array()) {
+                recorded.argv.push_back(arg.str());
+            }
+        }
+    }
+    const char reply[] = "{\"exit\":0}\n";
+    const ssize_t sent = ::send(fd, reply, sizeof reply - 1, MSG_NOSIGNAL);
+    (void)sent;
+    ::close(fd);
+    return recorded;
+}
+
+struct RequestRun {
+    Captured process;
+    RecordedRequest request;
+};
+
+RequestRun record_program_request(const std::string &program, const std::vector<std::string> &args,
+                                  const std::vector<std::string> &env, const std::string &dir) {
+    const std::string socket = dir + "/record.sock";
+    const int listen_fd = listen_temp(socket);
+    if (listen_fd < 0) {
+        return {{127, "listen " + socket}, {}};
+    }
+    RecordedRequest request;
+    std::thread recorder([&] { request = record_request(listen_fd); });
+    std::vector<std::string> full_env = env;
+    full_env.push_back(std::string(ws::control::kControlEnv) + "=" + socket);
+    Captured process = run_exec(program, args, full_env, {});
+    recorder.join();
+    ::close(listen_fd);
+    return {std::move(process), std::move(request)};
+}
+
 std::vector<pid_t> descendants(pid_t pid) {
     std::vector<pid_t> out;
     std::vector<pid_t> stack{pid};
@@ -729,6 +785,58 @@ TEST(ControlClient, ProgramRelays137) {
     peer.join();
     ::close(listen_fd);
     EXPECT_EQ(got.code, 137) << got.out;
+}
+
+TEST(ControlClient, ClientArgvMatchesGoClient) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string go_workspace = dir.path() + "/workspace";
+    const std::string go_workspaced = dir.path() + "/workspaced";
+    std::vector<std::string> go_env = {"GO111MODULE=on"};
+    for (const char *key : {"PATH", "HOME", "GOCACHE", "GOPATH", "GOROOT", "GOPROXY", "GOSUMDB"}) {
+        if (const char *value = std::getenv(key); value != nullptr && value[0] != '\0') {
+            go_env.push_back(std::string(key) + "=" + value);
+        }
+    }
+    ASSERT_EQ(run_exec("/usr/bin/go", {"build", "-o", go_workspace, "./cmd/workspace"}, go_env, WS_REPO).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/go", {"build", "-o", go_workspaced, "./cmd/workspaced"}, go_env, WS_REPO).code, 0);
+
+    struct Case {
+        const char *name;
+        std::vector<std::string> argv;
+        const std::string *go;
+    };
+    const std::vector<Case> cases = {
+        {"down-positional", {"down", "alpha"}, &go_workspaced},
+        {"down-flag", {"down", "-project", "alpha"}, &go_workspaced},
+        {"down-multiple-positionals-refusal", {"down", "alpha", "beta"}, &go_workspaced},
+        {"down-double-dash-refusal", {"down", "--", "alpha"}, &go_workspaced},
+        {"config-positional", {"config", "alpha"}, &go_workspace},
+        {"config-multiple-positionals-refusal", {"config", "alpha", "beta"}, &go_workspace},
+        {"config-double-dash-refusal", {"config", "--", "alpha"}, &go_workspace},
+        {"logs-project", {"logs", "alpha"}, &go_workspaced},
+        {"logs-request", {"logs", "0123456789ab"}, &go_workspaced},
+        {"logs-uppercase-project", {"logs", "0123456789AB"}, &go_workspaced},
+        {"logs-multiple-projects-refusal", {"logs", "alpha", "beta"}, &go_workspaced},
+        {"logs-request-and-project-refusal", {"logs", "0123456789ab", "alpha"}, &go_workspaced},
+        {"status-verbatim", {"status", "-json"}, &go_workspace},
+    };
+    int equal = 0;
+    for (const Case &c : cases) {
+        const RequestRun go = record_program_request(*c.go, c.argv, {}, dir.path());
+        ASSERT_EQ(go.process.code, 0) << c.name << " " << go.process.out;
+        ASSERT_TRUE(go.request.accepted) << c.name;
+        std::vector<std::string> cpp_args{"--"};
+        cpp_args.insert(cpp_args.end(), c.argv.begin(), c.argv.end());
+        const RequestRun cpp = record_program_request(WS_CLIENT, cpp_args, {}, dir.path());
+        ASSERT_EQ(cpp.process.code, 0) << c.name << " " << cpp.process.out;
+        ASSERT_TRUE(cpp.request.accepted) << c.name;
+        EXPECT_EQ(cpp.request.argv, go.request.argv) << c.name;
+        if (cpp.request.argv == go.request.argv) {
+            ++equal;
+        }
+    }
+    EXPECT_EQ(equal, static_cast<int>(cases.size()));
 }
 
 TEST(ControlClient, CorpusAgainstCppServer) {

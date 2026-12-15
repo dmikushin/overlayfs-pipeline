@@ -20,6 +20,7 @@
 #include "core/json_go.hpp"
 #include "core/project.hpp"
 #include "core/killpoint.hpp"
+#include "core/audit.hpp"
 #include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
@@ -127,12 +128,12 @@ LossRecord loss_from_json(const json::Value &value) {
 void read_recovery_quota(const Layout &layout) {
     auto fs = ovl::sys::statfs(layout.root);
     if (!fs) {
-        note("ERROR", std::string("store recovery: quota check fails closed until it is restored: statfs ") +
+        note_from(kProgramName, "ERROR", std::string("store recovery: quota check fails closed until it is restored: statfs ") +
                           layout.root + ": " + fs.error().to_string());
         return;
     }
     const uint64_t avail = static_cast<uint64_t>(fs->f_bavail) * static_cast<uint64_t>(fs->f_bsize);
-    note("INFO", "store recovery: quota read checked=false limit_bytes=0 avail_bytes=" + std::to_string(avail));
+    note_from(kProgramName, "INFO", "store recovery: quota read checked=false limit_bytes=0 avail_bytes=" + std::to_string(avail));
 }
 
 } // namespace
@@ -216,7 +217,7 @@ std::expected<void, IoError> finish_store_id(const Layout &layout) {
         if (auto wrote = atomic_write(recorded_id_path(layout), pending + "\n"); !wrote) {
             return wrap(wrote.error(), "record store id: ");
         }
-        note("WARN", "store id write interrupted earlier; finished store_id=" + pending);
+        note_from(kProgramName, "WARN", "store id write interrupted earlier; finished store_id=" + pending);
     }
     auto removed = ovl::sys::stdfs::remove_file(pending_id_path(layout));
     if (!removed) {
@@ -235,7 +236,7 @@ std::expected<void, IoError> reset_boot(const Layout &layout) {
         return {};
     }
     if (recorded.empty()) {
-        note("WARN", "no boot id recorded: per-boot state kept as it is (its holders may be alive); "
+        note_from(kProgramName, "WARN", "no boot id recorded: per-boot state kept as it is (its holders may be alive); "
                      "recording this boot boot_id=" +
                          *boot);
         if (auto made = mkdir_all_0700(layout.state); !made) {
@@ -246,7 +247,7 @@ std::expected<void, IoError> reset_boot(const Layout &layout) {
         }
         return {};
     }
-    note("INFO", "new boot: clearing the previous boot's leases, mount points and admission counter "
+    note_from(kProgramName, "INFO", "new boot: clearing the previous boot's leases, mount points and admission counter "
                  "recorded_boot_id=" +
                      recorded + " boot_id=" + *boot);
     const std::string admissions = join_path(layout.state, "admissions");
@@ -262,7 +263,7 @@ std::expected<void, IoError> reset_boot(const Layout &layout) {
         for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
             auto removed = remove_path(entry.path);
             if (!removed) {
-                note("WARN", "boot reset: state entry left in place path=" + entry.path + " error=" +
+                note_from(kProgramName, "WARN", "boot reset: state entry left in place path=" + entry.path + " error=" +
                                  ovl::sys::stdfs::io_error_text(removed.error()));
             }
         }
@@ -285,7 +286,7 @@ std::vector<std::string> projects_up(const Layout &layout) {
     }
     auto entries = ovl::sys::stdfs::read_dir(layout.projects);
     if (!entries) {
-        note("WARN", "store-loss record: list projects error=" + ovl::sys::stdfs::io_error_text(entries.error()));
+        note_from(kProgramName, "WARN", "store-loss record: list projects error=" + ovl::sys::stdfs::io_error_text(entries.error()));
         return up;
     }
     std::vector<std::string> names;
@@ -303,33 +304,33 @@ std::vector<std::string> projects_up(const Layout &layout) {
     std::sort(names.begin(), names.end());
     for (const std::string &name : names) {
         if (!project_name_ok(name)) {
-            note("ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+            note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
             continue;
         }
         auto data = ovl::sys::stdfs::read_to_string(join_path(layout.projects, name + ".json"));
         if (!data) {
             if (data.error() != ENOENT) {
-                note("ERROR", "stored project skipped: it does not load project=" + name +
+                note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name +
                                   " pass=store-loss record error=" + ovl::sys::stdfs::io_error_text(data.error()));
             }
             continue;
         }
         auto parsed = json::parse(*data);
         if (!parsed || !parsed->is_object()) {
-            note("ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+            note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
             continue;
         }
         bool down = false;
         if (const json::Value *field = parsed->field("down"); field != nullptr) {
             if (field->kind() != json::Value::Kind::Bool) {
-                note("ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+                note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
                 continue;
             }
             down = field->boolean();
         }
         const json::Value *file = parsed->field("file");
         if (file == nullptr || file->kind() != json::Value::Kind::String || file->str().empty()) {
-            note("ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+            note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
             continue;
         }
         if (!down) {
@@ -366,12 +367,12 @@ std::expected<std::vector<LossRecord>, IoError> read_losses(const Layout &layout
         }
         auto parsed = json::parse(line);
         if (!parsed || !parsed->is_object()) {
-            note("WARN", "store-loss journal: unreadable line skipped path=" + path +
+            note_from(kProgramName, "WARN", "store-loss journal: unreadable line skipped path=" + path +
                              " line=" + std::to_string(line_no));
         } else if (const json::Value *projects = parsed->field("projects");
                    projects != nullptr && !projects->is_array() && !projects->is_null()) {
             // encoding/json rejects a non-array projects field. null is a nil slice.
-            note("WARN", "store-loss journal: unreadable line skipped path=" + path +
+            note_from(kProgramName, "WARN", "store-loss journal: unreadable line skipped path=" + path +
                              " line=" + std::to_string(line_no));
         } else {
             out.push_back(loss_from_json(*parsed));
@@ -391,7 +392,7 @@ std::expected<void, IoError> append_loss(const Layout &layout, const LossRecord 
     }
     LossRecord rec = incoming;
     if (!losses->empty() && rec.time < losses->back().time) {
-        note("WARN", "store-loss record older than the journal's last; recorded at the last one's time time=" +
+        note_from(kProgramName, "WARN", "store-loss record older than the journal's last; recorded at the last one's time time=" +
                          rec.time + " last=" + losses->back().time);
         rec.observed_time = rec.time;
         rec.time = losses->back().time;
@@ -439,7 +440,7 @@ std::expected<void, IoError> recover_store(const Layout &layout) {
     if (recorded.empty() || recorded != current) {
         const std::string mark = read_trim(adopt_pending_path(layout));
         if (!mark.empty()) {
-            note("WARN", "store recovery: discarding the mark of an earlier adoption whose check never "
+            note_from(kProgramName, "WARN", "store recovery: discarding the mark of an earlier adoption whose check never "
                          "completed mark=" +
                              mark + " recorded_id=" + recorded + " store_id=" + current);
             auto removed = ovl::sys::stdfs::remove_file(adopt_pending_path(layout));
@@ -480,7 +481,7 @@ std::expected<void, IoError> recover_store(const Layout &layout) {
         if (auto appended = append_loss(layout, rec); !appended) {
             return fail(appended.error().errno_value, "store recovery: " + appended.error().to_string());
         }
-        note("ERROR", "store lost: its id does not match the state's (the store's filesystem was cleared, "
+        note_from(kProgramName, "ERROR", "store lost: its id does not match the state's (the store's filesystem was cleared, "
                       "e.g. a reboot of tmpfs); recovering store=" +
                           layout.root + " recorded_id=" + recorded + " store_id=" + current);
     }

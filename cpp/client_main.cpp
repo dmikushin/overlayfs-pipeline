@@ -37,6 +37,37 @@ int open_file(const std::string &path) {
     return fd;
 }
 
+bool request_id(const std::string &arg) {
+    if (arg.size() != 12) {
+        return false;
+    }
+    for (const char c : arg) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void rewrite_client_argv(std::vector<std::string> &argv) {
+    if (argv.empty() || (argv[0] != "down" && argv[0] != "config" && argv[0] != "logs")) {
+        return;
+    }
+    std::vector<std::string> rewritten{argv[0]};
+    for (std::size_t i = 1; i < argv.size(); ++i) {
+        const std::string &arg = argv[i];
+        if (argv[0] == "logs" && request_id(arg)) {
+            rewritten.push_back(arg);
+        } else if (!arg.starts_with('-')) {
+            rewritten.push_back("-project");
+            rewritten.push_back(arg);
+        } else {
+            rewritten.push_back(arg);
+        }
+    }
+    argv = std::move(rewritten);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -92,6 +123,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    rewrite_client_argv(request.argv);
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {
         std::fprintf(stderr, "%s\n", out.error.c_str());
