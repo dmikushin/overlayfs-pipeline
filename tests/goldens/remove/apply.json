@@ -1,7 +1,7 @@
 {
   "exit": 0,
   "state": {
-    "audit": "{\"time\":\"<time>\",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"workspaced\",\"op\":\"remove\",\"request\":\"0123456789ab\",\"invocation\":\"<invocation>\",\"pid\":\"<pid>\",\"snapshot\":\"free\",\"parent\":\"\"}\n",
+    "audit": "{\"time\":\"<time>\",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"workspaced\",\"op\":\"remove\",\"request\":\"0123456789ab\",\"invocation\":\"<invocation>\",\"pid\":0,\"snapshot\":\"free\",\"parent\":\"\"}\n",
     "lease_exists": false,
     "snapshots": []
   },

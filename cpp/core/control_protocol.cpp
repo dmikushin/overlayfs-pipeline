@@ -795,8 +795,35 @@ std::string go_quote(std::string_view text) {
             ++i;
             continue;
         }
-        out.push_back(static_cast<char>(c));
-        ++i;
+        // fmt's %q renders the Unicode line separators as Go escapes.
+        if (c == 0xE2 && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0x80 &&
+            (static_cast<unsigned char>(text[i + 2]) == 0xA8 || static_cast<unsigned char>(text[i + 2]) == 0xA9)) {
+            out += static_cast<unsigned char>(text[i + 2]) == 0xA8 ? "\\u2028" : "\\u2029";
+            i += 3;
+            continue;
+        }
+        // fmt's %q escapes an invalid UTF-8 byte; raw bytes would later become
+        // U+FFFD when slog's JSON handler encodes the enclosing message.
+        const auto continuation = [](unsigned char byte) { return (byte & 0xC0) == 0x80; };
+        int width = 0;
+        if (c >= 0xC2 && c <= 0xDF && i + 1 < text.size() && continuation(static_cast<unsigned char>(text[i + 1]))) {
+            width = 2;
+        } else if (c >= 0xE0 && c <= 0xEF && i + 2 < text.size() && continuation(static_cast<unsigned char>(text[i + 1])) &&
+                   continuation(static_cast<unsigned char>(text[i + 2]))) {
+            width = 3;
+        } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < text.size() && continuation(static_cast<unsigned char>(text[i + 1])) &&
+                   continuation(static_cast<unsigned char>(text[i + 2])) && continuation(static_cast<unsigned char>(text[i + 3]))) {
+            width = 4;
+        }
+        if (width == 0) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\x%02x", c);
+            out += buf;
+            ++i;
+            continue;
+        }
+        out.append(text.substr(i, static_cast<std::size_t>(width)));
+        i += static_cast<std::size_t>(width);
     }
     out.push_back('"');
     return out;
