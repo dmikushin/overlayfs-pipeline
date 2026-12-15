@@ -19,6 +19,7 @@
 #include "core/commands.hpp"
 #include "core/go_tables.inc"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -505,6 +506,21 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         const int code = exit_code_of(fault);
         run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
                                      {{"exit", std::to_string(code)}});
+        const std::string log_file = cfg->log_file;
+        if (!log_file.empty()) {
+            const std::string request_id = request.empty() ? invocation : request;
+            const std::string line = "{\"time\":" + control::go_quote(slog_time()) +
+                                     ",\"level\":\"ERROR\",\"msg\":" + control::go_quote(fault.text) +
+                                     ",\"component\":\"workspaced\",\"op\":\"sweep\",\"request\":" +
+                                     control::go_quote(request_id) + ",\"invocation\":" + control::go_quote(invocation) +
+                                     ",\"pid\":" + std::to_string(static_cast<long>(::getpid())) +
+                                     ",\"exit\":" + std::to_string(code) + "}\n";
+            const int fd = ::open(log_file.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                (void)::write(fd, line.data(), line.size());
+                ::close(fd);
+            }
+        }
         run.code = code;
         return run;
     };

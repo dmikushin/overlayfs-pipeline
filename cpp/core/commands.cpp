@@ -117,10 +117,6 @@ std::string json_string(const json::Value *field) {
     return field->str();
 }
 
-bool has_flag(const std::vector<std::string> &args, std::string_view name) {
-    return std::find(args.begin(), args.end(), name) != args.end();
-}
-
 json::Value sorted_object(std::vector<std::pair<std::string, json::Value>> fields) {
     std::sort(fields.begin(), fields.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -1344,6 +1340,9 @@ void log_failure(std::string_view command, std::string_view message, int code) {
     write_fd(STDERR_FILENO, line);
 }
 
+std::string flag_usage(std::string_view command);
+int command_usage_error(std::string_view command, std::string_view message);
+
 int cmd_head(const EngineConfig &cfg) {
     auto head = read_head(cfg);
     if (!head) {
@@ -1355,7 +1354,15 @@ int cmd_head(const EngineConfig &cfg) {
 }
 
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const bool usage = has_flag(args, "-usage");
+    const FlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("list"));
+        return 0;
+    }
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
+    }
+    const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
@@ -1468,7 +1475,15 @@ int cmd_ps(const EngineConfig &cfg) {
 }
 
 int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const bool as_json = has_flag(args, "-json");
+    const FlagSet flags = parse_flags(args, {"config", "json"}, {"json"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("status"));
+        return 0;
+    }
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("status", flags.error.empty() ? "status takes no positional arguments" : flags.error);
+    }
+    const bool as_json = flags.bools.count("json") != 0 && flags.bools.at("json");
     std::vector<std::pair<std::string, json::Value>> fields;
     std::vector<std::pair<std::string, json::Value>> errs;
 
@@ -3198,6 +3213,27 @@ int show_config(const EngineConfig &cfg, const std::string &name) {
 /// usageError for one command (main.go:560-561, ops.go:35): the message alone,
 /// which main.go's deferred func records. Measured on the daemon: a bad
 /// positional answers with the message only, no usage text.
+std::string flag_usage(std::string_view command) {
+    if (command == "config") {
+        return "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "logs") {
+        return "Usage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "status") {
+        return "Usage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -json\n    \twrite status as JSON\n";
+    }
+    if (command == "list") {
+        return "Usage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -usage\n    \tinclude snapshot usage\n";
+    }
+    return {};
+}
+
 int command_usage_error(std::string_view command, std::string_view message) {
     (void)command;
     g_last_error = std::string(message);
@@ -3324,9 +3360,12 @@ void logger_warn(std::string_view message, const std::vector<std::pair<std::stri
 int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const FlagSet flags = parse_flags(args, {"config", "project"}, {});
     if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("config"));
+        g_recorded = true;
         return 0;
     }
     if (!flags.error.empty()) {
+        write_fd(STDERR_FILENO, flags.error + "\n" + flag_usage("config"));
         return command_usage_error("config", flags.error);
     }
     if (!flags.positional.empty()) {
@@ -3467,25 +3506,51 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // main.go parses remove's flags before loadConfig and setupLogging. Flag
-    // refusals therefore have neither a request banner nor a request-id record;
-    // -h/-help prints only Go flag's usage and exits successfully.
-    FlagSet remove_flags;
+    // main.go parses every command's flag set before loadConfig and
+    // setupLogging. A flag refusal therefore prints no request banner.
+    FlagSet early_flags;
+    std::string early_usage;
     if (command == "remove") {
-        remove_flags = parse_flags(args, {"apply", "config"}, {"apply"});
-        if (remove_flags.help) {
-            write_fd(STDERR_FILENO, remove_usage());
-            return 0;
-        }
-        if (!remove_flags.error.empty()) {
-            return remove_usage_error(remove_flags.error);
-        }
+        early_flags = parse_flags(args, {"apply", "config"}, {"apply"});
+        early_usage = remove_usage();
+    } else if (command == "sweep") {
+        early_flags = parse_flags(args, {"config", "apply", "everything"}, {"apply", "everything"});
+        early_usage = "Usage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
+                      "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+                      "  -everything\n    \tallow a sweep with no roots at all\n";
+    } else if (command == "config") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage("config");
+    } else if (command == "logs") {
+        early_flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+        early_usage = flag_usage("logs");
+    } else if (command == "status") {
+        early_flags = parse_flags(args, {"config", "json"}, {"json"});
+        early_usage = flag_usage("status");
+    } else if (command == "list") {
+        early_flags = parse_flags(args, {"config", "usage"}, {"usage"});
+        early_usage = flag_usage("list");
     }
+    if (!early_usage.empty() && early_flags.help) {
+        write_fd(STDERR_FILENO, early_usage);
+        return 0;
+    }
+    if (!early_usage.empty() && !early_flags.error.empty()) {
+        if (command == "remove") {
+            return remove_usage_error(early_flags.error);
+        }
+        write_fd(STDERR_FILENO, early_flags.error + "\n" + early_usage);
+        write_fd(STDERR_FILENO, slog_text(early_flags.error, {{"component", std::string(kProgramName)},
+                                                              {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
+    const FlagSet &remove_flags = early_flags;
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
+    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0 &&
+                                            !remove_flags.values.at("config").empty()
                                         ? remove_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
     auto cfg = load_config_or_refusal(config_path);
@@ -3552,9 +3617,6 @@ int request_main(int argc, char **argv) {
         g_recorded = true;
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
-    }
-    if (code == kExitUsage && command != "remove") {
-        g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
         // A command that failed without naming its error leaves main.go's
