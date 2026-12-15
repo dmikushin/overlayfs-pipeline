@@ -2652,8 +2652,11 @@ std::expected<std::map<std::string, std::vector<std::string>>, std::string> full
             if (bytes.error() == ENOENT) {
                 continue;
             }
-            return std::unexpected("full command lines are in " + path + ", readable by the service only: " +
-                                   ovl::sys::stdfs::io_error_text(bytes.error()));
+            std::string why = std::strerror(bytes.error());
+            if (!why.empty()) {
+                why[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(why[0])));
+            }
+            return std::unexpected("full command lines are in " + path + ", readable by the service only: open " + path + ": " + why);
         }
         const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
         std::size_t begin = 0;
@@ -3142,13 +3145,15 @@ std::string shown_command(const RequestSummary &summary, bool full) {
     if (summary.argv_object == nullptr) {
         return {};
     }
-    std::string out = go_sprint(*summary.argv_object->field("command"));
+    const json::Value *command = summary.argv_object->field("command");
+    const json::Value *count = summary.argv_object->field("args");
+    const json::Value null = json::Value::null();
+    std::string out = go_sprint(command == nullptr ? null : *command);
     if (const json::Value *project = summary.argv_object->field("project");
         project != nullptr && project->kind() == json::Value::Kind::String) {
         out += " -project " + project->str();
     }
-    const json::Value *count = summary.argv_object->field("args");
-    return out + " (" + (count == nullptr ? std::string() : go_sprint(*count)) + " arguments; -full-argv shows them)";
+    return out + " (" + go_sprint(count == nullptr ? null : *count) + " arguments; -full-argv shows them)";
 }
 
 /// logsOfRequest (explain.go): every audit record of request ID (command
@@ -3509,13 +3514,14 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
     std::map<std::string, std::vector<std::string>> full_args;
     if (full) {
-        g_log_cfg = const_cast<EngineConfig *>(&cfg);
+        // explain.go records disclosure before attempting to read the protected
+        // argv file; the request-level sink is already enabled by request_main.
+        logger_warn("full argv disclosed", {{"event", "full_argv"}, {"subject", key}});
         auto filled = full_argv(cfg);
         if (!filled) {
             return fail_with("explain -full-argv: " + filled.error());
         }
         full_args = std::move(*filled);
-        logger_warn("full argv disclosed", {{"event", "full_argv"}, {"subject", key}});
     } else if (auto filled = full_argv(cfg)) {
         full_args = std::move(*filled);
     }
@@ -3544,7 +3550,7 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
         }
         std::vector<std::string> argv;
         for (const RecordFields &fields : records) {
-            if (auto words = record_argv(fields, "argv", &full_args)) {
+            if (auto words = record_argv(fields, "argv", &full_args); words && !words->empty()) {
                 argv = std::move(*words);
                 break;
             }
@@ -3669,6 +3675,14 @@ int request_main(int argc, char **argv) {
                            command == "head" || command == "config" || command == "logs" || command == "explain";
     if (!read_only) {
         g_log_cfg = &*cfg;
+    }
+    // main.go enables the audit sink before dispatch for any -full-argv
+    // request, so even an argument or service-only-file refusal is recorded.
+    if (command == "logs" || command == "explain") {
+        const FlagSet disclosure = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+        if (disclosure.values.count("full-argv") != 0 && disclosure.values.at("full-argv") == "true") {
+            g_log_cfg = &*cfg;
+        }
     }
     g_request_id = sysx::get_env(control::kRequestEnv);
     g_invocation = control::new_request_id();
