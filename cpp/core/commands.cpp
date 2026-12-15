@@ -3874,6 +3874,9 @@ int request_main(int argc, char **argv) {
     } else if (command == "head" || command == "ps") {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = flag_usage(command);
+    } else if (command == "folder") {
+        early_flags = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
+        early_usage = flag_usage("folder");
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -3967,18 +3970,21 @@ int request_main(int argc, char **argv) {
         const auto op = folder.values.find("op");
         if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() ||
             (op->second != "ls" && op->second != "status")) {
-            return command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
-        }
-        if (op->second == "status") {
+            code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
+        } else if (op->second == "status") {
             const auto id = folder.values.find("id");
-            if (id == folder.values.end() || id->second.empty()) return command_usage_error("folder", "folder -op status needs -id");
-            const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-            auto record = load_folder_record(layout, id->second);
-            if (!record && record.error().errno_value == ENOENT) return command_usage_error("folder", "folder " + id->second + " does not exist");
-            if (!record) return fail_with("folder: " + record.error().text);
-            return fail_with("folder status not implemented");
+            if (id == folder.values.end() || id->second.empty()) {
+                code = command_usage_error("folder", "folder -op status needs -id");
+            } else {
+                const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                auto record = load_folder_record(layout, id->second);
+                if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
+                else if (!record) code = fail_with("folder: " + record.error().text);
+                else code = fail_with("folder status not implemented");
+            }
+        } else {
+            code = 0;
         }
-        return 0;
     } else if (command == "sweep") {
         // The operator's sweep (W8A, control_sweep.hpp): its run writes the
         // request's records itself, so main.go's deferred func logs nothing

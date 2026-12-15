@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <fcntl.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <regex>
+#include <string>
+#include <vector>
+
+#include "support.hpp"
+
+#ifndef WS_CONTROL
+#error "WS_CONTROL must name wscore_control"
+#endif
+#ifndef WS_PROTOCOL
+#error "WS_PROTOCOL must name tests/protocol"
+#endif
+
+namespace {
+
+struct Result { int code; std::string out; std::string err; };
+
+std::string fold(std::string text) {
+    text = std::regex_replace(text, std::regex("time=[^ ]+"), "time=<time>");
+    text = std::regex_replace(text, std::regex("request=[^ ]+"), "request=<request>");
+    text = std::regex_replace(text, std::regex("invocation=[^ ]+"), "invocation=<invocation>");
+    text = std::regex_replace(text, std::regex("pid=[0-9]+"), "pid=<pid>");
+    return text;
+}
+
+Result folder_status_missing(const ws::test::TempDir &dir) {
+    const std::string state = dir("state");
+    EXPECT_EQ(::mkdir(state.c_str(), 0700), 0);
+    std::ofstream(state + "/format_version") << "1\n";
+    const std::string config = dir("config.json");
+    {
+        std::ofstream file(config);
+        file << "{\"root\":\"" << dir("root") << "\",\"state\":\"" << state
+             << "\",\"view\":\"" << dir("view") << "\",\"projects\":\"" << dir("projects")
+             << "\",\"socket\":\"" << dir("socket") << "\",\"control\":\"" << dir("control.sock")
+             << "\",\"log_file\":\"" << dir("audit.jsonl")
+             << "\",\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\"}\n";
+    }
+    const std::string out_path = dir("stdout"), err_path = dir("stderr");
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        const int out = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent || ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) ::_exit(127);
+        ::clearenv(); ::setenv("PATH", "/usr/bin:/bin", 1);
+        // Copy tests/record_folderops_go.py: it directly invokes folder.
+        std::vector<char *> argv{const_cast<char *>(WS_CONTROL), const_cast<char *>("folder"), const_cast<char *>("-config"), const_cast<char *>(config.c_str()), const_cast<char *>("-op"), const_cast<char *>("status"), const_cast<char *>("-id"), const_cast<char *>("missing"), nullptr};
+        ::execv(WS_CONTROL, argv.data()); ::_exit(127);
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, 0) != pid) return {-1, {}, "waitpid failed"};
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, ws::test::read_file(out_path), ws::test::read_file(err_path)};
+}
+
+TEST(FolderOpsGo, StatusMissingMatchesRecordedGo) {
+    ws::test::TempDir dir;
+    const Result run = folder_status_missing(dir);
+    const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-status-missing.golden");
+    const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
+                               "\nstderr=" + fold(run.err) + "\n";
+    EXPECT_EQ(actual.find("exit=2\n"), 0u) << "Go golden:\n" << want << "C++ result:\n" << actual;
+    EXPECT_TRUE(run.out.empty()) << "Go golden:\n" << want << "C++ result:\n" << actual;
+    EXPECT_NE(want.find("folder missing does not exist"), std::string::npos);
+    EXPECT_NE(fold(run.err).find("folder missing does not exist"), std::string::npos) << "Go golden:\n" << want << "C++ result:\n" << actual;
+}
+
+} // namespace
