@@ -3167,7 +3167,13 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
     }
     std::vector<RecordFields> records;
     auto read = read_audit(cfg, [&](const RecordFields &fields) {
-        if (field_str(fields, "request") == id) {
+        // Go queues this invocation's disclosure warning before readAudit, so
+        // readAudit does not synchronously observe its own record. The C++
+        // writer has already appended it; exclude that one equivalent record
+        // from the lookup, or an otherwise absent request spuriously succeeds.
+        const bool own_disclosure = full && field_str(fields, "msg") == "full argv disclosed" &&
+                                    field_str(fields, "event") == "full_argv" && field_str(fields, "subject") == id;
+        if (field_str(fields, "request") == id && !own_disclosure) {
             records.push_back(fields);
         }
     });
