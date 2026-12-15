@@ -1,0 +1,433 @@
+{
+  "cachesdir-readonly": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"open ROOT/state/overlayfs-pipeline/caches/r.json: permission denied\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "create-dup": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/redis.json 0o600 b'x'"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache redis already exists (ROOT/state/overlayfs-pipeline/caches/redis.json)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "create-ok": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/redis.json 0o600 b'{\"name\":\"redis\",\"socket\":\"ROOT/s/c.sock\",\"inode\":[DEV,INO]}\\n'"
+    ],
+    "stderr": "",
+    "stdout": "cache redis -> ROOT/s/c.sock\n"
+  },
+  "ctl-env-hard": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: ROOT/s/ctl-hard.sock is the storage service's control socket ROOT/s/ctl.sock; a cache must be a separate service's socket\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "ctl-env-link": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: ROOT/s/ctl-link.sock is the storage service's control socket ROOT/s/ctl.sock; a cache must be a separate service's socket\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "ctl-env-rel": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: ROOT/s/ctl.sock is the storage service's control socket s/ctl-link.sock; a cache must be a separate service's socket\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "ctl-env-same": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: ROOT/s/ctl.sock is the storage service's control socket ROOT/s/ctl.sock; a cache must be a separate service's socket\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "name-48": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json 0o600 b'{\"name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"socket\":\"ROOT/s/c.sock\",\"inode\":[DEV,INO]}\\n'"
+    ],
+    "stderr": "",
+    "stdout": "cache aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -> ROOT/s/c.sock\n"
+  },
+  "name-49": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache name \\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "name-dash-first": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache name \\\"-r\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "name-digit-first": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/1redis.json 0o600 b'{\"name\":\"1redis\",\"socket\":\"ROOT/s/c.sock\",\"inode\":[DEV,INO]}\\n'"
+    ],
+    "stderr": "",
+    "stdout": "cache 1redis -> ROOT/s/c.sock\n"
+  },
+  "name-empty": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache name \\\"\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "name-newline": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache name \\\"redis\\\\n\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "name-quote": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache name \\\"a\\\\\\\"b\\\\x01\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "name-upper": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache name \\\"Redis\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rm-badname": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache Bad does not exist\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rm-dir": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/d.json/ 0o700",
+      "/state/overlayfs-pipeline/caches/d.json/x/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"remove ROOT/state/overlayfs-pipeline/caches/d.json: directory not empty\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rm-missing": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache redis does not exist\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rm-ok": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "",
+    "stdout": "cache redis removed\n"
+  },
+  "rm-readonly": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/redis.json 0o600 b'{}'"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"remove ROOT/state/overlayfs-pipeline/caches/redis.json: permission denied\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rm-state-is-file": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches 0o600 b''"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"mkdir ROOT/state/overlayfs-pipeline/caches: not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rm-traversal": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "",
+    "stdout": "cache ../victim removed\n"
+  },
+  "root-userns": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace runs with the caller's own, ordinary credentials\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "root-userns-rm": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace runs with the caller's own, ordinary credentials\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "sock-dangling": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: socket ROOT/s/dangling.sock is unavailable: no such file or directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "sock-dir": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: ROOT/s is not a Unix socket\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "sock-eacces": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: socket ROOT/s/locked/c.sock is unavailable: permission denied\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "sock-html": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/h.json 0o600 b'{\"name\":\"h\",\"socket\":\"ROOT/s/x\\\\u003cy\\\\u0026z/h.sock\",\"inode\":[DEV,INO]}\\n'"
+    ],
+    "stderr": "",
+    "stdout": "cache h -> ROOT/s/x<y&z/h.sock\n"
+  },
+  "sock-missing": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: socket ROOT/s/none.sock is unavailable: no such file or directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "sock-plain": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cache create: ROOT/s/plain is not a Unix socket\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "sock-relative": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/r.json 0o600 b'{\"name\":\"r\",\"socket\":\"s/c.sock\",\"inode\":[DEV,INO]}\\n'"
+    ],
+    "stderr": "",
+    "stdout": "cache r -> s/c.sock\n"
+  },
+  "sock-relative-dotdot": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/r.json 0o600 b'{\"name\":\"r\",\"socket\":\"../s/c.sock\",\"inode\":[DEV,INO]}\\n'"
+    ],
+    "stderr": "",
+    "stdout": "cache r -> ../s/c.sock\n"
+  },
+  "sock-symlink": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches/ 0o700",
+      "/state/overlayfs-pipeline/caches/r.json 0o600 b'{\"name\":\"r\",\"socket\":\"ROOT/s/c.sock\",\"inode\":[DEV,INO]}\\n'"
+    ],
+    "stderr": "",
+    "stdout": "cache r -> ROOT/s/c.sock\n"
+  },
+  "state-is-file": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700",
+      "/state/overlayfs-pipeline/ 0o700",
+      "/state/overlayfs-pipeline/caches 0o600 b''"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"mkdir ROOT/state/overlayfs-pipeline/caches: not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "state-readonly": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"mkdir ROOT/state/overlayfs-pipeline: permission denied\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "usage-cache": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"missing argument 2 (see the usage)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "usage-create-extra": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"unexpected argument \\\"x y\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "usage-create0": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"missing argument 3 (see the usage)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "usage-create1": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"missing argument 4 (see the usage)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "usage-rm-extra": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"unexpected argument \\\"x\\\\\\\"y\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "usage-rm0": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"missing argument 3 (see the usage)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "usage-unknown": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"unknown cache command \\\"ls\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "usage-unknown-q": {
+    "exit": 2,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"unknown cache command \\\"a b\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "xdg-empty-home": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "",
+    "stdout": "cache r -> ROOT/s/c.sock\n"
+  },
+  "xdg-empty-nohome": {
+    "exit": 1,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: the state directory: $HOME is not defined\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "xdg-relative": {
+    "exit": 0,
+    "state": [
+      "/state/ 0o700"
+    ],
+    "stderr": "",
+    "stdout": "cache r -> ROOT/s/c.sock\n"
+  }
+}
