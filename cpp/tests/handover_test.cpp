@@ -17,6 +17,7 @@
 #include "core/handover.hpp"
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <iterator>
@@ -1060,9 +1061,11 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
         expect_daemon_line(lines[2], "level=INFO msg=\"daemon stopped\"", "");
     };
 
+    const std::string config = ws::test::write_corpus_config(dir.walk("r"));
+    ASSERT_FALSE(config.empty());
     const std::string control = dir.walk("r") + "/c.sock";
-    exercise(WS_CONTROL, {"--control", control}, terminated, "control-term");
-    exercise(WS_CONTROL, {"--control", control + ".i"}, interrupted, "control-int");
+    exercise(WS_CONTROL, {"--control", control, "--config", config}, terminated, "control-term");
+    exercise(WS_CONTROL, {"--control", control + ".i", "--config", config}, interrupted, "control-int");
     exercise(WS_HANDOVER, {"--control", control + ".h"}, terminated, "handover-term");
     exercise(WS_HANDOVER, {"--control", control + ".hi"}, interrupted, "handover-int");
     EXPECT_NO_LEAK(started);
