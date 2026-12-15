@@ -61,6 +61,8 @@
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/overlay_base.hpp"
+#include "core/runtime_state.hpp"
+#include "core/folder_restore_state.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
@@ -567,6 +569,71 @@ TEST(CheckRuntimes, AdoptionLossMatchesGo) {
     EXPECT_EQ(losses->front().projects, std::vector<std::string>{"lost"});
     EXPECT_EQ(losses->front().adoption, "adoption-1");
     EXPECT_FALSE(exists(state + "/store-adopt-pending"));
+}
+
+TEST(CheckRuntimes, ProjectLoopShowsPresentAndMissingRuntimeAsGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    const std::string present = dir("present");
+    ASSERT_EQ(::mkdir(root.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(projects.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(present.c_str(), 0700), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    cfg.socket = dir("run/plugin.sock");
+    cfg.project_paths = {dir.path()};
+    ws::ProjectConfig project_cfg;
+    project_cfg.layout = {root, state, projects, cfg.socket};
+    project_cfg.project_paths = cfg.project_paths;
+
+    ws::ProjectRecord up;
+    up.name = "present";
+    up.kind = "overlay";
+    up.epoch = 1;
+    up.file_text = "version: 1\nproject: present\npath: " + present + "\nrestart: no\n";
+    ASSERT_TRUE(ws::save_project_state(project_cfg, up));
+    ws::ProjectRecord missing;
+    missing.name = "missing";
+    missing.kind = "overlay";
+    missing.epoch = 1;
+    missing.file_text = "version: 1\nproject: missing\npath: " + dir("gone") + "\n";
+    ASSERT_TRUE(ws::save_project_state(project_cfg, missing));
+
+    ws::OverlayConfig overlay;
+    overlay.layout = project_cfg.layout;
+    ws::OverlayVersions versions;
+    versions.versions_null = false;
+    versions.versions.push_back({1, "present.1.dir-1", "", 0});
+    ASSERT_TRUE(ws::save_overlay_versions(overlay, up.name, versions));
+    auto store = ws::SnapshotStore::open_meta(root);
+    ASSERT_TRUE(store) << store.error().text;
+    ASSERT_TRUE(store->prepare("seed-present", ""));
+    ASSERT_TRUE(store->commit("present.1.dir-1", "seed-present"));
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+
+    const auto shown_up = ws::read_runtime_state(project_cfg.layout, up.name);
+    ASSERT_TRUE(shown_up) << shown_up.error().to_string();
+    EXPECT_EQ(shown_up->state, "up");
+    EXPECT_EQ(shown_up->detail, "");
+    const auto shown_missing = ws::read_runtime_state(project_cfg.layout, missing.name);
+    ASSERT_TRUE(shown_missing) << shown_missing.error().to_string();
+    EXPECT_EQ(shown_missing->state, "restoring");
+    EXPECT_EQ(shown_missing->detail, "its path " + dir("gone") + ", the snapshot of its published line (epoch 1)");
+    const ws::LoadedRestores restores = ws::load_restores(project_cfg.layout);
+    ASSERT_EQ(restores.series.size(), 1u);
+    EXPECT_EQ(restores.series[0].first, missing.name);
+    EXPECT_EQ(restores.series[0].second.attempts, 1);
+    EXPECT_TRUE(restores.series[0].second.failed.empty());
+    // startRestore would now call superviseRestore. C++ intentionally stops at
+    // this boundary until that Go runner has a C++ counterpart.
 }
 
 TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {

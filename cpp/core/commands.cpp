@@ -34,6 +34,7 @@
 #include "core/audit.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/folder_restore_state.hpp"
 #include "core/git_source.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
@@ -43,6 +44,7 @@
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
+#include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
@@ -3860,64 +3862,132 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     // directory is present.
     const std::string leases = join_path(cfg.state, "leases");
     auto entries = ovl::sys::stdfs::read_dir(leases);
-    if (!entries || entries->empty()) {
-        check_adoption(cfg);
-        enforce_git_fsync(cfg);
-        return;
-    }
-
-    auto store = SnapshotStore::open_shared(cfg.root);
-    if (!store) {
-        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: dial\" error=%s\n",
-                     store.error().text.c_str());
-        check_adoption(cfg);
-        enforce_git_fsync(cfg);
-        return;
-    }
-    std::set<std::string> keys;
-    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
-        keys.insert(gc_lease_key(info.name));
-        return {};
-    });
-    if (!walked) {
-        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: records\" error=%s\n",
-                     walked.error().text.c_str());
-        check_adoption(cfg);
-        return;
-    }
-
-    const time_t now = ::time(nullptr);
-    for (const auto &entry : *entries) {
-        constexpr std::string_view suffix = ".lease";
-        if (!entry.name.ends_with(suffix)) {
-            continue;
-        }
-        const std::string key = entry.name.substr(0, entry.name.size() - suffix.size());
-        if (keys.contains(key)) {
-            continue;
-        }
-        const std::string path = join_path(leases, entry.name);
-        struct stat st {};
-        // A lease younger than a minute may have been created but not flocked.
-        if (::stat(path.c_str(), &st) != 0 || now - st.st_mtime < 60) {
-            continue;
-        }
-        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
-        if (::flock(fd, LOCK_EX | LOCK_NB) == 0 && ::unlink(path.c_str()) == 0) {
-            constexpr std::string_view message = "stale lease dropped: its snapshot no longer exists";
-            if (audit != nullptr) {
-                audit->record(Level::Info, message, std::vector<Attr>{Attr::str("lease", key)});
+    if (entries && !entries->empty()) {
+        auto store = SnapshotStore::open_shared(cfg.root);
+        if (!store) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: dial\" error=%s\n",
+                         store.error().text.c_str());
+        } else {
+            std::set<std::string> keys;
+            auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+                keys.insert(gc_lease_key(info.name));
+                return {};
+            });
+            if (!walked) {
+                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: records\" error=%s\n",
+                             walked.error().text.c_str());
+            } else {
+                const time_t now = ::time(nullptr);
+                for (const auto &entry : *entries) {
+                    constexpr std::string_view suffix = ".lease";
+                    if (!entry.name.ends_with(suffix)) {
+                        continue;
+                    }
+                    const std::string key = entry.name.substr(0, entry.name.size() - suffix.size());
+                    if (keys.contains(key)) {
+                        continue;
+                    }
+                    const std::string path = join_path(leases, entry.name);
+                    struct stat st {};
+                    // A lease younger than a minute may have been created but not flocked.
+                    if (::stat(path.c_str(), &st) != 0 || now - st.st_mtime < 60) {
+                        continue;
+                    }
+                    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+                    if (fd < 0) {
+                        continue;
+                    }
+                    if (::flock(fd, LOCK_EX | LOCK_NB) == 0 && ::unlink(path.c_str()) == 0) {
+                        constexpr std::string_view message = "stale lease dropped: its snapshot no longer exists";
+                        if (audit != nullptr) {
+                            audit->record(Level::Info, message, std::vector<Attr>{Attr::str("lease", key)});
+                        }
+                        std::fprintf(stderr, "component=workspaced level=INFO msg=\"%.*s\" lease=%.*s\n",
+                                     static_cast<int>(message.size()), message.data(), static_cast<int>(key.size()), key.data());
+                    }
+                    ::close(fd);
+                }
             }
-            std::fprintf(stderr, "component=workspaced level=INFO msg=\"%.*s\" lease=%.*s\n",
-                         static_cast<int>(message.size()), message.data(), static_cast<int>(key.size()), key.data());
         }
-        ::close(fd);
     }
     check_adoption(cfg);
     enforce_git_fsync(cfg);
+
+    // Go's checkRuntimes project loop (storeloss.go:655-685), after its first
+    // three maintenance operations. The C++ tree has no superviseRestore yet;
+    // start_restore records Go's state and log up to that runner boundary.
+    std::string list_error;
+    const std::vector<std::string> names = project_names(cfg, list_error);
+    if (!list_error.empty()) {
+        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime check: list projects\" error=%s\n",
+                     list_error.c_str());
+        return;
+    }
+    const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
+    const ProjectConfig project_cfg = project_config_of(cfg);
+    for (const std::string &name : names) {
+        auto project = load_project(project_cfg, name);
+        if (!project) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load\" project=%s pass=runtime-check error=%s\n",
+                         name.c_str(), project.error().to_string().c_str());
+            if (auto shown = show_runtime(layout, name, "state unknown", project.error().to_string(),
+                                          std::chrono::system_clock::now());
+                !shown) {
+                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=\"state unknown\" path=%s error=%s\n",
+                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+            }
+            continue;
+        }
+        if (project->down || project->file.path.empty()) {
+            continue;
+        }
+        auto missing = missing_runtime(project_cfg, *project);
+        if (!missing) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime check failed; retried next period\" project=%s error=%s\n",
+                         name.c_str(), missing.error().to_string().c_str());
+            if (auto shown = show_runtime(layout, name, "state unknown", missing.error().to_string(),
+                                          std::chrono::system_clock::now());
+                !shown) {
+                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=\"state unknown\" path=%s error=%s\n",
+                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+            }
+            continue;
+        }
+        if (missing->missing.empty()) {
+            if (auto shown = show_runtime(layout, name, "up", "", std::chrono::system_clock::now()); !shown) {
+                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=up path=%s error=%s\n",
+                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+            }
+            continue;
+        }
+        if (project->file.restart == "unless-stopped") {
+            const auto now = std::chrono::system_clock::now();
+            const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+            RestoreState restoring;
+            restoring.since = since / 1000000000LL;
+            restoring.since_nanos = static_cast<int32_t>(since % 1000000000LL);
+            restoring.attempts = 1;
+            // Go's startRestore persists its series before recording the
+            // restore-started kill point and showing the restoring state.
+            (void)persist_restore(layout, name, &restoring);
+            if (auto shown = show_runtime(layout, name, "restoring", missing->missing, now);
+                !shown) {
+                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=restoring path=%s error=%s\n",
+                             name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+            }
+            std::fprintf(stderr, "component=workspaced level=WARN msg=\"restoring the project's runtime (restart policy)\" project=%s missing=%s attempt=1\n",
+                         name.c_str(), missing->missing.c_str());
+            // Boundary: Go's startRestore now invokes superviseRestore. That
+            // function has no C++ port, so this loop deliberately starts none.
+            continue;
+        }
+        const std::string detail = missing->missing + "; restart policy is no";
+        if (auto shown = show_runtime(layout, name, "down (runtime missing)", detail, std::chrono::system_clock::now());
+            !shown) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" project=%s state=\"down (runtime missing)\" path=%s error=%s\n",
+                         name.c_str(), runtime_state_path(layout, name).c_str(), shown.error().to_string().c_str());
+        }
+    }
 }
 
 void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
