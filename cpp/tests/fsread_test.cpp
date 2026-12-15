@@ -75,4 +75,10 @@ TEST(FsRead, FormatReplyMatchesGoRecordedBytes) {
     EXPECT_EQ(reply.out, "{\"value\":1}\n");
 }
 
+TEST(FsRead, RequestDecoderAcceptsTrailingBytes) {
+    const Reply reply = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{}} trailing");
+    ASSERT_EQ(reply.exit, 0) << reply.err;
+    EXPECT_EQ(reply.out, "{\"value\":1}\n");
+}
+
 } // namespace

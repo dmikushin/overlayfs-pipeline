@@ -316,7 +316,15 @@ int main() {
         write_all(STDERR_FILENO, "fs-read: read the request on stdin: EOF\n");
         return 2;
     }
-    auto request = json::parse(input);
+    // json.NewDecoder(os.Stdin).Decode reads exactly one JSON value.  In
+    // particular, it accepts bytes after that value (the next Decode would
+    // judge them); json::parse deliberately implements Unmarshal instead, so
+    // find the first complete value here.
+    std::expected<json::Value, std::string> request = std::unexpected("EOF");
+    for (std::size_t end = 1; end <= input.size(); ++end) {
+        request = json::parse(std::string_view(input).substr(0, end));
+        if (request) break;
+    }
     if (!request || !request->is_object()) {
         write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + (request ? "json: cannot unmarshal" : request.error()) + "\n");
         return 2;
