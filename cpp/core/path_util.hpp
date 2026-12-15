@@ -36,4 +36,9 @@ std::string read_trim(std::string_view path);
 /// has one appends it to MSG as NAME=value, journal.cpp's warn_line shape).
 void note(const char *level, std::string_view msg);
 
+/// Where note() writes: FD, or stderr for a negative one. The control server
+/// points it at the stream it keeps the daemon's own lines on, so its stderr
+/// stays what the tests read (the server's own refusals).
+void set_note_fd(int fd);
+
 } // namespace ws
