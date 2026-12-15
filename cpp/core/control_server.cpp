@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <charconv>
 #include <cctype>
 #include <climits>
 #include <cerrno>
@@ -1603,9 +1604,14 @@ int serve(const ServerOptions &options) {
                                 case Attr::Kind::Uint:
                                     fields.emplace_back(attr.key, std::to_string(attr.u));
                                     break;
-                                case Attr::Kind::Float:
-                                    fields.emplace_back(attr.key, attr.text);
+                                case Attr::Kind::Float: {
+                                    char value[64];
+                                    const auto [end, error] = std::to_chars(value, value + sizeof value, attr.f,
+                                                                             std::chars_format::general);
+                                    fields.emplace_back(attr.key, error == std::errc{} ? std::string(value, end)
+                                                                                       : std::to_string(attr.f));
                                     break;
+                                }
                                 case Attr::Kind::Bool:
                                     fields.emplace_back(attr.key, attr.b ? "true" : "false");
                                     break;
