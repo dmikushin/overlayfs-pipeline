@@ -39,7 +39,9 @@ int main(int argc, char **argv) {
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
         }
-        if (ws::commands::domain_command(mode) || mode == "folder" || ws::request::handles(mode)) {
+        const bool daemon_request = std::getenv("BUILD_SNAPSHOTTER_REQUEST") != nullptr;
+        if (ws::commands::domain_command(mode) || mode == "folder" ||
+            (mode == "project" && daemon_request) || ws::request::handles(mode)) {
             // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
             // command and every following word intact while adapting only the
             // request_main entry marker; in particular, -config is part of the
