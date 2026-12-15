@@ -1338,28 +1338,16 @@ const std::string &invocation_id() {
 // them) before it exits. The error is the record's message, rendered as %v
 // of the interface holding the string: its bytes, - not Go's quote.
 void log_failure(std::string_view command, std::string_view message, int code) {
-    const std::string name(kProgramName);
-    const std::string clock = utc_rfc3339(sysx::realtime_clock().sec);
-    std::string line = "time=" + clock + " level=ERROR msg=\"";
-    for (char c : message) {
-        if (c == '\\' || c == '"') {
-            line.push_back('\\');
-            line.push_back(c);
-        } else if (c == '\n') {
-            line += "\\n";
-        } else {
-            line.push_back(c);
-        }
-    }
     // ops.go setupLogging: every record carries the invocation before the
     // pid, so the request's failure line reads
-    // "... component= workspaced op= head request= R invocation= I pid= P
-    // exit= N". This process is the invocation (it runs one request), and
-    // the invocation id is kept once per process, as Go's global is.
-    line += "\" component=" + name + " op=" + std::string(command) +
-            " request=" + sysx::get_env(control::kRequestEnv) + " invocation=" + invocation_id() +
-            " pid=" + std::to_string(sysx::get_pid()) + " exit=" + std::to_string(code) + "\n";
-    write_fd(STDERR_FILENO, line);
+    // "... component=workspaced op=head request=R invocation=I pid=P exit=N".
+    const std::string invocation = invocation_id();
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"op", std::string(command)},
+                                            {"request", sysx::get_env(control::kRequestEnv)},
+                                            {"invocation", invocation},
+                                            {"pid", std::to_string(sysx::get_pid())},
+                                            {"exit", std::to_string(code)}}));
 }
 
 int cmd_head(const EngineConfig &cfg) {
@@ -2002,63 +1990,35 @@ std::string g_invocation;
 std::string g_op;
 EngineConfig *g_log_cfg = nullptr;
 
-// Keep request text-log timestamps on the same local RFC3339Nano clock as
-// setupLogging; the JSON audit writer uses audit_rfc3339_now directly.
-std::string now_rfc3339() { return audit_rfc3339_now(); }
-
-// slog's TextHandler value: bare when every byte is 0x21..0x7E and none is '=',
-// otherwise the JSON-quoted form (NEEDS_QUOTE in log/slog/handler.go). An empty
-// value is quoted.
-std::string text_value(std::string_view text) {
-    bool quote = text.empty();
-    for (unsigned char c : text) {
-        if (c < 0x21 || c > 0x7E || c == '=') {
-            quote = true;
-            break;
-        }
-    }
-    return quote ? slog_json_string(text) : std::string(text);
-}
-
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
 void log_info(std::string_view message, std::string_view snapshot) {
-    const std::string when = now_rfc3339();
     const int pid = sysx::get_pid();
-    std::string text = "time=" + text_value(when) + " level=INFO msg=" + text_value(message) +
-                       " component=" + std::string(kProgramName) + " op=" + text_value(g_op) +
-                       " request=" + text_value(g_request_id) + " invocation=" + text_value(g_invocation) +
-                       " pid=" + std::to_string(pid) + " snapshot=" + text_value(snapshot) + "\n";
-    write_fd(STDERR_FILENO, text);
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, {"snapshot", std::string(snapshot)}},
+                                           "INFO"));
 }
 
 void log_cancelled(int exit_code) {
-    const std::string when = now_rfc3339();
     const int pid = sysx::get_pid();
-    write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=INFO msg=cancelled component=" +
-                              std::string(kProgramName) + " op=" + text_value(g_op) +
-                              " request=" + text_value(g_request_id) + " invocation=" + text_value(g_invocation) +
-                              " pid=" + std::to_string(pid) + " after=" + text_value(g_last_error) + " exit=" +
-                              std::to_string(exit_code) + "\n");
+    write_fd(STDERR_FILENO, slog_text_line("cancelled",
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, {"after", g_last_error},
+                                            {"exit", std::to_string(exit_code)}},
+                                           "INFO"));
 }
 
 void log_error(int exit_code) {
-    const std::string when = audit_rfc3339_now();
     const int pid = sysx::get_pid();
     const std::vector<std::pair<std::string, std::string>> base = {
-        {"component", std::string(kProgramName)},
-        {"op", g_op},
-        {"request", g_request_id},
-        {"invocation", g_invocation},
-        {"pid", std::to_string(pid)},
+        {"component", std::string(kProgramName)}, {"op", g_op},       {"request", g_request_id},
+        {"invocation", g_invocation},            {"pid", std::to_string(pid)}, {"exit", std::to_string(exit_code)},
     };
-    std::string text = "time=" + text_value(when) + " level=ERROR msg=" + text_value(g_last_error);
-    for (const auto &item : base) {
-        text += " " + item.first + "=" + text_value(item.second);
-    }
-    text += " exit=" + std::to_string(exit_code) + "\n";
-    write_fd(STDERR_FILENO, text);
+    write_fd(STDERR_FILENO, slog_text_line(g_last_error, base));
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
@@ -3763,9 +3723,8 @@ std::string remove_usage() {
 
 int remove_usage_error(std::string_view message) {
     write_fd(STDERR_FILENO, std::string(message) + "\n" + remove_usage());
-    const std::string when = audit_rfc3339_now();
-    write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
-                             " component=" + std::string(kProgramName) + " exit=2\n");
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"exit", "2"}}));
     return kExitUsage;
 }
 
@@ -3788,14 +3747,13 @@ int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
         write_fd(STDOUT_FILENO, "would remove " + snapshot + " (committed leaf, unprotected); rerun with -apply\n");
         return 0;
     }
-    const std::string when = audit_rfc3339_now();
     const std::string invocation = g_invocation;
-    const std::string pid = std::to_string(sysx::get_pid());
-    const std::string text = "time=" + text_value(when) + " level=INFO msg=\"snapshot removed\" component=" +
-                             std::string(kProgramName) + " op=remove request=" + g_request_id +
-                             " invocation=" + invocation + " pid=" + pid + " snapshot=" + text_value(removed->name) +
-                             " parent=" + text_value(removed->parent) + "\n";
-    write_fd(STDERR_FILENO, text);
+    write_fd(STDERR_FILENO, slog_text_line("snapshot removed",
+                                           {{"component", std::string(kProgramName)}, {"op", "remove"},
+                                            {"request", g_request_id}, {"invocation", invocation},
+                                            {"pid", std::to_string(sysx::get_pid())}, {"snapshot", removed->name},
+                                            {"parent", removed->parent}},
+                                           "INFO"));
     if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
         const LogIdentity identity{std::string(kProgramName), "remove", g_request_id, invocation,
                                    sysx::get_pid(), true};
@@ -3853,8 +3811,8 @@ int request_main(int argc, char **argv) {
         }
         if (!pin_flags.error.empty()) {
             write_fd(STDERR_FILENO, pin_flags.error + "\nUsage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
-            write_fd(STDERR_FILENO, "time=" + text_value(now_rfc3339()) + " level=ERROR msg=" + text_value(pin_flags.error) +
-                                      " component=" + std::string(kProgramName) + " exit=2\n");
+            write_fd(STDERR_FILENO, slog_text_line(pin_flags.error,
+                                                   {{"component", std::string(kProgramName)}, {"exit", "2"}}));
             return kExitUsage;
         }
     }

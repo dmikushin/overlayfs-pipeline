@@ -474,39 +474,6 @@ void config_flag(FlagSet &flags, std::string &value) {
 
 // ---- main.go:134's records ---------------------------------------------------
 
-/// time.Now() as slog's TextHandler writes it: RFC 3339 with milliseconds in
-/// the host's zone (the shape control_sweep.cpp's records use).
-std::string slog_time_now() {
-    const auto now = sysx::realtime_clock();
-    const time_t seconds = static_cast<time_t>(now.sec);
-    std::tm local {};
-    ::localtime_r(&seconds, &local);
-    char date[64];
-    std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &local);
-    char zone[16];
-    std::strftime(zone, sizeof zone, "%z", &local);
-    std::string offset(zone);
-    if (offset.size() == 5) {
-        offset.insert(3, ":"); // Go prints -07:00; strftime's %z is -0700
-    }
-    char out[128];
-    std::snprintf(out, sizeof out, "%s.%03lld%s", date, static_cast<long long>(now.nsec / 1000000), offset.c_str());
-    return out;
-}
-
-/// needsQuoting (slog TextHandler): the bare token, or strconv.Quote's text.
-std::string slog_value(std::string_view value) {
-    bool bare = !value.empty();
-    for (const char ch : value) {
-        const auto c = static_cast<unsigned char>(ch);
-        if (c < 0x20 || c >= 0x7f || c == ' ' || c == '=' || c == '"' || c == '\\') {
-            bare = false;
-            break;
-        }
-    }
-    return bare ? std::string(value) : go_rune_quote(value);
-}
-
 /// newID()[:12] (ops.go setupLogging invocationID): 12 lowercase hex.
 std::string new_invocation_id() { return new_short_id(); }
 
@@ -525,32 +492,22 @@ struct Session {
     /// main.go:134's logger.Error(err.Error(), "exit", code), with the
     /// attributes setupLogging's .With chain attaches (ops.go:140).
     void failure(std::string_view message, int code) {
-        std::string line = "time=" + slog_time_now() + " level=ERROR msg=" + slog_value(message);
-        line += " component=" + slog_value(kProgramName);
-        line += " op=" + slog_value(op);
-        line += " request=" + slog_value(request_id());
-        line += " invocation=" + slog_value(invocation);
-        line += " pid=" + std::to_string(static_cast<long>(::getpid()));
-        line += " exit=" + std::to_string(code);
-        line.push_back('\n');
-        write_fd(STDERR_FILENO, line);
+        write_fd(STDERR_FILENO, slog_text_line(message,
+                                               {{"component", std::string(kProgramName)}, {"op", op},
+                                                {"request", request_id()}, {"invocation", invocation},
+                                                {"pid", std::to_string(static_cast<long>(::getpid()))},
+                                                {"exit", std::to_string(code)}}));
     }
 
     /// A record at LEVEL with ATTRS after the identity (the INFO records
     /// pause and resume make).
     void record(std::string_view level, std::string_view message,
                 const std::vector<std::pair<std::string, std::string>> &attrs) {
-        std::string line = "time=" + slog_time_now() + " level=" + std::string(level) + " msg=" + slog_value(message);
-        line += " component=" + slog_value(kProgramName);
-        line += " op=" + slog_value(op);
-        line += " request=" + slog_value(request_id());
-        line += " invocation=" + slog_value(invocation);
-        line += " pid=" + std::to_string(static_cast<long>(::getpid()));
-        for (const auto &[key, value] : attrs) {
-            line += " " + key + "=" + slog_value(value);
-        }
-        line.push_back('\n');
-        write_fd(STDERR_FILENO, line);
+        std::vector<std::pair<std::string, std::string>> all = {
+            {"component", std::string(kProgramName)}, {"op", op}, {"request", request_id()},
+            {"invocation", invocation}, {"pid", std::to_string(static_cast<long>(::getpid()))}};
+        all.insert(all.end(), attrs.begin(), attrs.end());
+        write_fd(STDERR_FILENO, slog_text_line(message, all, level));
     }
 };
 
@@ -561,11 +518,9 @@ struct Session {
 /// print one record with component= and exit= only, no op, request, invocation
 /// or pid.
 void early_failure(std::string_view message, int code) {
-    std::string line = "time=" + slog_time_now() + " level=ERROR msg=" + slog_value(message);
-    line += " component=" + slog_value(kProgramName);
-    line += " exit=" + std::to_string(code);
-    line.push_back('\n');
-    write_fd(STDERR_FILENO, line);
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)},
+                                            {"exit", std::to_string(code)}}));
 }
 
 // ---- state format (identity.go readStateFormat, statefmt.go checkState) ---------

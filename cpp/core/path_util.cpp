@@ -142,7 +142,7 @@ bool point_contains(const char32_t *points, std::size_t count, char32_t r) {
     return false;
 }
 
-bool go_is_print(char32_t r) {
+bool printable_impl(char32_t r) {
     if (r < 0x10000) {
         return range_contains(kGoPrint16, std::size(kGoPrint16), r) &&
                !point_contains(kGoNotPrint16, std::size(kGoNotPrint16), r);
@@ -181,7 +181,7 @@ std::string slog_value(std::string_view value) {
             continue;
         }
         const auto [r, width] = decode_rune(value, i);
-        if (width == 1 || go_is_space(r) || !go_is_print(r)) {
+        if (width == 1 || go_is_space(r) || !printable_impl(r)) {
             quote = true;
             break;
         }
@@ -199,7 +199,7 @@ std::string slog_value(std::string_view value) {
         } else if (r == '"' || r == '\\') {
             out.push_back('\\');
             out.push_back(static_cast<char>(r));
-        } else if (go_is_print(r)) {
+        } else if (printable_impl(r)) {
             out.append(value.substr(i, width));
         } else if (r == '\a') {
             out += "\\a";
@@ -250,6 +250,8 @@ std::string slog_time() {
 } // namespace
 
 std::string slog_text_value(std::string_view value) { return slog_value(value); }
+
+bool go_printable(char32_t rune) { return printable_impl(rune); }
 
 std::string slog_text_time() { return slog_time(); }
 

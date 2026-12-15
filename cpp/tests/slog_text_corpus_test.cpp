@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// The checked-in oracle is produced by tests/record_slog_text_corpus.go through
+// The checked-in oracle is produced by tests/slog_text_recorder/main.go through
 // Go 1.27's log/slog TextHandler. Each row pairs source bytes (hex) with the
 // exact time-less TextHandler line; this test exercises the sole C++ writer.
 
@@ -42,7 +42,7 @@ std::string decode_hex(std::string_view encoded) {
 
 TEST(Slog, TextHandlerCorpusMatchesRecordedGoLines) {
     const std::string root = WS_CPP_GOLDENS;
-    std::ifstream corpus(root + "/slog_text_values.go", std::ios::binary);
+    std::ifstream corpus(root + "/slog_text_values.golden", std::ios::binary);
     ASSERT_TRUE(corpus) << root;
 
     std::string row;
@@ -55,5 +55,5 @@ TEST(Slog, TextHandlerCorpusMatchesRecordedGoLines) {
         EXPECT_EQ(actual, row.substr(tab + 1)) << "hex=" << row.substr(0, tab);
         ++checked;
     }
-    EXPECT_EQ(checked, 60U);
+    EXPECT_EQ(checked, 61U);
 }

@@ -53,6 +53,9 @@ void note_from(std::string_view component, const char *level, std::string_view m
 /// strconv.Quote, including Go's Unicode tables and malformed UTF-8 handling.
 std::string slog_text_value(std::string_view value);
 
+/// strconv.IsPrint, using Go's generated Unicode print tables.
+bool go_printable(char32_t rune);
+
 /// Go slog's TextHandler timestamp with the process's local wall-clock zone.
 std::string slog_text_time();
 

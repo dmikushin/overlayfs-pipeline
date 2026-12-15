@@ -58,3 +58,4 @@ f48fbfbf	level=ERROR msg="\U0010ffff" v="\U0010ffff"
 7e	level=ERROR msg=~ v=~
 c2a1	level=ERROR msg=¡ v=¡
 c2ad	level=ERROR msg="\u00ad" v="\u00ad"
+	level=ERROR msg="" v=""
