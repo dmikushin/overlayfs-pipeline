@@ -7,6 +7,8 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 
+#include "core/request_updown.hpp"
+
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -675,8 +677,14 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
+    // status/ps/list/head and up/down run in the request child when the child
+    // has a document to run them with (options.config_path): Go's dispatch
+    // needs -config or $BUILD_SNAPSHOTTER_CONFIG for both groups, and says so
+    // otherwise (config.go loadConfig's "no config"). The sweep below is the
+    // one command dispatched without it.
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
-                        commands::domain_command(request.argv[0]);
+                        (commands::domain_command(request.argv[0]) ||
+                         ws::request::handles(request.argv[0]));
     // The sweep runs in the request child whether or not this server was
     // started with --config: the child reads its config from
     // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
@@ -892,6 +900,20 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
         reply_refused(kExitUsage, why, {});
         return;
+    }
+    // daemon.go:1228-1249: the daemon owns an up's first project-file read,
+    // so oversize, idle and I/O refusals are reply errors and the child has no
+    // client stderr. It replaces fd 3 with a seekable identical copy; YAML
+    // errors deliberately remain for the child to report.
+    if (!options.config_path.empty()) {
+        auto config = commands::load_config(options.config_path);
+        if (config) {
+            const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
+            if (!precheck.error.empty()) {
+                reply_refused(precheck.exit, precheck.error, {});
+                return;
+            }
+        }
     }
     // The document this daemon was given does not load (Go's config loader
     // refuses it in every request). The request still runs, as it does in Go:

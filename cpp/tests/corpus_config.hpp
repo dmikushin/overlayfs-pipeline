@@ -35,8 +35,8 @@ inline std::vector<std::string> corpus_init_args(const std::string &root) {
     return {"-config", root + "/config.json", "-root", root + "/root", "-socket", root + "/s/plugin.sock",
             "-state", root + "/state", "-view", root + "/view", "-projects", root + "/projects",
             "-project-path", root + "/src", "-control", root + "/s/control.sock", "-log-file",
-            root + "/audit.jsonl", "-user-quota", "off", "-min-free-bytes", "0", "-request-timeout", "1",
-            "-cleanup-timeout", "1", "-readonly-plugin-timeout", "5", "-reap-interval", "3600",
+            root + "/audit.jsonl", "-user-quota", "off", "-min-free-bytes", "0", "-line-max-bytes", "1024",
+            "-request-timeout", "1", "-cleanup-timeout", "1", "-readonly-plugin-timeout", "5", "-reap-interval", "3600",
             "-maintenance-interval", "3600", "-maintenance-min-interval", "3600", "-max-clients", "1",
             "-max-clients-per-uid", "1", "-read-only-clients", "1"};
 }

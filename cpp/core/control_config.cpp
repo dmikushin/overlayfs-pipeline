@@ -22,6 +22,7 @@
 #include "core/control_config.hpp"
 
 #include <cerrno>
+#include <cstring>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@
 #include "core/atomic_write.hpp"
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
+#include "sys/stdfs.hpp"
 
 namespace ws {
 
@@ -231,8 +233,15 @@ std::string type_error(Kind kind, std::string_view value, std::string_view field
     if (kind == Kind::Number && !value.empty()) {
         what += " " + std::string(value);
     }
-    return "json: cannot unmarshal " + what + (struct_field ? " into Go struct field " : " into ") +
-           std::string(field_path) + " of type " + std::string(go_type);
+    const bool numeric_field = struct_field && (go_type == "int" || go_type == "int64" || go_type == "uint64");
+    if (kind == Kind::Number && !numeric_field) {
+        what = json_type_name(kind);
+    }
+    if (struct_field) {
+        return "json: cannot unmarshal " + what + " into Go struct field " + std::string(field_path) + " of type " +
+               std::string(go_type);
+    }
+    return "json: cannot unmarshal " + what + " into Go value of type " + std::string(field_path);
 }
 
 // Whether an int64 field of Go takes the number's decimal text: strconv.
@@ -365,6 +374,7 @@ bool inside(std::string_view inner, std::string_view outer) { return inner.start
 
 struct DocValue {
     Kind kind = Kind::Null;
+    bool boolean = false;
     std::string text;  ///< a string's decoded bytes, or a number's text as the file has it
     std::vector<DocValue> items;                              ///< an array's elements
     std::vector<std::pair<std::string, DocValue>> members;    ///< an object's members, in file order
@@ -447,11 +457,13 @@ struct DocReader {
         if (ch == 'n') {
             return word("null", Kind::Null, out);
         }
-        if (ch == 't') {
-            return word("true", Kind::Bool, out);
-        }
-        if (ch == 'f') {
-            return word("false", Kind::Bool, out);
+        if (ch == 't' || ch == 'f') {
+            const bool value = ch == 't';
+            if (!word(value ? "true" : "false", Kind::Bool, out)) {
+                return false;
+            }
+            out.boolean = value;
+            return true;
         }
         if (ch == '-' || (ch >= '0' && ch <= '9')) {
             return number(out);
@@ -460,8 +472,15 @@ struct DocReader {
     }
 
     bool word(std::string_view literal, Kind kind, DocValue &out) {
-        if (in.substr(i, literal.size()) != literal) {
-            return syntax(i, "looking for beginning of value");
+        for (std::size_t k = 1; k < literal.size(); ++k) {
+            if (i + k >= in.size()) {
+                return syntax(in.size(), "in literal");
+            }
+            if (in[i + k] != literal[k]) {
+                const std::string what = "in literal " + std::string(literal) + " (expecting '" +
+                                         std::string(1, literal[k]) + "')";
+                return syntax(i + k, what.c_str());
+            }
         }
         i += literal.size();
         out.kind = kind;
@@ -492,7 +511,7 @@ struct DocReader {
         if (i < in.size() && in[i] == '.') {
             ++i;
             if (i >= in.size() || in[i] < '0' || in[i] > '9') {
-                return syntax(i, "after decimal point in numeric literal");
+                return syntax(i, "in numeric literal");
             }
             while (i < in.size() && in[i] >= '0' && in[i] <= '9') {
                 ++i;
@@ -532,7 +551,7 @@ struct DocReader {
                 return true;
             }
             if (c < 0x20) {
-                return syntax(i, "in string literal");
+                return syntax(i, "in string");
             }
             if (c != '\\') {
                 const std::size_t width = rune_width(i);
@@ -575,7 +594,7 @@ struct DocReader {
             case 'u':
                 break;
             default:
-                return syntax(i, "in string escape code");
+                return fail("invalid escape sequence `\\" + std::string(1, e) + "` in string");
             }
             // \uXXXX: four hex digits, else what encoding/json's unquoteBytes
             // does (a bad one is U+FFFD and the digits are taken as they are).
@@ -596,12 +615,8 @@ struct DocReader {
                 }
             }
             if (!good) {
-                if (i + 4 > in.size()) {
-                    return syntax(i, "in \\u hexadecimal character escape");
-                }
-                out += "\xef\xbf\xbd";
-                i += 4;
-                continue;
+                const std::size_t end = std::min(in.size(), i + 4);
+                return fail("invalid escape sequence `\\u" + std::string(in.substr(i, end - i)) + "` in string");
             }
             i += 4;
             if (code >= 0xd800 && code <= 0xdbff && i + 6 <= in.size() && in[i] == '\\' && in[i + 1] == 'u') {
@@ -720,15 +735,22 @@ struct DocReader {
     }
 };
 
-// The document: one value and nothing but whitespace after it. On success the
-// text is syntactically valid for encoding/json's scanner; on failure the
-// error is the scanner's first sentence (Go parses the whole text before it
-// decodes anything).
-bool parse_document(std::string_view text, DocValue &out, std::string &error) {
+// json.Unmarshal consumes one value and rejects any remaining non-space text.
+// json.Decoder.Decode consumes only its first value. CONFIG_DECODER selects the
+// latter contract for loadConfig; project-state parsing keeps Unmarshal's.
+bool parse_document(std::string_view text, DocValue &out, std::string &error, bool config_decoder = false) {
     DocReader reader(text);
     if (!reader.value(out)) {
         error = reader.error;
+        // json.Decoder.Decode reports EOF for an empty document and unexpected
+        // EOF for a partial document, unlike json.Unmarshal's longer sentence.
+        if (config_decoder && error == "unexpected end of JSON input") {
+            error = text.find_first_not_of(" \t\n\r") == std::string_view::npos ? "EOF" : "unexpected EOF";
+        }
         return false;
+    }
+    if (config_decoder) {
+        return true;
     }
     reader.space();
     if (reader.i != text.size()) {
@@ -740,6 +762,48 @@ bool parse_document(std::string_view text, DocValue &out, std::string &error) {
 }
 
 } // namespace
+
+bool go_json_members(std::string_view text, std::string_view go_type,
+                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+    DocValue document;
+    if (!parse_document(text, document, error)) {
+        return false;
+    }
+    if (document.kind == Kind::Null) {
+        return true;
+    }
+    if (document.kind != Kind::Object) {
+        error = type_error(document.kind, {}, go_type, go_type, false);
+        return false;
+    }
+    for (const auto &[key, value] : document.members) {
+        JsonMember member;
+        member.kind = json_type_name(value.kind);
+        if (value.kind == Kind::String || value.kind == Kind::Number) {
+            member.text = value.text;
+        }
+        member.boolean = value.boolean;
+        out.emplace_back(key, std::move(member));
+    }
+    return true;
+}
+
+std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,
+                                     std::string_view go_type) {
+    const std::string_view name = kind.substr(0, kind.find(' '));
+    const Kind named = name == "number"   ? Kind::Number
+                       : name == "string" ? Kind::String
+                       : name == "array"  ? Kind::Array
+                       : name == "object" ? Kind::Object
+                       : name == "bool"   ? Kind::Bool
+                                          : Kind::Null;
+    const std::string_view value = name == "number" ? kind.substr(kind.find(' ') + 1) : std::string_view();
+    return type_error(named, value, std::string(go_struct) + "." + std::string(field), go_type, true);
+}
+
+bool go_json_int64_takes(std::string_view text) { return int64_takes(text); }
+
+int64_t go_json_int64(std::string_view text) { return int64_value(text); }
 
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path) {
     std::string at = path;
@@ -753,7 +817,17 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     int err = 0;
     const std::string data = read_file(at, err);
     if (err != 0) {
-        return std::unexpected("config loader: read " + at + ": " + IoError{err}.to_string());
+        // os.ReadFile returns an *os.PathError whose Error includes operation
+        // and pathname. Do not use IoError here: its Rust-compatible suffix
+        // "(os error N)" is not part of Go's os.PathError text.
+        // syscall.Errno.Error supplies the lowercase text without the fork's
+        // Rust-style "(os error N)" suffix. Existing C++ request paths use
+        // the same first-byte normalization for a Go errno sentence.
+        std::string errno_text = std::strerror(err);
+        if (!errno_text.empty() && errno_text[0] >= 'A' && errno_text[0] <= 'Z') {
+            errno_text[0] = static_cast<char>(errno_text[0] - 'A' + 'a');
+        }
+        return std::unexpected("config loader: read " + at + ": open " + at + ": " + errno_text);
     }
     // json.NewDecoder(...).Decode: the whole text is parsed first, so a
     // syntax error anywhere is reported before any member is judged
@@ -761,10 +835,12 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     // not finish: encoding/json/scanner.go's sentences, this reader's).
     DocValue document;
     std::string syntax_error;
-    if (!parse_document(data, document, syntax_error)) {
+    if (!parse_document(data, document, syntax_error, true)) {
         return std::unexpected("config loader: parse " + at + ": " + syntax_error);
     }
-    if (document.kind != Kind::Object) {
+    if (document.kind == Kind::Null) {
+        document.members.clear(); // decoding null into *Config leaves its zero fields
+    } else if (document.kind != Kind::Object) {
         // Go: "json: cannot unmarshal <type> into Go value of type
         // engine.Config" (the type's package name, not main.Config).
         return std::unexpected("config loader: parse " + at + ": " +
@@ -814,7 +890,8 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
                 const DocValue &item = value.items[i];
                 if (item.kind != Kind::String && item.kind != Kind::Null) {
                     return std::unexpected("config loader: parse " + at + ": " +
-                                           type_error(item.kind, {}, field + "." + std::to_string(i), kString, false));
+                                           "json: cannot unmarshal " + json_type_name(item.kind) + " into " +
+                                           field + "." + std::to_string(i) + " of type string");
                 }
             }
             continue;

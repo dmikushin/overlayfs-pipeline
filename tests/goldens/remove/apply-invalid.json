@@ -1,0 +1,12 @@
+{
+  "exit": 2,
+  "state": {
+    "audit": "",
+    "lease_exists": false,
+    "snapshots": [
+      "free"
+    ]
+  },
+  "stderr": "invalid boolean value \"maybe\" for -apply: parse error\nUsage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=<time> level=ERROR msg=\"invalid boolean value \\\"maybe\\\" for -apply: parse error\" component=workspaced exit=2\n",
+  "stdout": ""
+}

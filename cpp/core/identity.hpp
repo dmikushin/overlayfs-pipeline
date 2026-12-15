@@ -6,8 +6,8 @@
 // migration journal <state>/format_migrations.log (journalFormat,
 // identity.go:169).
 //
-// Not this slice: readStateFormat / checkStateFormat / migrateStateTo (the
-// migration ladder that calls journal_format and writes the format), release
+// Not this slice: migrateStateTo (the migration ladder that calls
+// journal_format and writes the format), release
 // discovery through debug.ReadBuildInfo, and daemonFacts.
 
 #pragma once

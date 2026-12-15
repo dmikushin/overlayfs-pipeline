@@ -144,6 +144,12 @@ std::expected<std::pair<uint64_t, uint64_t>, std::string> interpret_quota(const 
 /// words, without Go's trailing newline (print adds it).
 std::string quota_state(std::string_view root, const QuotaReads &reads);
 
+/// check-quota-mount's operator command. It reads the same /proc/self/mountinfo
+/// path as mount_has_quota, writes Go-compatible stdout/stderr, and returns its
+/// process exit code (0 enabled, 1 disabled or read failure, 2 bad arguments).
+/// It never performs a quota write.
+int check_quota_mount_main(const std::vector<std::string> &args);
+
 /// An errno as a wrapped read's error text: Go's io::Error Display,
 /// "<strerror> (os error N)", which the quotactl_fd sentence and an open
 /// failure both carry after their own message.

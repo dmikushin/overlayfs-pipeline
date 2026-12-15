@@ -6,6 +6,8 @@
 // dial_control is exit 2 and does not connect.
 
 #include "core/control_client.hpp"
+#include "core/path_util.hpp"
+#include "core/workspace_cache.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -47,6 +49,79 @@ bool request_id(const std::string &arg) {
         }
     }
     return true;
+}
+
+void report_workspace_error(std::string message, int exit_code) {
+    const std::string invocation = ws::control::new_request_id();
+    std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", "workspace"},
+        {"request", invocation}, {"invocation", invocation}, {"pid", std::to_string(::getpid())},
+        {"exit", std::to_string(exit_code)}}).c_str(), stderr);
+}
+
+void report_cache_error(const ws::IoError &error, int exit_code = 1) {
+    report_workspace_error(error.text.empty() ? error.to_string() : error.text, exit_code);
+}
+
+constexpr std::string_view kWorkspaceUsage =
+    "usage: workspace up -f FILE --name NAME [--bwrap BIN]\n"
+    "       workspace git create NAME DIRECTORY [--git-root DIR]\n"
+    "       workspace git ls\n"
+    "       workspace git rm NAME\n"
+    "       workspace overlay create NAME DIRECTORY [--git-root DIR]\n"
+    "       workspace overlay ls\n"
+    "       workspace overlay rm NAME\n"
+    "       workspace cache create NAME SOCKET\n"
+    "       workspace cache rm NAME\n"
+    "       workspace ps\n"
+    "       workspace down NAME\n"
+    "       workspace rm NAME [--discard]\n"
+    "       workspace logs NAME\n";
+
+int workspace_cache_command(const std::vector<std::string> &argv) {
+    if (argv.size() < 2) {
+        report_workspace_error("missing argument 2 (see the usage)", 2);
+        return 2;
+    }
+    if (argv[1] == "create") {
+        if (argv.size() < 3) {
+            report_workspace_error("missing argument 3 (see the usage)", 2);
+            return 2;
+        }
+        if (argv.size() < 4) {
+            report_workspace_error("missing argument 4 (see the usage)", 2);
+            return 2;
+        }
+        if (argv.size() > 4) {
+            report_workspace_error("unexpected argument " + ws::control::go_quote(argv[4]), 2);
+            return 2;
+        }
+        auto result = ws::workspace_cache_create(argv[2], argv[3]);
+        if (!result) {
+            report_cache_error(result.error());
+            return 1;
+        }
+        std::fputs(result->c_str(), stdout);
+        return 0;
+    }
+    if (argv[1] == "rm") {
+        if (argv.size() < 3) {
+            report_workspace_error("missing argument 3 (see the usage)", 2);
+            return 2;
+        }
+        if (argv.size() > 3) {
+            report_workspace_error("unexpected argument " + ws::control::go_quote(argv[3]), 2);
+            return 2;
+        }
+        auto result = ws::workspace_cache_rm(argv[2]);
+        if (!result) {
+            report_cache_error(result.error());
+            return 1;
+        }
+        std::fputs(result->c_str(), stdout);
+        return 0;
+    }
+    report_workspace_error("unknown cache command " + ws::control::go_quote(argv[1]), 2);
+    return 2;
 }
 
 void rewrite_client_argv(std::vector<std::string> &argv) {
@@ -124,6 +199,24 @@ int main(int argc, char **argv) {
         }
     }
     rewrite_client_argv(request.argv);
+    if (request.program == ws::control::Program::Workspace) {
+        if (request.argv.empty()) {
+            std::fputs(kWorkspaceUsage.data(), stderr);
+            report_workspace_error("no workspace command given", 2);
+            return 2;
+        }
+        if (request.argv[0] == "-h" || request.argv[0] == "--help" || request.argv[0] == "help") {
+            std::fputs(kWorkspaceUsage.data(), stdout);
+            return 0;
+        }
+        if (::getuid() == 0 || ::getuid() != ::geteuid()) {
+            report_workspace_error("workspace runs with the caller's own, ordinary credentials", 2);
+            return 2;
+        }
+        if (request.argv[0] == "cache") {
+            return workspace_cache_command(request.argv);
+        }
+    }
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {
         std::fprintf(stderr, "%s\n", out.error.c_str());

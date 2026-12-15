@@ -11,6 +11,8 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "core/atomic_write.hpp"
 
@@ -24,6 +26,12 @@ std::string join_path(std::string_view dir, std::string_view name);
 /// umask, an existing directory at PATH is success. Not
 /// ovl::sys::create_dir_all, whose mode is 0777.
 std::expected<void, IoError> mkdir_all_0700(const std::string &path);
+
+/// Go's lowercase errno text, as fmt prints syscall errors.
+std::string go_errno_text(int error);
+
+/// Go's fs.PathError text: OP PATH: lowercase strerror(ERR).
+std::string go_path_error(std::string_view operation, std::string_view path, int error);
 
 /// strings.TrimSpace: leading and trailing Unicode spaces cut from TEXT.
 std::string trim_space(std::string_view text);
@@ -46,5 +54,20 @@ void note(const char *level, std::string_view msg);
 /// attribute, ops.go newLogger: workspaced in the daemon, workspace in a
 /// project's build).
 void note_from(std::string_view component, const char *level, std::string_view msg);
+
+/// Go slog's TextHandler representation for one string value: needsQuoting and
+/// strconv.Quote, including Go's Unicode tables and malformed UTF-8 handling.
+std::string slog_text_value(std::string_view value);
+
+/// strconv.IsPrint, using Go's generated Unicode print tables.
+bool go_printable(char32_t rune);
+
+/// Go slog's TextHandler timestamp with the process's local wall-clock zone.
+std::string slog_text_time();
+
+/// Go slog's TextHandler line: local wall time with milliseconds and numeric
+/// offset, followed by level, message, and attributes in supplied order.
+std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                           std::string_view level = "ERROR");
 
 } // namespace ws

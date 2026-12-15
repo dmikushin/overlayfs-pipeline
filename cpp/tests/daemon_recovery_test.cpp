@@ -394,12 +394,15 @@ void mkdirs(const std::string &path) { ::mkdir(path.c_str(), 0700); }
 // fixture document unchanged. VALUE is either the numeric reap/lock value or
 // the quoted user_quota value of one loader-refusal case.
 std::string replace_value(std::string doc, const std::string &key, const std::string &value) {
-    const std::string prefix = "\"" + key + "\": ";
-    const auto at = doc.find(prefix);
+    const std::string prefix = "\"" + key + "\":";
+    const auto at = doc.rfind(prefix);
     if (at == std::string::npos) {
         return {};
     }
-    const auto begin = at + prefix.size();
+    const auto begin = doc.find_first_not_of(" \t\n\r", at + prefix.size());
+    if (begin == std::string::npos) {
+        return {};
+    }
     const auto end = doc.find_first_of(",}", begin);
     if (end == std::string::npos) {
         return {};

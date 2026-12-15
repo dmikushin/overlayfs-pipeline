@@ -12,10 +12,13 @@
 
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
+#include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
 #include "core/store_loss.hpp"
 #include "core/sysx.hpp"
@@ -64,7 +67,57 @@ std::string join_path(std::string_view dir, std::string_view name) {
     return out;
 }
 
+/// unsupportedFormat (identity.go:74-78): the refusal a state format this
+/// release does not read is answered with, FOUND already as the sentence
+/// quotes it. Its class is refusal, which exitCode gives 75.
+IoError unsupported_format(const std::string &found) {
+    return IoError{ETIMEDOUT, "state format " + found + " is not supported by this release (" + release_id("") +
+                                 " reads format " + std::to_string(kStateFormatVersion) +
+                                 " and migrates older ones at the daemon's start): activate a release that "
+                                 "supports format " +
+                                 found};
+}
+
 } // namespace
+
+namespace {
+
+std::expected<int, IoError> read_state_format_for_check(const Layout &layout) {
+    const std::string path = format_version_path(layout);
+    auto bytes = ovl::sys::stdfs::read(path);
+    if (!bytes) {
+        if (bytes.error() == ENOENT) {
+            return 1;
+        }
+        return std::unexpected(
+            IoError{bytes.error(), "state format: read " + path + ": " + IoError{bytes.error()}.to_string()});
+    }
+    std::string text(bytes->begin(), bytes->end());
+    const auto first = text.find_first_not_of(" \t\n\v\f\r");
+    const auto last = text.find_last_not_of(" \t\n\v\f\r");
+    text = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
+    long value = 0;
+    char *end = nullptr;
+    const bool number = !text.empty() && ((errno = 0), value = std::strtol(text.c_str(), &end, 10),
+                                          end != text.c_str() && *end == '\0' && errno != ERANGE && value <= INT_MAX);
+    if (!number || value < 1) {
+        return std::unexpected(unsupported_format(control::go_quote(text)));
+    }
+    return static_cast<int>(value);
+}
+
+} // namespace
+
+std::expected<int, IoError> check_state_format(const Layout &layout) {
+    auto found = read_state_format_for_check(layout);
+    if (!found) {
+        return std::unexpected(found.error());
+    }
+    if (*found != kStateFormatVersion) {
+        return std::unexpected(unsupported_format("\"" + std::to_string(*found) + "\""));
+    }
+    return found;
+}
 
 std::string daemon_record_path(const Layout &layout) { return join_path(layout.state, "daemon.json"); }
 std::string format_version_path(const Layout &layout) { return join_path(layout.state, "format_version"); }
