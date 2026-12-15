@@ -919,6 +919,22 @@ int serve(const ServeOptions &options) {
         return 2;
     }
     ovl::sys::ignore_sigpipe();
+    // Go starts signal.Notify before it creates either listener: an HUP that
+    // arrives as soon as the socket appears is ignored, not the default exit.
+    SignalPipe stop_pipe;
+    stop_pipe.make(SignalPipe::Role::Stop);
+    SignalPipe handover_pipe;
+    handover_pipe.make(SignalPipe::Role::Handover);
+    if (stop_pipe.read_end() < 0 || handover_pipe.read_end() < 0) {
+        std::fprintf(stderr, "handover: pipe: %s\n", errno_text(errno).c_str());
+        return 1;
+    }
+    struct sigaction action {};
+    action.sa_handler = on_signal;
+    ::sigaction(SIGTERM, &action, nullptr);
+    ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGHUP, &action, nullptr);
+    ::sigaction(SIGUSR2, &action, nullptr);
     auto inherited = take_inherited();
     if (!inherited) {
         std::fprintf(stderr, "%s\n", inherited.error().c_str());
@@ -997,20 +1013,6 @@ int serve(const ServeOptions &options) {
 
     // Both pipes stay open until this process exits (SignalPipe): serve() has
     // no return path that closes them, including the handover and the stop.
-    SignalPipe stop_pipe;
-    stop_pipe.make(SignalPipe::Role::Stop);
-    SignalPipe handover_pipe;
-    handover_pipe.make(SignalPipe::Role::Handover);
-    if (stop_pipe.read_end() < 0 || handover_pipe.read_end() < 0) {
-        std::fprintf(stderr, "handover: pipe: %s\n", errno_text(errno).c_str());
-        return 1;
-    }
-    struct sigaction action {};
-    action.sa_handler = on_signal;
-    ::sigaction(SIGTERM, &action, nullptr);
-    ::sigaction(SIGINT, &action, nullptr);
-    ::sigaction(SIGHUP, &action, nullptr);
-    ::sigaction(SIGUSR2, &action, nullptr);
 
     if (!options.ready_path.empty()) {
         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
