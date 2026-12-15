@@ -3817,10 +3817,11 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 
 } // namespace
 
-// `--request <command> [flags...]`: the request child of the control server,
-// the engine's first process of a daemon request (setupLogging). Its stderr is
-// the client's; it prints the request banner and leaves stdout empty.
-int request_main(int argc, char **argv) {
+// The one dispatch for both direct operator invocations and control-server
+// request children. The executable normalizes a direct invocation to the same
+// --request COMMAND shape before reaching here, so parsing, config selection,
+// logging, and command routing cannot diverge by entry point.
+int dispatch_main(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[1]) != "--request") {
         write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
         return 2;
@@ -3829,6 +3830,28 @@ int request_main(int argc, char **argv) {
     std::vector<std::string> args;
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
+    }
+    const auto operator_body = [&]() -> std::optional<int> {
+        if (command == "pause") return run_pause(args);
+        if (command == "resume") return run_resume(args);
+        if (command == "generation") return run_generation(args);
+        if (command == "project") return run_project(args);
+        if (command == "check-state") return run_check_state(args);
+        if (command == "journal-points") return run_journal_points(args);
+        if (command == "init") return run_init(args);
+        return std::nullopt;
+    };
+    // These commands do not share main.go's config/gate tail. init owns its
+    // migration, journal-points has no FlagSet, and check-state deliberately
+    // reports acceptance rather than calling checkStateFormat.
+    if (command == "init" || command == "journal-points" || command == "check-state") {
+        return *operator_body();
+    }
+    // Operator bodies retain their complete Go FlagSets while their bodies are
+    // migrated into this dispatcher. Routing them here ensures both direct and
+    // request-child entry paths use the same parse-before-config behavior.
+    if (const std::optional<int> code = operator_body()) {
+        return *code;
     }
     // sweep owns its flags and config loading before setupLogging. Its flag and
     // missing-config refusals therefore carry neither a request banner nor the
@@ -4004,6 +4027,8 @@ int request_main(int argc, char **argv) {
     }
     return code;
 }
+
+int request_main(int argc, char **argv) { return dispatch_main(argc, argv); }
 
 bool domain_command(std::string_view name) {
     // sweep is W8A's domain (control_sweep.hpp) and runs here, through

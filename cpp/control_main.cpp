@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
             return ws::control::stub_main(argc, argv);
         }
         if (mode == "--request") {
-            return ws::commands::request_main(argc, argv);
+            return ws::commands::dispatch_main(argc, argv);
         }
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
@@ -72,26 +72,15 @@ int main(int argc, char **argv) {
         if (mode == "check-quota-mount") {
             return ws::check_quota_mount_main(args);
         }
-        if (mode == "pause") {
-            return ws::commands::run_pause(args);
-        }
-        if (mode == "resume") {
-            return ws::commands::run_resume(args);
-        }
-        if (mode == "generation") {
-            return ws::commands::run_generation(args);
-        }
-        if (mode == "project") {
-            return ws::commands::run_project(args);
-        }
-        if (mode == "check-state") {
-            return ws::commands::run_check_state(args);
-        }
-        if (mode == "journal-points") {
-            return ws::commands::run_journal_points(args);
-        }
-        if (mode == "init") {
-            return ws::commands::run_init(args);
+        if (mode == "pause" || mode == "resume" || mode == "generation" || mode == "project" ||
+            mode == "check-state" || mode == "journal-points" || mode == "init") {
+            std::vector<char *> request;
+            request.reserve(static_cast<std::size_t>(argc) + 1);
+            request.push_back(argv[0]);
+            request.push_back(const_cast<char *>("--request"));
+            request.insert(request.end(), argv + 1, argv + argc);
+            request.push_back(nullptr);
+            return ws::commands::dispatch_main(argc + 1, request.data());
         }
     }
     ws::control::ServerOptions options;

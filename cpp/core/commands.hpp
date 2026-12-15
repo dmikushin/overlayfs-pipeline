@@ -206,8 +206,13 @@ struct RequestFlagSet {
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                            const std::vector<std::string> &bools);
 
-/// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
-/// Returns the process exit code.
+/// The one command dispatch for direct operators and daemon request children.
+/// It selects the Go FlagSet before loading configuration, then performs the
+/// one shared state-format gate before entering a command body.
+int dispatch_main(int argc, char **argv);
+
+/// Compatibility entry for the server's `--request <command> [flags...]` form.
+/// Both this and a direct invocation delegate to dispatch_main.
 int request_main(int argc, char **argv);
 
 /// The config loader's refusal as this program states it: one slog text record
