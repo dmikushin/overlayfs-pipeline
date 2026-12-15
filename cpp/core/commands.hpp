@@ -104,32 +104,9 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 /// service_memory_max_bytes.
 ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg);
 
-/// The running space loop: the ledger between iterations, its inputs and the
-/// ticker thread. Held by whatever serves the daemon for as long as it serves;
-/// destroying it stops the thread (SpaceLoopRunner's destructor).
-struct SpaceLoopSession {
-    SpaceLoopSession() = default;
-    /// Neither copy nor move: the ticker thread holds POINTERS to
-    /// input_storage and state, so another object would tie it to the wrong
-    /// ones. start_space_loop builds it in the optional's storage in place.
-    SpaceLoopSession(const SpaceLoopSession &) = delete;
-    SpaceLoopSession &operator=(const SpaceLoopSession &) = delete;
-    SpaceLoopSession(SpaceLoopSession &&) = delete;
-    SpaceLoopSession &operator=(SpaceLoopSession &&) = delete;
-    /// Declaration order matters: runner is destroyed first and joins on a
-    /// state and inputs that are still alive.
-    SpaceLoopInputs input_storage;
-    SpaceLoopState state;
-    std::unique_ptr<SpaceLoopRunner> runner;
-};
-
-/// startSpaceLoop (spaceloop.go:1039): publish_space_loop's ledger, and then
-/// Go's `go l.loop(ctx)` -- one iteration every kSpaceSampleInterval until the
-/// session is destroyed, which is the daemon's shutdown (ctx.Done). A document
-/// the loader refuses (cfg.error set) starts no loop, as the daemon is refused
-/// that document. The returned session owns the loop and is never moved or
-/// copied (SpaceLoopSession); a unique_ptr keeps it in a fixed address.
-std::optional<std::unique_ptr<SpaceLoopSession>> start_space_loop(const EngineConfig &cfg);
+/// startSpaceLoop (spaceloop.go:1039): publish once, then run the ticker until
+/// its owner destroys the returned runner during daemon shutdown.
+std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
 
 // --- the recovery pass (journal.go recoveryPass) -----------------------------
 //

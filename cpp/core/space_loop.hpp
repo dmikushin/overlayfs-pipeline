@@ -39,8 +39,6 @@
 
 namespace ws {
 
-class SpaceLoopSession;
-
 /// spaceSampleInterval (spaceloop.go:46): S.
 inline constexpr std::chrono::seconds kSpaceSampleInterval{5};
 
@@ -64,17 +62,8 @@ struct SpaceLoopInputs {
     std::string delegation_error;
     /// <state>/folders: startSpaceLoop books every record there that loads.
     std::string folder_state_dir;
-    /// cfg.ProjectPaths: which project files load (a file's path must lie
-    /// under one), so which project paths engine_paths holds.
-    std::vector<std::string> project_paths;
-    /// cfg.ServiceMemoryMaxBytes: the daemon's own memory.max the sample reads
-    /// (0: Go's default).
-    uint64_t service_memory_max_bytes = 0;
-    /// The cgroup tree the daemon's cgroup joins a leaf under: the check of
-    /// setupJobCgroups reads /proc/self/cgroup against it, and a sampler
-    /// measuring this inputs set reads the same tree (space_loop_inputs takes
-    /// the check's answer from it). Go names /sys/fs/cgroup; a caller that
-    /// stands Go's reads in a fixture sets the fixture's root here.
+    /// The cgroup tree setupJobCgroups reads. Go names /sys/fs/cgroup; a
+    /// fixture can stand its cgroup tree here.
     EnginePaths cgroup_paths;
 };
 
@@ -107,11 +96,6 @@ struct SpaceLoopState {
 /// publishes (see space_loop_start).
 SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sampler);
 
-/// setupJobCgroups' refusal (jobcgroup.go:35-88, the check only): Go's
-/// theCgroups.err as its %v prints it, "" when it is nil (the leaf is capped).
-/// "ok" reaches here as an empty error; anything else is used as it stands.
-std::string cgroup_delegation_check(const SpaceLoopInputs &inputs);
-
 } // namespace ws
 
 namespace ws::commands {
@@ -143,7 +127,7 @@ std::expected<SpaceLoopOnce, IoError> space_loop_once(SpaceLoopState &state, con
 /// until stop() has joined.
 class SpaceLoopRunner {
   public:
-    SpaceLoopRunner(SpaceLoopState &state, const SpaceLoopInputs &inputs, Sampler sampler, std::string state_path);
+    SpaceLoopRunner(SpaceLoopState state, SpaceLoopInputs inputs, Sampler sampler, std::string state_path);
     ~SpaceLoopRunner();
     SpaceLoopRunner(const SpaceLoopRunner &) = delete;
     SpaceLoopRunner &operator=(const SpaceLoopRunner &) = delete;
@@ -156,8 +140,8 @@ class SpaceLoopRunner {
   private:
     void run();
 
-    SpaceLoopState &state_;
-    const SpaceLoopInputs &inputs_;
+    SpaceLoopState state_;
+    SpaceLoopInputs inputs_;
     Sampler sampler_;
     std::string state_path_;
     std::mutex mu_;

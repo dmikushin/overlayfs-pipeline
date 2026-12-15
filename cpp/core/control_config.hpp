@@ -67,19 +67,9 @@ struct ControlConfig {
     std::vector<std::string> protect;
 };
 
-/// loadConfigProjectPaths: cfg.Projects must lie under one of cfg.ProjectPaths
-/// for a project file's path to load (project.go insideProjectPaths); the
-/// space loop's enginePaths loads every stored project, and Go's Config keeps
-/// the list. Empty until the loader supplies its decoding.
-extern std::function<std::vector<std::string>(const ControlConfig &)> load_config_project_paths;
-
 /// loadConfig (config.go:238): the file at PATH, else $BUILD_SNAPSHOTTER_CONFIG.
 /// The error text is Go's: a usage sentence without a config path, else
 /// "config loader: ..." naming the operation that failed.
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path);
-
-/// serviceMemoryMax (config.go): the daemon's own memory ceiling -- 16 GiB
-/// unless service_memory_max_bytes says otherwise.
-uint64_t service_memory_max(const ControlConfig &cfg);
 
 } // namespace ws

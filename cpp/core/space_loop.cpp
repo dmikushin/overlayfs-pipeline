@@ -87,9 +87,8 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
     return state;
 }
 
-SpaceLoopRunner::SpaceLoopRunner(SpaceLoopState &state, const SpaceLoopInputs &inputs, Sampler sampler,
-                                 std::string state_path)
-    : state_(state), inputs_(inputs), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {}
+SpaceLoopRunner::SpaceLoopRunner(SpaceLoopState state, SpaceLoopInputs inputs, Sampler sampler, std::string state_path)
+    : state_(std::move(state)), inputs_(std::move(inputs)), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {}
 
 SpaceLoopRunner::~SpaceLoopRunner() {
     // A destructor must not leave the thread running against a state that is
@@ -121,15 +120,15 @@ void SpaceLoopRunner::stop() {
 }
 
 void SpaceLoopRunner::run() {
-    // The ticker's first tick is one interval after start, which is the
-    // FIRST wait; every later tick follows an iteration in the same order,
-    // so the iteration's own duration is added, as a ticker's is.
+    // time.Ticker maintains its cadence independently of the iteration.
     std::unique_lock lock(mu_);
+    auto next = std::chrono::steady_clock::now() + kSpaceSampleInterval;
     while (!stopping_) {
-        wake_.wait_for(lock, kSpaceSampleInterval, [this] { return stopping_; });
+        wake_.wait_until(lock, next, [this] { return stopping_; });
         if (stopping_) {
             return;
         }
+        next += kSpaceSampleInterval;
         lock.unlock();
         // The sample is the loop's own reads of the host: not a member's.
         auto once = space_loop_once(state_, inputs_, sampler_, state_path_);

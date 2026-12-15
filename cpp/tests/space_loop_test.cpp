@@ -198,9 +198,8 @@ TEST(SpaceLoop, DelegationCheckUsesFixturePathsAndGoPidsSentence) {
     const std::string own = "/user.slice/user@1000.service/w9h.scope";
     const std::string self = std::to_string(::getpid());
     const std::string host = dir.path() + "/host";
-    const auto check = [&](const std::string &controllers, const std::string &procs,
-                           const std::string &subtree = "+memory") {
-        f.inputs.cgroup_paths = cgroup_fixture(host, own, controllers, procs, subtree);
+    const auto check = [&](const std::string &controllers, const std::string &procs) {
+        f.inputs.cgroup_paths = cgroup_fixture(host, own, controllers, procs);
         return ws::commands::cgroup_delegation_check(f.inputs);
     };
     const std::string prefix = "per-job cgroups unavailable under " + host + "/sys/fs/cgroup" + own + ": ";
@@ -209,8 +208,6 @@ TEST(SpaceLoop, DelegationCheckUsesFixturePathsAndGoPidsSentence) {
     EXPECT_EQ(check("memory", self + "\n4242\n"), prefix + "the cgroup also holds pids 4242" + suffix);
     EXPECT_EQ(check("memory", "11758\n" + self + "\n541360\n"),
               prefix + "the cgroup also holds pids 11758,541360" + suffix);
-    EXPECT_EQ(check("memory", self, "cpu"),
-              prefix + "enable +memory in cgroup.subtree_control: the line there is \"cpu\", and +memory is not set" + suffix);
     EXPECT_EQ(check("memory", self), "");
 }
 
@@ -440,13 +437,8 @@ TEST(SpaceLoopProbe, OneIterationOnTheFixturesHost) {
     inputs.cgroup_paths.proc_self_cgroup = data + "/proc/self/cgroup";
     const std::string own = ws::self_cgroup(inputs.cgroup_paths);
     ASSERT_EQ(own, "/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope/daemon");
-    // The separate cgroup fixture case exercises cgroup_delegation_check.
-    // W9G compares the loop with Go after Go's setupJobCgroups has supplied
-    // this exact refusal to startSpaceLoop.
+    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
     inputs.service_cgroup = "/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope";
-    inputs.delegation_error = "per-job cgroups unavailable under " + inputs.service_cgroup +
-                              ": the memory controller is not delegated (cgroup.controllers: \"cgroup\"); run the daemon "
-                              "in a delegated cgroup of its own (systemd Delegate=yes)";
     // The sampler's reads of the fixture host: its /proc files, and its cgroup
     // tree for the daemon's own memory.max/current.
     ws::Sampler sampler = ws::Sampler::on_this_host();

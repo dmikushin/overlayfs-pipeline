@@ -50,10 +50,10 @@ CGROUP_LEAF = "/user.slice/user@1000.service/w9g.scope/daemon"
 EXTRA_PID = "4242"
 
 # process identity: two processes never agree on these.
-MASK_KEYS = ["at", "procs", "fds", "daemon_memory_current"]
-# one tree, walked twice: free space and the quota's usage move between the
-# two runs (each publishes into it); size and thresholds do not.
-MASK_FS_KEYS = ["free", "free_inodes", "inodes", "quota_used"]
+MASK_KEYS = ["at"]
+# The fixture's filesystem counters are stable apart from free space and inode
+# availability, which each publication changes.
+MASK_FS_KEYS = ["free", "free_inodes", "inodes"]
 
 
 def sh(*cmd, **kw):

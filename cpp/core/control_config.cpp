@@ -30,8 +30,6 @@
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
 
-std::function<std::vector<std::string>(const ws::ControlConfig &)> ws::load_config_project_paths;
-
 namespace ws {
 
 namespace {
@@ -1042,13 +1040,6 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         return std::unexpected("config loader: " + at + ": " + joined);
     }
     return cfg;
-}
-
-uint64_t service_memory_max(const ControlConfig &cfg) {
-    if (cfg.service_memory_max_bytes == 0) {
-        return uint64_t{16} << 30;
-    }
-    return static_cast<uint64_t>(cfg.service_memory_max_bytes);
 }
 
 } // namespace ws
