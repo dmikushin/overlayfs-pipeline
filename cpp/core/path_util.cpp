@@ -86,11 +86,15 @@ std::string read_trim(std::string_view path) {
     return trim_space(*data);
 }
 
-void note(const char *level, std::string_view msg) {
+void note(const char *level, std::string_view msg) { note_from("wscore", level, msg); }
+
+void note_from(std::string_view component, const char *level, std::string_view msg) {
     // One write(2) of the whole line on stderr, where Go's daemon puts its own
     // logger lines (ops.go: the handler's writer is os.Stderr). There is no
     // other destination: Go has none.
-    std::string line = "component=wscore level=";
+    std::string line = "component=";
+    line.append(component.data(), component.size());
+    line += " level=";
     line += level;
     line += " msg=";
     line.append(msg.data(), msg.size());

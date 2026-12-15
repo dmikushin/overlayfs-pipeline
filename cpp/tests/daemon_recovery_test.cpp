@@ -10,7 +10,9 @@
 //
 // The Go run recorded (wire1 report, go probe) leaves exactly:
 //   boot-id rewritten to this boot, the old lease and mnt/orphan still there
-//   (resetBoot runs per start ATTEMPT; recoverStore was run alone here), the
+//   (resetBoot runs per start ATTEMPT over the recorded id and CLEARS both
+//   when it differs, storeloss.go:292-306; the wire1 probe ran recoverStore
+//   alone, which rewrote the id without the attempt's reset), the
 //   store's .store-id and the state's store-id rewritten to one new id, the
 //   head gone, a store-losses.jsonl record, both up journals gone with their
 //   repositories and claim, the archive journal and partial gone, the
@@ -20,10 +22,74 @@
 //   state/locks/*.up.lock left by the up-lock probes of finishUps and
 //   finishReleases.
 //
-// Lines: one whole stderr of the daemon, emptied after each phase so one
-// phase's records are read alone. Open before the fork, so the daemon's fd is
-// this file's and a read sees every byte already written (a file the daemon
-// kept open, not a pipe a test must not let fill).
+// Later in this file: two tests start the daemon itself (serve()) over the same
+// fixture, through the control socket, and their comments hold what they ask
+// of it.
+//
+// The fixture, one leftover per wired step and for the start-time recovery:
+//   state/boot-id           another boot's id       -> resetBoot clears leases and mnt
+//   state/store-id, root/.store-id  different ids   -> a store-loss record, head gone
+//   state/head              "not a snapshot"        -> removed by the recovery
+//   state/ups/alpha.json    a killed up, no record  -> rolled back
+//   state/ups/beta.json     a killed up, no record  -> rolled back
+//   state/archives/a1.json  a killed archive        -> partial removed, journal gone
+//   state/releases/gone     a killed down           -> the journal goes: Go's
+//                                                      finishReleases removes
+//                                                      the journal of a project
+//                                                      with no record too
+//                                                      (noProjectError Is
+//                                                      ErrNotExist,
+//                                                      project.go:429-450)
+//   state/.alpha.json-123   an atomic temp, 2 min   -> swept
+//   state/.beta.json-45     an atomic temp, now     -> kept (a live writer's)
+//   projects/.incoming/sp1  a spool file, 2 min     -> swept
+//   projects/.incoming/sp2  a spool file, now       -> kept
+//   projects/alpha.git/objects/incoming-q, 2 min    -> swept
+//   projects/alpha.git/objects/incoming-r, now      -> kept
+//
+// Nothing here is Go's daemon output. A Go test of this fixture (the branch's
+// report, go probe) ran the same steps and left the same state; the strings
+// below are journal.go's and storeloss.go's, quoted.
+
+#include "core/atomic_write.hpp"
+#include "core/commands.hpp"
+#include "core/control_server.hpp"
+#include "core/journal.hpp"
+#include "core/json_go.hpp"
+#include "core/path_util.hpp"
+#include "core/store_loss.hpp"
+#include "corpus_config.hpp"
+#include "support.hpp"
+#include "sys/stdfs.hpp"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <cctype>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr time_t kPast = 120;
+
+// One whole stderr of the daemon, emptied after each phase so one phase's
+// records are read alone. Open before the fork, so the daemon's fd is this
+// file's and a read sees every byte already written (a file the daemon kept
+// open, not a pipe a test must not let fill).
 class Log {
 public:
     explicit Log(const std::string &path) : path_(path) {
@@ -61,32 +127,6 @@ private:
     int fd_ = -1;
     std::size_t offset_ = 0;
 };
-
-std::vector<std::string> lines_of(const std::string &text) {
-    std::vector<std::string> out;
-    std::string::size_type begin = 0;
-    while (begin < text.size()) {
-        const auto nl = text.find('\n', begin);
-        if (nl == std::string::npos) {
-            out.push_back(text.substr(begin));
-            break;
-        }
-        out.push_back(text.substr(begin, nl - begin));
-        begin = nl + 1;
-    }
-    return out;
-}
-
-std::string join(const std::vector<std::string> &lines, std::string_view sep) {
-    std::string out;
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (i != 0) {
-            out += sep;
-        }
-        out += lines[i];
-    }
-    return out;
-}
 
 // A daemon of THIS build (WS_CONTROL's serve()), forked with its stdout and
 // stderr on LOG, the way a test starts every process it owns. It is stopped by
@@ -232,70 +272,29 @@ int request_exit(const std::string &socket, const std::string &dir, const std::v
     return exit_code;
 }
 
-// The fixture, one leftover per wired step and for the start-time recovery:
-//   state/boot-id           another boot's id       -> resetBoot clears leases and mnt
-//   state/store-id, root/.store-id  different ids   -> a store-loss record, head gone
-//   state/head              "not a snapshot"        -> removed by the recovery
-//   state/ups/alpha.json    a killed up, no record  -> rolled back
-//   state/ups/beta.json     a killed up, no record  -> rolled back
-//   state/archives/a1.json  a killed archive        -> partial removed, journal gone
-//   state/releases/gone     a killed down           -> the journal goes: Go's
-//                                                      finishReleases removes
-//                                                      the journal of a project
-//                                                      with no record too
-//                                                      (noProjectError Is
-//                                                      ErrNotExist,
-//                                                      project.go:429-450)
-//   state/.alpha.json-123   an atomic temp, 2 min   -> swept
-//   state/.beta.json-45     an atomic temp, now     -> kept (a live writer's)
-//   projects/.incoming/sp1  a spool file, 2 min     -> swept
-//   projects/.incoming/sp2  a spool file, now       -> kept
-//   projects/alpha.git/objects/incoming-q, 2 min    -> swept
-//   projects/alpha.git/objects/incoming-r, now      -> kept
-//
-// Nothing here is Go's daemon output. A Go test of this fixture (the branch's
-// report, go probe) ran the same steps and left the same state; the strings
-// below are journal.go's and storeloss.go's, quoted.
-
-#include "core/atomic_write.hpp"
-#include "core/commands.hpp"
-#include "core/control_server.hpp"
-#include "core/journal.hpp"
-#include "core/json_go.hpp"
-#include "core/path_util.hpp"
-#include "core/store_loss.hpp"
-#include "corpus_config.hpp"
-#include "support.hpp"
-#include "sys/stdfs.hpp"
-
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
-
-#include <algorithm>
-#include <chrono>
-#include <csignal>
-#include <cstring>
-#include <filesystem>
-#include <string>
-#include <utility>
-#include <vector>
-
-namespace {
-
-constexpr time_t kPast = 120;
-
 bool exists(const std::string &path) {
     struct stat st {};
     return ::lstat(path.c_str(), &st) == 0;
 }
 
 void mkdirs(const std::string &path) { ::mkdir(path.c_str(), 0700); }
+
+// The value of the "KEY": <number> pair of a config document replaced with
+// VALUE, the one place its text changes.
+std::string replace_value(std::string doc, const std::string &key, const std::string &value) {
+    const std::string prefix = "\"" + key + "\": ";
+    const auto at = doc.find(prefix);
+    if (at == std::string::npos) {
+        return {};
+    }
+    const auto begin = at + prefix.size();
+    auto end = begin;
+    while (end < doc.size() && (std::isdigit(static_cast<unsigned char>(doc[end])) || doc[end] == '-')) {
+        ++end;
+    }
+    doc.replace(begin, end - begin, value);
+    return doc;
+}
 
 void put(const std::string &path, const std::string &bytes, time_t age = 0) {
     const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
@@ -335,11 +334,33 @@ struct Fixture {
 
 // Writes the whole fixture under DIR and names every leftover it wrote, so a
 // test can assert each one is gone (or kept).
-Fixture make_fixture(ws::test::TempDir &dir) {
+//
+// BEFORE_START is the state a start attempt finds: no boot id, which is what
+// writeDaemonRecord leaves before recoverStore's resetBoot records this boot
+// (daemon.go:326's order), so the attempt keeps the leases and mount points it
+// cannot know are dead and logs "no boot id recorded". A test that calls
+// recoverStore itself gets the fixture as the wire1 probe wrote it — another
+// boot's id — and resetBoot then clears the leases and mnt/orphan, as Go does.
+Fixture make_fixture(ws::test::TempDir &dir, bool before_start = false) {
     Fixture f;
     f.dir = &dir;
     f.root = dir.path();
     f.config = ws::test::write_corpus_config(f.root);
+    // The two log bounds the fixture's audit log writes (Go's setupLogging
+    // opens it through openRotatingPath at log_max_bytes, keeping log_keep
+    // rotations), and the reap interval a server started over this document
+    // needs for its pass (Go's validate refuses a document without them:
+    // config.go:346, 355, 399-400; the corpus init writes log_keep and a
+    // reap interval, this fixture's write_corpus_config does not).
+    {
+        std::string doc = ws::test::read_file(f.config);
+        const auto at = doc.find("\"log_max_bytes\": 16777216,");
+        if (at != std::string::npos) {
+            doc.replace(at, std::strlen("\"log_max_bytes\": 16777216,"),
+                        "\"log_max_bytes\": 16777216, \"log_keep\": 4, \"reap_interval_seconds\": 60,");
+        }
+        std::ofstream(f.config, std::ios::binary | std::ios::trunc) << doc;
+    }
     const std::string st = f.state();
     const std::string pj = f.projects();
     mkdirs(st + "/ups");
@@ -349,13 +370,21 @@ Fixture make_fixture(ws::test::TempDir &dir) {
     mkdirs(st + "/leases");
     mkdirs(st + "/mnt");
     mkdirs(pj + "/.incoming");
-    // A state written under another boot (resetBoot's first branch).
-    put(st + "/boot-id", "00000000-0000-0000-0000-000000000000\n");
+    if (!before_start) {
+        // A state written under another boot (resetBoot's second branch).
+        // Its mtime is kPast: resetBoot's guard and the pass's sweeps read a
+        // file's age by its mtime AND ctime, and a file written "now" is a
+        // live writer's to them (a first run of the socket-level test failed
+        // on exactly that: the boot-id was seen as fresh).
+        put(st + "/boot-id", "00000000-0000-0000-0000-000000000000\n", kPast);
+    }
     // The store's id no longer matches the recorded one: a loss.
     put(st + "/store-id", "11111111111111111111111111111111\n");
     put(f.s("root/.store-id"), "22222222222222222222222222222222\n");
     put(st + "/head", "not a snapshot\n");
-    // resetBoot removes every lease and mount point of the old boot.
+    // Another boot's lease and mount point: resetBoot removes both when the
+    // recorded id is another boot's, and keeps both at the first start (no id
+    // recorded yet).
     put(st + "/leases/orphan.lease", "");
     mkdirs(st + "/mnt/orphan");
     // A killed up of a project with no record: rolled back. Go's
@@ -508,14 +537,14 @@ TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
 // This is serve()'s wiring of recover_store, load_restores and the first
 // recovery pass (daemon.go startAttempt and startMaintenance, before the first
 // request), which the two tests above reach only by calling the functions
-// themselves. The socket starts the daemon here as Go's does: recoverStore
-// marks the first boot, so the fixture's old lease and mount point stay
-// (resetBoot keeps them under "no boot id recorded", storeloss.go:238), and
-// the pass sweeps the store-loss journal it wrote.
+// themselves. The fixture here is the one a start attempt finds, with no boot
+// id (make_fixture's before_start): recoverStore records this boot and keeps
+// the old lease and mount point it cannot know are dead ("no boot id
+// recorded", storeloss.go:238), as it does at Go's first start.
 TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    const Fixture f = make_fixture(dir);
+    const Fixture f = make_fixture(dir, true);
     const std::string sock = f.s("s/control.sock");
     mkdirs(f.s("s"));
     Log log(f.s("server.err"));
@@ -565,19 +594,20 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
 // says "reap_interval_seconds must be at least 1" (config.go:399-400), and
 // Go's start loads the document with loadConfig before it serves (main.go:366),
 // so its daemon exits 1 and writes the loader's record on stderr; no recovery
-// pass runs. This server keeps serving (the corpus's refused-document
-// contract) and therefore runs NO pass either, since a pass on a 0-second
-// interval is a wakeup storm and Go has no ticker on that document (measured:
-// 0 s wait_for ~1M wakeups/s).
+// pass runs. (measured, go-probe/probe_reap0.json: exit 1, stderr is ONE record
+// "config loader: <dir>/config.json: reap_interval_seconds must be at least 1"
+// component=workspaced exit=1, and no state/ directory is made.)
+// This server keeps serving (the corpus's refused-document
+// contract) and therefore runs NO pass either: a pass on a 0-second interval
+// is a wakeup storm, and Go has no ticker on that document.
 TEST(DaemonRecovery, ReapIntervalBelowOneRunsNoRecoveryPass) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const Fixture f = make_fixture(dir);
-    const std::string body = ws::test::read_file(f.config);
-    std::string doc = body;
-    const auto at = doc.find("\"reap_interval_seconds\": 3600");
-    ASSERT_NE(at, std::string::npos) << doc;
-    doc.replace(at, std::strlen("\"reap_interval_seconds\": 3600"), "\"reap_interval_seconds\": 0");
+    // The fixture's config.json is the document Go's init writes, and its
+    // text is fixed; a second document is the copy with ONE value replaced,
+    // the way Go's own 0 s probe (go-probe/probe_reap0.py) wrote its config.
+    const std::string doc = replace_value(ws::test::read_file(f.config), "reap_interval_seconds", "0");
     const std::string zero = f.s("config-zero.json");
     put(zero, doc);
     const std::string sock = f.s("s/control.sock");
@@ -589,17 +619,15 @@ TEST(DaemonRecovery, ReapIntervalBelowOneRunsNoRecoveryPass) {
     ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", zero, "--request-timeout-seconds", "20"},
                              log, ready))
         << "the server did not start: " << log.take();
-    // A status request: the request child reads this document, finds the
-    // loader's refusal in it, and answers exit 1 with the record on the
-    // request's stderr; the server relays that code.
-    EXPECT_EQ(request_exit(sock, f.root, {"status"}), 1);
-    // Go's sentence is the start's record, as Go's own log carries it: the
-    // loader refuses the document before any pass could run.
+    // Go's sentence is on the server's stderr, as Go's own log carries it, and
+    // the daemon's program names it (ops.go newLogger: component=workspaced).
     const std::string started = log.take();
+    EXPECT_NE(started.find("component=workspaced level=ERROR "), std::string::npos) << started;
     EXPECT_NE(started.find("reap_interval_seconds must be at least 1"), std::string::npos) << started;
-    // No pass ran: every leftover the pass owns is still there (the store
-    // recovery still runs, at startAttempt, before the loader's refusal
-    // matters; its own journalling is not asserted here).
+    // A status request: the request child reads this document, refuses it with
+    // Go's validate sentence, and the server relays its exit.
+    EXPECT_EQ(request_exit(sock, f.root, {"status"}), 1);
+    // No pass ran: every leftover the pass owns is still there.
     EXPECT_TRUE(exists(f.state() + "/.alpha.json-123"));
     EXPECT_TRUE(exists(f.state() + "/ups/alpha.json"));
     EXPECT_TRUE(exists(f.state() + "/ups/beta.json"));

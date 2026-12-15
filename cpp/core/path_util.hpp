@@ -36,4 +36,9 @@ std::string read_trim(std::string_view path);
 /// has one appends it to MSG as NAME=value, journal.cpp's warn_line shape).
 void note(const char *level, std::string_view msg);
 
+/// The same line with COMPONENT as Go's program name (slog's "component"
+/// attribute, ops.go newLogger: workspaced in the daemon, workspace in a
+/// project's build).
+void note_from(std::string_view component, const char *level, std::string_view msg);
+
 } // namespace ws

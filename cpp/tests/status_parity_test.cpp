@@ -399,17 +399,48 @@ std::string quota_header(const std::string &config) {
     return out.substr(at + 7, stop - at - 7);
 }
 
-// The config document probe6.py write_config writes for a fixture at DIR.
-std::string config_doc(const std::string &d, const std::string &user_quota) {
+// The config document probe6.py write_config writes for a fixture at DIR: the
+// probe's fields under their Go names, in this order. USER_QUOTA is the
+// document's quota, and REAP its reap_interval_seconds (Go's validate refuses
+// "0"). The fields are a list of names and values rather than one text, so a
+// test states the one value it refuses and nothing else moves.
+std::string config_doc(const std::string &d, const std::string &user_quota, const std::string &reap = "3600") {
+    struct Field {
+        const char *go_name;
+        std::string value;
+    };
+    const std::string q = "\"";
+    const std::vector<Field> fields{
+        {"root", q + d + "/root" + q},
+        {"socket", q + d + "/s/plugin.sock" + q},
+        {"control", q + d + "/s/control.sock" + q},
+        {"state", q + d + "/state" + q},
+        {"view", q + d + "/view" + q},
+        {"projects", q + d + "/projects" + q},
+        {"log_file", q + d + "/audit.jsonl" + q},
+        {"user_quota", q + user_quota + q},
+        {"min_free_bytes", "0"},
+        {"max_backend_bytes", "0"},
+        {"project_paths", "[" + q + d + "/src" + q + "]"},
+        {"log_max_bytes", "16777216"},
+        {"log_keep", "4"},
+        {"checkpoint_depth", "2"},
+        {"maintenance_every", "1"},
+        {"maintenance_min_interval_seconds", "3600"},
+        {"lock_timeout_seconds", "5"},
+        {"publication_wait_seconds", "5"},
+        {"max_clients", "8"},
+        {"sweep_timeout_seconds", "5"},
+        {"reap_interval_seconds", reap},
+        {"request_timeout_seconds", "5"},
+        {"cleanup_timeout_seconds", "1"},
+    };
     std::ostringstream doc;
-    doc << "{\"root\":\"" << d << "/root\",\"socket\":\"" << d << "/s/plugin.sock\",\"control\":\"" << d
-        << "/s/control.sock\",\"state\":\"" << d << "/state\",\"view\":\"" << d << "/view\",\"projects\":\"" << d
-        << "/projects\",\"log_file\":\"" << d << "/audit.jsonl\",\"user_quota\":\"" << user_quota
-        << "\",\"min_free_bytes\":0,\"max_backend_bytes\":0,\"project_paths\":[\"" << d
-        << "/src\"],\"log_max_bytes\":16777216,\"log_keep\":4,\"checkpoint_depth\":2,\"maintenance_every\":1,"
-           "\"maintenance_min_interval_seconds\":3600,\"lock_timeout_seconds\":5,\"publication_wait_seconds\":5,"
-           "\"max_clients\":8,\"sweep_timeout_seconds\":5,\"reap_interval_seconds\":3600,\"request_timeout_seconds\":5,"
-           "\"cleanup_timeout_seconds\":1}\n";
+    doc << "{";
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        doc << (i == 0 ? "" : ",") << q << fields[i].go_name << q << ":" << fields[i].value;
+    }
+    doc << "}\n";
     return doc.str();
 }
 

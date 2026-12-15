@@ -1329,7 +1329,7 @@ int serve(const ServerOptions &options) {
     // which is before stop() closes the pipes the panic callback writes to and
     // before the session the pass records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
-    if (serving_config && serving_config->error.empty()) {
+    if (serving_config && recovery_has_config) {
         recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
         recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
                         std::chrono::seconds{serving_config->reap_interval_seconds});
