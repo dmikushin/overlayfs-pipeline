@@ -869,7 +869,8 @@ int run_check_state(const std::vector<std::string> &args) {
 }
 
 int run_project(const std::vector<std::string> &args) {
-    bool config_supplied = std::getenv(kConfigEnv) != nullptr && std::getenv(kConfigEnv)[0] != '\0';
+    const std::string config_env(kConfigEnv);
+    bool config_supplied = std::getenv(config_env.c_str()) != nullptr && std::getenv(config_env.c_str())[0] != '\0';
     for (const std::string &arg : args) {
         config_supplied = config_supplied || arg == "-config" || arg == "--config" || arg.starts_with("-config=") ||
                           arg.starts_with("--config=");
