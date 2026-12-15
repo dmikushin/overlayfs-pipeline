@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -29,13 +30,15 @@ std::string config(const ws::test::TempDir &dir) {
     std::ofstream f(path);
     f << "{\"root\":\"" << dir("root") << "\",\"socket\":\"" << dir("plugin.sock")
       << "\",\"state\":\"" << dir("state") << "\",\"view\":\"" << dir("view")
-      << "\",\"projects\":\"" << dir("projects") << "\",\"control\":\"" << dir("control.sock")
-      << "\",\"log_file\":\"\",\"user_quota\":\"off\""
-      << ",\"min_free_bytes\":0,\"max_backend_bytes\":0,\"project_paths\":[\"" << dir.path()
-      << "\"],\"log_max_bytes\":16777216,\"log_keep\":4,\"checkpoint_depth\":2,\"maintenance_every\":1"
-      << ",\"maintenance_min_interval_seconds\":3600,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":5"
-      << ",\"max_clients\":8,\"sweep_timeout_seconds\":5,\"reap_interval_seconds\":3600"
-      << ",\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":1}\n";
+      << "\",\"log_file\":\"\",\"previous_log_file\":\"\",\"log_max_bytes\":16777216,\"log_keep\":4"
+      << ",\"migrations_log_max_bytes\":0,\"service_memory_max_bytes\":0,\"line_max_bytes\":0,\"checkpoint_depth\":2"
+      << ",\"min_free_bytes\":0,\"default_reservation_bytes\":0,\"default_worktree_reservation_bytes\":0,\"max_backend_bytes\":0"
+      << ",\"user_quota\":\"off\",\"maintenance_every\":1,\"maintenance_min_interval_seconds\":3600,\"maintenance_interval_seconds\":0"
+      << ",\"lock_timeout_seconds\":1,\"publication_wait_seconds\":5,\"cleanup_timeout_seconds\":1,\"protect\":null"
+      << ",\"projects\":\"" << dir("projects") << "\",\"control\":\"" << dir("control.sock")
+      << "\",\"project_paths\":[\"" << dir.path() << "\"],\"shadow_root\":\"\",\"folders\":\"\",\"fuse_overlayfs\":\"\""
+      << ",\"max_clients\":8,\"max_clients_per_uid\":0,\"read_only_clients\":0,\"request_timeout_seconds\":5"
+      << ",\"reap_interval_seconds\":3600,\"sweep_timeout_seconds\":5,\"readonly_plugin_timeout_seconds\":0,\"restore_timeout_seconds\":0,\"quota_bytes\":0}\n";
     return path;
 }
 
@@ -66,41 +69,60 @@ std::string fold(std::string s) {
     return s;
 }
 
-TEST(Pin, GoRecordedRefusalsAndChildStatus) {
-    ws::test::TempDir dir;
-    const std::string cfg = config(dir);
-    const PinResult invalid = pin(cfg, {"pin", "bad/name", "--", "/bin/true"});
-    EXPECT_EQ(invalid.code, 2);
-    EXPECT_EQ(invalid.out, "");
-    EXPECT_NE(fold(invalid.err).find("msg=\"snapshot name \\\"bad/name\\\" must match"), std::string::npos);
-    const PinResult missing = pin(cfg, {"pin", "alpha", "/bin/true"});
-    EXPECT_EQ(missing.code, 2);
-    EXPECT_NE(fold(missing.err).find("msg=\"pin requires NAME -- command [args...]\""), std::string::npos);
-    const PinResult failed = pin(cfg, {"pin", "alpha", "--", "/bin/sh", "-c", "printf ok; exit 7"});
-    EXPECT_EQ(failed.code, 7);
-    EXPECT_EQ(failed.out, "ok");
-    EXPECT_NE(fold(failed.err).find("level=INFO msg=pinned"), std::string::npos);
-    EXPECT_NE(fold(failed.err).find("msg=\"exit status 7\""), std::string::npos);
+std::string base64_decode(const std::string &encoded) {
+    static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string decoded;
+    int bits = 0, value = 0;
+    for (unsigned char c : encoded) {
+        if (c == '=') break;
+        const size_t digit = alphabet.find(c);
+        if (digit == std::string::npos) return {};
+        value = (value << 6) | static_cast<int>(digit);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            decoded.push_back(static_cast<char>((value >> bits) & 0xff));
+        }
+    }
+    return decoded;
 }
 
-TEST(Pin, MatchesGoSignalAndExecFailures) {
+std::map<std::string, std::string> golden() {
+    std::ifstream in(std::string(WS_GOLDENS) + "/pin-go-recorded.txt");
+    EXPECT_TRUE(in) << WS_GOLDENS;
+    std::map<std::string, std::string> values;
+    for (std::string line; std::getline(in, line);) {
+        if (line.empty() || line[0] == '#') continue;
+        const size_t equal = line.find('=');
+        EXPECT_NE(equal, std::string::npos) << line;
+        if (equal != std::string::npos) values.emplace(line.substr(0, equal), line.substr(equal + 1));
+    }
+    return values;
+}
+
+void expect_go(const std::map<std::string, std::string> &values, const std::string &name, const PinResult &got) {
+    const auto code = values.find(name + ".code");
+    const auto out = values.find(name + ".stdout.base64");
+    const auto err = values.find(name + ".stderr.base64");
+    ASSERT_NE(code, values.end()) << name;
+    ASSERT_NE(out, values.end()) << name;
+    ASSERT_NE(err, values.end()) << name;
+    EXPECT_EQ(got.code, std::stoi(code->second)) << name << " stderr:\n" << fold(got.err);
+    EXPECT_EQ(fold(got.out), base64_decode(out->second)) << name;
+    EXPECT_EQ(fold(got.err), base64_decode(err->second)) << name;
+}
+
+TEST(Pin, MatchesGoRecordedValues) {
     ws::test::TempDir dir;
     const std::string cfg = config(dir);
-    const PinResult killed = pin(cfg, {"pin", "alpha", "--", "/bin/sh", "-c", "kill -KILL $$"});
-    SCOPED_TRACE(fold(killed.err));
-    EXPECT_EQ(killed.code, 1);
-    EXPECT_NE(fold(killed.err).find("msg=\"signal: killed\""), std::string::npos);
-    const PinResult missing = pin(cfg, {"pin", "alpha", "--", "/no/such/binary"});
-    SCOPED_TRACE(fold(missing.err));
-    EXPECT_EQ(missing.code, 1);
-    EXPECT_NE(fold(missing.err).find("msg=\"fork/exec /no/such/binary: no such file or directory\""), std::string::npos);
-    const PinResult doubledash = pin(cfg, {"pin", "--", "--", "/bin/true"});
-    EXPECT_EQ(doubledash.code, 2);
-    EXPECT_NE(fold(doubledash.err).find("msg=\"pin requires NAME -- command [args...]\""), std::string::npos);
-    const std::string long_name(202, 'x');
-    const PinResult clipped = pin(cfg, {"pin", long_name, "--", "/bin/true"});
-    EXPECT_EQ(clipped.code, 2);
-    EXPECT_NE(fold(clipped.err).find("...(138 more bytes)"), std::string::npos);
+    const auto values = golden();
+    expect_go(values, "invalid", pin(cfg, {"pin", "bad/name", "--", "/bin/true"}));
+    expect_go(values, "missing", pin(cfg, {"pin", "alpha", "/bin/true"}));
+    expect_go(values, "failure", pin(cfg, {"pin", "alpha", "--", "/bin/sh", "-c", "printf ok; exit 7"}));
+    expect_go(values, "killed", pin(cfg, {"pin", "alpha", "--", "/bin/sh", "-c", "kill -KILL $$"}));
+    expect_go(values, "exec_missing", pin(cfg, {"pin", "alpha", "--", "/no/such/binary"}));
+    expect_go(values, "doubledash", pin(cfg, {"pin", "--", "--", "/bin/true"}));
+    expect_go(values, "clipped", pin(cfg, {"pin", std::string(202, 'x'), "--", "/bin/true"}));
 }
 
 TEST(Pin, HoldsLeaseUntilCommandExitsThenReleases) {
