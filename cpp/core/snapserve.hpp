@@ -7,7 +7,10 @@
 #include <expected>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "core/audit.hpp"
 #include "core/snapstore.hpp"
 #include "sys/mod.hpp"
 
@@ -18,10 +21,12 @@ struct SnapListener {
     ovl::sys::UniqueFd socket;
 };
 
+using ServeLog = std::function<void(Level, std::string_view, const std::vector<std::pair<std::string, std::string>> &)>;
+
 /// Takes the per-socket server lock and binds SOCKET. The socket directory must
 /// already be a private directory owned by the effective uid. Once LOCK_EX|NB
 /// succeeds, an extant socket path is a stale predecessor and is removed.
-std::expected<SnapListener, std::string> plugin_listen(const std::string &socket);
+std::expected<SnapListener, std::string> plugin_listen(const std::string &socket, const ServeLog &log = {});
 
 /// Answers the Go readiness protocol on LISTENER until stop() returns true.
 /// Each accepted connection is handled independently: only exact
@@ -34,6 +39,7 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
                                               std::string_view config_path,
                                               const std::function<bool()> &stop,
-                                              const std::function<void(SnapshotStore &)> &start_maintenance = {});
+                                              const std::function<void(SnapshotStore &)> &start_maintenance = {},
+                                              const ServeLog &log = {});
 
 } // namespace ws

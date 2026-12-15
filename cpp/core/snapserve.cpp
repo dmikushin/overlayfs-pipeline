@@ -14,6 +14,8 @@
 
 #include <cerrno>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -39,7 +41,7 @@ std::string parent_dir(const std::string &path) {
 
 } // namespace
 
-std::expected<SnapListener, std::string> plugin_listen(const std::string &socket) {
+std::expected<SnapListener, std::string> plugin_listen(const std::string &socket, const ServeLog &log) {
     const std::string dir = parent_dir(socket);
     auto metadata = ovl::sys::stdfs::metadata(dir);
     if (!metadata) {
@@ -68,6 +70,9 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 
     struct stat stale {};
     if (::lstat(socket.c_str(), &stale) == 0) {
+        if (log) {
+            log(Level::Warn, "replacing stale socket left by a dead server", {{"socket", socket}});
+        }
         if (::unlink(socket.c_str()) != 0) {
             return std::unexpected("serve: remove stale socket: " + go_errno_text(errno));
         }
@@ -101,8 +106,9 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
                                               std::string_view config_path,
                                               const std::function<bool()> &stop,
-                                              const std::function<void(SnapshotStore &)> &start_maintenance) {
-    auto listener = plugin_listen(socket);
+                                              const std::function<void(SnapshotStore &)> &start_maintenance,
+                                              const ServeLog &log) {
+    auto listener = plugin_listen(socket, log);
     if (!listener) {
         return std::unexpected(listener.error());
     }
@@ -116,6 +122,19 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
     // which is the exact Go test-hook position before openMeta.
     bool cancelled = false;
     auto store = SnapshotStore::open_plugin(root, [&] {
+        if (log) {
+            const std::string path(config_path);
+            const std::size_t slash = path.rfind('/');
+            const std::string hook = (slash == std::string::npos ? "." : path.substr(0, slash)) +
+                                     "/test-hooks/STORE_OPEN_DELAY_SECONDS";
+            std::ifstream input(hook);
+            std::string delay((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            const std::size_t first = delay.find_first_not_of(" \t\r\n");
+            if (first != std::string::npos) {
+                const std::size_t last = delay.find_last_not_of(" \t\r\n");
+                log(Level::Info, "test hook: store open delayed", {{"seconds", delay.substr(first, last - first + 1)}});
+            }
+        }
         cancelled = !testhook::snapserve_open_delay(config_path, stop);
         return !cancelled;
     });
@@ -131,6 +150,9 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
     }
     if (start_maintenance) {
         start_maintenance(*store);
+    }
+    if (log) {
+        log(Level::Info, "serving", {{"root", root}, {"socket", socket}, {"pid", std::to_string(::getpid())}});
     }
     if (testhook::snapserve_silent()) {
         std::vector<ovl::sys::UniqueFd> held;

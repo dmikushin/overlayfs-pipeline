@@ -97,13 +97,30 @@ int main(int argc, char **argv) {
             ::signal(SIGTERM, stop_serve);
             ::signal(SIGINT, stop_serve);
             std::unique_ptr<ws::commands::RecoveryRunner> maintenance;
+            const auto log = [&](ws::Level level, std::string_view message,
+                                 const std::vector<std::pair<std::string, std::string>> &attrs) {
+                const auto &id = (*audit)->identity();
+                std::vector<std::pair<std::string, std::string>> text{{"component", id.component}, {"op", id.op},
+                                                                        {"request", id.request}, {"invocation", id.invocation},
+                                                                        {"pid", std::to_string(id.pid)}};
+                text.insert(text.end(), attrs.begin(), attrs.end());
+                std::fputs(ws::slog_text_line(message, text,
+                                               level == ws::Level::Warn ? "WARN" : "INFO").c_str(), stderr);
+                std::vector<ws::Attr> record;
+                record.reserve(attrs.size());
+                for (const auto &attr : attrs) {
+                    record.push_back(ws::Attr::str(attr.first, attr.second));
+                }
+                (*audit)->record(level, message, std::move(record));
+                (*audit)->flush();
+            };
             auto served = ws::serve_plugin(
                 cfg->root, cfg->socket, cfg->path, [] { return serve_stopped != 0; },
                 [&](ws::SnapshotStore &store) {
                     maintenance = std::make_unique<ws::commands::RecoveryRunner>(*cfg, audit->get(), true, &store);
                     maintenance->start([] { return serve_stopped != 0; },
                                        std::chrono::seconds(cfg->reap_interval_seconds));
-                });
+                }, log);
             if (maintenance) {
                 maintenance->stop();
             }
