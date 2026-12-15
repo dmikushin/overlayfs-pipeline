@@ -570,6 +570,20 @@ constexpr int kKeptLines = 64;
 
 } // namespace
 
+std::string slog_daemon_text_line(Level level, std::string_view message, std::string_view invocation,
+                                  int pid, std::string_view extra) {
+    const sysx::Realtime ts = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(ts.sec);
+    const int millis = ts.nsec / 1000000;
+    const std::string time = local.ok
+                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
+                                                       local.second, millis * 1000000, local.offset_seconds)
+                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
+    return "time=" + time + " level=" + level_string(level) + " msg=" + slog_json_string(message) +
+           " component=workspaced op=daemon invocation=" + std::string(invocation) +
+           " pid=" + std::to_string(pid) + std::string(extra) + "\n";
+}
+
 std::string audit_rfc3339_now() { return local_audit_rfc3339_now(); }
 
 // One line of the argv file (argv.go argvSink.write): the full words, the
@@ -1000,24 +1014,28 @@ AuditSession::~AuditSession() {
     }
 }
 
-std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(LogConfig config,
-                                                                        std::string_view op) {
+std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(
+    LogConfig config, std::string_view op, std::optional<LogIdentity> supplied_identity) {
     auto drops = AuditDrops::fill(config.state_dir, config.lock_timeout);
     if (!drops) {
         return std::unexpected(drops.error());
     }
     LogIdentity identity;
-    identity.component = std::string(kProgramName);
-    identity.op = std::string(op);
-    identity.invocation = new_id12();
-    identity.pid = sysx::get_pid();
-    const std::string request = sysx::get_env(kRequestEnv);
-    if (op == "daemon") {
-        identity.has_request = false;
-    } else if (!request.empty()) {
-        identity.request = request;
+    if (supplied_identity) {
+        identity = std::move(*supplied_identity);
     } else {
-        identity.request = identity.invocation;
+        identity.component = std::string(kProgramName);
+        identity.op = std::string(op);
+        identity.invocation = new_id12();
+        identity.pid = sysx::get_pid();
+        const std::string request = sysx::get_env(kRequestEnv);
+        if (op == "daemon") {
+            identity.has_request = false;
+        } else if (!request.empty()) {
+            identity.request = request;
+        } else {
+            identity.request = identity.invocation;
+        }
     }
     auto impl = std::make_shared<Impl>();
     impl->config = config;

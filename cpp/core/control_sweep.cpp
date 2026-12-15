@@ -136,14 +136,28 @@ std::string slog_line_early(std::string_view level, const std::string &message,
 // request, then invocation and pid, then the record's own attributes. The
 // request attribute is ops.go:88-98: $BUILD_SNAPSHOTTER_REQUEST, or this
 // invocation when no request named the process.
+std::string slog_attr_text(const GcSweepAttr &attr) {
+    switch (attr.kind) {
+    case GcSweepAttr::Kind::String:
+        return attr.text;
+    case GcSweepAttr::Kind::Int:
+        return std::to_string(attr.i);
+    case GcSweepAttr::Kind::Bool:
+        return attr.b ? "true" : "false";
+    }
+    return "";
+}
+
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
-                      const std::string &invocation,
-                      const std::vector<std::pair<std::string, std::string>> &attrs) {
+                      const std::string &invocation, const std::vector<GcSweepAttr> &attrs) {
     std::vector<std::pair<std::string, std::string>> all = {
         {"component", std::string(kProgram)}, {"op", "sweep"},
         {"request", request.empty() ? invocation : request}, {"invocation", invocation},
         {"pid", std::to_string(static_cast<long>(::getpid()))}};
-    all.insert(all.end(), attrs.begin(), attrs.end());
+    all.reserve(all.size() + attrs.size());
+    for (const GcSweepAttr &attr : attrs) {
+        all.emplace_back(attr.key, slog_attr_text(attr));
+    }
     return slog_text_line(message, all, level);
 }
 
@@ -411,9 +425,9 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         run.stderr_text += flags.error + "\n" + flag_usage();
         return fail_early(Fault{ErrorKind::Usage, flags.error});
     }
-    // The config (main.go:364-372): an empty -config value deliberately falls
-    // back to BUILD_SNAPSHOTTER_CONFIG in Go's loadConfig.
-    const std::string config_path = flags.values.count("config") != 0 && !flags.values.at("config").empty()
+    // Go's loadConfig performs the empty -config fallback itself; preserve its
+    // empty argument here so a cleared environment reaches the same usage error.
+    const std::string config_path = flags.values.count("config") != 0
                                         ? flags.values.at("config")
                                         : sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
     auto cfg = load_control_config(config_path);
@@ -430,21 +444,26 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         run.stderr_text += std::string(kProgram) + ": request " + request + " (explain: " + std::string(kProgram) +
                             " explain " + request + ")\n";
     }
+    std::unique_ptr<AuditSession> audit;
+    if (!cfg->log_file.empty()) {
+        LogConfig log_config;
+        log_config.log_file = cfg->log_file;
+        log_config.state_dir = cfg->state;
+        log_config.log_max_bytes = cfg->log_max_bytes;
+        log_config.log_keep = static_cast<int>(cfg->log_keep);
+        log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
+        LogIdentity identity{std::string(kProgramName), "sweep", request, invocation, sysx::get_pid(), true};
+        if (auto opened = AuditSession::open(std::move(log_config), "sweep", std::move(identity))) {
+            audit = std::move(*opened);
+        }
+    }
     auto fail = [&](const Fault &fault) {
         const int code = exit_code_of(fault);
         run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
-                                     {{"exit", std::to_string(code)}});
-        if (!cfg->log_file.empty()) {
-            LogConfig log_config;
-            log_config.log_file = cfg->log_file;
-            log_config.state_dir = cfg->state;
-            log_config.log_max_bytes = cfg->log_max_bytes;
-            log_config.log_keep = static_cast<int>(cfg->log_keep);
-            log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
-            if (auto audit = AuditSession::open(std::move(log_config), "sweep")) {
-                (*audit)->record(Level::Error, fault.text, {Attr::integer("exit", code)});
-                (*audit)->flush();
-            }
+                                     {GcSweepAttr::integer("exit", code)});
+        if (audit) {
+            audit->record(Level::Error, fault.text, {Attr::integer("exit", code)});
+            audit->flush();
         }
         run.code = code;
         return run;
@@ -482,10 +501,34 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         // error record below.
         result.logs = swept.error().logs;
     }
-    // The sweep's own records on stderr, in the order the sweep made them
-    // (gc.go:266, 300, 308, 313, 323, 333, 347), each a full slog line.
+    // The sweep's own records go to stderr and the request audit in the order
+    // gc.go emits them (266, 300, 308, 313, 323, 333, 347).
     for (const GcSweepLog &record : result.logs) {
         run.stderr_text += slog_line(record.level, record.msg, request, invocation, record.attrs);
+        if (audit) {
+            Level level = Level::Info;
+            if (record.level == "WARN") {
+                level = Level::Warn;
+            } else if (record.level == "ERROR") {
+                level = Level::Error;
+            }
+            std::vector<Attr> attrs;
+            attrs.reserve(record.attrs.size());
+            for (const GcSweepAttr &attr : record.attrs) {
+                switch (attr.kind) {
+                case GcSweepAttr::Kind::String:
+                    attrs.push_back(Attr::str(attr.key, attr.text));
+                    break;
+                case GcSweepAttr::Kind::Int:
+                    attrs.push_back(Attr::integer(attr.key, attr.i));
+                    break;
+                case GcSweepAttr::Kind::Bool:
+                    attrs.push_back(Attr::boolean(attr.key, attr.b));
+                    break;
+                }
+            }
+            audit->record(level, record.msg, std::move(attrs));
+        }
     }
     // main.go:540-544: the first batch's plan names go out first, one per
     // line, whatever the outcome (a refusal that stopped the sweep still
@@ -500,6 +543,9 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
                   flags.bools.count("apply") != 0 && flags.bools.at("apply") ? "true" : "false");
     run.stdout_text += line;
     if (swept) {
+        if (audit) {
+            audit->flush();
+        }
         run.code = 0;
         return run;
     }

@@ -183,6 +183,7 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
             }
         }
         s = replace_bounded(s, request, "<request-id>");
+        s = ws::test::normalize_corpus_json(std::move(s));
         if (s.find("max_clients_per_uid") != std::string::npos) {
             const std::string uid = "uid " + std::to_string(::getuid());
             for (std::size_t at = 0; (at = s.find(uid, at)) != std::string::npos;) {
@@ -249,6 +250,10 @@ public:
         if (::mkdir((dir_ + "/s").c_str(), 0700) != 0 && errno != EEXIST) {
             return false;
         }
+        const std::string config = ws::test::write_corpus_config(dir_);
+        if (config.empty()) {
+            return false;
+        }
         pid_ = ::fork();
         if (pid_ < 0) {
             return false;
@@ -258,15 +263,9 @@ public:
             if (::getppid() == 1) {
                 ::_exit(1);
             }
-            const char *argv[] = {WS_CONTROL, "--control", sock_.c_str(), "--ready", ready_.c_str(),
+            const char *argv[] = {WS_CONTROL, "--control", sock_.c_str(), "--ready", ready_.c_str(), "--config", config.c_str(),
                                   "--request-timeout-seconds", "5", "--max-clients", "1", "--max-clients-per-uid", "1",
                                   "--read-only-clients", "1", "--cleanup-timeout-seconds", "1", nullptr};
-            // The config a request child reads: a pipeline laid out as
-            // protocol_corpus_test.go's initPipeline lays it out, with none
-            // of its directories made (openShared and the lock helpers create
-            // what they open, as for the Go corpus's daemon).
-            const std::string config = dir_ + "/config.json";
-            ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
             ::execv(WS_CONTROL, const_cast<char **>(argv));
             ::_exit(127);
         }
@@ -345,7 +344,7 @@ Observed client_case(const std::string &dir, const Case &c) {
             return;
         }
         if (name == "project-file") {
-            const std::string body = "version: 1\nproject: alpha\npath: " + dir + "/src/alpha\n";
+            std::string body(65537, 'x');
             const ssize_t n = ::write(file, body.data(), body.size());
             (void)n;
             ::lseek(file, 0, SEEK_SET);
@@ -843,9 +842,7 @@ TEST(ControlClient, CorpusAgainstCppServer) {
     ASSERT_EQ(corpus_cases().size(), 29u);
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    // The corpus config is Go's init output (corpus_config.hpp); /src comes
-    // with it.
-    ws::test::write_corpus_config(dir.path());
+    // CppServer initializes the Go-equivalent corpus config; /src comes with it.
     ::mkdir((dir.path() + "/src/alpha").c_str(), 0700);
     CppServer server(dir.path());
     ASSERT_TRUE(server.start());
@@ -855,7 +852,8 @@ TEST(ControlClient, CorpusAgainstCppServer) {
     for (const Case &c : corpus_cases()) {
         const Observed obs = client_case(dir.path(), c);
         ASSERT_TRUE(obs.fail.empty()) << c.name << " " << obs.fail;
-        ASSERT_TRUE(obs.outcome.replied) << c.name << " " << obs.outcome.error;
+        ASSERT_TRUE(obs.outcome.replied) << c.name << " " << obs.outcome.error << "\nstdout=" << obs.stdout_text
+                                         << "\nstderr=" << obs.stderr_text;
         if (!c.domain) {
             const std::string got = golden_of(c, obs, dir.path());
             const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
@@ -865,32 +863,18 @@ TEST(ControlClient, CorpusAgainstCppServer) {
             }
             continue;
         }
-        if (c.name == "sweep") {
-            // The sweep is a domain command now: it answers as Go does
-            // (tests/protocol/sweep.golden's exit and result line), not as
-            // the stub report.
-            const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
-            EXPECT_EQ(corpus_text(c, obs.outcome.exit_code, obs.outcome.reply.error, obs.outcome.reply.request,
-                                  obs.stdout_text, obs.stderr_text, dir.path()),
-                      want)
-                << c.name;
-            continue;
+        const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
+        EXPECT_EQ(corpus_text(c, obs.outcome.exit_code, obs.outcome.reply.error, obs.outcome.reply.request,
+                              obs.stdout_text, obs.stderr_text, dir.path()),
+                  want)
+            << c.name;
+        if (corpus_text(c, obs.outcome.exit_code, obs.outcome.reply.error, obs.outcome.reply.request,
+                        obs.stdout_text, obs.stderr_text, dir.path()) == want) {
+            ++domain;
         }
-        EXPECT_EQ(obs.outcome.exit_code, 0) << c.name << " " << obs.outcome.reply.error;
-        EXPECT_EQ(obs.outcome.reply.request.size(), 12u);
-        auto report = ws::json::parse(obs.stdout_text);
-        ASSERT_TRUE(report.has_value()) << c.name << " stdout " << obs.stdout_text;
-        std::vector<std::string> argv;
-        for (const ws::json::Value &item : report->field("argv")->array()) {
-            argv.push_back(item.str());
-        }
-        EXPECT_EQ(argv, c.argv);
-        EXPECT_EQ(report->field("quiet")->boolean(), c.quiet);
-        EXPECT_EQ(report->field("extras")->integer(), static_cast<int64_t>(c.extra.size()));
-        ++domain;
     }
     EXPECT_EQ(refusals, 16);
-    EXPECT_EQ(domain, 12);
+    EXPECT_EQ(domain, 13);
     const pid_t was = server.pid();
     server.stop();
     EXPECT_NE(::kill(was, 0), 0);
