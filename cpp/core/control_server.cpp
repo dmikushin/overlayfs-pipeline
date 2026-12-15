@@ -1194,10 +1194,8 @@ int serve(const ServerOptions &options) {
             const std::string reason = migrated.error();
             std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
             struct RefuseState {
-                std::mutex mu;
-                int refusing = 0;
-                bool stopping = false;
-                std::set<int> connections;
+                std::atomic<int> count = 0;
+                std::atomic<bool> stopping = false;
             };
             const auto refusing = std::make_shared<RefuseState>();
             for (;;) {
@@ -1216,14 +1214,15 @@ int serve(const ServerOptions &options) {
                     // refuseAll writes before reading, but Go runs this work
                     // per accepted connection. An idle peer therefore holds
                     // only its own worker, never the accept loop.
-                    std::lock_guard lock(refusing->mu);
-                    if (refusing->refusing >= serving_config->max_clients) {
+                    int held = refusing->count.load();
+                    while (held < serving_config->max_clients &&
+                           !refusing->count.compare_exchange_weak(held, held + 1)) {
+                    }
+                    if (held >= serving_config->max_clients) {
                         write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
                         ::close(fd);
                         continue;
                     }
-                    ++refusing->refusing;
-                    refusing->connections.insert(fd);
                     const ServerOptions refusal_options = options;
                     std::thread([refusing, reason, refusal_options, fd] {
                         const int flags = ::fcntl(fd, F_GETFL);
@@ -1231,23 +1230,23 @@ int serve(const ServerOptions &options) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
                         write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
-                        set_timeout(fd, SO_RCVTIMEO, refusal_options.request_timeout_seconds);
+                        const auto deadline = std::chrono::steady_clock::now() +
+                                              std::chrono::seconds{refusal_options.request_timeout_seconds};
                         char ignored = 0;
-                        (void)::recv(fd, &ignored, 1, 0);
+                        while (!refusing->stopping.load()) {
+                            const ssize_t n = ::recv(fd, &ignored, 1, MSG_DONTWAIT);
+                            if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+                                std::chrono::steady_clock::now() >= deadline) {
+                                break;
+                            }
+                            ::usleep(5000);
+                        }
                         ::close(fd);
-                        std::lock_guard done_lock(refusing->mu);
-                        refusing->connections.erase(fd);
-                        --refusing->refusing;
+                        --refusing->count;
                     }).detach();
                 }
             }
-            {
-                std::lock_guard lock(refusing->mu);
-                refusing->stopping = true;
-                for (const int fd : refusing->connections) {
-                    ::shutdown(fd, SHUT_RDWR);
-                }
-            }
+            refusing->stopping.store(true);
             ::close(listen_fd);
             ::close(pipes[0]);
             ::close(pipes[1]);
