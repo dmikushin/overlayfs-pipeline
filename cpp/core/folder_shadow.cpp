@@ -1246,17 +1246,15 @@ std::string folder_shadow_job_json(const ShadowJobReport &report) {
         fields.emplace_back("waiting", json::Value::string(report.waiting));
     }
     fields.emplace_back("seconds", json::Value::number(json_float_text(shadow.seconds)));
-    if (!report.git_work.empty()) {
-        fields.emplace_back("git_work", json::Value::strings(report.git_work));
-    }
+    fields.emplace_back("git_work", json::Value::strings(report.git_work));
     if (!report.gitstate.empty()) {
         fields.emplace_back("gitstate", json::Value::string(report.gitstate));
     }
     if (report.refused) {
         fields.emplace_back("refused", json::Value::object({
+            {"after", json::Value::number(std::to_string(report.refusal.after))},
             {"bytes", json::Value::number(std::to_string(report.refusal.bytes))},
             {"cap", json::Value::number(std::to_string(report.refusal.cap))},
-            {"after", json::Value::number(std::to_string(report.refusal.after))},
         }));
     }
     fields.emplace_back("shadow_bytes", json::Value::number(std::to_string(report.shadow_bytes)));

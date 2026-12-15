@@ -20,8 +20,13 @@
 #include <cstdlib>
 #include <functional>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <tuple>
+
+#ifndef WS_REPO
+#error "WS_REPO"
+#endif
 
 #ifndef WS_FUSE_BIN
 #error "WS_FUSE_BIN"
@@ -461,6 +466,72 @@ TEST(FolderShadow, JobReportJsonMatchesGoMapOrderingAndOmitEmpty) {
               "{\"clean\":true,\"git_work\":[\"stash\"],\"gitstate\":\"gitstate\",\"head\":\"head\",\"head_tree\":\"head-tree\",\"ignored_build\":3,\"ignored_work\":[\"ignored\"],\"ignored_work_not_stored\":[\"outside\"],\"index_tree\":\"index-tree\",\"mode\":\"shadow\",\"modes\":{\"a\":\"0755\",\"b\":\"0644\"},\"seconds\":1.5,\"shadow_bytes\":42,\"shadow_cap\":64,\"unchanged\":false,\"w_tree\":\"work-tree\"}\n");
     report.waiting = "objects missing";
     EXPECT_EQ(ws::folder_shadow_job_json(report), "{\"waiting\":\"objects missing\"}\n");
+}
+
+TEST(FolderShadow, JobMatchesGoRecordedFixtures) {
+    require_fuse();
+    ws::test::TempDir dir;
+    const std::string root = dir.path() + "/fixtures";
+    const std::string fixture_root = root + "/fixture";
+    const std::string go_root = root + "/go";
+    const std::string cpp_root = root + "/cpp";
+    const std::string script = std::string(WS_REPO) + "/tests/gitstate/build_fixtures.py";
+    ASSERT_EQ(::system(("python3 " + script + " " + fixture_root).c_str()), 0);
+    std::filesystem::copy(fixture_root, go_root, std::filesystem::copy_options::recursive);
+    std::filesystem::copy(fixture_root, cpp_root, std::filesystem::copy_options::recursive);
+    const std::vector<std::string> cases = {"clean", "dirty-index", "dirty-worktree", "untracked", "ignored", "stash", "notes", "submodule", "cap-exceeded"};
+    const auto retarget_records = [&](const std::string &target) {
+        for (const std::string &name : cases) {
+            const std::string path = target + "/" + name + "/folderRecord.json";
+            std::string bytes = ws::test::read_file(path);
+            for (std::size_t at = 0; (at = bytes.find(fixture_root, at)) != std::string::npos; at += target.size()) {
+                bytes.replace(at, fixture_root.size(), target);
+            }
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(out) << path;
+            out << bytes;
+        }
+    };
+    retarget_records(go_root);
+    retarget_records(cpp_root);
+    ASSERT_EQ(::setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    ASSERT_EQ(::setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    for (const std::string &name : cases) {
+        SCOPED_TRACE(name);
+        const std::string go_path = go_root + "/" + name;
+        const std::string cpp_path = cpp_root + "/" + name;
+        const std::string command = "cd " + std::string(WS_REPO) + " && GITSTATE_FIXTURE_ROOT=" + go_root +
+                                    " FOLDER_TEST_FUSE=" + std::string(kFuse) + " GO111MODULE=on go test -overlay " +
+                                    dir.path() + "/overlay.json ./internal/engine -run TestFolderShadowJobRecordDifferential/" + name + " -count=1";
+        std::ofstream overlay(dir.path() + "/overlay.json");
+        ASSERT_TRUE(overlay);
+        overlay << "{\"Replace\":{\"" << std::string(WS_REPO)
+                << "/internal/engine/folder_shadow_job_recorder_test.go\":\"" << std::string(WS_REPO)
+                << "/tests/gitstate/recorder_test.go\"}}\n";
+        overlay.close();
+        ASSERT_EQ(::system(command.c_str()), 0);
+        auto record = ws::test::read_file(cpp_path + "/folderRecord.json");
+        auto folder = ws::parse_folder_record_json(record, cpp_path + "/folderRecord.json");
+        ASSERT_TRUE(folder) << folder.error().to_string();
+        ws::ShadowRun run;
+        run.folder = *folder;
+        run.fuse_bin = kFuse;
+        run.store = folder->git->canonical + "/objects";
+        run.base = folder->git->base;
+        run.published = folder->pending->base;
+        auto result = ws::folder_shadow_job(run);
+        ASSERT_TRUE(result) << result.error().to_string();
+        // folderShadowJob records its wall-clock taken timestamp; runShadowGo
+        // records its duration.  Both are volatile, unlike every other byte.
+        const std::regex volatile_fields("\\\"(seconds|taken)\\\":[^,}]+", std::regex::ECMAScript);
+        const std::string want_text = std::regex_replace(ws::test::read_file(go_path + "/go-report.json"), volatile_fields, "\"$1\":\"volatile\"");
+        const std::string got_text = std::regex_replace(ws::folder_shadow_job_json(*result), volatile_fields, "\"$1\":\"volatile\"");
+        auto want = ws::json::parse(want_text);
+        auto got = ws::json::parse(got_text);
+        ASSERT_TRUE(want) << want_text;
+        ASSERT_TRUE(got) << got_text;
+        EXPECT_EQ(got->dump(), want->dump());
+    }
 }
 
 TEST(FolderShadow, UpperFilesKeepsAFifo) {
