@@ -925,7 +925,7 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
         for (int i = 0; i < 100 && slurp(log).find(hup) == std::string::npos; ++i) {
             ::poll(nullptr, 0, 10);
         }
-        EXPECT_NE(slurp(log).find(hup), std::string::npos) << slurp(log);
+        EXPECT_EQ(slurp(log), hup) << slurp(log);
         const int signal = stop == interrupted ? SIGINT : SIGTERM;
         ASSERT_EQ(::kill(pid, signal), 0) << std::strerror(errno);
         int status = 0;
@@ -933,7 +933,7 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
             ::poll(nullptr, 0, 10);
         }
         ASSERT_FALSE(ws::test::alive(pid)) << slurp(log);
-        EXPECT_NE(slurp(log).find(stop), std::string::npos) << slurp(log);
+        EXPECT_EQ(slurp(log), std::string(hup) + std::string(stop)) << slurp(log);
     };
 
     const std::string control = dir.walk("r") + "/c.sock";
