@@ -154,7 +154,7 @@ std::expected<void, IoError> atomic_write(std::string_view path, std::string_vie
     // crash now may lose the name, although the file itself is the new one.
     if (auto d = ovl::sys::sync_dir(dir); !d) {
         const int error = d.error().err;
-        return std::unexpected(IoError{error, path_error("sync", dir, error)});
+        return std::unexpected(IoError{error, go_path_error("sync", dir, error)});
     }
     return {};
 }
