@@ -19,6 +19,7 @@
 #include "sys/process.hpp"
 
 #include <cstddef>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -31,6 +32,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
+#include <climits>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -46,6 +49,22 @@
 #include <vector>
 
 namespace ws::control {
+
+bool parse_supervisor_report(std::string_view report, int &code) {
+    size_t begin = 0;
+    size_t end_at = report.size();
+    while (begin < end_at && std::isspace(static_cast<unsigned char>(report[begin]))) ++begin;
+    while (end_at > begin && std::isspace(static_cast<unsigned char>(report[end_at - 1]))) --end_at;
+    if (begin == end_at) return false;
+    std::string text(report.substr(begin, end_at - begin));
+    char *end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != '\0' || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return false;
+    code = static_cast<int>(parsed);
+    return true;
+}
+
 namespace {
 
 int g_stop_pipe = -1;
@@ -775,6 +794,100 @@ int wait_status(int status) {
     return kExitFailure;
 }
 
+std::string proc_link(int pid, const char *leaf) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/" + leaf;
+    char value[256]{};
+    const ssize_t n = ::readlink(path.c_str(), value, sizeof value - 1);
+    return n < 0 ? std::string() : std::string(value, static_cast<size_t>(n));
+}
+
+char proc_state(int pid, const char *task = nullptr) {
+    const std::string path = task == nullptr ? "/proc/" + std::to_string(pid) + "/stat"
+                                             : "/proc/" + std::to_string(pid) + "/task/" + task + "/stat";
+    std::ifstream in(path);
+    std::string stat;
+    std::getline(in, stat);
+    const size_t close = stat.rfind(')');
+    return close == std::string::npos || close + 2 >= stat.size() ? 0 : stat[close + 2];
+}
+
+int proc_parent(int pid) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+    std::ifstream in(path);
+    std::string stat;
+    std::getline(in, stat);
+    const size_t close = stat.rfind(')');
+    if (close == std::string::npos) return 0;
+    char state = 0;
+    int parent = 0;
+    std::sscanf(stat.c_str() + close + 1, " %c %d", &state, &parent);
+    return parent;
+}
+
+// daemon.go requestStuck: every process but the PID namespace init is D, Z or
+// X. A failed /proc read is deliberately not evidence that a request is stuck.
+bool request_stuck(int outer) {
+    DIR *proc = ::opendir("/proc");
+    if (proc == nullptr) return false;
+    std::vector<int> pids;
+    int inner = 0;
+    while (dirent *entry = ::readdir(proc)) {
+        char *end = nullptr;
+        const long value = std::strtol(entry->d_name, &end, 10);
+        if (*entry->d_name == '\0' || *end != '\0' || value <= 0) continue;
+        const int pid = static_cast<int>(value);
+        pids.push_back(pid);
+        if (inner == 0 && proc_parent(pid) == outer) inner = pid;
+    }
+    ::closedir(proc);
+    if (inner == 0) return false;
+    const std::string ns = proc_link(inner, "ns/pid");
+    if (ns.empty()) return false;
+    int left = 0;
+    for (const int pid : pids) {
+        if (pid == outer || pid == inner || proc_link(pid, "ns/pid") != ns) continue;
+        const std::string tasks_path = "/proc/" + std::to_string(pid) + "/task";
+        DIR *tasks = ::opendir(tasks_path.c_str());
+        if (tasks == nullptr) continue;
+        bool stuck = true;
+        while (dirent *task = ::readdir(tasks)) {
+            if (task->d_name[0] == '.') continue;
+            switch (proc_state(pid, task->d_name)) {
+            case 'D': case 'Z': case 'X': case 0: break;
+            default: stuck = false; break;
+            }
+            if (!stuck) break;
+        }
+        ::closedir(tasks);
+        if (!stuck) return false;
+        ++left;
+    }
+    return left > 0;
+}
+
+bool await_supervisor(const ServerOptions &options, int pid, int &status) {
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(options.cleanup_timeout_seconds + options.request_timeout_seconds);
+    int stuck_polls = 0;
+    for (;;) {
+        const pid_t got = ::waitpid(pid, &status, WNOHANG);
+        if (got == pid || (got < 0 && errno == ECHILD)) return true;
+        if (std::chrono::steady_clock::now() >= limit) return false;
+        pollfd unused{};
+        unused.fd = -1;
+        ::poll(&unused, 0, 100);
+        stuck_polls = request_stuck(pid) ? stuck_polls + 1 : 0;
+        if (stuck_polls >= 2) return false;
+    }
+}
+
+void reap_supervisor_later(int pid) {
+    std::thread([pid] {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        untrack_child(pid);
+    }).detach();
+}
+
 void signal_group(int pid, int sig) {
     ::kill(-pid, sig);
     ::kill(pid, sig);
@@ -938,42 +1051,44 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
         }
     });
-    // supervisor.go reports the command status before PID 1 exits: receiving
-    // it is the request completion boundary, while waitpid below still reaps
-    // the namespace supervisor after its descendant cleanup.
-    std::string report;
+    // daemon.go reads one 16-byte report, rather than to EOF: this command
+    // status is the request completion boundary even while PID 1 reaps its
+    // namespace's remaining descendants.
+    char report[16]{};
+    ssize_t report_size = -1;
     if (child.report_fd >= 0) {
-        char buf[32];
-        for (;;) {
-            const ssize_t n = ::read(child.report_fd, buf, sizeof buf);
-            if (n > 0) { report.append(buf, static_cast<size_t>(n)); continue; }
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
+        do {
+            report_size = ::read(child.report_fd, report, sizeof report);
+        } while (report_size < 0 && errno == EINTR);
         ::close(child.report_fd);
     }
+    int code = kExitFailure;
+    if (report_size > 0) {
+        (void)parse_supervisor_report(std::string_view(report, static_cast<size_t>(report_size)), code);
+    }
     int status = 0;
-    if (::waitpid(child.pid, &status, 0) < 0) status = 0;
-    untrack_child(child.pid);
+    const bool exited = await_supervisor(options, child.pid, status);
+    std::string supervisor_signal;
+    if (exited) {
+        untrack_child(child.pid);
+        code = wait_status(status);
+        if (WIFSIGNALED(status)) supervisor_signal = ::strsignal(WTERMSIG(status));
+    } else {
+        // daemon.go awaitSupervisor: keep a reaper for an uninterruptible
+        // supervisor, but release the client and its admission slot now.
+        log.warn("request supervisor has not exited; answering the client without it (a leftover stuck in the kernel?)",
+                 {Attr::argv("argv", read.request.argv), Attr::integer("child", child.pid),
+                  Attr::integer("exit", code), Attr::integer("bound_s", options.request_timeout_seconds)});
+        reap_supervisor_later(child.pid);
+    }
     // Wake the killer if the client is still connected, so it does not sit in read.
     const char done = 'd';
     const ssize_t woke = ::write(hangup[1], &done, 1);
     (void)woke;
     killer.join();
-    int code = wait_status(status);
-    char *report_end = nullptr;
-    const long reported = std::strtol(report.c_str(), &report_end, 10);
-    if (!report.empty() && report_end != report.c_str() && (*report_end == '\n' || *report_end == '\0')) {
-        code = static_cast<int>(reported);
-    }
-    // daemon.go:1336. supervisor_signal: the request's supervisor itself died
-    // by a signal (empty: it exited and relayed its command's status). This
-    // server has no supervisor process: the child IS the request process, so a
-    // supervisor's own death by signal is not something it can observe, and
-    // the field keeps the shape of the record with its empty value.
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
-              Attr::str("supervisor_signal", "")});
+              Attr::str("supervisor_signal", supervisor_signal)});
     reply_admitted(Reply{code, {}, {}});
     // The records this request produced (started/finished, the argv ref) are
     // on disk before a reader can observe the reply's effect (daemon.go:1338).

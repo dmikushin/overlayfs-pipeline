@@ -9,6 +9,7 @@
 // and are named below (framed, not claimed).
 
 #include "core/control_protocol.hpp"
+#include "core/control_server.hpp"
 #include "core/json_go.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
@@ -888,6 +889,19 @@ TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
     EXPECT_EQ(parsed->field("error")->str(),
               "read request: read unix " + server.sock() + "->@: i/o timeout");
     EXPECT_EQ(parsed->field("request")->str().size(), 12u);
+}
+
+TEST(ControlServer, SupervisorReportUsesOneBoundedReadFormat) {
+    struct Case { std::string report; bool valid; int code; };
+    for (const Case &c : std::vector<Case>{
+             {"0\n", true, 0}, {"42", true, 42}, {"  -7\t", true, -7},
+             {"", false, 0}, {"x\n", false, 0}, {"1 x", false, 0}, {"1\nleftover", false, 0},
+             {"999999999999999999999", false, 0},
+         }) {
+        int code = -1;
+        EXPECT_EQ(ws::control::parse_supervisor_report(c.report, code), c.valid) << c.report;
+        if (c.valid) { EXPECT_EQ(code, c.code) << c.report; }
+    }
 }
 
 TEST(ControlCorpus, SupervisorCloneFailureReportsGoTextAndExit) {
