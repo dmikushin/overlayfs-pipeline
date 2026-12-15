@@ -275,7 +275,7 @@ TEST(Publication, ConcurrentAdmissionsLoseNoCount) {
     // (internal/engine/config.go), so the concurrent regression must use that
     // production value. The former 30 s test-only value refused children when
     // atomic_write's fsyncs kept a sibling's lock through its shorter deadline.
-    constexpr std::chrono::minutes kWait{10};
+    constexpr std::chrono::milliseconds kWait{std::chrono::minutes{10}};
 
     std::vector<std::unique_ptr<ws::test::Exec>> children;
     for (int i = 0; i < kChildren; ++i) {
