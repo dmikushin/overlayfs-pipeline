@@ -133,7 +133,7 @@ std::string string_field(const ws::json::Value &row, std::string_view name) {
 }
 
 TEST(Dispatch, GoMatrix) {
-    const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_PROTOCOL) + "/goflag.json"));
+    const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_PROTOCOL) + "/dispatch-matrix.json"));
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     ASSERT_TRUE(parsed->is_array());
     ASSERT_EQ(parsed->array().size(), 84U);
