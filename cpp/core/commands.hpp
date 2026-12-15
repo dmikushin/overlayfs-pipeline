@@ -16,11 +16,15 @@
 #include <cstdio>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include "core/space_loop.hpp"
 
 namespace ws {
 class AuditRecordSink;
@@ -110,6 +114,17 @@ int run_journal_points(const std::vector<std::string> &args);
 /// the private directories it makes, and one JSON object written atomically.
 /// Returns the process exit code.
 int run_init(const std::vector<std::string> &args);
+
+/// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the
+/// store and its quota, the folder records' directory, the delegated service,
+/// setupJobCgroups' refusal (read under inputs.cgroup_paths, the cgroup root a
+/// caller may stand in for /sys/fs/cgroup) and the document's
+/// service_memory_max_bytes.
+ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg);
+
+/// startSpaceLoop (spaceloop.go:1039): publish once, then run the ticker until
+/// its owner destroys the returned runner during daemon shutdown.
+std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
 
 // --- the recovery pass (journal.go recoveryPass) -----------------------------
 //
