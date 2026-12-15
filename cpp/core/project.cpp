@@ -727,6 +727,95 @@ std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const 
                         project_state_bytes(record.file_text, record.epoch, record.down, record.owner, record.kind));
 }
 
+std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project) {
+    MissingRuntime out;
+    if (project.file.path.empty()) {
+        return out;
+    }
+    struct stat path_st {};
+    if (::stat(project.file.path.c_str(), &path_st) != 0) {
+        if (errno == ENOENT) {
+            out.missing = "its path " + project.file.path;
+        } else {
+            return fail(errno, "stat path " + project.file.path + ": " + IoError{errno}.to_string());
+        }
+    }
+
+    auto store = SnapshotStore::open_shared(cfg.layout.root);
+    if (!store) {
+        return std::unexpected(IoError{store.error().errno_value, store.error().text});
+    }
+    std::map<std::string, SnapKind> records;
+    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        records.emplace(info.name, info.kind);
+        return {};
+    });
+    if (!walked) {
+        return fail(walked.error().errno_value, "walk the plugin's snapshot records (" + cfg.socket + "): " +
+                                                   walked.error().text);
+    }
+
+    std::string generation;
+    if (project.kind == "overlay") {
+        OverlayConfig overlay;
+        overlay.layout = cfg.layout;
+        overlay.project_paths = cfg.project_paths;
+        OverlayProject base{project.name, project.epoch, project.owner, project.kind, project.down, project.file_text,
+                            project.file.path};
+        SnapshotRecords snapshots;
+        for (const auto &[name, kind] : records) {
+            snapshots.emplace(name, std::string(snap_kind_label(kind)));
+        }
+        auto got = overlay_generation(overlay, base, snapshots);
+        if (!got) {
+            return std::unexpected(got.error());
+        }
+        generation = *got;
+    } else if (project.kind.empty() || project.kind == "git") {
+        auto published = git_in_dir(project.repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)});
+        if (published) {
+            auto history = git_in_dir(project.repo,
+                                      {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"});
+            if (!history) {
+                return fail(history.error().errno_value, "git: find the generation of " + std::string(kPublishedRef) +
+                                                             " in " + project.repo + ": " + history.error().to_string());
+            }
+            const std::string prefix = project.name + "." + std::to_string(project.epoch) + ".git-";
+            std::size_t at = 0;
+            while (at < history->size()) {
+                const std::size_t end = history->find_first_of(" \t\n", at);
+                const std::string oid = history->substr(at, end - at);
+                const std::string candidate = prefix + oid;
+                if (const auto found = records.find(candidate); found != records.end() && found->second == SnapKind::Committed) {
+                    generation = candidate;
+                    break;
+                }
+                if (const auto flat = records.find("flat-" + candidate);
+                    flat != records.end() && flat->second == SnapKind::Committed) {
+                    generation = candidate;
+                    break;
+                }
+                if (end == std::string::npos) {
+                    break;
+                }
+                at = history->find_first_not_of(" \t\n", end);
+                if (at == std::string::npos) {
+                    break;
+                }
+            }
+        }
+    } else {
+        return fail(EINVAL, "project " + project.name + ": its record names kind " + go_quote(project.kind) +
+                                ", and this release knows \"git\" and \"overlay\"");
+    }
+    out.generation_missing = generation.empty();
+    if (out.generation_missing) {
+        const std::string absent = "the snapshot of its published line (epoch " + std::to_string(project.epoch) + ")";
+        out.missing = out.missing.empty() ? absent : out.missing + ", " + absent;
+    }
+    return out;
+}
+
 std::expected<void, IoError> purge_refusal(std::string_view name, int64_t owner, int uid, bool client) {
     if (!client) {
         return {};
