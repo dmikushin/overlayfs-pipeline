@@ -4351,10 +4351,12 @@ void enforce_git_fsync(const EngineConfig &cfg) {
         if (got.code == 0 && git_fsync_covers(got.out)) {
             continue;
         }
-        const GitCaptured set = git_capture({"config", "--file", repo + "/config", "core.fsync", std::string(kGitFsync)});
+        // durable.go's setGitFsync uses exec.Cmd.CombinedOutput: stdout and
+        // stderr share one pipe, preserving their write order in the error.
+        const GitCaptured set = git_capture({"config", "--file", repo + "/config", "core.fsync", std::string(kGitFsync)}, {}, {}, true);
         if (set.code != 0) {
             const std::string error = "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": exit status " +
-                                      std::to_string(set.code) + ": " + trim_space(set.err + set.out);
+                                      std::to_string(set.code) + ": " + trim_space(set.out);
             std::fprintf(stderr, "component=workspaced level=ERROR msg=\"durability: repository without core.fsync not repaired; retried next period\" repo=%s error=%s\n",
                          repo.c_str(), error.c_str());
             continue;
