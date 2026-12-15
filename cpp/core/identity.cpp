@@ -11,9 +11,11 @@
 #include <sys/stat.h>
 
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "core/control_protocol.hpp"
@@ -37,6 +39,15 @@ struct Fail {
 };
 
 Fail fail(int errno_value, std::string text = {}) { return Fail{errno_value, std::move(text)}; }
+
+std::string errno_text(int err) {
+    const char *raw = std::strerror(err);
+    std::string text = raw == nullptr ? "unknown error" : raw;
+    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
+        text[0] = static_cast<char>(text[0] - 'A' + 'a');
+    }
+    return text;
+}
 
 Fail wrap(const IoError &err, std::string prefix) {
     std::string text = std::move(prefix);
@@ -69,7 +80,9 @@ IoError unsupported_format(const std::string &found) {
 
 } // namespace
 
-std::expected<int, IoError> read_state_format(const Layout &layout) {
+namespace {
+
+std::expected<int, IoError> read_state_format_for_check(const Layout &layout) {
     const std::string path = format_version_path(layout);
     auto bytes = ovl::sys::stdfs::read(path);
     if (!bytes) {
@@ -83,23 +96,20 @@ std::expected<int, IoError> read_state_format(const Layout &layout) {
     const auto first = text.find_first_not_of(" \t\n\v\f\r");
     const auto last = text.find_last_not_of(" \t\n\v\f\r");
     text = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
-    // strconv.Atoi(text), then v < 1: anything else is the unsupported format.
     long value = 0;
     char *end = nullptr;
-    bool number = !text.empty();
-    if (number) {
-        errno = 0;
-        value = std::strtol(text.c_str(), &end, 10);
-        number = end != text.c_str() && *end == '\0' && errno != ERANGE && value <= INT_MAX;
-    }
+    const bool number = !text.empty() && ((errno = 0), value = std::strtol(text.c_str(), &end, 10),
+                                          end != text.c_str() && *end == '\0' && errno != ERANGE && value <= INT_MAX);
     if (!number || value < 1) {
         return std::unexpected(unsupported_format(control::go_quote(text)));
     }
     return static_cast<int>(value);
 }
 
+} // namespace
+
 std::expected<int, IoError> check_state_format(const Layout &layout) {
-    auto found = read_state_format(layout);
+    auto found = read_state_format_for_check(layout);
     if (!found) {
         return std::unexpected(found.error());
     }
@@ -163,6 +173,68 @@ std::expected<void, IoError> write_format_version(const Layout &layout, int vers
     const std::string bytes = std::to_string(version) + "\n";
     if (auto wrote = atomic_write(format_version_path(layout), bytes); !wrote) {
         return wrap(wrote.error(), "state format migration: record format " + std::to_string(version) + ": ");
+    }
+    return {};
+}
+
+std::expected<int, std::string> read_state_format(const Layout &layout) {
+    const std::string path = format_version_path(layout);
+    auto file = ovl::sys::stdfs::open(path, O_RDONLY, 0);
+    if (!file) {
+        if (file.error() == ENOENT) {
+            return 1;
+        }
+        return std::unexpected("state format: read " + path + ": " + ovl::sys::stdfs::io_error_text(file.error()));
+    }
+    std::string data;
+    char block[256];
+    for (;;) {
+        const ssize_t got = ::read(file->as_raw_fd(), block, sizeof block);
+        if (got > 0) {
+            data.append(block, static_cast<std::size_t>(got));
+            continue;
+        }
+        if (got == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return std::unexpected("state format: read " + path + ": " + errno_text(errno));
+    }
+    const auto first = data.find_first_not_of(" \t\n\v\f\r");
+    const auto last = data.find_last_not_of(" \t\n\v\f\r");
+    const std::string text = first == std::string::npos ? std::string{} : data.substr(first, last - first + 1);
+    int value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value < 1) {
+        return std::unexpected("state format \"" + text + "\" is not supported by this release (" +
+                               release_id(WS_RELEASE_COMMIT) + " reads format " + std::to_string(kStateFormatVersion) +
+                               " and migrates older ones at the daemon's start): activate a release that supports format \"" +
+                               text + "\"");
+    }
+    return value;
+}
+
+std::expected<void, std::string> migrate_state(const Layout &layout) {
+    auto version = read_state_format(layout);
+    if (!version) {
+        return std::unexpected(version.error());
+    }
+    if (*version > kStateFormatVersion) {
+        return std::unexpected("state format " + std::to_string(*version) + " is not supported by this release (" +
+                               release_id(WS_RELEASE_COMMIT) + " reads format " + std::to_string(kStateFormatVersion) +
+                               " and migrates older ones at the daemon's start): activate a release that supports format " +
+                               std::to_string(*version));
+    }
+    if (*version < kStateFormatVersion) {
+        return std::unexpected("state format " + std::to_string(*version) + " is not supported by this release (" +
+                               release_id(WS_RELEASE_COMMIT) + " reads format " + std::to_string(kStateFormatVersion) +
+                               " and migrates older ones at the daemon's start): activate a release that supports format " +
+                               std::to_string(*version));
+    }
+    if (auto wrote = write_format_version(layout, *version); !wrote) {
+        return std::unexpected(wrote.error().to_string());
     }
     return {};
 }

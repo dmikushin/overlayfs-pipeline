@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 
@@ -186,7 +187,11 @@ std::expected<std::string, IoError> current_boot_id() {
 std::expected<void, IoError> write_store_id(const Layout &layout) {
     const std::string id = new_id();
     if (auto made = mkdir_all_0700(layout.root); !made) {
-        return std::unexpected(made.error());
+        std::string reason = std::strerror(made.error().errno_value);
+        if (!reason.empty() && reason.front() >= 'A' && reason.front() <= 'Z') {
+            reason.front() = static_cast<char>(reason.front() - 'A' + 'a');
+        }
+        return std::unexpected(IoError{made.error().errno_value, "mkdir " + layout.root + ": " + reason});
     }
     const std::string line = id + "\n";
     if (auto wrote = atomic_write(pending_id_path(layout), line); !wrote) {

@@ -1,0 +1,16 @@
+{
+  "after": {
+    "reply": {
+      "exit": 0
+    },
+    "stderr": ""
+  },
+  "before": {
+    "reply": {
+      "error": "workspaced daemon: not serving since <time>: store recovery: mkdir <work>/start-gate/root: not a directory; every request is refused until a start attempt succeeds (retried every 1s)",
+      "exit": 75
+    },
+    "stderr": ""
+  },
+  "daemon_stderr": ""
+}

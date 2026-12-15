@@ -13,6 +13,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
@@ -38,13 +39,16 @@
 #include <climits>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -70,6 +74,21 @@ bool parse_supervisor_report(std::string_view report, int &code) {
 namespace {
 
 int g_stop_pipe = -1;
+
+// time.Duration.String for the integral-second periods accepted by EngineConfig.
+std::string go_duration(std::chrono::seconds value) {
+    const auto total = value.count();
+    if (total < 60) {
+        return std::to_string(total) + "s";
+    }
+    const auto hours = total / 3600;
+    const auto minutes = (total % 3600) / 60;
+    const auto seconds = total % 60;
+    if (hours != 0) {
+        return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
+    }
+    return std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
+}
 
 void on_stop_signal(int) {
     if (g_stop_pipe >= 0) {
@@ -308,6 +327,30 @@ void write_reply(int fd, const Reply &reply, int timeout_seconds) {
     set_timeout(fd, SO_SNDTIMEO, timeout_seconds);
     write_all(fd, marshal_reply(reply) + "\n");
 }
+
+// daemon.go's startGate: the listener stays reachable before the first start
+// succeeds, but every request is answered with exit 75 and the current cause.
+class StartGate {
+public:
+    void arm(std::string reason) {
+        std::lock_guard lock(mu_);
+        reason_ = std::move(reason);
+    }
+
+    void open() {
+        std::lock_guard lock(mu_);
+        reason_.clear();
+    }
+
+    std::string reason() const {
+        std::lock_guard lock(mu_);
+        return reason_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::string reason_;
+};
 
 class Admission {
 public:
@@ -916,7 +959,8 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
     signal_group(pid, SIGKILL);
 }
 
-void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
+void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
+                       const StartGate &start_gate) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -977,16 +1021,16 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         }
         reply(Reply{code, std::move(error), {}});
     };
+    // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
+    // Consequently a gated daemon returns 75 even for garbage or no descriptors.
+    if (const std::string reason = start_gate.reason(); !reason.empty()) {
+        reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
+        return;
+    }
     if (!read.ok) {
-        // daemon.go handle: err from readRequest skips checkRequest and goes
-        // to reply(), whose error path records and flushes.
         reply_refused(kExitUsage, read.error, {});
         return;
     }
-    // The runtime gate and the store loss gate (daemon.go:1101-1189) refuse an
-    // up of a project here, before it is admitted; this slice has neither, so
-    // no reply on that path exists. The declared-mount check of an up
-    // (daemon.go:1193-1203) is checkRequest, whose refusal reply() records.
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
         reply_refused(kExitUsage, why, {});
         return;
@@ -1310,67 +1354,98 @@ int serve(const ServerOptions &options) {
         serving_config = std::move(*cfg);
     }
 
+    // daemon.go writes daemon.json and its reserve after state-format migration
+    // but before binding the control listener. Neither is retried by runStart.
+    if (serving_config) {
+        ws::Layout format_layout;
+        format_layout.state = serving_config->state;
+        if (auto migrated = ws::migrate_state(format_layout); !migrated) {
+            std::string error;
+            const int listen_fd = listen_socket(options.socket_path, error);
+            if (listen_fd < 0) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 1;
+            }
+            const std::string reason = migrated.error();
+            std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
+            struct RefuseState {
+                explicit RefuseState(int stop) : stop_fd(stop) {}
+                ~RefuseState() { ::close(stop_fd); }
+                std::atomic<int> count = 0;
+                int stop_fd = -1;
+            };
+            const int refuse_stop = ::fcntl(pipes[0], F_DUPFD_CLOEXEC, 3);
+            if (refuse_stop < 0) {
+                ::close(listen_fd);
+                ::close(pipes[0]);
+                ::close(pipes[1]);
+                g_stop_pipe = -1;
+                return 1;
+            }
+            const auto refusing = std::make_shared<RefuseState>(refuse_stop);
+            for (;;) {
+                pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
+                if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
+                    continue;
+                }
+                if ((waits[1].revents & POLLIN) != 0) {
+                    break;
+                }
+                if ((waits[0].revents & POLLIN) == 0) {
+                    continue;
+                }
+                const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (fd >= 0) {
+                    // refuseAll writes before reading, but Go runs this work
+                    // per accepted connection. An idle peer therefore holds
+                    // only its own worker, never the accept loop.
+                    int held = refusing->count.load();
+                    while (held < serving_config->max_clients &&
+                           !refusing->count.compare_exchange_weak(held, held + 1)) {
+                    }
+                    if (held >= serving_config->max_clients) {
+                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        ::close(fd);
+                        continue;
+                    }
+                    const ServerOptions refusal_options = options;
+                    std::thread([refusing, reason, refusal_options, fd] {
+                        const int flags = ::fcntl(fd, F_GETFL);
+                        if (flags >= 0) {
+                            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                        }
+                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
+                        const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
+                        while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
+                        }
+                        ::close(fd);
+                        --refusing->count;
+                    }).detach();
+                }
+            }
+            ::close(listen_fd);
+            ::close(pipes[0]);
+            ::close(pipes[1]);
+            g_stop_pipe = -1;
+            return 0;
+        }
+    }
+    if (serving_config) {
+        if (auto prepared = commands::prepare_daemon_record(*serving_config); !prepared) {
+            std::fprintf(stderr, "daemon: %s\n", prepared.error().c_str());
+            return 1;
+        }
+    }
     std::string error;
     const int listen_fd = listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
-    // Store recovery and the recovery pass write Go's logger lines (slog
-    // text: journal.go, storeloss.go) to the daemon's stderr (ops.go: the
-    // logger's handler is os.Stderr), and this server's stderr is where they
-    // go, exactly as Go's. note() already writes there (path_util.cpp); this
-    // start keeps no second stream for them.
-    if (serving_config) {
-        // Store recovery before the daemon serves (daemon.go startAttempt,
-        // R7). Go's order inside one start: loadRestores follows
-        // recoverStore (daemon.go:704, 707). A failed recovery is Go's
-        // startAttempt error, which the start gate answers every request
-        // with; this server has one start and no gate or retry loop, so it
-        // refuses the start and names the cause.
-        {
-            ws::Layout store_layout;
-            store_layout.root = serving_config->root;
-            store_layout.state = serving_config->state;
-            store_layout.projects = serving_config->projects;
-            store_layout.control = serving_config->socket;
-            if (auto recovered = ws::recover_store(store_layout); !recovered) {
-                std::fprintf(stderr, "daemon: store recovery: %s\n", recovered.error().to_string().c_str());
-                ::close(listen_fd);
-                return 1;
-            }
-        }
-        // loadRestores (daemon.go startAttempt): the restore series a killed
-        // daemon left, read before the first runtime check. Its result is
-        // what checkRuntimes would resume from; that loop is not this
-        // server's, so the series is read, and an entry it cannot parse is
-        // logged, exactly as Go logs it.
-        {
-            ws::Layout restore_layout;
-            restore_layout.state = serving_config->state;
-            (void)ws::load_restores(restore_layout);
-        }
-        if (auto prepared = commands::prepare_serving(*serving_config); !prepared) {
-            std::fprintf(stderr, "%s\n", prepared.error().c_str());
-            ::close(listen_fd);
-            return 1;
-        }
-    }
-    if (!options.ready_path.empty()) {
-        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-        if (ready >= 0) {
-            const char text[] = "serving\n";
-            const ssize_t n = ::write(ready, text, sizeof text - 1);
-            (void)n;
-            ::close(ready);
-        }
-    }
-    // daemon.go's startMaintenance starts the ledger after serving begins.
-    // Its owner stays in serve() and joins its ticker at shutdown.
+    // daemon.go startMaintenance starts this only after the first successful
+    // attempt, and its owner joins the ticker during daemon shutdown.
     std::unique_ptr<SpaceLoopRunner> space_loop;
-    if (serving_config) {
-        space_loop = commands::start_space_loop(*serving_config);
-    }
     // The daemon's audit log: opened once, before the first request is
     // handled, and closed after the last worker has returned (daemon.go
     // setupLogging's audit.Close in the command's defer). A server given no
@@ -1394,11 +1469,9 @@ int serve(const ServerOptions &options) {
     // no audit session without a log file and its auditLogger is then the
     // discard handler (ops.go setupLogging): the pass gets null and writes
     // its stderr warnings only.
-    AuditRecordSink *const recovery_audit = session.get();
     // The pass needs the document it recovers for: a refused one is not the
     // one Go would recover against, so the start without a loadable config
     // (no --config, or one validate refuses) keeps finish_ups' journals.
-    const bool recovery_has_config = serving_config && serving_config->error.empty();
     std::unique_ptr<RecordingAudit> recorder;
     if (!options.request_audit_record.empty()) {
         recorder = std::make_unique<RecordingAudit>(session.get(), options.request_audit_record);
@@ -1416,6 +1489,116 @@ int serve(const ServerOptions &options) {
         }
     } slot_clear;
     Admission admission(options.max_clients, options.read_only_clients, options.max_clients_per_uid);
+    StartGate start_gate;
+    // daemon.go startMaintenance starts the recovery pass before clearing the
+    // gate. Keep its owner in serve() so shutdown joins it before the audit
+    // session it records into is destroyed.
+    std::unique_ptr<commands::RecoveryRunner> recovery;
+    std::atomic<bool> start_stop{false};
+    std::mutex start_wait_mu;
+    std::condition_variable start_wait;
+    std::thread starter;
+    if (serving_config) {
+        start_gate.arm(std::string(kProgramName) + " daemon: starting since " +
+                       ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
+        starter = std::thread([&] {
+            const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
+            const auto deadline = std::chrono::seconds{30};
+            const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
+            struct AttemptState {
+                AttemptState(int done_read, int done_write) : done_read(done_read), done_write(done_write) {}
+                ~AttemptState() {
+                    ::close(done_read);
+                    ::close(done_write);
+                }
+                std::mutex mu;
+                std::string failure;
+                int done_read = -1;
+                int done_write = -1;
+            };
+            bool attempt_inflight = false;
+            std::shared_ptr<AttemptState> attempt;
+            while (!start_stop.load()) {
+                if (!attempt_inflight) {
+                    int done_pipe[2] = {-1, -1};
+                    if (::pipe2(done_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+                        return;
+                    }
+                    attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
+                    const commands::EngineConfig config = *serving_config;
+                    std::thread([config, attempt] {
+                        ws::Layout store_layout;
+                        store_layout.root = config.root;
+                        store_layout.state = config.state;
+                        store_layout.projects = config.projects;
+                        store_layout.control = config.socket;
+                        std::string failure;
+                        if (auto recovered = ws::recover_store(store_layout); !recovered) {
+                            failure = "store recovery: " + recovered.error().to_string();
+                        } else {
+                            ws::Layout restore_layout;
+                            restore_layout.state = config.state;
+                            (void)ws::load_restores(restore_layout);
+                            if (auto prepared = commands::prepare_serving(config); !prepared) {
+                                failure = prepared.error();
+                            }
+                        }
+                        {
+                            std::lock_guard lock(attempt->mu);
+                            attempt->failure = std::move(failure);
+                        }
+                        const char done = 1;
+                        const ssize_t wrote = ::write(attempt->done_write, &done, 1);
+                        (void)wrote;
+                    }).detach();
+                    attempt_inflight = true;
+                }
+                std::string failure;
+                pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {pipes[0], POLLIN, 0}};
+                const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
+                if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
+                    return;
+                }
+                if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
+                    char done = 0;
+                    (void)::read(attempt->done_read, &done, 1);
+                    std::lock_guard lock(attempt->mu);
+                    failure = attempt->failure;
+                    attempt_inflight = false;
+                    attempt.reset();
+                } else if (waited == 0) {
+                    failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    return;
+                }
+                if (failure.empty()) {
+                    // Go starts every maintenance loop only after the first
+                    // successful attempt, before it opens the gate.
+                    recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
+                    recovery->start([] { return false; }, period);
+                    space_loop = commands::start_space_loop(*serving_config);
+                    start_gate.open();
+                    if (!options.ready_path.empty()) {
+                        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+                        if (ready >= 0) {
+                            const char text[] = "serving\n";
+                            const ssize_t n = ::write(ready, text, sizeof text - 1);
+                            (void)n;
+                            ::close(ready);
+                        }
+                    }
+                    return;
+                }
+                start_gate.arm(std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
+                               "; every request is refused until a start attempt succeeds (retried every " +
+                               go_duration(period) + ")");
+                std::unique_lock lock(start_wait_mu);
+                start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
+            }
+        });
+    }
     std::mutex threads_mu;
     std::vector<std::thread> threads;
     std::mutex conns_mu;
@@ -1504,12 +1687,6 @@ int serve(const ServerOptions &options) {
     // The guard stops and joins the runner before this function's scopes end,
     // which is before stop() closes the pipes the panic callback writes to and
     // before the session the pass records into is destroyed.
-    std::unique_ptr<commands::RecoveryRunner> recovery;
-    if (serving_config && recovery_has_config) {
-        recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
-        recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
-                        std::chrono::seconds{serving_config->reap_interval_seconds});
-    }
     int rc = 0;
     for (;;) {
         pollfd pfds[2] {};
@@ -1572,7 +1749,7 @@ int serve(const ServerOptions &options) {
         try {
             std::lock_guard lock(threads_mu);
             threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold));
+                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate);
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {
@@ -1611,6 +1788,11 @@ int serve(const ServerOptions &options) {
     // The recovery pass stops with the server, before the pipes it watches
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
+    start_stop.store(true);
+    start_wait.notify_all();
+    if (starter.joinable()) {
+        starter.join();
+    }
     recovery.reset();
     g_stop_pipe = -1;
     ::close(pipes[0]);
