@@ -18,6 +18,7 @@ namespace ws {
 struct ArchiveResult {
     std::string sha256;
     std::string output;
+    std::string layer;
 };
 
 std::expected<ArchiveResult, IoError> archive_snapshot(const Layout &layout, SnapshotStore &store,

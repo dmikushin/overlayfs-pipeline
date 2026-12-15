@@ -161,7 +161,7 @@ std::expected<ArchiveResult, IoError> archive_snapshot(const Layout &layout, Sna
     if (::link(partial.c_str(), std::string(output).c_str()) != 0) {
         return std::unexpected(error(errno, "archive: publish " + std::string(output) + ": " + go_errno_text(errno)));
     }
-    return ArchiveResult{std::move(*digest), std::string(output)};
+    return ArchiveResult{std::move(*digest), std::string(output), source->source};
 }
 
 } // namespace ws

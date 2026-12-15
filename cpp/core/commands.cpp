@@ -2005,13 +2005,28 @@ EngineConfig *g_log_cfg = nullptr;
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
-void log_info(std::string_view message, std::string_view snapshot) {
+void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
     const int pid = sysx::get_pid();
-    write_fd(STDERR_FILENO, slog_text_line(message,
-                                           {{"component", std::string(kProgramName)}, {"op", g_op},
-                                            {"request", g_request_id}, {"invocation", g_invocation},
-                                            {"pid", std::to_string(pid)}, {"snapshot", std::string(snapshot)}},
-                                           "INFO"));
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.insert(fields.end(), attrs.begin(), attrs.end());
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    std::vector<Attr> audit_attrs;
+    audit_attrs.reserve(attrs.size());
+    for (const auto &[key, value] : attrs) audit_attrs.push_back(Attr::str(key, value));
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Info, message, audit_attrs);
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
+void log_info(std::string_view message, std::string_view snapshot) {
+    log_info(message, {{"snapshot", std::string(snapshot)}});
 }
 
 void log_cancelled(int exit_code) {
@@ -3823,6 +3838,8 @@ int cmd_archive(const EngineConfig &cfg, const RequestFlagSet &flags) {
     if (!archived) {
         return archive_restore_error(archived.error());
     }
+    log_info("archived", {{"snapshot", flags.positional[0]}, {"layer", archived->layer},
+                          {"output", archived->output}, {"sha256", archived->sha256}});
     write_fd(STDOUT_FILENO, archived->sha256 + "  " + archived->output + "\n");
     return 0;
 }
@@ -3857,6 +3874,8 @@ int cmd_restore(const EngineConfig &cfg, const RequestFlagSet &flags) {
     if (!restored) {
         return archive_restore_error(restored.error());
     }
+    log_info("restored", {{"snapshot", flags.positional[0]}, {"input", input_path}});
+    if (set_head) log_info("published", {{"snapshot", flags.positional[0]}, {"previous", expect}});
     write_fd(STDOUT_FILENO, flags.positional[0] + "\n");
     return 0;
 }
