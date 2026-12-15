@@ -1,0 +1,11 @@
+{
+  "after": null,
+  "before": {
+    "reply": {
+      "error": "state format 2 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2",
+      "exit": 75
+    },
+    "stderr": ""
+  },
+  "daemon_stderr": ""
+}

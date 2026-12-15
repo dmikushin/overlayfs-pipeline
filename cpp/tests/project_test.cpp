@@ -370,6 +370,36 @@ TEST(ProjectDown, RefusesOtherOwnersPurge) {
     }
 }
 
+TEST(ProjectLifecycle, FastForwardLogsTheDurablePublishedAdvance) {
+    ws::test::TempDir dir;
+    EnvGuard tmp("TMPDIR", dir.path());
+    auto cfg = config_of(dir.path());
+    const std::string src = dir.path() + "/src";
+    const std::string first = make_source(src);
+    const std::string file = "version: 1\nproject: demo\n";
+    ASSERT_TRUE(ws::project_up(cfg, file, pack_of(src, first), nullptr, first));
+
+    git({"-C", src, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "next",
+         "--allow-empty"});
+    const std::string next = git({"-C", src, "rev-parse", "HEAD"});
+    std::vector<std::pair<std::string, std::vector<ws::Attr>>> logs;
+    cfg.info = [&logs](std::string_view msg, std::vector<ws::Attr> attrs) {
+        logs.emplace_back(std::string(msg), std::move(attrs));
+    };
+    auto up = ws::project_up(cfg, file, pack_of(src, next), nullptr, next);
+    ASSERT_TRUE(up) << up.error().to_string();
+    ASSERT_EQ(logs.size(), 2u);
+    EXPECT_EQ(logs[0].first, "published line advanced");
+    ASSERT_EQ(logs[0].second.size(), 3u);
+    EXPECT_EQ(logs[0].second[0].key, "project");
+    EXPECT_EQ(logs[0].second[0].text, "demo");
+    EXPECT_EQ(logs[0].second[1].key, "from");
+    EXPECT_EQ(logs[0].second[1].text, first);
+    EXPECT_EQ(logs[0].second[2].key, "to");
+    EXPECT_EQ(logs[0].second[2].text, next);
+    EXPECT_EQ(logs[1].first, "project up");
+}
+
 TEST(ProjectLifecycle, UpDownUpPurgeOnARealGitSource) {
     ws::test::TempDir dir;
     EnvGuard tmp("TMPDIR", dir.path());

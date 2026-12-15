@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "config",
+    "--"
+  ],
+  "audit": "",
+  "exit": 0,
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n",
+  "stdout": ""
+}

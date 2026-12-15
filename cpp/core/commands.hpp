@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,6 +48,17 @@ struct EngineConfig {
     /// before log_file moved; readAudit reads its rotations first.
     std::string previous_log_file;
     std::string user_quota;
+    /// control (Go's Config.Control): the daemon's control socket for
+    /// clients. pipelineDirs (project.go:1189-1197) reads its directory, so
+    /// a project file's path that lies there does not load.
+    std::string control;
+    /// line_max_bytes (Go's Config.LineMaxBytes, 0: 1 MiB): the bound of one
+    /// pending stderr line (ops.go setupLogging:141-146).
+    int64_t line_max_bytes = 0;
+    /// request_timeout_seconds (Go's Config.RequestTimeoutSeconds): how long
+    /// a client may go without sending a byte of its request's streams
+    /// (readIdle, modules.go:285-329; validate requires at least 1).
+    int64_t request_timeout_seconds = 0;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
     /// log_max_bytes truncates the audit log and one request transcript (Go's
@@ -62,6 +74,7 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    int max_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;
@@ -85,11 +98,12 @@ bool domain_command(std::string_view name);
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
 
-/// What the Go daemon writes before it serves: daemon.json, the reserve pool
-/// (fillReserve: counter and four spares), an empty snapshot store, the lease
-/// directory, and a space view so status can copy daemon_memory_max out.
-/// The sampler loop is not this slice; the view is the ledger's published
-/// document with a zero sample, which is enough for the keys status copies.
+/// daemon.go writes daemon.json and fills the initial reserve after a usable
+/// state-format migration and before it binds the control listener.
+std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
+
+/// The retryable portion of a start attempt. It opens the snapshot store,
+/// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
 /// The operator and client commands this slice added to main.go's dispatch:
@@ -174,6 +188,18 @@ private:
     bool stop_ = false;
     std::thread thread_;
 };
+
+/// Go flag.FlagSet.Parse semantics for request-child command flag sets.
+struct RequestFlagSet {
+    std::map<std::string, std::string> values;
+    std::map<std::string, bool> bools;
+    std::vector<std::string> positional;
+    std::string error;
+    bool help = false;
+};
+
+RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
+                           const std::vector<std::string> &bools);
 
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.

@@ -14,25 +14,18 @@
 #include <utility>
 #include <vector>
 
-namespace ws {
+#include "core/gc_sweep_log.hpp"
 
-/// One log record an operation makes as it runs, in order: gc.go's sweep's
-/// (gc_sweep.hpp) "sweep planned" (gc.go:266), "sweep keeps a snapshot that
-/// gained a child since the plan" (Info, gc.go:308), "sweep removal failed;
-/// ancestors skipped" (Error, gc.go:313), "snapshot removed" (gc.go:323),
-/// "free checkpoint locks removed" (gc.go:333), "sweep stopped at its bound"
-/// (Warn, gc.go:300) and "sweep finished" (gc.go:347). The sweep records each
-/// one where Go logs it and the caller writes it there; nothing is written by
-/// the operation itself.
-struct GcSweepLog {
-    std::string level; ///< "INFO", "WARN" or "ERROR"
-    std::string msg;
-    std::vector<std::pair<std::string, std::string>> attrs; ///< slog's own order
-};
+namespace ws {
 
 /// A filesystem failure of this core: the errno of the call that failed.
 struct IoError {
+    enum class Classification { Default, Usage };
+
     int errno_value = 0;
+    /// An explicit main.go error class when errno cannot represent Go's wrapper.
+    /// Default leaves the command dispatcher to classify the underlying errno.
+    Classification classification = Classification::Default;
     /// Go's error text for the failure: a refusal sentence, or for a syscall
     /// failure the os.PathError form "<op> <path>: <errno text>" that Go's
     /// writeAtomic returns.

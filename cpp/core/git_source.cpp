@@ -459,6 +459,10 @@ fast_forward_git_source(const GitSourceProject &project, std::string_view object
                                                                        " to " + std::string(tip) + ": " +
                                                                        synced.error().to_string()});
     }
+    if (project.info) {
+        project.info("published line advanced", {Attr::str("project", project.name), Attr::str("from", published),
+                                                 Attr::str("to", std::string(tip))});
+    }
     return true;
 }
 

@@ -34,6 +34,10 @@ std::string join_path(std::string_view dir, std::string_view name) {
     return out;
 }
 
+std::string go_path_error(std::string_view operation, std::string_view path, int error) {
+    return std::string(operation) + " " + std::string(path) + ": " + go_errno_text(error);
+}
+
 // Go's os.MkdirAll(dir, 0700). create_dir_all uses 0777, which is not this mode.
 std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
     if (path.empty() || path == ".") {

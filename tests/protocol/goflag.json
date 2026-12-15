@@ -1,0 +1,660 @@
+[
+  {
+    "argv": [
+      "sweep",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "sweep",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "sweep",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\ntime=2026-12-15T19:07:36.959+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "sweep",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\ntime=2026-12-15T19:07:36.974+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "sweep",
+      "-apply=yes"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "invalid boolean value \"yes\" for -apply: parse error\nUsage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\ntime=2026-12-15T19:07:36.989+01:00 level=ERROR msg=\"invalid boolean value \\\"yes\\\" for -apply: parse error\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "sweep",
+      "-config"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag needs an argument: -config\nUsage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -everything\n    \tallow a sweep with no roots at all\ntime=2026-12-15T19:07:37.004+01:00 level=ERROR msg=\"flag needs an argument: -config\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=2026-12-15T19:07:37.054+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=2026-12-15T19:07:37.071+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "-project"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag needs an argument: -project\nUsage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=2026-12-15T19:07:37.086+01:00 level=ERROR msg=\"flag needs an argument: -project\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "--",
+      "x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000000b (explain: workspaced explain 00000000000b)\ntime=2026-12-15T19:07:37.134+01:00 level=ERROR msg=\"config takes no positional arguments\" component=workspaced op=config request=00000000000b invocation=86277c4625f1 pid=522431 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "x",
+      "-project",
+      "y"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000000c (explain: workspaced explain 00000000000c)\ntime=2026-12-15T19:07:37.178+01:00 level=ERROR msg=\"config takes no positional arguments\" component=workspaced op=config request=00000000000c invocation=9675a11be686 pid=522517 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "config",
+      "-"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000000d (explain: workspaced explain 00000000000d)\ntime=2026-12-15T19:07:37.223+01:00 level=ERROR msg=\"config takes no positional arguments\" component=workspaced op=config request=00000000000d invocation=e7f540d37f60 pid=522600 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\ntime=2026-12-15T19:07:37.268+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\ntime=2026-12-15T19:07:37.283+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "-full-argv=yes"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "invalid boolean value \"yes\" for -full-argv: parse error\nUsage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\ntime=2026-12-15T19:07:37.297+01:00 level=ERROR msg=\"invalid boolean value \\\"yes\\\" for -full-argv: parse error\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "-project"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag needs an argument: -project\nUsage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n  -project string\n    \tproject name\ntime=2026-12-15T19:07:37.311+01:00 level=ERROR msg=\"flag needs an argument: -project\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "--",
+      "x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000014 (explain: workspaced explain 000000000014)\ntime=2026-12-15T19:07:37.365+01:00 level=ERROR msg=\"logs takes -project P (its last 200 records) or one request id (all its records and its transcript)\" component=workspaced op=logs request=000000000014 invocation=722ef1fcc491 pid=522953 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "x",
+      "-project",
+      "y"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000015 (explain: workspaced explain 000000000015)\ntime=2026-12-15T19:07:37.420+01:00 level=ERROR msg=\"logs takes -project P (its last 200 records) or one request id (all its records and its transcript)\" component=workspaced op=logs request=000000000015 invocation=c659c373f001 pid=523095 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "logs",
+      "-"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000016 (explain: workspaced explain 000000000016)\ntime=2026-12-15T19:07:37.475+01:00 level=ERROR msg=\"logs takes -project P (its last 200 records) or one request id (all its records and its transcript)\" component=workspaced op=logs request=000000000016 invocation=0abfa1f9e590 pid=523224 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "status",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -json\n    \tprint one JSON object\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "status",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -json\n    \tprint one JSON object\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "status",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -json\n    \tprint one JSON object\ntime=2026-12-15T19:07:37.522+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "status",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -json\n    \tprint one JSON object\ntime=2026-12-15T19:07:37.536+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "status",
+      "--",
+      "x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000001b (explain: workspaced explain 00000000001b)\ntime=2026-12-15T19:07:37.577+01:00 level=ERROR msg=\"status takes no positional arguments\" component=workspaced op=status request=00000000001b invocation=154ad6f73b8c pid=523377 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "status",
+      "x",
+      "--json"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000001c (explain: workspaced explain 00000000001c)\ntime=2026-12-15T19:07:37.617+01:00 level=ERROR msg=\"status takes no positional arguments\" component=workspaced op=status request=00000000001c invocation=0e32bf192916 pid=523468 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "status",
+      "-"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000001d (explain: workspaced explain 00000000001d)\ntime=2026-12-15T19:07:37.661+01:00 level=ERROR msg=\"status takes no positional arguments\" component=workspaced op=status request=00000000001d invocation=b406d81af772 pid=523559 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "list",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -usage\n    \tadd size and inode columns (scans active uppers)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "list",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -usage\n    \tadd size and inode columns (scans active uppers)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "list",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -usage\n    \tadd size and inode columns (scans active uppers)\ntime=2026-12-15T19:07:37.704+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "list",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -usage\n    \tadd size and inode columns (scans active uppers)\ntime=2026-12-15T19:07:37.718+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "list",
+      "--",
+      "x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000022 (explain: workspaced explain 000000000022)\ntime=2026-12-15T19:07:37.761+01:00 level=ERROR msg=\"list takes no positional arguments\" component=workspaced op=list request=000000000022 invocation=d4329571dc7c pid=523784 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "list",
+      "x",
+      "--usage"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000023 (explain: workspaced explain 000000000023)\ntime=2026-12-15T19:07:37.803+01:00 level=ERROR msg=\"list takes no positional arguments\" component=workspaced op=list request=000000000023 invocation=d2f6c446684c pid=523882 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "list",
+      "-"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000024 (explain: workspaced explain 000000000024)\ntime=2026-12-15T19:07:37.848+01:00 level=ERROR msg=\"list takes no positional arguments\" component=workspaced op=list request=000000000024 invocation=735629d52a1f pid=523979 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "head",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "head",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "head",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T19:07:37.890+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "head",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T19:07:37.906+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "head",
+      "--",
+      "x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000029 (explain: workspaced explain 000000000029)\ntime=2026-12-15T19:07:37.943+01:00 level=ERROR msg=\"head takes no positional arguments\" component=workspaced op=head request=000000000029 invocation=328009638ab2 pid=524182 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "head",
+      "x",
+      "-config",
+      "y"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000002a (explain: workspaced explain 00000000002a)\ntime=2026-12-15T19:07:37.983+01:00 level=ERROR msg=\"head takes no positional arguments\" component=workspaced op=head request=00000000002a invocation=c9ec1ef26281 pid=524266 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "head",
+      "-"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000002b (explain: workspaced explain 00000000002b)\ntime=2026-12-15T19:07:38.022+01:00 level=ERROR msg=\"head takes no positional arguments\" component=workspaced op=head request=00000000002b invocation=2a8ee8ce46c2 pid=524355 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "ps",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "ps",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "ps",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T19:07:38.060+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "ps",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T19:07:38.074+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "ps",
+      "--",
+      "x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000030 (explain: workspaced explain 000000000030)\ntime=2026-12-15T19:07:38.111+01:00 level=ERROR msg=\"ps takes no positional arguments\" component=workspaced op=ps request=000000000030 invocation=71921fe39252 pid=524547 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "ps",
+      "x",
+      "-config",
+      "y"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000031 (explain: workspaced explain 000000000031)\ntime=2026-12-15T19:07:38.148+01:00 level=ERROR msg=\"ps takes no positional arguments\" component=workspaced op=ps request=000000000031 invocation=f3e8954aa306 pid=524632 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "ps",
+      "-"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 000000000032 (explain: workspaced explain 000000000032)\ntime=2026-12-15T19:07:38.186+01:00 level=ERROR msg=\"ps takes no positional arguments\" component=workspaced op=ps request=000000000032 invocation=fd6e5efeefb0 pid=524717 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "remove",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "remove",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "remove",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T19:07:38.222+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "remove",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T19:07:38.234+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "remove",
+      "-apply=yes"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "invalid boolean value \"yes\" for -apply: parse error\nUsage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\ntime=2026-12-15T19:07:38.245+01:00 level=ERROR msg=\"invalid boolean value \\\"yes\\\" for -apply: parse error\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "-h"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "-h=1"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "-x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "flag provided but not defined: -x\nUsage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\ntime=2026-12-15T19:07:38.279+01:00 level=ERROR msg=\"flag provided but not defined: -x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "---x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "bad flag syntax: ---x\nUsage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\ntime=2026-12-15T19:07:38.292+01:00 level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "-full-argv=yes"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "invalid boolean value \"yes\" for -full-argv: parse error\nUsage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\ntime=2026-12-15T19:07:38.307+01:00 level=ERROR msg=\"invalid boolean value \\\"yes\\\" for -full-argv: parse error\" component=workspaced exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "--",
+      "x"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000003d (explain: workspaced explain 00000000003d)\ntime=2026-12-15T19:07:38.358+01:00 level=ERROR msg=\"explain takes one request id (12 hex digits), or one full commit id\" component=workspaced op=explain request=00000000003d invocation=053bf073fe14 pid=525220 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "x",
+      "-full-argv"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000003e (explain: workspaced explain 00000000003e)\ntime=2026-12-15T19:07:38.408+01:00 level=ERROR msg=\"explain takes one request id (12 hex digits), or one full commit id\" component=workspaced op=explain request=00000000003e invocation=b84d3452a521 pid=525335 exit=2\n",
+    "audit": ""
+  },
+  {
+    "argv": [
+      "explain",
+      "-"
+    ],
+    "exit": 2,
+    "stdout": "",
+    "stderr": "workspaced: request 00000000003f (explain: workspaced explain 00000000003f)\ntime=2026-12-15T19:07:38.457+01:00 level=ERROR msg=\"explain takes one request id (12 hex digits), or one full commit id\" component=workspaced op=explain request=00000000003f invocation=7bd14307b081 pid=525450 exit=2\n",
+    "audit": ""
+  }
+]

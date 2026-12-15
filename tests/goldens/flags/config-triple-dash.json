@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "config",
+    "---x"
+  ],
+  "audit": "",
+  "exit": 2,
+  "stderr": "bad flag syntax: ---x\nUsage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -project string\n    \tproject name\ntime=<time> level=ERROR msg=\"bad flag syntax: ---x\" component=workspaced exit=2\n",
+  "stdout": ""
+}

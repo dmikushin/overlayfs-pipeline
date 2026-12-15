@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <fstream>
 #include <map>
 #include <string>
@@ -36,7 +37,7 @@ std::string config(const ws::test::TempDir &dir) {
       << ",\"user_quota\":\"off\",\"maintenance_every\":1,\"maintenance_min_interval_seconds\":3600,\"maintenance_interval_seconds\":0"
       << ",\"lock_timeout_seconds\":1,\"publication_wait_seconds\":5,\"cleanup_timeout_seconds\":1,\"protect\":null"
       << ",\"projects\":\"" << dir("projects") << "\",\"control\":\"" << dir("control.sock")
-      << "\",\"project_paths\":[\"" << dir.path() << "\"],\"shadow_root\":\"\",\"folders\":\"\",\"fuse_overlayfs\":\"\""
+      << "\",\"project_paths\":[\"" << dir.path() << "\"],\"shadow_root\":\"\",\"folders\":[],\"fuse_overlayfs\":[]"
       << ",\"max_clients\":8,\"max_clients_per_uid\":0,\"read_only_clients\":0,\"request_timeout_seconds\":5"
       << ",\"reap_interval_seconds\":3600,\"sweep_timeout_seconds\":5,\"readonly_plugin_timeout_seconds\":0,\"restore_timeout_seconds\":0,\"quota_bytes\":0}\n";
     return path;
@@ -87,6 +88,33 @@ std::string base64_decode(const std::string &encoded) {
     return decoded;
 }
 
+bool wait_ready_or_child_exit(const std::string &ready, pid_t pid, const std::string &stderr_path) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    for (;;) {
+        if (::access(ready.c_str(), F_OK) == 0) {
+            return true;
+        }
+        int status = 0;
+        const pid_t observed = ::waitpid(pid, &status, WNOHANG);
+        if (observed == -1) {
+            ADD_FAILURE() << "waitpid " << pid << ": " << std::strerror(errno);
+            return false;
+        }
+        if (observed == pid) {
+            ADD_FAILURE() << "wscore_control exited before ready, code "
+                          << (WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status))
+                          << " stderr:\n" << ws::test::read_file(stderr_path);
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ADD_FAILURE() << "wscore_control did not create " << ready << " within 60 seconds; stderr:\n"
+                          << ws::test::read_file(stderr_path);
+            return false;
+        }
+        ::usleep(1000);
+    }
+}
+
 std::map<std::string, std::string> golden() {
     std::ifstream in(std::string(WS_GOLDENS) + "/pin-go-recorded.txt");
     EXPECT_TRUE(in) << WS_GOLDENS;
@@ -128,12 +156,12 @@ TEST(Pin, MatchesGoRecordedValues) {
 
 TEST(Pin, HoldsLeaseUntilCommandExitsThenReleases) {
     ws::test::TempDir dir;
-    const std::string cfg = config(dir), ready = dir("ready"), go = dir("go");
+    const std::string cfg = config(dir), ready = dir("ready"), go = dir("go"), err = dir("err");
     ASSERT_EQ(::mkfifo(go.c_str(), 0600), 0);
     const std::string script = "touch " + ready + "; read x < " + go;
     const pid_t pid = ::fork();
-    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
-    while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
+    if (pid == 0) { const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(efd, 2); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     const std::string lease = dir("state/leases/alpha.lease");
     const int fd = ::open(lease.c_str(), O_RDWR); ASSERT_GE(fd, 0);
     EXPECT_EQ(::flock(fd, LOCK_EX | LOCK_NB), -1); EXPECT_EQ(errno, EWOULDBLOCK); ::close(fd);
@@ -146,7 +174,7 @@ TEST(Pin, KillsTermIgnoringChildAfterCleanupTimeout) {
     const std::string cfg = config(dir), ready = dir("ready"), child_file = dir("child"), out = dir("out"), err = dir("err");
     const pid_t pid = ::fork();
     if (pid == 0) { const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); const std::string script = "trap '' TERM; echo $$ > " + child_file + "; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
-    while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
+    ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     const pid_t child = static_cast<pid_t>(std::stoi(ws::test::read_file(child_file)));
     const auto cancelled = std::chrono::steady_clock::now();
     ASSERT_EQ(::kill(pid, SIGTERM), 0);
@@ -165,7 +193,7 @@ TEST(Pin, CancellationRecordsChildExitStatus) {
     const std::string cfg = config(dir), ready = dir("ready"), out = dir("out"), err = dir("err");
     const pid_t pid = ::fork();
     if (pid == 0) { const std::string script = "trap 'exit 3' TERM; touch " + ready + "; while :; do :; done"; const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
-    while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
+    ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     ASSERT_EQ(::kill(pid, SIGTERM), 0);
     int status = 0; ::waitpid(pid, &status, 0);
     EXPECT_EQ(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), 3);
@@ -174,10 +202,10 @@ TEST(Pin, CancellationRecordsChildExitStatus) {
 
 TEST(Pin, ForwardsSigtermToChild) {
     ws::test::TempDir dir;
-    const std::string cfg = config(dir), ready = dir("ready"), got = dir("got");
+    const std::string cfg = config(dir), ready = dir("ready"), got = dir("got"), err = dir("err");
     const pid_t pid = ::fork();
-    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap 'touch " + got + "; exit 0' TERM; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
-    while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
+    if (pid == 0) { const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(efd, 2); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap 'touch " + got + "; exit 0' TERM; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     // cmd_pin installs its parent signal handlers after spawning; wait until
     // that setup cannot race the test's signal delivery.
     ::usleep(20'000);
