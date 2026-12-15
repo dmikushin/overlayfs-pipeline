@@ -91,6 +91,8 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 /// directory, and a space view so status can copy daemon_memory_max out.
 /// The sampler loop is not this slice; the view is the ledger's published
 /// document with a zero sample, which is enough for the keys status copies.
+/// prepare_serving's writes after state-format migration. Calling it before
+/// migrate_state would mutate a state this release must leave untouched.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
 // --- the recovery pass (journal.go recoveryPass) -----------------------------
