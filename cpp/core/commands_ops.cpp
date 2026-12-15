@@ -745,6 +745,7 @@ using commands_detail::kExitFailure;
 using commands_detail::kExitRefused;
 using commands_detail::write_fd;
 using commands_detail::kDefaultControl;
+using commands_detail::kConfigEnv;
 using commands_detail::absolute_path;
 using commands_detail::dir_of;
 using commands_detail::config_flag;
