@@ -99,6 +99,42 @@ std::string normalize_startgate(std::string text) {
     return text;
 }
 
+std::string reaper_golden() { return ws::test::read_file(std::string(WS_PROTOCOL) + "/reaper.golden"); }
+
+std::string normalize_reaper_records(std::string_view text) {
+    std::string normalized;
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const std::size_t end = text.find('\n', begin);
+        const std::string_view line = text.substr(begin, end == std::string_view::npos ? text.size() - begin : end - begin);
+        const std::size_t snapshot = line.find("msg=\"reaper: removed abandoned transient snapshot\"");
+        if (snapshot != std::string_view::npos) {
+            const std::size_t value = line.find(" snapshot=", snapshot);
+            if (value != std::string_view::npos) {
+                normalized += "time=<time> level=INFO msg=reaper-removed";
+                normalized.append(line.substr(value));
+                normalized.push_back('\n');
+            }
+        }
+        const std::size_t finished = line.find("msg=\"reaper: run finished\"");
+        if (finished != std::string_view::npos) {
+            const std::size_t snapshots = line.find(" snapshots=", finished);
+            const std::size_t seconds = line.find(" seconds=", snapshots);
+            if (snapshots != std::string_view::npos && seconds != std::string_view::npos &&
+                line.substr(snapshots).find(" removed=1 ") != std::string_view::npos) {
+                normalized += "time=<time> level=INFO msg=reaper-finished";
+                normalized.append(line.substr(snapshots, seconds - snapshots));
+                normalized += " seconds=<seconds>\n";
+            }
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        begin = end + 1;
+    }
+    return normalized;
+}
+
 ws::json::Value startgate_oracle(const char *name) {
     const std::string path = std::string(WS_PROTOCOL) + "/startgate/" + name + ".json";
     const auto parsed = ws::json::parse(ws::test::read_file(path));
@@ -987,9 +1023,7 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
     add(after_interval);
     ASSERT_TRUE(wait_absent(after_interval, "later interval"));
     const std::string records = log.take();
-    EXPECT_NE(records.find("reaper: run finished"), std::string::npos) << records;
-    EXPECT_NE(records.find("snapshots=1"), std::string::npos) << records;
-    EXPECT_NE(records.find("removed=1"), std::string::npos) << records;
+    EXPECT_EQ(normalize_reaper_records(records), reaper_golden()) << records;
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits

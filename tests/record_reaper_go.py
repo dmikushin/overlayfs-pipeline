@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Record transient-reaper logger output from Go's workspaced daemon.
-
-The recorder builds cmd/workspaced from this checkout, makes a private fixture,
-and keeps the daemon stderr and fixture root beneath --out.  It intentionally
-does not attempt a C++ comparison: the resulting reaper records are the Go
-oracle for cpp/tests/daemon_recovery_test.cpp.
-"""
+"""Record Go's transient-reaper scenario as tests/protocol/reaper.golden."""
 import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
+
+
+START = "build-" + "a" * 32
+REQUEST = "ckpt-" + "b" * 32
+INTERVAL = "arch-" + "c" * 32
 
 
 def wait_for(path: pathlib.Path, proc: subprocess.Popen[str]) -> None:
@@ -29,19 +29,19 @@ def wait_for(path: pathlib.Path, proc: subprocess.Popen[str]) -> None:
 
 
 def reaper_lines(stderr: pathlib.Path) -> list[str]:
-    return [line for line in stderr.read_text().splitlines() if "reaper: run finished" in line]
+    return [line for line in stderr.read_text().splitlines() if "msg=\"reaper:" in line]
 
 
-def wait_for_reaper_runs(stderr: pathlib.Path, proc: subprocess.Popen[str], expected: int) -> list[str]:
+def wait_for_removal(stderr: pathlib.Path, proc: subprocess.Popen[str], name: str) -> None:
     deadline = time.monotonic() + 60
+    needle = f'snapshot={name}'
     while time.monotonic() < deadline:
-        lines = reaper_lines(stderr)
-        if len(lines) >= expected:
-            return lines
+        if needle in stderr.read_text():
+            return
         if proc.poll() is not None:
-            raise RuntimeError(f"workspaced exited {proc.returncode} before reaper run {expected}")
+            raise RuntimeError(f"workspaced exited {proc.returncode} before removing {name}")
         time.sleep(0.05)
-    raise RuntimeError(f"workspaced did not log reaper run {expected} within 60 s")
+    raise RuntimeError(f"workspaced did not remove {name} within 60 s")
 
 
 def request_status(client: pathlib.Path, control: pathlib.Path, repo: pathlib.Path,
@@ -63,9 +63,31 @@ def request_status(client: pathlib.Path, control: pathlib.Path, repo: pathlib.Pa
     raise RuntimeError(f"status did not succeed within 60 s: {last}")
 
 
+def inject(helper: pathlib.Path, root: pathlib.Path, operation: str, name: str) -> None:
+    result = subprocess.run([str(helper), str(root), operation, name], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"inject {operation} {name}: {result.stderr.strip()}")
+
+
+def golden(lines: list[str]) -> str:
+    records: list[str] = []
+    for line in lines:
+        if 'msg="reaper: removed abandoned transient snapshot"' in line:
+            snapshot = re.search(r" snapshot=([^ ]+)$", line)
+            if snapshot is not None:
+                records.append("time=<time> level=INFO msg=reaper-removed " + snapshot.group(0).strip())
+        elif 'msg="reaper: run finished"' in line and "removed=1 " in line:
+            counts = re.search(r" snapshots=([0-9]+) removed=([0-9]+) seconds=([^ ]+)$", line)
+            if counts is not None:
+                records.append("time=<time> level=INFO msg=reaper-finished snapshots=" + counts.group(1) +
+                               " removed=" + counts.group(2) + " seconds=<seconds>")
+    return "\n".join(records) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=pathlib.Path, required=True)
+    parser.add_argument("--golden", type=pathlib.Path)
     args = parser.parse_args()
     repo = pathlib.Path(__file__).resolve().parents[1]
     out = args.out.resolve()
@@ -83,44 +105,41 @@ def main() -> int:
         "lock_timeout_seconds": 1, "publication_wait_seconds": 1,
         "sweep_timeout_seconds": 1, "reap_interval_seconds": 1,
         "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1,
-        "max_clients": 1, "max_clients_per_uid": 1, "min_free_bytes": 0,
+        "max_clients": 2, "max_clients_per_uid": 2, "min_free_bytes": 0,
         "max_backend_bytes": 0, "user_quota": "off", "project_paths": [str(out)],
     }
     config_path = out / "config.json"
     config_path.write_text(json.dumps(config) + "\n")
-    binary = out / "workspaced"
-    client = out / "workspace"
+    binary, client, helper = out / "workspaced", out / "workspace", out / "reaper_inject"
     build_env = os.environ | {"GO111MODULE": "on"}
     subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=build_env, check=True)
     subprocess.run(["go", "build", "-o", str(client), "./cmd/workspace"], cwd=repo, env=build_env, check=True)
+    subprocess.run(["go", "build", "-o", str(helper), "./tests/reaper_inject.go"], cwd=repo, env=build_env, check=True)
+    inject(helper, out / "root", "add", START)
     with (out / "daemon.stderr").open("w") as stderr:
         proc = subprocess.Popen([str(binary), "daemon", "-config", str(config_path)], cwd=repo,
                                 stdout=subprocess.DEVNULL, stderr=stderr, text=True)
         try:
             wait_for(control, proc)
-            # The start kick and ticker are two of Go's three triggers.  The
-            # control request supplies the third after the first run completes.
-            inj = repo / "inject"
-            def sh(op, name):
-                r = subprocess.run([str(inj), str(out / "root"), op, name], capture_output=True, text=True)
-                return r.stdout.strip()
-            start = wait_for_reaper_runs(out / "daemon.stderr", proc, 1)
-            print("run1", start[0][-60:])
-            print("add_b", sh("add", "ckpt-" + "b" * 32))
+            wait_for_removal(out / "daemon.stderr", proc, START)
+            inject(helper, out / "root", "add", REQUEST)
             request_status(client, control, repo, build_env, proc)
-            mid = wait_for_reaper_runs(out / "daemon.stderr", proc, 3)
-            print("stat_b_after3", sh("stat", "ckpt-" + "b" * 32))
-            print("add_c", sh("add", "arch-" + "c" * 32))
-            n = len(reaper_lines(out / "daemon.stderr"))
-            later = wait_for_reaper_runs(out / "daemon.stderr", proc, n + 3)
-            print("stat_c_after3more", sh("stat", "arch-" + "c" * 32))
-            for l in later:
-                print(l.split("level=INFO")[0], l.split("pid=")[-1])
+            wait_for_removal(out / "daemon.stderr", proc, REQUEST)
+            # Drain the interval that can race the request kick before creating
+            # the fixture whose removal proves a later interval pass.
+            time.sleep(2.2)
+            inject(helper, out / "root", "add", INTERVAL)
+            wait_for_removal(out / "daemon.stderr", proc, INTERVAL)
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait()
-    print(out / "reaper.json")
+    value = golden(reaper_lines(out / "daemon.stderr"))
+    if value.count("msg=reaper-removed") != 3:
+        raise RuntimeError(f"unexpected reaper record sequence:\n{value}")
+    golden_path = args.golden or repo / "tests" / "protocol" / "reaper.golden"
+    golden_path.write_text(value)
+    print(golden_path)
     print(out / "daemon.stderr")
     return 0
 
