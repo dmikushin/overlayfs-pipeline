@@ -1,0 +1,11 @@
+argv: explain 333333333333
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 00000000000d
+reply.exit: 1
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request 00000000000d (explain: workspaced explain 00000000000d)
+  time=<time> level=ERROR msg="explain: no audit record of request 333333333333 in /home/marcusmae/scratch/wst/w7d/serv/f/audit.jsonl (rotated files included)" component=workspaced op=explain request=00000000000d invocation=<invocation> pid=<pid> exit=1
