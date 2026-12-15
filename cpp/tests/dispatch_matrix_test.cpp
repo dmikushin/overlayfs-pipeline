@@ -176,10 +176,27 @@ TEST(Dispatch, GoMatrix) {
         const std::string expected_out = string_field(row, "stdout");
         const std::string expected_err = string_field(row, "stderr");
         const std::string label = argv[1] + "/" + string_field(row, "case");
-        EXPECT_EQ(actual.code, expected_code) << label;
-        EXPECT_EQ(normalize(actual.out, root), expected_out) << label;
-        EXPECT_EQ(normalize(actual.err, root), expected_err) << label;
-        if (actual.code == expected_code && normalize(actual.out, root) == expected_out && normalize(actual.err, root) == expected_err) {
+        const std::string actual_out = normalize(actual.out, root);
+        const std::string actual_err = normalize(actual.err, root);
+        bool row_equal = true;
+        if (actual.code != expected_code) {
+            ADD_FAILURE() << "command=" << argv[1] << " case=" << string_field(row, "case")
+                          << " field=exit Go=" << expected_code << " C++=" << actual.code;
+            row_equal = false;
+        }
+        if (actual_out != expected_out) {
+            ADD_FAILURE() << "command=" << argv[1] << " case=" << string_field(row, "case")
+                          << " field=stdout Go=" << ::testing::PrintToString(expected_out)
+                          << " C++=" << ::testing::PrintToString(actual_out);
+            row_equal = false;
+        }
+        if (actual_err != expected_err) {
+            ADD_FAILURE() << "command=" << argv[1] << " case=" << string_field(row, "case")
+                          << " field=stderr Go=" << ::testing::PrintToString(expected_err)
+                          << " C++=" << ::testing::PrintToString(actual_err);
+            row_equal = false;
+        }
+        if (row_equal) {
             ++equal;
         }
     }
