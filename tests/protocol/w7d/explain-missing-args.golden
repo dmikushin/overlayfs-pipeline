@@ -1,0 +1,15 @@
+argv: explain 555555555555
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 000000000012
+reply.exit: 0
+reply.error: 
+stdout: |
+  request     555555555555
+  when        t12 .. t12
+  command     up -project alpha (<nil> arguments; -full-argv shows them)
+  outcome     unfinished (no terminal record: running, or its daemon stopped)
+  log         workspaced logs 555555555555 (1 audit records)
+stderr: |
+  workspaced: request 000000000012 (explain: workspaced explain 000000000012)
