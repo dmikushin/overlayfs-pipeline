@@ -893,7 +893,7 @@ struct HeldFds {
     }
 };
 
-void answer(int fd) {
+void answer(int fd, std::string_view refusal = {}) {
     timeval tv {};
     tv.tv_sec = 5;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -902,7 +902,10 @@ void answer(int fd) {
     if (line.empty()) {
         return;
     }
-    const std::string reply = ws::control::marshal_reply(ws::control::Reply {}) + "\n";
+    const ws::control::Reply body = refusal.empty()
+                                        ? ws::control::Reply{}
+                                        : ws::control::Reply{75, std::string(refusal), {}};
+    const std::string reply = ws::control::marshal_reply(body) + "\n";
     write_all(fd, reply);
 }
 
@@ -917,6 +920,14 @@ int serve(const ServeOptions &options) {
         std::fprintf(stderr, "handover: refusing to bind the live service socket %s\n",
                      std::string(ws::control::kLiveSocket).c_str());
         return 2;
+    }
+    std::string state_refusal;
+    if (!options.state_path.empty()) {
+        ws::Layout state_layout;
+        state_layout.state = options.state_path;
+        if (auto migrated = ws::migrate_state(state_layout); !migrated) {
+            state_refusal = migrated.error();
+        }
     }
     ovl::sys::ignore_sigpipe();
     // Go starts signal.Notify before it creates either listener: an HUP that
@@ -1201,8 +1212,8 @@ int serve(const ServeOptions &options) {
             std::lock_guard lock(live_mu);
             ++live;
             in_flight.fetch_add(1);
-            std::thread conn([conn = ovl::sys::UniqueFd(fd), &in_flight, &live, &live_mu, &live_done]() mutable {
-                answer(conn.as_raw_fd());
+            std::thread conn([conn = ovl::sys::UniqueFd(fd), &in_flight, &live, &live_mu, &live_done, state_refusal]() mutable {
+                answer(conn.as_raw_fd(), state_refusal);
                 ::shutdown(conn.as_raw_fd(), SHUT_RDWR);
                 conn.reset();
                 in_flight.fetch_sub(1);

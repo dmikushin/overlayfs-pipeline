@@ -1778,11 +1778,12 @@ int serve(const ServerOptions &options) {
                         continue;
                     }
                     if (bytes[i] == 'i' || bytes[i] == 't') {
-                        log_stopping(bytes[i], daemon_invocation);
-                        stopping.store(true);
-                        const char stop = 1;
-                        const ssize_t wrote = ::write(starter_stop[1], &stop, 1);
-                        (void)wrote;
+                        if (!stopping.exchange(true)) {
+                            log_stopping(bytes[i], daemon_invocation);
+                            const char stop = 1;
+                            const ssize_t wrote = ::write(starter_stop[1], &stop, 1);
+                            (void)wrote;
+                        }
                     }
                 }
             }
