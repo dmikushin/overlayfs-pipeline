@@ -51,6 +51,14 @@ std::string fold(std::string text, const std::string &dir) {
         text.replace(pos + 13, (end == std::string::npos ? text.size() : end) - pos - 13, "<holder-pid>");
         pos = text.find("held by pids ", pos + 13);
     }
+    for (const auto &[key, to] : std::vector<std::pair<std::string, std::string>>{{"\"time\":\"", "\"time\":\"<time>\""}, {"\"invocation\":\"", "\"invocation\":\"<invocation>\""}, {"\"pid\":\"", "\"pid\":\"<pid>\""}}) {
+        for (std::size_t pos = text.find(key); pos != std::string::npos;) {
+            const std::size_t begin = pos + key.size();
+            const std::size_t end = text.find('"', begin);
+            text.replace(pos, end - pos + 1, to);
+            pos = text.find(key, pos + to.size());
+        }
+    }
     for (const auto &[key, to] : std::vector<std::pair<std::string, std::string>>{{"time=", "time=<time>"},
                                                                                     {"invocation=", "invocation=<invocation>"},
                                                                                     {"pid=", "pid=<pid>"}}) {
@@ -176,6 +184,7 @@ void run_case(const char *name, const std::vector<std::string> &args, bool held)
     }
     EXPECT_EQ(names, wanted) << name;
     EXPECT_EQ(std::filesystem::exists(lease), state->field("lease_exists")->boolean()) << name;
+    EXPECT_EQ(fold(read(dir("audit.jsonl")), dir.path()), string_field(*state, "audit")) << name;
 }
 
 TEST(RemoveGoValues, RequestChildMatchesGoGoldens) {
