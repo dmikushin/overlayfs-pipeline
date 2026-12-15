@@ -620,7 +620,8 @@ TEST(DaemonRecovery, ReapIntervalBelowOneRefusesStartAndRunsNoRecoveryPass) {
     // Go's sentence is on the server's stderr, as Go's own log carries it, and
     // the daemon's program names it (ops.go newLogger: component=workspaced).
     const std::string started = log.take();
-    EXPECT_NE(started.find("component=workspaced level=ERROR "), std::string::npos) << started;
+    EXPECT_NE(started.find("level=ERROR "), std::string::npos) << started;
+    EXPECT_NE(started.find("component=workspaced exit=1"), std::string::npos) << started;
     EXPECT_NE(started.find("reap_interval_seconds must be at least 1"), std::string::npos) << started;
     EXPECT_FALSE(exists(ready));
     EXPECT_EQ(request_exit(sock, f.root, {"status"}), -1);

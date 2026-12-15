@@ -1137,12 +1137,13 @@ int serve(const ServerOptions &options) {
     // recovery pass (daemon.go startAttempt / startMaintenance).
     std::optional<ws::commands::EngineConfig> serving_config;
     if (!options.config_path.empty()) {
-        // daemon.go start loads and validates the serving document before it
-        // starts its maintenance or accepts a request. Any loader refusal,
-        // including reap_interval_seconds below one, is its stderr record and
-        // exit 1; it never starts a recovery ticker.
+        // Go's daemon refuses a missing or sub-one reap interval before it
+        // starts maintenance or accepts a request. That rejection is its
+        // stderr record and exit 1; it never starts a recovery ticker. Other
+        // loader refusals retain this server's established request-time
+        // handling, where the request child reports the refusal.
         auto cfg = commands::load_serving_config(options.config_path);
-        if (!cfg || !cfg->error.empty()) {
+        if (!cfg || cfg->reap_interval_seconds < 1) {
             std::fputs(commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
             ::close(listen_fd);
             return 1;
