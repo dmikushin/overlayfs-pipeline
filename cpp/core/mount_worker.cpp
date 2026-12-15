@@ -52,18 +52,26 @@ void close_on_exec_above2() {
     ::closedir(fds);
 }
 
-[[noreturn]] void exec_command(const std::vector<std::string> &argv, const std::string &cwd) {
-    std::vector<char *> words;
-    words.reserve(argv.size() + 1);
-    for (const std::string &word : argv) words.push_back(const_cast<char *>(word.c_str()));
-    words.push_back(nullptr);
-    if (::chdir(cwd.c_str()) != 0) {
-        std::fprintf(stderr, "chdir %s: %s\n", cwd.c_str(), std::strerror(errno));
+int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
+    const pid_t child = ::fork();
+    if (child < 0) return 1;
+    if (child == 0) {
+        std::vector<char *> words;
+        words.reserve(argv.size() + 1);
+        for (const std::string &word : argv) words.push_back(const_cast<char *>(word.c_str()));
+        words.push_back(nullptr);
+        if (::chdir(cwd.c_str()) != 0) {
+            std::fprintf(stderr, "chdir %s: %s\n", cwd.c_str(), std::strerror(errno));
+            ::_exit(1);
+        }
+        ::execvp(words[0], words.data());
+        std::fprintf(stderr, "%s: %s\n", argv[0].c_str(), std::strerror(errno));
         ::_exit(1);
     }
-    ::execvp(words[0], words.data());
-    std::fprintf(stderr, "%s: %s\n", argv[0].c_str(), std::strerror(errno));
-    ::_exit(1);
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
 }
 
 int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const std::vector<std::string> &argv) {
@@ -132,7 +140,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         } else return 1;
     }
     close_on_exec_above2();
-    exec_command(argv, target);
+    return run_command(argv, target);
 }
 
 } // namespace
