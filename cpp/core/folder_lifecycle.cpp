@@ -567,6 +567,39 @@ std::expected<void, IoError> forget_folder(const Layout &layout, std::string_vie
 
 } // namespace
 
+std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
+                                                        const std::string &object_store) {
+    if (record.kind == "overlay") {
+        if (auto prepared = prepare_dirs(record); !prepared) {
+            return std::unexpected(prepared.error());
+        }
+        return std::string("{\"mode\":\"prepare\",\"written\":[]}\n");
+    }
+    if (record.kind != "git" || !record.git || !record.pending) {
+        return std::unexpected(fail(EINVAL, "folder " + record.id + ": prepare needs a pending git record"));
+    }
+    if (auto prepared = prepare_dirs(record); !prepared) {
+        return std::unexpected(prepared.error());
+    }
+    if (auto built = build_folder_repo(record, record.git->head); !built) {
+        return std::unexpected(built.error());
+    }
+    if (record.git->head == record.pending->base) {
+        return std::string("{\"mode\":\"prepare\",\"written\":[]}\n");
+    }
+    auto ran = run_rechain(record, fuse_bin, "materialize", object_store, record.lowers, record.lowers,
+                           record.pending->base);
+    if (!ran) {
+        return std::unexpected(ran.error());
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(join_path(record.store, "rechain-plan"), ec);
+    if (ec) {
+        return std::unexpected(fail(ec.value(), "folder " + record.id + ": remove rechain-plan: " + ec.message()));
+    }
+    return ran->json;
+}
+
 std::expected<void, IoError> folder_remove_job(const FolderRecord &record) {
     if (auto detached = detach_and_remove_store(record); !detached) {
         return detached;

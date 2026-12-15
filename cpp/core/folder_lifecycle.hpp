@@ -155,6 +155,11 @@ std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_v
 /// shadow (7ea5363).
 std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int uid, std::string_view id);
 
+/// folderPrepare's job step. Git folders build their repository and materialize
+/// from OBJECT_STORE when their generation differs from pending.base.
+std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
+                                                        const std::string &object_store);
+
 /// folder.go folderRemove. The kill point folder-remove-job-store fires after
 /// the store is gone. folder_shadow's remove_folder calls this as its job host.
 std::expected<void, IoError> folder_remove_job(const FolderRecord &record);

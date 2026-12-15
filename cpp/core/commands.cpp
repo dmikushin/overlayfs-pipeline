@@ -4055,6 +4055,30 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return kExitFailure;
     }
     const std::string &op = record->pending->op;
+    if (op == "prepare") {
+        std::string object_store;
+        if (record->kind == "git") {
+            ProjectConfig project_cfg;
+            project_cfg.layout.root = cfg->root;
+            project_cfg.layout.state = cfg->state;
+            project_cfg.layout.projects = cfg->projects;
+            project_cfg.project_paths = cfg->project_paths;
+            project_cfg.config_path = cfg->path;
+            auto project = load_project(project_cfg, record->project);
+            if (!project) {
+                write_fd(STDERR_FILENO, project.error().to_string() + "\n");
+                return kExitFailure;
+            }
+            object_store = project->repo + "/objects";
+        }
+        auto done = folder_prepare_job(*record, fuse, object_store);
+        if (!done) {
+            write_fd(STDERR_FILENO, done.error().to_string() + "\n");
+            return kExitFailure;
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
     if (op == "rechain") {
         ProjectConfig project_cfg;
         project_cfg.layout.root = cfg->root;
