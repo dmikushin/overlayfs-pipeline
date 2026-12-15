@@ -57,7 +57,7 @@ std::expected<ArchiveResult, IoError> archive_snapshot(const Layout &layout, Sna
                                                        std::string_view output,
                                                        std::chrono::milliseconds lock_timeout) {
     if (output.empty() || output.front() != '/') {
-        return std::unexpected(error(0, "archive requires an absolute -o path"));
+        return std::unexpected(error(EINVAL, "archive requires an absolute -o path"));
     }
     struct stat exists {};
     if (::lstat(std::string(output).c_str(), &exists) == 0) {

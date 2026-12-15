@@ -25,7 +25,7 @@ std::expected<void, IoError> restore_snapshot(const Layout &layout, SnapshotStor
                                               std::string_view input, bool set_head, std::string_view expect_head,
                                               std::chrono::milliseconds lock_timeout) {
     if (input.empty() || input.front() != '/') {
-        return std::unexpected(error(0, "restore requires an absolute -i path"));
+        return std::unexpected(error(EINVAL, "restore requires an absolute -i path"));
     }
     struct stat info {};
     if (::stat(std::string(input).c_str(), &info) != 0) {

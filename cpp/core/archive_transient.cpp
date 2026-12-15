@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "core/folder_lifecycle.hpp"
+#include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 
@@ -90,6 +91,7 @@ void ArchiveTransient::close() {
     if (clean) {
         (void)::unlink(path.c_str());
     }
+    WS_KILL_POINT("transient-close");
     lease_.reset();
 }
 

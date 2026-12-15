@@ -3793,8 +3793,14 @@ ArchiveHeadroom archive_headroom(const EngineConfig &cfg) {
 
 int archive_restore_error(const IoError &error) {
     g_last_error = error.text.empty() ? error.to_string() : error.text;
+    if (error.errno_value == EINVAL) {
+        return kExitUsage;
+    }
     if (g_last_error.find("refused (space):") != std::string::npos || error.errno_value == ETIMEDOUT) {
         return 75;
+    }
+    if (g_last_error.find(": tar: exit status ") != std::string::npos && error.errno_value > 0) {
+        return error.errno_value;
     }
     return kExitFailure;
 }
@@ -4035,14 +4041,6 @@ int request_main(int argc, char **argv) {
     }
     g_last_error.clear();
     g_recorded = false;
-    if (command != "check-state") {
-        if (const auto format_error = state_format_error(*cfg); format_error) {
-            g_last_error = *format_error;
-            const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
-            log_error(format_code);
-            return format_code;
-        }
-    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
