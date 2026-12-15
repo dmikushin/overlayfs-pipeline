@@ -1219,6 +1219,12 @@ int serve(const ServerOptions &options) {
             return 0;
         }
     }
+    // daemon.go's startMaintenance starts the ledger after serving begins.
+    // Its owner stays in serve() and joins its ticker at shutdown.
+    std::unique_ptr<SpaceLoopRunner> space_loop;
+    if (serving_config) {
+        space_loop = commands::start_space_loop(*serving_config);
+    }
     // The daemon's audit log: opened once, before the first request is
     // handled, and closed after the last worker has returned (daemon.go
     // setupLogging's audit.Close in the command's defer). A server given no

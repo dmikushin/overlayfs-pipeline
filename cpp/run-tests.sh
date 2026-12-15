@@ -118,10 +118,14 @@ fi
 #
 # Every test temp dir lives under TMPDIR (ws::test::TempDir refuses /tmp), and
 # it belongs to this build tree, not to a build directory inside it: one
-# <scratch>/t/<config>-<8 hex> per configuration, shared by every build root and
-# every agent on this machine. <scratch> is $OVERLAYFS_PIPELINE_SCRATCH, else
-# CHECKOUT/.scratch -- the two scratch roots cpp/CMakeLists.txt computes, and it
-# repeats this formula so a plain `ctest` in the build dir gets the same value.
+# /dev/shm/ovp-t/<config>-<8 hex> per configuration and build root. The root is
+# deliberately short because a test binds a control socket under it, and it is
+# tmpfs because fsyncs on the scratch disk stall for seconds under parallel load:
+# DaemonRecovery.ServeStartSweepsTheLeftoversAndAnswersStatus timed out its
+# 10-second server start after 14 seconds there, while the same binary passed in
+# 20 ms here. This formula is the one cpp/CMakeLists.txt computes, so a plain
+# `ctest` in the build dir gets the same value. WS_FUSE_BIN and every other
+# scratch-root path remain on $OVERLAYFS_PIPELINE_SCRATCH or CHECKOUT/.scratch.
 #
 # Why not $dir/tmp, which is where it was: length is a hard limit, not a
 # preference. A test binds its control socket at <temp dir>/s/control.sock or
@@ -163,10 +167,10 @@ build_root_hex() {
     printf '%s' "$build_root" | sha1sum | head -c 8
 }
 
-# <scratch>/t/<config>-<8 hex>, recomputed from the values as they stand, so
+# /dev/shm/ovp-t/<config>-<8 hex>, recomputed from the values as they stand, so
 # the removal after the run deletes exactly the directory the run was given.
 test_tmpdir() {
-    printf '%s/t/%s-%s' "$scratch" "$1" "$(build_root_hex)"
+    printf '/dev/shm/ovp-t/%s-%s' "$1" "$(build_root_hex)"
 }
 
 # An empty directory for one configuration's tests (the comment above says
@@ -175,9 +179,9 @@ test_tmpdir() {
 reset_test_tmpdir() {
     local dir=$1 stale
     case $dir in
-    /*/t/release-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | \
-        */t/testhooks-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-    *) die "run-tests: the test TMPDIR $dir is not <scratch>/t/<config>-<8 hex>; refusing to empty it" ;;
+    /dev/shm/ovp-t/release-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | \
+        /dev/shm/ovp-t/testhooks-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) die "run-tests: the test TMPDIR $dir is not /dev/shm/ovp-t/<config>-<8 hex>; refusing to empty it" ;;
     esac
     # Emptied, not deleted: deleting the root of a bind mount fails with EBUSY,
     # emptying it refuses that mount with EXDEV. The first name a stale run left
