@@ -626,6 +626,7 @@ void kill_children() {
 
 struct Spawned {
     int pid = -1;
+    int report_fd = -1;
     std::string error;
 };
 
@@ -656,6 +657,11 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         argv.push_back(options.config_path);
     } else {
         argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+    }
+    if (domain || sweep) {
+        argv.insert(argv.end(), request.argv.begin() + 1, request.argv.end());
+    } else {
+        argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
@@ -708,14 +714,15 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
 
     int report[2] = {-1, -1};
     if (::pipe2(report, O_CLOEXEC) != 0) {
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
     }
+    set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(3 + static_cast<int>(fds.size()) - 3));
     const pid_t pid = ::fork();
     if (pid < 0) {
         const int err = errno;
         ::close(report[0]);
         ::close(report[1]);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
     }
     if (pid == 0) {
         ::setsid();
@@ -731,15 +738,12 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
             ::fcntl(dst, F_SETFD, 0);
             ++dst;
         }
-        const int keep = dst;
-        if (report[1] >= keep) {
-            if (report[1] > keep) {
-                ::close_range(static_cast<unsigned>(keep), static_cast<unsigned>(report[1] - 1), 0);
-            }
-            ::close_range(static_cast<unsigned>(report[1] + 1), ~0U, 0);
-        } else {
-            ::close_range(static_cast<unsigned>(keep), ~0U, 0);
+        const int report_dst = dst;
+        if (report[1] != report_dst) {
+            ::dup2(report[1], report_dst);
         }
+        ::fcntl(report_dst, F_SETFD, 0);
+        ::close_range(static_cast<unsigned>(report_dst + 1), ~0U, 0);
         ::execve(argv_p[0], argv_p.data(), env_p.data());
         const int err = errno;
         const ssize_t n = ::write(report[1], &err, sizeof err);
@@ -753,10 +757,10 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (n == static_cast<ssize_t>(sizeof err)) {
         int status = 0;
         ::waitpid(pid, &status, 0);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
     }
     track_child(pid);
-    return {pid, {}};
+    return {pid, report[0], {}};
 }
 
 int wait_status(int status) {
@@ -932,17 +936,34 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
         }
     });
-    int status = 0;
-    if (::waitpid(child.pid, &status, 0) < 0) {
-        status = 0;
+    // supervisor.go reports the command status before PID 1 exits: receiving
+    // it is the request completion boundary, while waitpid below still reaps
+    // the namespace supervisor after its descendant cleanup.
+    std::string report;
+    if (child.report_fd >= 0) {
+        char buf[32];
+        for (;;) {
+            const ssize_t n = ::read(child.report_fd, buf, sizeof buf);
+            if (n > 0) { report.append(buf, static_cast<size_t>(n)); continue; }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        ::close(child.report_fd);
     }
+    int status = 0;
+    if (::waitpid(child.pid, &status, 0) < 0) status = 0;
     untrack_child(child.pid);
     // Wake the killer if the client is still connected, so it does not sit in read.
     const char done = 'd';
     const ssize_t woke = ::write(hangup[1], &done, 1);
     (void)woke;
     killer.join();
-    const int code = wait_status(status);
+    int code = wait_status(status);
+    char *report_end = nullptr;
+    const long reported = std::strtol(report.c_str(), &report_end, 10);
+    if (!report.empty() && report_end != report.c_str() && (*report_end == '\n' || *report_end == '\0')) {
+        code = static_cast<int>(reported);
+    }
     // daemon.go:1336. supervisor_signal: the request's supervisor itself died
     // by a signal (empty: it exited and relayed its command's status). This
     // server has no supervisor process: the child IS the request process, so a
