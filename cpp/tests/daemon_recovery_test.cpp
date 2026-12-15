@@ -731,10 +731,12 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
         }
         ::usleep(5000);
     }
-    EXPECT_EQ(before.exit, 75);
-    EXPECT_NE(before.error.find("workspaced daemon: starting since "), std::string::npos) << before.error;
-    EXPECT_NE(before.error.find("; retry when it is done"), std::string::npos) << before.error;
-    ::unlink(f.s("root").c_str());
+    ASSERT_EQ(before.exit, 75) << "reply error=" << before.error << "\nserver log:\n" << log.take();
+    ASSERT_NE(before.error.find("workspaced daemon: starting since "), std::string::npos)
+        << "reply error=" << before.error << "\nserver log:\n" << log.take();
+    ASSERT_NE(before.error.find("; retry when it is done"), std::string::npos)
+        << "reply error=" << before.error << "\nserver log:\n" << log.take();
+    ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
     ASSERT_TRUE(::mkdir(f.s("root").c_str(), 0700) == 0) << std::strerror(errno);
     SocketReply after;
     for (int i = 0; i < 400; ++i) {
@@ -744,7 +746,7 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
         }
         ::usleep(5000);
     }
-    EXPECT_EQ(after.exit, 0) << after.error;
+    ASSERT_EQ(after.exit, 0) << "reply error=" << after.error << "\nserver log:\n" << log.take();
     EXPECT_TRUE(exists(ready));
 }
 

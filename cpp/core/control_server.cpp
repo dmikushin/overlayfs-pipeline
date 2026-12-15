@@ -1290,10 +1290,10 @@ int serve(const ServerOptions &options) {
                     }
                 }
                 if (failure.empty()) {
-                    // A completed start attempt makes the control socket
-                    // usable. Recovery maintenance is separate background
-                    // work; it must not keep the start gate armed after the
-                    // successful store and prepare steps.
+                    // A completed start attempt makes the control socket usable.
+                    // Recovery maintenance is separate background work; it must not
+                    // keep the start gate armed after the successful store and
+                    // prepare steps.
                     start_gate.open();
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
