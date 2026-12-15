@@ -643,8 +643,20 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     // stateless report and the corpus golden (ControlCorpus.Refusals...) could
     // never match.
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
+    // daemon.go runRequest: this outer child is one request supervisor.  Its
+    // inner PID-namespace init receives the previous request-child argv.
     argv.push_back(options.stub_path);
-    argv.push_back(options.stub_hold ? "--request-stub-hold" : ((domain || sweep) ? "--request" : "--request-stub"));
+    argv.push_back("request-supervisor");
+    argv.push_back(std::to_string(options.cleanup_timeout_seconds));
+    argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
+    argv.push_back(options.stub_path);
+    if (domain || sweep) {
+        argv.push_back(request.argv.front());
+        argv.push_back("-config");
+        argv.push_back(options.config_path);
+    } else {
+        argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+    }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
     // it, and it would land between "--request" and the command name, which

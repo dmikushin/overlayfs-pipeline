@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "core/supervisor.hpp"
+
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/sched.h>
+#include <sched.h>
+#include <string>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace ws::supervisor {
+namespace {
+constexpr char kInitEnv[] = "BUILD_SNAPSHOTTER_SUPERVISOR_INIT";
+constexpr char kReportEnv[] = "BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD";
+volatile sig_atomic_t g_terminated = 0;
+volatile sig_atomic_t g_expired = 0;
+
+void on_terminate(int) { g_terminated = 1; }
+void on_alarm(int) { g_expired = 1; }
+
+int status_of(int status) {
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+void write_all(int fd, const std::string &text) {
+    for (size_t at = 0; at < text.size();) {
+        const ssize_t n = ::write(fd, text.data() + at, text.size() - at);
+        if (n > 0) at += static_cast<size_t>(n);
+        else if (n < 0 && errno == EINTR) continue;
+        else return;
+    }
+}
+
+int report_fd(int extra) {
+    const char *raw = std::getenv(kReportEnv);
+    if (raw == nullptr) return -1;
+    char *end = nullptr;
+    const long fd = std::strtol(raw, &end, 10);
+    if (*raw == '\0' || *end != '\0' || fd != 3 + extra) return -1;
+    ::fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC);
+    return static_cast<int>(fd);
+}
+
+std::string look_path(const char *name) {
+    if (std::strchr(name, '/') != nullptr) return name;
+    const char *path = std::getenv("PATH");
+    if (path == nullptr) return name;
+    std::string paths(path);
+    size_t at = 0;
+    while (at <= paths.size()) {
+        const size_t next = paths.find(':', at);
+        const std::string candidate = paths.substr(at, next == std::string::npos ? next : next - at) + "/" + name;
+        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
+        if (next == std::string::npos) break;
+        at = next + 1;
+    }
+    return name;
+}
+
+[[noreturn]] void inner(int seconds, int extra, char **command) {
+    if (::getpid() != 1) {
+        std::fprintf(stderr, "request-supervisor: inner supervisor is pid %d, not the init of its own PID namespace; refusing to run\n", static_cast<int>(::getpid()));
+        _exit(1);
+    }
+    ::unsetenv(kInitEnv);
+    if (::mount("", "/", "", MS_REC | MS_SLAVE, nullptr) != 0) {
+        std::fprintf(stderr, "request-supervisor: make mounts slaves of the host: %s\n", std::strerror(errno));
+        _exit(1);
+    }
+    if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) != 0) {
+        std::fprintf(stderr, "request-supervisor: mount the request's /proc: %s\n", std::strerror(errno));
+        _exit(1);
+    }
+    ::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+    const int report = report_fd(extra);
+    ::unsetenv(kReportEnv);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::setsid();
+        std::string path = look_path(command[0]);
+        ::execvp(path.c_str(), command);
+        std::fprintf(stderr, "request-supervisor: start %s: %s\n", command[0], std::strerror(errno));
+        _exit(127);
+    }
+    if (pid < 0) _exit(1);
+    int command_status = 1;
+    bool command_done = false;
+    bool terminating = false;
+    g_terminated = 0;
+    g_expired = 0;
+    struct sigaction terminate_action {};
+    terminate_action.sa_handler = on_terminate;
+    ::sigaction(SIGTERM, &terminate_action, nullptr);
+    ::sigaction(SIGINT, &terminate_action, nullptr);
+    ::sigaction(SIGHUP, &terminate_action, nullptr);
+    struct sigaction alarm_action {};
+    alarm_action.sa_handler = on_alarm;
+    ::sigaction(SIGALRM, &alarm_action, nullptr);
+    for (;;) {
+        if (g_terminated && !terminating) {
+            ::kill(pid, SIGTERM);
+            ::alarm(static_cast<unsigned>(seconds));
+            terminating = true;
+        }
+        if (g_expired) { command_status = 128 + SIGKILL; break; }
+        int status = 0;
+        const pid_t got = ::waitpid(-1, &status, 0);
+        if (got == pid) { command_status = status_of(status); command_done = true; break; }
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && errno == ECHILD) break;
+    }
+    ::alarm(0);
+    ::kill(-1, SIGKILL);
+    if (report >= 0) { write_all(report, std::to_string(command_status) + "\n"); ::close(report); }
+    _exit(command_done ? command_status : 128 + SIGKILL);
+}
+
+[[noreturn]] void outer(int seconds, int extra, char **command) {
+    int ready[2];
+    if (::pipe2(ready, O_CLOEXEC) != 0) _exit(1);
+    const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, nullptr));
+    if (child == 0) { ::close(ready[1]); char go; (void)::read(ready[0], &go, 1); inner(seconds, extra, command); }
+    if (child < 0) { std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", std::strerror(errno)); _exit(1); }
+    ::close(ready[0]);
+    const std::string base = "/proc/" + std::to_string(child) + "/";
+    const std::string uid = "0 " + std::to_string(::getuid()) + " 1\n";
+    const std::string gid = "0 " + std::to_string(::getgid()) + " 1\n";
+    auto put = [&](const char *leaf, const std::string &value) { int fd = ::open((base + leaf).c_str(), O_WRONLY); if (fd < 0) return false; const bool ok = ::write(fd, value.data(), value.size()) == static_cast<ssize_t>(value.size()); ::close(fd); return ok; };
+    if (!put("uid_map", uid) || !put("setgroups", "deny\n") || !put("gid_map", gid)) { ::kill(child, SIGKILL); int status; ::waitpid(child, &status, 0); _exit(1); }
+    const char go = 1; (void)::write(ready[1], &go, 1); ::close(ready[1]);
+    int status = 0; while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {} _exit(status_of(status));
+}
+} // namespace
+
+int supervise_request(int argc, char **argv) {
+    if (argc < 5) { std::fprintf(stderr, "request-supervisor SECONDS EXTRA COMMAND...\n"); return 2; }
+    char *end1 = nullptr; char *end2 = nullptr;
+    const long seconds = std::strtol(argv[1], &end1, 10), extra = std::strtol(argv[2], &end2, 10);
+    if (*argv[1] == '\0' || *end1 != '\0' || *argv[2] == '\0' || *end2 != '\0' || seconds < 1 || extra < 0) { std::fprintf(stderr, "request-supervisor: bad SECONDS or EXTRA\n"); return 2; }
+    if (std::getenv(kInitEnv) != nullptr) inner(static_cast<int>(seconds), static_cast<int>(extra), argv + 3);
+    outer(static_cast<int>(seconds), static_cast<int>(extra), argv + 3);
+}
+
+} // namespace ws::supervisor

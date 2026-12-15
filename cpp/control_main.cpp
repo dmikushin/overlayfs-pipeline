@@ -6,6 +6,7 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/supervisor.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,28 @@ int main(int argc, char **argv) {
         }
         if (mode == "--request") {
             return ws::commands::request_main(argc, argv);
+        }
+        if (mode == "request-supervisor") {
+            return ws::supervisor::supervise_request(argc - 1, argv + 1);
+        }
+        if (ws::commands::domain_command(mode)) {
+            // supervisor.go execs `<self> COMMAND -config FILE ...`; request_main
+            // owns the C++ command dispatch and gets the config through the
+            // environment that spawn_request supplied.
+            std::vector<char *> request;
+            request.reserve(static_cast<size_t>(argc) + 1);
+            request.push_back(argv[0]);
+            request.push_back(const_cast<char *>("--request"));
+            request.push_back(argv[1]);
+            for (int i = 2; i < argc; ++i) {
+                if (std::string_view(argv[i]) == "-config" && i + 1 < argc) {
+                    ++i;
+                    continue;
+                }
+                request.push_back(argv[i]);
+            }
+            request.push_back(nullptr);
+            return ws::commands::request_main(static_cast<int>(request.size()) - 1, request.data());
         }
     }
     ws::control::ServerOptions options;
