@@ -36,7 +36,7 @@ they must not connect to `/run`.
 | `serveOn` | `ws::serve_plugin` | done: plugin lock, boot/open, readiness |
 | `serveReadiness` / `answerReadiness` | `ws::serve_readiness` | done |
 | `acceptSilently` | `ws::serve_plugin` testhooks path | done: retains accepted FDs until stop |
-| `fillReserve` / `startStoreMaintenance` | existing workspace service paths, not plugin listener | remains outside this slice; not invoked by the standalone Go `serve` path |
+| `fillReserve` / `startStoreMaintenance` | `AuditSession::open` fills `state/.reserve`; maintenance has no C++ plugin-store runner yet | reserve done; maintenance remains open |
 
 ## Ordered, independently testable steps
 

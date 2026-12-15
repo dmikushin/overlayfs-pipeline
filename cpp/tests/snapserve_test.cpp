@@ -139,7 +139,7 @@ TEST(Snapserve, ReleaseBuildHasNoServeHooks) {
     GTEST_SKIP() << "testhooks build carries Go serve hooks";
 #else
     EXPECT_FALSE(ws::testhook::snapserve_silent());
-    ws::testhook::snapserve_open_delay("/no-config");
+    EXPECT_TRUE(ws::testhook::snapserve_open_delay("/no-config", [] { return false; }));
 #endif
 }
 

@@ -87,6 +87,11 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
     if (::bind(socket_fd, reinterpret_cast<const sockaddr *>(&addr), sizeof addr) != 0) {
         return std::unexpected("serve: listen on plugin socket: " + go_errno_text(errno));
     }
+    // The dispatcher applies the service umask before pluginListen. Keep this
+    // direct entry point equivalent for unit callers that bypass the dispatcher.
+    if (::chmod(socket.c_str(), 0750) != 0) {
+        return std::unexpected("serve: listen on plugin socket: " + go_errno_text(errno));
+    }
     if (::listen(socket_fd, SOMAXCONN) != 0) {
         return std::unexpected("serve: listen on plugin socket: " + go_errno_text(errno));
     }
@@ -100,10 +105,28 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
     if (!listener) {
         return std::unexpected(listener.error());
     }
-    testhook::snapserve_open_delay(config_path);
-    auto store = SnapshotStore::open_plugin(root);
+    // serveOn checks for orphaned snapshot directories before taking boot.lock.
+    if (auto metadata = check_metadata(root); !metadata) {
+        listener->socket.reset();
+        (void)::unlink(socket.c_str());
+        return std::unexpected(metadata.error().text);
+    }
+    // open_plugin invokes this callback while boot.lock is exclusively held,
+    // which is the exact Go test-hook position before openMeta.
+    bool cancelled = false;
+    auto store = SnapshotStore::open_plugin(root, [&] {
+        cancelled = !testhook::snapserve_open_delay(config_path, stop);
+        return !cancelled;
+    });
+    if (cancelled) {
+        listener->socket.reset();
+        (void)::unlink(socket.c_str());
+        return {};
+    }
     if (!store) {
-        return std::unexpected("serve: open snapshot store " + root + ": " + store.error().text);
+        listener->socket.reset();
+        (void)::unlink(socket.c_str());
+        return std::unexpected(store.error().text);
     }
     if (testhook::snapserve_silent()) {
         std::vector<ovl::sys::UniqueFd> held;
@@ -151,9 +174,27 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
             return std::unexpected("serve: accept readiness connection: " + go_errno_text(errno));
         }
         std::thread([client, &store] {
-            char request[32] {};
-            const ssize_t n = ::read(client, request, sizeof request);
-            if (n == 5 && std::string_view(request, static_cast<std::size_t>(n)) == "stat\n") {
+            std::string request;
+            char byte = 0;
+            // bufio.Reader.ReadString('\\n') consumes exactly through the
+            // first newline. It neither requires one write nor rejects bytes
+            // that follow a valid readiness line.
+            for (;;) {
+                const ssize_t n = ::read(client, &byte, 1);
+                if (n == 1) {
+                    request.push_back(byte);
+                    if (byte == '\n') {
+                        break;
+                    }
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                ::close(client);
+                return;
+            }
+            if (request == "stat\n") {
                 auto stat = store.stat("readiness");
                 const char *reply = stat || stat.error().is_not_found() ? "notfound\n" : "err\n";
                 const ssize_t wrote = ::write(client, reply, std::strlen(reply));

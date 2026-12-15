@@ -5,16 +5,20 @@
 // that path before socket().
 
 #include "core/agent_client.hpp"
+#include "core/audit.hpp"
 #include "core/build_exec_gate.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/identity.hpp"
 #include "core/quota.hpp"
 #include "core/request_updown.hpp"
 #include "core/snapserve.hpp"
 #include "core/supervisor.hpp"
 
 #include <csignal>
+#include <cerrno>
 #include <cstdio>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -53,12 +57,41 @@ int main(int argc, char **argv) {
                 std::fputs(ws::commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
                 return 1;
             }
+            // dispatch: service commands apply UMask=0027 before listener bind.
+            ::umask(0027);
+            ws::Layout layout;
+            layout.state = cfg->state;
+            ws::LogConfig logging{cfg->log_file, cfg->state};
+            auto audit = ws::AuditSession::open(logging, "serve");
+            if (!audit) {
+                std::fprintf(stderr, "serve: setup logging: %s\n", audit.error().to_string().c_str());
+                return 1;
+            }
+            auto report = [&](ws::Level level, const std::string &message, int code) {
+                const auto &id = (*audit)->identity();
+                std::fputs(ws::slog_daemon_text_line(level, message, id.invocation, id.pid,
+                                                      "request=" + id.request + " exit=" + std::to_string(code))
+                               .c_str(),
+                           stderr);
+                (*audit)->record(level, message, {ws::Attr::integer("exit", code)});
+                (*audit)->flush();
+            };
+            auto format = ws::read_state_format(layout);
+            if (!format || *format > ws::kStateFormatVersion) {
+                const std::string error = format ? "state format " + std::to_string(*format) +
+                                                       " is not supported by this release" :
+                                                    format.error();
+                const int code = format ? 75 : 1;
+                report(ws::Level::Error, error, code);
+                return code;
+            }
             serve_stopped = 0;
+            ::signal(SIGPIPE, SIG_IGN);
             ::signal(SIGTERM, stop_serve);
             ::signal(SIGINT, stop_serve);
             auto served = ws::serve_plugin(cfg->root, cfg->socket, cfg->path, [] { return serve_stopped != 0; });
             if (!served) {
-                std::fprintf(stderr, "%s\n", served.error().c_str());
+                report(ws::Level::Error, served.error(), 1);
                 return 1;
             }
             return 0;

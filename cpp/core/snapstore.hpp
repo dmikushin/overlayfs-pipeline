@@ -159,7 +159,8 @@ public:
 
     /// serveOn's open: boot.lock exclusive through open_meta and cleanup, then
     /// downgraded shared until close so a successor waits for this server.
-    static std::expected<SnapshotStore, SnapError> open_plugin(std::string root);
+    static std::expected<SnapshotStore, SnapError> open_plugin(
+        std::string root, const std::function<bool()> &before_open = [] { return true; });
 
     /// Close releases the boot lock. open_meta holds none; close is then a no-op.
     void close();
