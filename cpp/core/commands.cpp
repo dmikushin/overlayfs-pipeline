@@ -4106,6 +4106,15 @@ int dispatch_main(int argc, char **argv) {
     }
     g_last_error.clear();
     g_recorded = false;
+    // Main runs checkStateFormat after setupLogging and before every command
+    // body except daemon and check-state. All request commands arrive here
+    // after their FlagSet and config were accepted, so this is the sole gate.
+    if (const auto format_error = state_format_error(*cfg); format_error) {
+        const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
+        g_last_error = *format_error;
+        log_error(format_code);
+        return format_code;
+    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);

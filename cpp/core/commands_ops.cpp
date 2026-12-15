@@ -775,6 +775,10 @@ int run_pause_resume(bool pause, const EngineConfig &cfg, Session &session, cons
 
 } // namespace
 
+std::optional<std::string> state_format_error(const EngineConfig &cfg) {
+    return commands_detail::check_state_format(cfg);
+}
+
 int run_check_state(const std::vector<std::string> &args) {
     FlagSet flags;
     flags.name = "check-state";
