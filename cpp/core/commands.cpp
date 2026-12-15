@@ -1839,11 +1839,7 @@ void fill_spares(const std::string &dir) {
 
 std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                       std::string_view level = "ERROR") {
-    std::vector<std::pair<std::string, std::string>> all;
-    all.reserve(attrs.size() + 1);
-    all.emplace_back("component", kProgramName);
-    all.insert(all.end(), attrs.begin(), attrs.end());
-    return slog_text_line(message, all, level);
+    return slog_text_line(message, attrs, level);
 }
 
 // The Go error's text of a command that failed: the deferred func's record
