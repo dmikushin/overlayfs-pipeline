@@ -367,7 +367,12 @@ int check_quota_mount_main(const std::vector<std::string> &args) {
     const std::string &path = args[0];
     const auto enabled = mount_has_quota(path, "/proc/self/mountinfo", QuotaReads{});
     if (!enabled) {
-        std::fputs(slog_text_line("check-quota-mount: read the mount options of " + path + ": " + enabled.error(),
+        std::string reason = enabled.error();
+        const std::string statx_prefix = "statx " + path + ": ";
+        if (reason.starts_with(statx_prefix)) {
+            reason.erase(0, statx_prefix.size());
+        }
+        std::fputs(slog_text_line("check-quota-mount: read the mount options of " + path + ": " + reason,
                                   {{"component", "workspaced"}, {"exit", "1"}})
                        .c_str(),
                    stderr);
