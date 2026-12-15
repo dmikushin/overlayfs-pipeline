@@ -194,6 +194,18 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
                 ::close(client);
                 return;
             }
+            // bufio.Reader fills a block, so trailing bytes already supplied by
+            // the peer are consumed into its buffer before answerReadiness
+            // writes. Drain the kernel's currently queued tail too: otherwise
+            // close with unread bytes makes Linux reset the reply.
+            char discarded[256];
+            for (;;) {
+                const ssize_t n = ::recv(client, discarded, sizeof discarded, MSG_DONTWAIT);
+                if (n > 0 || (n < 0 && errno == EINTR)) {
+                    continue;
+                }
+                break;
+            }
             if (request == "stat\n") {
                 auto stat = store.stat("readiness");
                 const char *reply = stat || stat.error().is_not_found() ? "notfound\n" : "err\n";

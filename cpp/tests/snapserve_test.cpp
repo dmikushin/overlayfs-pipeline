@@ -95,6 +95,8 @@ TEST(Snapserve, ReadinessRepliesOnlyToExactProbe) {
     });
 
     EXPECT_EQ(probe_exchange(path, "stat\n"), "notfound\n");
+    EXPECT_EQ(probe_exchange(path, "stat\ntrailing"), "notfound\n");
+    EXPECT_EQ(probe_exchange(path, "stat\nX"), "notfound\n");
     EXPECT_EQ(probe_exchange(path, "STAT readiness\n"), "");
     stop = true;
     server.join();
