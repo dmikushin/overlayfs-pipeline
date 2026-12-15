@@ -34,10 +34,25 @@ def wait_for(path, process):
     deadline = time.monotonic() + 10
     while not path.exists():
         if process.poll() is not None:
-            raise RuntimeError(f"scope command exited before {path.name}: {process.stderr.read()}")
+            raise RuntimeError(f"scope command exited before {path.name}")
         if time.monotonic() >= deadline:
             raise RuntimeError(f"fixture did not create {path}")
         time.sleep(0.01)
+
+
+def read_text(path):
+    try:
+        return path.read_text()
+    except OSError as error:
+        return f"<read {path}: {error}>"
+
+
+def scope_procs(pid):
+    cgroup = read_text(Path(f"/proc/{pid}/cgroup"))
+    for line in cgroup.splitlines():
+        if line.startswith("0::"):
+            return read_text(Path("/sys/fs/cgroup") / line[3:] / "cgroup.procs")
+    return "<no cgroup v2 line>"
 
 
 def make_fixture(work):
@@ -108,15 +123,17 @@ def make_fixture(work):
     return config_path, started, invoked, children
 
 
-def record(side, binary, output):
+def record(side, binary, output, outside_scope=False):
     with tempfile.TemporaryDirectory(prefix="folderjob-sigterm-", dir=os.environ.get("OVERLAYFS_PIPELINE_SCRATCH", str(Path.home() / "scratch"))) as raw:
         work = Path(raw)
         config, started, invoked, children = make_fixture(work)
         pidfile = work / "job.pid"
         unit = f"folderjob-sigterm-{uuid.uuid4().hex[:12]}"
-        command = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", "Delegate=yes",
-                   "sh", "-c", "printf '%s\\n' \"$$$$\" > \"$1\"; shift; exec \"$@\"", "sh", str(pidfile),
+        shell_pid = "$$" if outside_scope else "$$$$"
+        wrapper = ["sh", "-c", f"printf '%s\\n' \"{shell_pid}\" > \"$1\"; shift; exec \"$@\"", "sh", str(pidfile),
                    str(binary), "folder-job", "-config", str(config), "-id", "fj"]
+        command = wrapper if outside_scope else ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
+                                                   "-p", "Delegate=yes", *wrapper]
         env = os.environ | {"FOLDERJOB_STARTED": str(started), "FOLDERJOB_CHILDREN": str(children)}
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         try:
@@ -132,11 +149,21 @@ def record(side, binary, output):
             survivors = [pid for pid in child_pids if Path(f"/proc/{pid}").exists()]
             payload = {"side": side, "exit": process.returncode, "elapsed_seconds": elapsed, "stdout": stdout,
                        "stderr": stderr, "children_before": before, "survivors": survivors}
-        except Exception:
-            if process.poll() is None and pidfile.exists():
-                os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
+        except Exception as failure:
+            job_pid = int(pidfile.read_text().strip()) if pidfile.exists() else None
+            diagnostic = {
+                "failure": str(failure), "fuse_invoked": invoked.exists(), "job_pid": job_pid,
+                "job_exit_before_cleanup": process.poll(), "folder_record": read_text(work / "state/folders/fj.json"),
+                "scope_cgroup_procs": scope_procs(job_pid) if job_pid is not None else "<job pid unavailable>",
+            }
+            if process.poll() is None and job_pid is not None:
+                os.kill(job_pid, signal.SIGKILL)
             stdout, stderr = process.communicate()
-            raise RuntimeError(f"folder-job fixture failed: fuse_invoked={invoked.exists()} stdout={stdout!r} stderr={stderr!r}")
+            diagnostic["job_exit"] = process.returncode
+            diagnostic["job_stdout"] = stdout
+            diagnostic["job_stderr"] = stderr
+            output.write_text(json.dumps(diagnostic, indent=2) + "\n")
+            raise RuntimeError(f"folder-job fixture failed; see {output}")
         finally:
             if process.poll() is None:
                 os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
@@ -159,9 +186,10 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compare", type=Path)
+    parser.add_argument("--outside-scope", action="store_true", help="run the fixture directly and record its pre-scope refusal")
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    observed = record(args.side, args.binary, args.output)
+    observed = record(args.side, args.binary, args.output, args.outside_scope)
     if args.compare:
         reference = json.loads(args.compare.read_text())
         if normalize(observed) != normalize(reference):
