@@ -101,9 +101,9 @@ std::string read_ready(int fd, bool &closed) {
 } // namespace
 
 std::expected<std::string, std::string> read_bounded(const std::string &group, const std::string &path,
-                                                      const std::string &config, int bound_ms) {
+                                                      const std::string &config, const std::string &key, int bound_ms) {
     const auto started = std::chrono::steady_clock::now();
-    const std::string name = fs_read_name(group, group == "config" ? path : config);
+    const std::string name = fs_read_name(group, key);
     const std::string abandoned = name + "/abandoned";
     auto listening = [](const std::string &socket_name) {
         sockaddr_un addr{};
@@ -239,7 +239,7 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
 }
 
 std::expected<std::string, std::string> read_config_bounded(const std::string &path) {
-    auto reply = read_bounded("config", path, "", 10000);
+    auto reply = read_bounded("config", path, "", path, 10000);
     if (!reply) return std::unexpected(reply.error());
     auto value = json::parse(*reply);
     if (!value || value->kind() != json::Value::Kind::String) {
@@ -250,7 +250,7 @@ std::expected<std::string, std::string> read_config_bounded(const std::string &p
 
 std::expected<int, std::string> read_format_bounded(const std::string &config_path, const std::string &state,
                                                     int64_t request_timeout_seconds) {
-    auto reply = read_bounded("format", config_path, "{\"state\":" + json::Value::string(state).dump() + "}",
+    auto reply = read_bounded("format", config_path, "{\"state\":" + json::Value::string(state).dump() + "}", state,
                               static_cast<int>(request_timeout_seconds * 1000));
     if (!reply) return std::unexpected(reply.error());
     auto value = json::parse(*reply);
