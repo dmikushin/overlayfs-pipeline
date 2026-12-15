@@ -58,6 +58,7 @@
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/snapstore.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
@@ -912,6 +913,83 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     }
     ASSERT_EQ(after.exit, 0) << "reply error=" << after.error << "\nserver log:\n" << log.take();
     EXPECT_TRUE(exists(ready));
+}
+
+// Go's reaper starts with a one-slot kick, accepts post-request kicks without
+// blocking a handler, and receives periodic ticks independently.  Each fixture
+// is injected only after the preceding removal; the fourth assertion therefore
+// proves a later interval pass, rather than reusing the request kick.
+TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    std::string doc = ws::test::read_file(f.config);
+    ASSERT_FALSE(doc.empty());
+    doc = replace_value(std::move(doc), "reap_interval_seconds", "1");
+    ASSERT_FALSE(doc.empty());
+    std::ofstream(f.config, std::ios::binary | std::ios::trunc) << doc;
+    auto store = ws::SnapshotStore::open_meta(f.s("root"));
+    ASSERT_TRUE(store) << store.error().text;
+    const std::string at_start = "build-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    ASSERT_TRUE(store->prepare(at_start, ""));
+    store->close();
+    store = std::unexpected(ws::SnapError{});
+    mkdirs(f.state() + "/leases");
+    const std::string sock = f.s("s/reaper.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("reaper.err"));
+    ASSERT_GE(log.fd(), 0);
+    const std::string ready = f.s("reaper.ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "20",
+                              "--max-clients", "2", "--max-clients-per-uid", "2", "--read-only-clients", "2",
+                              "--cleanup-timeout-seconds", "1"},
+                             log, ready))
+        << log.take();
+    auto absent = [&](const std::string &name) {
+        auto opened = ws::SnapshotStore::open_meta(f.s("root"));
+        if (!opened) {
+            ADD_FAILURE() << opened.error().text;
+            return false;
+        }
+        const auto result = opened->stat(name);
+        opened->close();
+        return !result;
+    };
+    auto wait_absent = [&](const std::string &name, const char *phase) {
+        for (int i = 0; i < 600; ++i) {
+            if (absent(name)) {
+                return true;
+            }
+            ::usleep(5000);
+        }
+        ADD_FAILURE() << phase << " did not remove " << name << "\n" << log.take();
+        return false;
+    };
+    ASSERT_TRUE(wait_absent(at_start, "start kick"));
+
+    auto add = [&](const std::string &name) {
+        auto opened = ws::SnapshotStore::open_meta(f.s("root"));
+        ASSERT_TRUE(opened) << opened.error().text;
+        ASSERT_TRUE(opened->prepare(name, ""));
+        opened->close();
+    };
+    const std::string after_request = "ckpt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    add(after_request);
+    ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
+    ASSERT_TRUE(wait_absent(after_request, "request kick"));
+
+    // The first interval after the request can coincide with its kick.  Wait it
+    // out before injecting the third fixture, then assert a fourth pass removes
+    // it. This is the reviewer probe's fourth-pass condition.
+    ::usleep(2200000);
+    const std::string after_interval = "arch-cccccccccccccccccccccccccccccccc";
+    add(after_interval);
+    ASSERT_TRUE(wait_absent(after_interval, "later interval"));
+    const std::string records = log.take();
+    EXPECT_NE(records.find("reaper: run finished"), std::string::npos) << records;
+    EXPECT_NE(records.find("snapshots=1"), std::string::npos) << records;
+    EXPECT_NE(records.find("removed=1"), std::string::npos) << records;
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits

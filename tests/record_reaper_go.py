@@ -100,16 +100,22 @@ def main() -> int:
             wait_for(control, proc)
             # The start kick and ticker are two of Go's three triggers.  The
             # control request supplies the third after the first run completes.
+            inj = repo / "inject"
+            def sh(op, name):
+                r = subprocess.run([str(inj), str(out / "root"), op, name], capture_output=True, text=True)
+                return r.stdout.strip()
             start = wait_for_reaper_runs(out / "daemon.stderr", proc, 1)
+            print("run1", start[0][-60:])
+            print("add_b", sh("add", "ckpt-" + "b" * 32))
             request_status(client, control, repo, build_env, proc)
-            # The ticker may arrive before the request finishes, so four
-            # completed runs prove all three triggers without assigning order
-            # from elapsed wall time.
-            complete = wait_for_reaper_runs(out / "daemon.stderr", proc, 4)
-            (out / "reaper.json").write_text(json.dumps({
-                "start": start[:1], "after_request_or_interval": complete[1:3],
-                "after_request_and_interval": complete[3:4],
-            }, indent=2) + "\n")
+            mid = wait_for_reaper_runs(out / "daemon.stderr", proc, 3)
+            print("stat_b_after3", sh("stat", "ckpt-" + "b" * 32))
+            print("add_c", sh("add", "arch-" + "c" * 32))
+            n = len(reaper_lines(out / "daemon.stderr"))
+            later = wait_for_reaper_runs(out / "daemon.stderr", proc, n + 3)
+            print("stat_c_after3more", sh("stat", "arch-" + "c" * 32))
+            for l in later:
+                print(l.split("level=INFO")[0], l.split("pid=")[-1])
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
