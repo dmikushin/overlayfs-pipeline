@@ -74,10 +74,8 @@ std::string normalize(std::string text, std::string_view root) {
         for (std::size_t at = 0; (at = text.find(key, at)) != std::string::npos;) {
             const std::size_t begin = at + key.size();
             const std::size_t end = text.find(' ', begin);
-            if (end == std::string::npos) {
-                break;
-            }
-            text.replace(begin, end - begin, "<value>");
+            const std::size_t value_end = end == std::string::npos ? text.size() : end;
+            text.replace(begin, value_end - begin, "<value>");
             at = begin + sizeof("<value>") - 1;
         }
     };
@@ -102,10 +100,8 @@ std::string normalize(std::string text, std::string_view root) {
     for (std::size_t at = 0; (at = text.find("time=", at)) != std::string::npos;) {
         const std::size_t begin = at + sizeof("time=") - 1;
         const std::size_t end = text.find(' ', begin);
-        if (end == std::string::npos) {
-            break;
-        }
-        text.replace(begin, end - begin, "<time>");
+        const std::size_t value_end = end == std::string::npos ? text.size() : end;
+        text.replace(begin, value_end - begin, "<time>");
         at = begin + sizeof("<time>") - 1;
     }
     space_field("request=");

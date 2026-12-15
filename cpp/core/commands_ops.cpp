@@ -1546,8 +1546,9 @@ std::optional<int> dispatch_operator_command(std::string_view command, const std
     }
     EngineConfig cfg;
     if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        early_failure(error, kExitFailure);
-        return kExitFailure;
+        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
+        early_failure(error, code);
+        return code;
     }
     Session session{std::string(command)};
     if (const auto format_error = check_state_format(cfg); format_error) {
