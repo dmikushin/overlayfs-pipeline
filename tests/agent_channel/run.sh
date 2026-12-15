@@ -20,6 +20,7 @@ trap 'rm -rf "$work"' EXIT
 
 git -C "$repo" archive --format=tar HEAD | tar -xf - -C "$work"
 cp "$repo/tests/agent_channel/agent_channel_test.go" "$work/internal/engine/agent_channel_test.go"
+cp "$repo/tests/agent_channel/agent_channel_ext_test.go" "$work/internal/engine/agent_channel_ext_test.go"
 (
     cd "$work"
     GO111MODULE=on go build -o "$out/workspaced-go" ./cmd/workspaced
@@ -32,7 +33,7 @@ run_one() {
     (
         cd "$work"
         AGENT_CHANNEL_CLIENT="$client" AGENT_CHANNEL_ROOT="$root" GO111MODULE=on \
-            go test ./internal/engine -run '^TestAgentChannelTranscript$' -count=1
+            go test ./internal/engine -run '^TestAgentChannelExt$' -count=1
     )
     mv "$root/result.json" "$out/$label.json"
 }
