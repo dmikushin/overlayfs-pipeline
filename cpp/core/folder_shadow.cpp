@@ -244,12 +244,6 @@ std::expected<std::string, IoError> shadow_git(const std::string &repo, const st
     env_set(env, "GIT_CONFIG_NOSYSTEM", "1");
     env_set(env, "GIT_NO_LAZY_FETCH", "1");
     env_set(env, "GIT_NO_REPLACE_OBJECTS", "1");
-    if (const char *date = std::getenv("GIT_AUTHOR_DATE")) {
-        env_set(env, "GIT_AUTHOR_DATE", date);
-    }
-    if (const char *date = std::getenv("GIT_COMMITTER_DATE")) {
-        env_set(env, "GIT_COMMITTER_DATE", date);
-    }
     const std::string prefix_err = "shadow repository " + repo + ": git " + join_args(args);
     return run_recorded(argv, env, {}, prefix_err);
 }
@@ -485,14 +479,6 @@ struct Take {
         env_set(e, "GIT_AUTHOR_EMAIL", "overlayfs-pipeline@localhost");
         env_set(e, "GIT_COMMITTER_NAME", "overlayfs-pipeline");
         env_set(e, "GIT_COMMITTER_EMAIL", "overlayfs-pipeline@localhost");
-        // Git uses inherited dates when supplied, as folderGitEnv does; the
-        // recorder pins them to give both implementations stable commit IDs.
-        if (const char *date = std::getenv("GIT_AUTHOR_DATE")) {
-            env_set(e, "GIT_AUTHOR_DATE", date);
-        }
-        if (const char *date = std::getenv("GIT_COMMITTER_DATE")) {
-            env_set(e, "GIT_COMMITTER_DATE", date);
-        }
         std::string joined;
         for (std::size_t i = 0; i < alts.size(); ++i) {
             if (i != 0) {
