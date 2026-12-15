@@ -6,8 +6,8 @@
 // migration journal <state>/format_migrations.log (journalFormat,
 // identity.go:169).
 //
-// Not this slice: readStateFormat / checkStateFormat / migrateStateTo (the
-// migration ladder that calls journal_format and writes the format), release
+// Not this slice: migrateStateTo (the migration ladder that calls
+// journal_format and writes the format), release
 // discovery through debug.ReadBuildInfo, and daemonFacts.
 
 #pragma once
@@ -64,6 +64,13 @@ std::string daemon_record_body(const DaemonRecord &record);
 /// writeAtomic(formatVersionPath, strconv.Itoa(V)+"\n") as identity.go:148 and
 /// identity.go:158 call it.
 std::expected<void, IoError> write_format_version(const Layout &layout, int version);
+
+/// readStateFormat / migrateState (identity.go:83-160), at the daemon start.
+/// A missing record means format 1 and migrate_state records it. This release
+/// has no older migration steps, so a recorded format above 1 is refused
+/// without changing the state.
+std::expected<int, std::string> read_state_format(const Layout &layout);
+std::expected<void, std::string> migrate_state(const Layout &layout);
 
 /// journalFormat (identity.go:169-186): rotate to "<path>.1" when the journal
 /// is at least max_bytes (Go's os.Stat: a stat failure skips the rotation),

@@ -8,11 +8,13 @@
 #include "core/control_server.hpp"
 
 #include "core/audit.hpp"
+#include "core/request_updown.hpp"
 
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
@@ -21,6 +23,7 @@
 #include "sys/process.hpp"
 
 #include <cstddef>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -33,24 +36,60 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
+#include <climits>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
 
 namespace ws::control {
+
+bool parse_supervisor_report(std::string_view report, int &code) {
+    size_t begin = 0;
+    size_t end_at = report.size();
+    while (begin < end_at && std::isspace(static_cast<unsigned char>(report[begin]))) ++begin;
+    while (end_at > begin && std::isspace(static_cast<unsigned char>(report[end_at - 1]))) --end_at;
+    if (begin == end_at) return false;
+    std::string text(report.substr(begin, end_at - begin));
+    char *end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != '\0' || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return false;
+    code = static_cast<int>(parsed);
+    return true;
+}
+
 namespace {
 
 std::atomic<int> g_stop_pipe{-1};
+
+// time.Duration.String for the integral-second periods accepted by EngineConfig.
+std::string go_duration(std::chrono::seconds value) {
+    const auto total = value.count();
+    if (total < 60) {
+        return std::to_string(total) + "s";
+    }
+    const auto hours = total / 3600;
+    const auto minutes = (total % 3600) / 60;
+    const auto seconds = total % 60;
+    if (hours != 0) {
+        return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
+    }
+    return std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
+}
 
 // The handler only selects a byte and writes the self-pipe. Logging belongs to
 // serve(), where stdio and the logger's formatting are safe to use.
@@ -64,7 +103,6 @@ void on_stop_signal(int sig) {
     }
     errno = saved_errno;
 }
-
 
 void log_ignored_hup(std::string_view invocation) {
     const std::string line = slog_daemon_text_line(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
@@ -313,6 +351,30 @@ void write_reply(int fd, const Reply &reply, int timeout_seconds) {
     set_timeout(fd, SO_SNDTIMEO, timeout_seconds);
     write_all(fd, marshal_reply(reply) + "\n");
 }
+
+// daemon.go's startGate: the listener stays reachable before the first start
+// succeeds, but every request is answered with exit 75 and the current cause.
+class StartGate {
+public:
+    void arm(std::string reason) {
+        std::lock_guard lock(mu_);
+        reason_ = std::move(reason);
+    }
+
+    void open() {
+        std::lock_guard lock(mu_);
+        reason_.clear();
+    }
+
+    std::string reason() const {
+        std::lock_guard lock(mu_);
+        return reason_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::string reason_;
+};
 
 class Admission {
 public:
@@ -652,25 +714,46 @@ void kill_children() {
 
 struct Spawned {
     int pid = -1;
+    int report_fd = -1;
     std::string error;
 };
 
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
+    // daemon.go supplies cfg.path for a configured service. The protocol corpus
+    // deliberately exercises a framing-only server with the same inherited
+    // default that Go's request child reads; preserve it in explicit argv.
+    const std::string config_path = options.config_path.empty()
+                                        ? sysx::get_env("BUILD_SNAPSHOTTER_CONFIG")
+                                        : options.config_path;
+    // Status/ps/list/head and up/down run in a request child only when the
+    // daemon itself has an explicit config. The inherited corpus default is
+    // deliberately only sweep's operator config, not a daemon configuration.
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
-                        commands::domain_command(request.argv[0]);
-    // The sweep runs in the request child whether or not this server was
-    // started with --config: the child reads its config from
-    // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
-    // in its own environment (write_corpus_config), and main.go's dispatch
-    // gates only status/ps/list/head/config/logs on the server's config.
-    // Before this, a sweep through a --config-less server fell to the stub's
-    // stateless report and the corpus golden (ControlCorpus.Refusals...) could
-    // never match.
+                        (commands::domain_command(request.argv[0]) ||
+                         ws::request::handles(request.argv[0]));
+    // Sweep remains a request child for a framing-only corpus server.
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
+    // daemon.go runRequest: this outer child is one request supervisor.  Its
+    // inner PID-namespace init receives the previous request-child argv.
     argv.push_back(options.stub_path);
-    argv.push_back(options.stub_hold ? "--request-stub-hold" : ((domain || sweep) ? "--request" : "--request-stub"));
+    argv.push_back("request-supervisor");
+    argv.push_back(std::to_string(options.cleanup_timeout_seconds));
+    argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
+    argv.push_back(options.stub_path);
+    if (domain || sweep) {
+        argv.push_back(request.argv.front());
+        argv.push_back("-config");
+        argv.push_back(config_path);
+    } else {
+        argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+    }
+    if (domain || sweep) {
+        argv.insert(argv.end(), request.argv.begin() + 1, request.argv.end());
+    } else {
+        argv.insert(argv.end(), request.argv.begin(), request.argv.end());
+    }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
     // it, and it would land between "--request" and the command name, which
@@ -679,7 +762,6 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
-    argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
     // The server's values replace any inherited entry of the same name: an
     // appended duplicate is shadowed by the first one getenv finds (W7A review:
@@ -713,25 +795,33 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         argv_p.push_back(arg.data());
     }
     argv_p.push_back(nullptr);
+    int report[2] = {-1, -1};
+    int exec_error[2] = {-1, -1};
+    if (::pipe2(report, O_CLOEXEC) != 0 || ::pipe2(exec_error, O_CLOEXEC) != 0) {
+        if (report[0] >= 0) ::close(report[0]);
+        if (report[1] >= 0) ::close(report[1]);
+        if (exec_error[0] >= 0) ::close(exec_error[0]);
+        if (exec_error[1] >= 0) ::close(exec_error[1]);
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
+    }
+    set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(static_cast<int>(fds.size())));
     std::vector<char *> env_p;
     env_p.reserve(env.size() + 1);
     for (std::string &item : env) {
         env_p.push_back(item.data());
     }
     env_p.push_back(nullptr);
-
-    int report[2] = {-1, -1};
-    if (::pipe2(report, O_CLOEXEC) != 0) {
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
-    }
     const pid_t pid = ::fork();
     if (pid < 0) {
         const int err = errno;
         ::close(report[0]);
         ::close(report[1]);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        ::close(exec_error[0]);
+        ::close(exec_error[1]);
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
     }
     if (pid == 0) {
+        ::close(exec_error[0]);
         ::setsid();
         ::prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (::getppid() == 1) {
@@ -745,32 +835,31 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
             ::fcntl(dst, F_SETFD, 0);
             ++dst;
         }
-        const int keep = dst;
-        if (report[1] >= keep) {
-            if (report[1] > keep) {
-                ::close_range(static_cast<unsigned>(keep), static_cast<unsigned>(report[1] - 1), 0);
-            }
-            ::close_range(static_cast<unsigned>(report[1] + 1), ~0U, 0);
-        } else {
-            ::close_range(static_cast<unsigned>(keep), ~0U, 0);
+        const int report_dst = dst;
+        if (report[1] != report_dst) {
+            ::dup2(report[1], report_dst);
         }
+        ::fcntl(report_dst, F_SETFD, 0);
+        ::close_range(static_cast<unsigned>(report_dst + 1), ~0U, 0);
         ::execve(argv_p[0], argv_p.data(), env_p.data());
         const int err = errno;
-        const ssize_t n = ::write(report[1], &err, sizeof err);
+        const ssize_t n = ::write(exec_error[1], &err, sizeof err);
         (void)n;
         ::_exit(127);
     }
     ::close(report[1]);
+    ::close(exec_error[1]);
     int err = 0;
-    const ssize_t n = ::read(report[0], &err, sizeof err);
-    ::close(report[0]);
+    const ssize_t n = ::read(exec_error[0], &err, sizeof err);
+    ::close(exec_error[0]);
     if (n == static_cast<ssize_t>(sizeof err)) {
+        ::close(report[0]);
         int status = 0;
         ::waitpid(pid, &status, 0);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
     }
     track_child(pid);
-    return {pid, {}};
+    return {pid, report[0], {}};
 }
 
 int wait_status(int status) {
@@ -781,6 +870,100 @@ int wait_status(int status) {
         return 128 + WTERMSIG(status);
     }
     return kExitFailure;
+}
+
+std::string proc_link(int pid, const char *leaf) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/" + leaf;
+    char value[256]{};
+    const ssize_t n = ::readlink(path.c_str(), value, sizeof value - 1);
+    return n < 0 ? std::string() : std::string(value, static_cast<size_t>(n));
+}
+
+char proc_state(int pid, const char *task = nullptr) {
+    const std::string path = task == nullptr ? "/proc/" + std::to_string(pid) + "/stat"
+                                             : "/proc/" + std::to_string(pid) + "/task/" + task + "/stat";
+    std::ifstream in(path);
+    std::string stat;
+    std::getline(in, stat);
+    const size_t close = stat.rfind(')');
+    return close == std::string::npos || close + 2 >= stat.size() ? 0 : stat[close + 2];
+}
+
+int proc_parent(int pid) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+    std::ifstream in(path);
+    std::string stat;
+    std::getline(in, stat);
+    const size_t close = stat.rfind(')');
+    if (close == std::string::npos) return 0;
+    char state = 0;
+    int parent = 0;
+    std::sscanf(stat.c_str() + close + 1, " %c %d", &state, &parent);
+    return parent;
+}
+
+// daemon.go requestStuck: every process but the PID namespace init is D, Z or
+// X. A failed /proc read is deliberately not evidence that a request is stuck.
+bool request_stuck(int outer) {
+    DIR *proc = ::opendir("/proc");
+    if (proc == nullptr) return false;
+    std::vector<int> pids;
+    int inner = 0;
+    while (dirent *entry = ::readdir(proc)) {
+        char *end = nullptr;
+        const long value = std::strtol(entry->d_name, &end, 10);
+        if (*entry->d_name == '\0' || *end != '\0' || value <= 0) continue;
+        const int pid = static_cast<int>(value);
+        pids.push_back(pid);
+        if (inner == 0 && proc_parent(pid) == outer) inner = pid;
+    }
+    ::closedir(proc);
+    if (inner == 0) return false;
+    const std::string ns = proc_link(inner, "ns/pid");
+    if (ns.empty()) return false;
+    int left = 0;
+    for (const int pid : pids) {
+        if (pid == outer || pid == inner || proc_link(pid, "ns/pid") != ns) continue;
+        const std::string tasks_path = "/proc/" + std::to_string(pid) + "/task";
+        DIR *tasks = ::opendir(tasks_path.c_str());
+        if (tasks == nullptr) continue;
+        bool stuck = true;
+        while (dirent *task = ::readdir(tasks)) {
+            if (task->d_name[0] == '.') continue;
+            switch (proc_state(pid, task->d_name)) {
+            case 'D': case 'Z': case 'X': case 0: break;
+            default: stuck = false; break;
+            }
+            if (!stuck) break;
+        }
+        ::closedir(tasks);
+        if (!stuck) return false;
+        ++left;
+    }
+    return left > 0;
+}
+
+bool await_supervisor(const ServerOptions &options, int pid, int &status) {
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(options.cleanup_timeout_seconds + options.request_timeout_seconds);
+    int stuck_polls = 0;
+    for (;;) {
+        const pid_t got = ::waitpid(pid, &status, WNOHANG);
+        if (got == pid || (got < 0 && errno == ECHILD)) return true;
+        if (std::chrono::steady_clock::now() >= limit) return false;
+        pollfd unused{};
+        unused.fd = -1;
+        ::poll(&unused, 0, 100);
+        stuck_polls = request_stuck(pid) ? stuck_polls + 1 : 0;
+        if (stuck_polls >= 2) return false;
+    }
+}
+
+void reap_supervisor_later(int pid) {
+    std::thread([pid] {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        untrack_child(pid);
+    }).detach();
 }
 
 void signal_group(int pid, int sig) {
@@ -800,7 +983,8 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
     signal_group(pid, SIGKILL);
 }
 
-void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
+void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
+                       const StartGate &start_gate) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -861,19 +1045,33 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         }
         reply(Reply{code, std::move(error), {}});
     };
+    // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
+    // Consequently a gated daemon returns 75 even for garbage or no descriptors.
+    if (const std::string reason = start_gate.reason(); !reason.empty()) {
+        reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
+        return;
+    }
     if (!read.ok) {
-        // daemon.go handle: err from readRequest skips checkRequest and goes
-        // to reply(), whose error path records and flushes.
         reply_refused(kExitUsage, read.error, {});
         return;
     }
-    // The runtime gate and the store loss gate (daemon.go:1101-1189) refuse an
-    // up of a project here, before it is admitted; this slice has neither, so
-    // no reply on that path exists. The declared-mount check of an up
-    // (daemon.go:1193-1203) is checkRequest, whose refusal reply() records.
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
         reply_refused(kExitUsage, why, {});
         return;
+    }
+    // daemon.go:1228-1249: the daemon owns an up's first project-file read,
+    // so oversize, idle and I/O refusals are reply errors and the child has no
+    // client stderr. It replaces fd 3 with a seekable identical copy; YAML
+    // errors deliberately remain for the child to report.
+    if (!options.config_path.empty()) {
+        auto config = commands::load_config(options.config_path);
+        if (config) {
+            const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
+            if (!precheck.error.empty()) {
+                reply_refused(precheck.exit, precheck.error, {});
+                return;
+            }
+        }
     }
     // The document this daemon was given does not load (Go's config loader
     // refuses it in every request). The request still runs, as it does in Go:
@@ -946,25 +1144,44 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
         }
     });
-    int status = 0;
-    if (::waitpid(child.pid, &status, 0) < 0) {
-        status = 0;
+    // daemon.go reads one 16-byte report, rather than to EOF: this command
+    // status is the request completion boundary even while PID 1 reaps its
+    // namespace's remaining descendants.
+    char report[16]{};
+    ssize_t report_size = -1;
+    if (child.report_fd >= 0) {
+        do {
+            report_size = ::read(child.report_fd, report, sizeof report);
+        } while (report_size < 0 && errno == EINTR);
+        ::close(child.report_fd);
     }
-    untrack_child(child.pid);
+    int code = kExitFailure;
+    if (report_size > 0) {
+        (void)parse_supervisor_report(std::string_view(report, static_cast<size_t>(report_size)), code);
+    }
+    int status = 0;
+    const bool exited = await_supervisor(options, child.pid, status);
+    std::string supervisor_signal;
+    if (exited) {
+        untrack_child(child.pid);
+        code = wait_status(status);
+        if (WIFSIGNALED(status)) supervisor_signal = ::strsignal(WTERMSIG(status));
+    } else {
+        // daemon.go awaitSupervisor: keep a reaper for an uninterruptible
+        // supervisor, but release the client and its admission slot now.
+        log.warn("request supervisor has not exited; answering the client without it (a leftover stuck in the kernel?)",
+                 {Attr::argv("argv", read.request.argv), Attr::integer("child", child.pid),
+                  Attr::integer("exit", code), Attr::integer("bound_s", options.request_timeout_seconds)});
+        reap_supervisor_later(child.pid);
+    }
     // Wake the killer if the client is still connected, so it does not sit in read.
     const char done = 'd';
     const ssize_t woke = ::write(hangup[1], &done, 1);
     (void)woke;
     killer.join();
-    const int code = wait_status(status);
-    // daemon.go:1336. supervisor_signal: the request's supervisor itself died
-    // by a signal (empty: it exited and relayed its command's status). This
-    // server has no supervisor process: the child IS the request process, so a
-    // supervisor's own death by signal is not something it can observe, and
-    // the field keeps the shape of the record with its empty value.
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
-              Attr::str("supervisor_signal", "")});
+              Attr::str("supervisor_signal", supervisor_signal)});
     reply_admitted(Reply{code, {}, {}});
     // The records this request produced (started/finished, the argv ref) are
     // on disk before a reader can observe the reply's effect (daemon.go:1338).
@@ -1119,7 +1336,6 @@ int serve(const ServerOptions &options) {
     action.sa_handler = on_stop_signal;
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
-    ::sigaction(SIGHUP, &action, nullptr);
 
     // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
     // path, so a second process cannot remove the live socket and then fail.
@@ -1162,61 +1378,99 @@ int serve(const ServerOptions &options) {
         serving_config = std::move(*cfg);
     }
 
+    // daemon.go writes daemon.json and its reserve after state-format migration
+    // but before binding the control listener. Neither is retried by runStart.
+    if (serving_config) {
+        ws::Layout format_layout;
+        format_layout.state = serving_config->state;
+        if (auto migrated = ws::migrate_state(format_layout); !migrated) {
+            std::string error;
+            const int listen_fd = listen_socket(options.socket_path, error);
+            if (listen_fd < 0) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 1;
+            }
+            const std::string reason = migrated.error();
+            std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
+            struct RefuseState {
+                explicit RefuseState(int stop) : stop_fd(stop) {}
+                ~RefuseState() { ::close(stop_fd); }
+                std::atomic<int> count = 0;
+                int stop_fd = -1;
+            };
+            const int refuse_stop = ::fcntl(pipes[0], F_DUPFD_CLOEXEC, 3);
+            if (refuse_stop < 0) {
+                ::close(listen_fd);
+                ::close(pipes[0]);
+                ::close(pipes[1]);
+                g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
+                return 1;
+            }
+            const auto refusing = std::make_shared<RefuseState>(refuse_stop);
+            for (;;) {
+                pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
+                if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
+                    continue;
+                }
+                if ((waits[1].revents & POLLIN) != 0) {
+                    break;
+                }
+                if ((waits[0].revents & POLLIN) == 0) {
+                    continue;
+                }
+                const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (fd >= 0) {
+                    // refuseAll writes before reading, but Go runs this work
+                    // per accepted connection. An idle peer therefore holds
+                    // only its own worker, never the accept loop.
+                    int held = refusing->count.load();
+                    while (held < serving_config->max_clients &&
+                           !refusing->count.compare_exchange_weak(held, held + 1)) {
+                    }
+                    if (held >= serving_config->max_clients) {
+                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        ::close(fd);
+                        continue;
+                    }
+                    const ServerOptions refusal_options = options;
+                    std::thread([refusing, reason, refusal_options, fd] {
+                        const int flags = ::fcntl(fd, F_GETFL);
+                        if (flags >= 0) {
+                            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                        }
+                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
+                        const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
+                        while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
+                        }
+                        ::close(fd);
+                        --refusing->count;
+                    }).detach();
+                }
+            }
+            ::close(listen_fd);
+            ::close(pipes[0]);
+            ::close(pipes[1]);
+            g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
+            log_stopped(daemon_invocation);
+            return 0;
+        }
+    }
+    if (serving_config) {
+        if (auto prepared = commands::prepare_daemon_record(*serving_config); !prepared) {
+            std::fprintf(stderr, "daemon: %s\n", prepared.error().c_str());
+            return 1;
+        }
+    }
     std::string error;
     const int listen_fd = listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
-    // Store recovery and the recovery pass write Go's logger lines (slog
-    // text: journal.go, storeloss.go) to the daemon's stderr (ops.go: the
-    // logger's handler is os.Stderr), and this server's stderr is where they
-    // go, exactly as Go's. note() already writes there (path_util.cpp); this
-    // start keeps no second stream for them.
-    if (serving_config) {
-        // Store recovery before the daemon serves (daemon.go startAttempt,
-        // R7). Go's order inside one start: loadRestores follows
-        // recoverStore (daemon.go:704, 707). A failed recovery is Go's
-        // startAttempt error, which the start gate answers every request
-        // with; this server has one start and no gate or retry loop, so it
-        // refuses the start and names the cause.
-        {
-            ws::Layout store_layout;
-            store_layout.root = serving_config->root;
-            store_layout.state = serving_config->state;
-            store_layout.projects = serving_config->projects;
-            store_layout.control = serving_config->socket;
-            if (auto recovered = ws::recover_store(store_layout); !recovered) {
-                std::fprintf(stderr, "daemon: store recovery: %s\n", recovered.error().to_string().c_str());
-                ::close(listen_fd);
-                return 1;
-            }
-        }
-        // loadRestores (daemon.go startAttempt): the restore series a killed
-        // daemon left, read before the first runtime check. Its result is
-        // what checkRuntimes would resume from; that loop is not this
-        // server's, so the series is read, and an entry it cannot parse is
-        // logged, exactly as Go logs it.
-        {
-            ws::Layout restore_layout;
-            restore_layout.state = serving_config->state;
-            (void)ws::load_restores(restore_layout);
-        }
-        if (auto prepared = commands::prepare_serving(*serving_config); !prepared) {
-            std::fprintf(stderr, "%s\n", prepared.error().c_str());
-            ::close(listen_fd);
-            return 1;
-        }
-    }
-    if (!options.ready_path.empty()) {
-        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-        if (ready >= 0) {
-            const char text[] = "serving\n";
-            const ssize_t n = ::write(ready, text, sizeof text - 1);
-            (void)n;
-            ::close(ready);
-        }
-    }
+    // daemon.go startMaintenance starts this only after the first successful
+    // attempt, and its owner joins the ticker during daemon shutdown.
+    std::unique_ptr<SpaceLoopRunner> space_loop;
     // The daemon's audit log: opened once, before the first request is
     // handled, and closed after the last worker has returned (daemon.go
     // setupLogging's audit.Close in the command's defer). A server given no
@@ -1241,11 +1495,9 @@ int serve(const ServerOptions &options) {
     // no audit session without a log file and its auditLogger is then the
     // discard handler (ops.go setupLogging): the pass gets null and writes
     // its stderr warnings only.
-    AuditRecordSink *const recovery_audit = session.get();
     // The pass needs the document it recovers for: a refused one is not the
     // one Go would recover against, so the start without a loadable config
     // (no --config, or one validate refuses) keeps finish_ups' journals.
-    const bool recovery_has_config = serving_config && serving_config->error.empty();
     std::unique_ptr<RecordingAudit> recorder;
     if (!options.request_audit_record.empty()) {
         recorder = std::make_unique<RecordingAudit>(session.get(), options.request_audit_record);
@@ -1263,6 +1515,116 @@ int serve(const ServerOptions &options) {
         }
     } slot_clear;
     Admission admission(options.max_clients, options.read_only_clients, options.max_clients_per_uid);
+    StartGate start_gate;
+    // daemon.go startMaintenance starts the recovery pass before clearing the
+    // gate. Keep its owner in serve() so shutdown joins it before the audit
+    // session it records into is destroyed.
+    std::unique_ptr<commands::RecoveryRunner> recovery;
+    std::atomic<bool> start_stop{false};
+    std::mutex start_wait_mu;
+    std::condition_variable start_wait;
+    std::thread starter;
+    if (serving_config) {
+        start_gate.arm(std::string(kProgramName) + " daemon: starting since " +
+                       ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
+        starter = std::thread([&] {
+            const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
+            const auto deadline = std::chrono::seconds{30};
+            const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
+            struct AttemptState {
+                AttemptState(int done_read, int done_write) : done_read(done_read), done_write(done_write) {}
+                ~AttemptState() {
+                    ::close(done_read);
+                    ::close(done_write);
+                }
+                std::mutex mu;
+                std::string failure;
+                int done_read = -1;
+                int done_write = -1;
+            };
+            bool attempt_inflight = false;
+            std::shared_ptr<AttemptState> attempt;
+            while (!start_stop.load()) {
+                if (!attempt_inflight) {
+                    int done_pipe[2] = {-1, -1};
+                    if (::pipe2(done_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+                        return;
+                    }
+                    attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
+                    const commands::EngineConfig config = *serving_config;
+                    std::thread([config, attempt] {
+                        ws::Layout store_layout;
+                        store_layout.root = config.root;
+                        store_layout.state = config.state;
+                        store_layout.projects = config.projects;
+                        store_layout.control = config.socket;
+                        std::string failure;
+                        if (auto recovered = ws::recover_store(store_layout); !recovered) {
+                            failure = "store recovery: " + recovered.error().to_string();
+                        } else {
+                            ws::Layout restore_layout;
+                            restore_layout.state = config.state;
+                            (void)ws::load_restores(restore_layout);
+                            if (auto prepared = commands::prepare_serving(config); !prepared) {
+                                failure = prepared.error();
+                            }
+                        }
+                        {
+                            std::lock_guard lock(attempt->mu);
+                            attempt->failure = std::move(failure);
+                        }
+                        const char done = 1;
+                        const ssize_t wrote = ::write(attempt->done_write, &done, 1);
+                        (void)wrote;
+                    }).detach();
+                    attempt_inflight = true;
+                }
+                std::string failure;
+                pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {pipes[0], POLLIN, 0}};
+                const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
+                if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
+                    return;
+                }
+                if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
+                    char done = 0;
+                    (void)::read(attempt->done_read, &done, 1);
+                    std::lock_guard lock(attempt->mu);
+                    failure = attempt->failure;
+                    attempt_inflight = false;
+                    attempt.reset();
+                } else if (waited == 0) {
+                    failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    return;
+                }
+                if (failure.empty()) {
+                    // Go starts every maintenance loop only after the first
+                    // successful attempt, before it opens the gate.
+                    recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
+                    recovery->start([] { return false; }, period);
+                    space_loop = commands::start_space_loop(*serving_config);
+                    start_gate.open();
+                    if (!options.ready_path.empty()) {
+                        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+                        if (ready >= 0) {
+                            const char text[] = "serving\n";
+                            const ssize_t n = ::write(ready, text, sizeof text - 1);
+                            (void)n;
+                            ::close(ready);
+                        }
+                    }
+                    return;
+                }
+                start_gate.arm(std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
+                               "; every request is refused until a start attempt succeeds (retried every " +
+                               go_duration(period) + ")");
+                std::unique_lock lock(start_wait_mu);
+                start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
+            }
+        });
+    }
     std::mutex threads_mu;
     std::vector<std::thread> threads;
     std::mutex conns_mu;
@@ -1351,11 +1713,6 @@ int serve(const ServerOptions &options) {
     // The guard stops and joins the runner before this function's scopes end,
     // which is before stop() closes the pipes the panic callback writes to and
     // before the session the pass records into is destroyed.
-    std::unique_ptr<commands::RecoveryRunner> recovery;
-    if (serving_config && recovery_has_config) {
-        recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
-        recovery->start(std::chrono::seconds{serving_config->reap_interval_seconds});
-    }
     int rc = 0;
     for (;;) {
         pollfd pfds[2] {};
@@ -1435,7 +1792,7 @@ int serve(const ServerOptions &options) {
         try {
             std::lock_guard lock(threads_mu);
             threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold));
+                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate);
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {
@@ -1474,6 +1831,11 @@ int serve(const ServerOptions &options) {
     // The recovery pass stops with the server, before the pipes it watches
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
+    start_stop.store(true);
+    start_wait.notify_all();
+    if (starter.joinable()) {
+        starter.join();
+    }
     recovery.reset();
     if (rc == 0) {
         log_stopped(daemon_invocation);
@@ -1482,11 +1844,9 @@ int serve(const ServerOptions &options) {
                                                        sysx::get_pid(), " error=\"control server failed\"");
         std::fputs(line.c_str(), stderr);
     }
-    // The handler can have loaded the old descriptor before this exchange. Keep
-    // the write end open through process exit, so that write can never target a
-    // descriptor a later open reused; SignalPipe uses the same lifetime rule.
     g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
     ::close(pipes[0]);
+    ::close(pipes[1]);
     // On return, every worker has been joined (on_exit): slot_clear goes first
     // (declared after the session, so destroyed before it), and the session's
     // destructor appends what it still holds, as daemon.go's audit.Close does.

@@ -4,8 +4,10 @@
 // back to /tmp. Before this test, TempDir used temp_directory_path (=$TMPDIR or
 // /tmp), so the dirs of failed runs collected in /tmp (122 on 2026-12-14), and
 // a forked child's own TempDir could remove the parent's dir. ctest gives the
-// tests TMPDIR=<scratch>/t/<config>-<8 hex of the build root>
-// (cpp/CMakeLists.txt), cpp/run-tests.sh creates and removes it around the run,
+// tests TMPDIR=/dev/shm/ovp-t/<config>-<8 hex of the build root>
+// (cpp/CMakeLists.txt). The scratch disk fsyncs stall under parallel load: the
+// daemon-recovery start took 14 seconds there but 20 ms on tmpfs, so
+// cpp/run-tests.sh creates and removes this tmpfs root around the run,
 // and the refusal without it is the case CTest.NoTmpdirFailsWhenAsked.
 
 #include <fcntl.h>

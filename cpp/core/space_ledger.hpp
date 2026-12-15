@@ -192,6 +192,18 @@ std::string space_view_bytes(const SpaceLedgerState &state, std::string_view at,
                              std::string_view delegation, bool reclaim_running,
                              uint64_t reclaim_episodes);
 
+/// json.Unmarshal(data, &map[string]any) over a published view, for status,
+/// which prints the whole object as "space" and copies daemon_memory_max
+/// and daemon_memory_current out of it. An error (or a result that is not an
+/// object) is what status then answers with no "space", as Go's read does.
+///
+/// json::parse holds this tree's journal numbers, integers only, and the
+/// view carries float64 PSI keys; this reader is encoding/json's grammar
+/// over the SAME token rules, except that a number with a fraction or an
+/// exponent becomes json::Value::number of its digits as written -- the text
+/// encoding/json prints for that float64, so the key prints back unchanged.
+std::expected<json::Value, std::string> parse_space_view(std::string_view data);
+
 /// publish's write to STATE_PATH: nothing when the path is empty, else
 /// writeAtomic of the bytes. A write failure is the caller's to log
 /// (Go's logger.Warn): Go returns no write error to the caller either.

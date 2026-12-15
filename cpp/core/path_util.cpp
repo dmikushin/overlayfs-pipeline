@@ -5,13 +5,19 @@
 // it.
 
 #include "core/path_util.hpp"
+#include "core/sysx.hpp"
+#include "core/go_tables.inc"
 
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "sys/stdfs.hpp"
 
@@ -27,6 +33,18 @@ std::string join_path(std::string_view dir, std::string_view name) {
     }
     out.append(name);
     return out;
+}
+
+std::string go_errno_text(int error) {
+    std::string text = std::strerror(error);
+    if (!text.empty()) {
+        text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
+    }
+    return text;
+}
+
+std::string go_path_error(std::string_view operation, std::string_view path, int error) {
+    return std::string(operation) + " " + std::string(path) + ": " + go_errno_text(error);
 }
 
 // Go's os.MkdirAll(dir, 0700). create_dir_all uses 0777, which is not this mode.
@@ -86,6 +104,181 @@ std::string read_trim(std::string_view path) {
     return trim_space(*data);
 }
 
+namespace {
+
+// utf8.DecodeRuneInString: invalid encoding consumes exactly one byte.
+std::pair<char32_t, std::size_t> decode_rune(std::string_view s, std::size_t i) {
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) {
+        return {b0, 1};
+    }
+    const auto continuation = [&](std::size_t at) {
+        return at < s.size() && (static_cast<unsigned char>(s[at]) & 0xc0) == 0x80;
+    };
+    if (b0 >= 0xc2 && b0 <= 0xdf && continuation(i + 1)) {
+        return {static_cast<char32_t>(((b0 & 0x1f) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3f)), 2};
+    }
+    if (b0 >= 0xe0 && b0 <= 0xef && continuation(i + 1) && continuation(i + 2)) {
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        if (!((b0 == 0xe0 && b1 < 0xa0) || (b0 == 0xed && b1 >= 0xa0))) {
+            return {static_cast<char32_t>(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) |
+                                          (static_cast<unsigned char>(s[i + 2]) & 0x3f)),
+                    3};
+        }
+    }
+    if (b0 >= 0xf0 && b0 <= 0xf4 && continuation(i + 1) && continuation(i + 2) && continuation(i + 3)) {
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        if (!((b0 == 0xf0 && b1 < 0x90) || (b0 == 0xf4 && b1 >= 0x90))) {
+            return {static_cast<char32_t>(((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) |
+                                          ((static_cast<unsigned char>(s[i + 2]) & 0x3f) << 6) |
+                                          (static_cast<unsigned char>(s[i + 3]) & 0x3f)),
+                    4};
+        }
+    }
+    return {0xfffd, 1};
+}
+
+bool range_contains(const char32_t *ranges, std::size_t count, char32_t r) {
+    for (std::size_t i = 0; i < count; i += 2) {
+        if (r >= ranges[i] && r <= ranges[i + 1]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool point_contains(const char32_t *points, std::size_t count, char32_t r) {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (points[i] == r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool printable_impl(char32_t r) {
+    if (r < 0x10000) {
+        return range_contains(kGoPrint16, std::size(kGoPrint16), r) &&
+               !point_contains(kGoNotPrint16, std::size(kGoNotPrint16), r);
+    }
+    return r <= 0x10ffff && range_contains(kGoPrint32, std::size(kGoPrint32), r) &&
+           !point_contains(kGoNotPrint32, std::size(kGoNotPrint32), r - 0x10000);
+}
+
+bool go_is_space(char32_t r) {
+    for (const RuneRange range : kGoSpace) {
+        if (r >= range.lo && r <= range.hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void append_hex(std::string &out, char32_t r, int digits) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
+        out.push_back(kHex[(r >> shift) & 0x0f]);
+    }
+}
+
+std::string slog_value(std::string_view value) {
+    bool quote = value.empty();
+    for (std::size_t i = 0; i < value.size();) {
+        const unsigned char b = static_cast<unsigned char>(value[i]);
+        if (b < 0x80) {
+            // json_handler.go safeSet has every ASCII byte except controls, quote and backslash.
+            if (b != '\\' && (b == ' ' || b == '=' || b < 0x20 || b == '"')) {
+                quote = true;
+                break;
+            }
+            ++i;
+            continue;
+        }
+        const auto [r, width] = decode_rune(value, i);
+        if (width == 1 || go_is_space(r) || !printable_impl(r)) {
+            quote = true;
+            break;
+        }
+        i += width;
+    }
+    if (!quote) {
+        return std::string(value);
+    }
+    std::string out{"\""};
+    for (std::size_t i = 0; i < value.size();) {
+        const auto [r, width] = decode_rune(value, i);
+        if (width == 1 && r == 0xfffd && static_cast<unsigned char>(value[i]) >= 0x80) {
+            out += "\\x";
+            append_hex(out, static_cast<unsigned char>(value[i]), 2);
+        } else if (r == '"' || r == '\\') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(r));
+        } else if (printable_impl(r)) {
+            out.append(value.substr(i, width));
+        } else if (r == '\a') {
+            out += "\\a";
+        } else if (r == '\b') {
+            out += "\\b";
+        } else if (r == '\f') {
+            out += "\\f";
+        } else if (r == '\n') {
+            out += "\\n";
+        } else if (r == '\r') {
+            out += "\\r";
+        } else if (r == '\t') {
+            out += "\\t";
+        } else if (r == '\v') {
+            out += "\\v";
+        } else if (r < 0x20 || r == 0x7f) {
+            out += "\\x";
+            append_hex(out, r, 2);
+        } else if (r < 0x10000) {
+            out += "\\u";
+            append_hex(out, r, 4);
+        } else {
+            out += "\\U";
+            append_hex(out, r, 8);
+        }
+        i += width;
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string slog_time() {
+    const sysx::Realtime now = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(now.sec);
+    if (!local.ok) {
+        return "1970-01-01T00:00:00.000+00:00";
+    }
+    const int offset = local.offset_seconds;
+    const char sign = offset < 0 ? '-' : '+';
+    const int absolute = offset < 0 ? -offset : offset;
+    char text[64];
+    std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02d:%02d", local.year, local.month,
+                  local.day, local.hour, local.minute, local.second, now.nsec / 1000000, sign, absolute / 3600,
+                  (absolute / 60) % 60);
+    return text;
+}
+
+} // namespace
+
+std::string slog_text_value(std::string_view value) { return slog_value(value); }
+
+bool go_printable(char32_t rune) { return printable_impl(rune); }
+
+std::string slog_text_time() { return slog_time(); }
+
+std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                           std::string_view level) {
+    std::string line = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
+    for (const auto &[key, value] : attrs) {
+        line += " " + key + "=" + slog_value(value);
+    }
+    line.push_back('\n');
+    return line;
+}
+
 void note(const char *level, std::string_view msg) { note_from("wscore", level, msg); }
 
 void note_from(std::string_view component, const char *level, std::string_view msg) {
@@ -110,6 +303,40 @@ void note_from(std::string_view component, const char *level, std::string_view m
         }
         at += static_cast<std::size_t>(n);
     }
+}
+
+std::string clean_path(const std::string &path) {
+    if (path.empty()) {
+        return ".";
+    }
+    const bool rooted = path.front() == '/';
+    std::vector<std::string> parts;
+    std::size_t at = 0;
+    while (at <= path.size()) {
+        const std::size_t end = std::min(path.find('/', at), path.size());
+        const std::string part = path.substr(at, end - at);
+        if (part.empty() || part == ".") {
+            // dropped
+        } else if (part == "..") {
+            if (!parts.empty() && parts.back() != "..") {
+                parts.pop_back();
+            } else if (!rooted) {
+                parts.push_back(part);
+            }
+        } else {
+            parts.push_back(part);
+        }
+        at = end + 1;
+    }
+    std::string out;
+    for (const std::string &part : parts) {
+        out += '/';
+        out += part;
+    }
+    if (rooted) {
+        return out.empty() ? "/" : out;
+    }
+    return out.empty() ? "." : out.substr(1);
 }
 
 } // namespace ws
