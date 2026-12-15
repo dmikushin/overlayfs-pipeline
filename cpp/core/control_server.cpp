@@ -1193,7 +1193,22 @@ int serve(const ServerOptions &options) {
                 }
                 const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
                 if (fd >= 0) {
+                    // listen_socket is non-blocking so the accept loop can
+                    // observe stop; Go's accepted UnixConn is blocking. A
+                    // non-blocking reply can return EAGAIN after its first
+                    // short write and leave a client no JSON at all.
+                    const int flags = ::fcntl(fd, F_GETFL);
+                    if (flags >= 0) {
+                        ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                    }
                     write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                    // refuseAll writes before it reads so a client whose send
+                    // races accept can receive 75 instead of EPIPE. Keep this
+                    // fd until the peer supplies its request (bounded by the
+                    // configured request timeout), like daemon.go:641-648.
+                    set_timeout(fd, SO_RCVTIMEO, options.request_timeout_seconds);
+                    char ignored = 0;
+                    (void)::recv(fd, &ignored, 1, 0);
                     ::close(fd);
                 }
             }
