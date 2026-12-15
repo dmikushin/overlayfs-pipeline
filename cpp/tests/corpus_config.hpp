@@ -33,6 +33,7 @@ inline std::string write_corpus_config(const std::string &root) {
            "  \"log_file\": \"" + root + "/audit.jsonl\",\n"
            "  \"log_max_bytes\": 16777216,\n"
            "  \"log_keep\": 4,\n"
+           "  \"line_max_bytes\": 1024,\n"
            "  \"checkpoint_depth\": 24,\n"
            "  \"min_free_bytes\": 0,\n"
            "  \"default_reservation_bytes\": 1073741824,\n"
