@@ -137,6 +137,11 @@ private:
 
 enum class Level { Debug, Info, Warn, Error };
 
+/// Go's slog TextHandler record with the daemon carrier. TextHandler formats
+/// time to milliseconds, then writes component/op/invocation/pid before EXTRA.
+std::string slog_daemon_text_line(Level level, std::string_view message, std::string_view invocation,
+                                  int pid, std::string_view extra = {});
+
 /// One attribute of a record. A list is an argv/args value: the audit line
 /// gets the redacted group, the argv file gets the full list.
 struct Attr {

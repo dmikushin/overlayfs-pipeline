@@ -798,6 +798,9 @@ TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
     ASSERT_GE(idle, 0);
     char first[256] {};
     ASSERT_GT(::read(idle, first, sizeof first), 0);
+    // Go's signal goroutine logs SIGHUP but does not cancel refuseAll: it
+    // continues to own the listener and refuses the next client.
+    ASSERT_EQ(::kill(server.pid(), SIGHUP), 0) << std::strerror(errno);
     const SocketReply next = request_reply(sock, f.root, {"status"});
     EXPECT_EQ(next.exit, 75);
     EXPECT_NE(next.error.find("state format 2 is not supported by this release"), std::string::npos) << next.error;
@@ -870,6 +873,24 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     Started server;
     ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
                              log, ready, false));
+    // Race only after listen_socket has bound the path, the same boundary as
+    // startrace: a signal before exec would exercise the test child's default
+    // disposition rather than the daemon handler.
+    bool bound = false;
+    for (int i = 0; i < 200; ++i) {
+        if (::access(sock.c_str(), F_OK) == 0) {
+            bound = true;
+            break;
+        }
+        ::usleep(5000);
+    }
+    ASSERT_TRUE(bound);
+    // HUP races the initial start attempt before the test waits for its first
+    // refusal. The old shared-pipe implementation stopped the starter here;
+    // Go's signal goroutine leaves runStart alive.
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_EQ(::kill(server.pid(), SIGHUP), 0) << std::strerror(errno);
+    }
     // startGate has four states. The recorded oracle is the initial running
     // attempt, but its scheduling is deliberately unconstrained by Go. Wait
     // for the deterministic state after this failed attempt instead: Go
@@ -900,6 +921,11 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     expected_before.replace(work_at, recorded_root.size(), dir.path());
     EXPECT_EQ(normalize_startgate(before.error), expected_before)
         << "reply error=" << before.error << "\nserver log:\n" << log.take();
+    // The main signal loop must consume HUP without cancelling the start
+    // attempt; the repaired root's next attempt still writes readiness.
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_EQ(::kill(server.pid(), SIGHUP), 0) << std::strerror(errno);
+    }
     ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
     ASSERT_TRUE(::mkdir(f.s("root").c_str(), 0700) == 0) << std::strerror(errno);
     SocketReply after;

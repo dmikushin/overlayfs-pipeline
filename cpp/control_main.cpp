@@ -46,7 +46,9 @@ int main(int argc, char **argv) {
             }
             return ws::commands::run_folder_unit(mode, args, argv[0]);
         }
-        if (ws::commands::domain_command(mode) || ws::request::handles(mode)) {
+        const bool daemon_request = std::getenv("BUILD_SNAPSHOTTER_REQUEST") != nullptr;
+        if (ws::commands::domain_command(mode) || mode == "folder" ||
+            (mode == "project" && daemon_request) || ws::request::handles(mode)) {
             // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
             // command and every following word intact while adapting only the
             // request_main entry marker; in particular, -config is part of the
@@ -130,6 +132,10 @@ int main(int argc, char **argv) {
     }
     if (options.socket_path.empty()) {
         std::fprintf(stderr, "control: --control PATH is required\n");
+        return 2;
+    }
+    if (options.config_path.empty()) {
+        std::fprintf(stderr, "control: --config FILE is required\n");
         return 2;
     }
     return ws::control::serve(options);

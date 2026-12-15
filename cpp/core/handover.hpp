@@ -132,6 +132,7 @@ std::string sha256_hex(std::string_view bytes);
 
 struct ServeOptions {
     std::string socket_path;
+    std::string state_path;
     /// Touched after listen, so a driver connects to a bound socket. Empty: none.
     std::string ready_path;
     /// argv of this process, argv[0] included. The successor is exec'd with it.
