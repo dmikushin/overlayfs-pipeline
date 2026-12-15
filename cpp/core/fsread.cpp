@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 
+#include "core/control_config.hpp"
 #include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
@@ -311,49 +312,60 @@ std::expected<FormatReply, std::string> read_format_bounded(const std::string &c
 
 int main() {
     const std::string input = stdin_text();
+    if (input.empty()) {
+        write_all(STDERR_FILENO, "fs-read: read the request on stdin: EOF\n");
+        return 2;
+    }
     auto request = json::parse(input);
     if (!request || !request->is_object()) {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: invalid character\n");
+        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + (request ? "json: cannot unmarshal" : request.error()) + "\n");
         return 2;
     }
-    const json::Value *group = request->field("group");
-    const json::Value *path = request->field("config_path");
-    if (group == nullptr || group->kind() != json::Value::Kind::String || path == nullptr ||
-        path->kind() != json::Value::Kind::String) {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: invalid character\n");
+    const json::Value *group_value = request->field("group");
+    const json::Value *path_value = request->field("config_path");
+    if (group_value == nullptr || group_value->kind() != json::Value::Kind::String || path_value == nullptr ||
+        path_value->kind() != json::Value::Kind::String) {
+        write_all(STDERR_FILENO, "fs-read: read the request on stdin: json: cannot unmarshal object into Go value of type engine.fsReadRequest\n");
         return 2;
     }
+    const std::string &group = group_value->str();
+    const std::string &path = path_value->str();
     const json::Value *config = request->field("config");
     std::string state;
-    if (config != nullptr && config->is_object()) {
-        if (const json::Value *configured_state = config->field("state"); configured_state != nullptr &&
-            configured_state->kind() == json::Value::Kind::String) {
-            state = configured_state->str();
+    if (config != nullptr) {
+        if (!config->is_object() && !config->is_null()) {
+            const std::string type = config->kind() == json::Value::Kind::Int ? "number" : "string";
+            write_all(STDERR_FILENO, "fs-read: parse the config on stdin: json: cannot unmarshal " + type + " into Go value of type engine.Config\n");
+            return 2;
+        }
+        if (config->is_object()) {
+            if (const json::Value *configured_state = config->field("state"); configured_state != nullptr &&
+                configured_state->kind() == json::Value::Kind::String) state = configured_state->str();
         }
     }
 
     json::Value value = json::Value::null();
     std::string error;
     bool refusal = false;
-    if (group->str() == "config") {
-        FILE *file = std::fopen(path->str().c_str(), "rb");
+    if (group == "config") {
+        FILE *file = std::fopen(path.c_str(), "rb");
         std::string bytes;
         if (file == nullptr) {
-            error = "config loader: read " + path->str() + ": open " + path->str() + ": " + go_errno(errno);
+            error = "config loader: read " + path + ": open " + path + ": " + go_errno(errno);
         } else {
             char buf[4096];
             for (;;) {
                 const std::size_t n = std::fread(buf, 1, sizeof buf, file);
                 bytes.append(buf, n);
                 if (n < sizeof buf) {
-                    if (std::ferror(file)) error = "read " + path->str() + ": read " + path->str() + ": " + go_errno(errno);
+                    if (std::ferror(file)) error = "read " + path + ": read " + path + ": " + go_errno(errno);
                     break;
                 }
             }
             std::fclose(file);
         }
         value = json::Value::string(bytes);
-    } else if (group->str() == "format") {
+    } else if (group == "format") {
         const std::string format_path = state.empty() ? "format_version" : state + "/format_version";
         FILE *file = std::fopen(format_path.c_str(), "rb");
         if (file == nullptr) {
@@ -392,7 +404,7 @@ int main() {
             std::fclose(file);
         }
     } else {
-        write_all(STDERR_FILENO, "fs-read: unknown group \"" + group->str() + "\"\n");
+        write_all(STDERR_FILENO, "fs-read: unknown group \"" + group + "\"\n");
         return 2;
     }
     std::string reply = "{\"value\":" + value.dump();
