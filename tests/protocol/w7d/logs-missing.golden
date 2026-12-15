@@ -1,11 +1,11 @@
-argv: logs 000000000000
+argv: logs 5f5f5f5f5f5f
 fds: stdin stdout stderr
 quiet: false
 framing: 
-reply.request: <request-id>
+reply.request: 0123456789ab
 reply.exit: 1
 reply.error: 
 stdout: 
 stderr: |
-  workspaced: request <request-id> (explain: workspaced explain <request-id>)
-  time=<time> level=ERROR msg="logs: no audit record of request <request-id> in <tmpdir>/f/audit.jsonl and no transcript (open <tmpdir>/f/requests/000000000000.log: no such file or directory)" component=workspaced op=logs request=<request> invocation=<invocation> pid=<pid> exit=1
+  workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)
+  time=<time> level=ERROR msg="logs: no audit record of request 0123456789ab in <tmpdir>/f/audit.jsonl and no transcript (open <tmpdir>/f/requests/5f5f5f5f5f5f.log: no such file or directory)" component=workspaced op=logs request=0123456789ab invocation=<invocation> pid=<pid> exit=1

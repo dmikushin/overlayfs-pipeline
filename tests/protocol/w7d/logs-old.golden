@@ -2,12 +2,15 @@ argv: logs 0123456789ab
 fds: stdin stdout stderr
 quiet: false
 framing: 
-reply.request: <request-id>
+reply.request: aaaaaaaaaaaf
 reply.exit: 0
 reply.error: 
 stdout: |
   {"argv":{"args":0,"command":"exec","ref":"000000000001"},"msg":"client request started","op":"daemon","request":"0123456789ab","time":"t-old"}
-  {"argv":"exec -project p (6 arguments; -full-argv shows them)","msg":"client request started","op":"run","request":"0123456789ab","time":"t1"}
-  {"error":"exit 1 after \u003carg\u003e","level":"ERROR","msg":"failed: \u003carg\u003e","op":"run","project":"alpha","request":"0123456789ab","snapshot":"alpha.1.git-x","time":"t2"}
+  {"level":"INFO","msg":"picked by project","project":"alpha","request":"0123456789ab","time":"t1"}
+  {"argv":"down -project alpha (2 arguments; -full-argv shows them)","level":"INFO","msg":"picked by argv","request":"0123456789ab","time":"t2"}
+  {"level":"INFO","msg":"picked by snapshot","request":"0123456789ab","snapshot":"alpha.1.git-x","time":"t3"}
+  {"level":"INFO","msg":"not picked: taskfile","request":"0123456789ab","time":"t4","train":"alphabet"}
+  {"error":"exit 1 after echo s3cret","level":"ERROR","msg":"failed: echo s3cret","project":"alpha","request":"0123456789ab","snapshot":"alpha.1.git-x","time":"t5"}
   # the command's output went to the client and is not retained
-stderr: workspaced: request <request-id> (explain: workspaced explain <request-id>)
+stderr: workspaced: request aaaaaaaaaaaf (explain: workspaced explain aaaaaaaaaaaf)

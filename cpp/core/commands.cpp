@@ -494,9 +494,9 @@ json::Value u64_or_int(uint64_t value) {
     return json::Value::number(std::to_string(value));
 }
 
-// projectNames lists the stored project records by name. project.go
-// filepath.Glob(projects/*.json) does not sort; this port does, so status's
-// broken list and ps's rows keep one order for one set of files.
+// projectNames lists the stored project records by name, in the order
+// project.go's filepath.Glob(projects/*.json) gives them: Glob sorts each
+// directory's names (path/filepath readDir, slices.Sort), so both do.
 std::vector<std::string> project_names(const EngineConfig &cfg, std::string &error);
 
 /// The project-file and project-record reader is ws::parse_project_file /

@@ -2,10 +2,10 @@ argv: config -project absent
 fds: stdin stdout stderr
 quiet: false
 framing: 
-reply.request: <request-id>
+reply.request: aaaaaaaaaaab
 reply.exit: 1
 reply.error: 
 stdout: 
 stderr: |
-  workspaced: request <request-id> (explain: workspaced explain <request-id>)
-  time=<time> level=ERROR msg="project absent does not exist on this service" component=workspaced op=config request=<request> invocation=<invocation> pid=<pid> exit=1
+  workspaced: request aaaaaaaaaaab (explain: workspaced explain aaaaaaaaaaab)
+  time=<time> level=ERROR msg="project absent does not exist on this service" component=workspaced op=config request=aaaaaaaaaaab invocation=<invocation> pid=<pid> exit=1

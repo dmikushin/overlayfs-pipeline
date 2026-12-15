@@ -2,12 +2,11 @@ argv: logs abababababab
 fds: stdin stdout stderr
 quiet: false
 framing: 
-reply.request: <request-id>
+reply.request: aaaaaaaaaaa0
 reply.exit: 0
 reply.error: 
 stdout: |
-  {"msg":"served","project":"alpha","request":"abababababab","time":"t4"}
   # transcript <tmpdir>/f/requests/abababababab.log
   time=<time> level=INFO msg="started" component=workspaced op=exec
   the tool said echo s3cret twice, echo s3cret
-stderr: workspaced: request <request-id> (explain: workspaced explain <request-id>)
+stderr: workspaced: request aaaaaaaaaaa0 (explain: workspaced explain aaaaaaaaaaa0)

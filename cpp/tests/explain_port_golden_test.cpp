@@ -68,12 +68,17 @@ struct Fixture {
         write_text(dir + "/audit.jsonl.3",
                    R"({"time":"t-old","request":"0123456789ab","msg":"client request started","op":"daemon","argv":{"command":"exec","args":0,"ref":"000000000001"}})" "\n",
                    0640);
+        // One line per selection rule of mentionsProject (git_source.go):
+        // `project`, an old inline argv's -project pair, a snapshot prefix of
+        // the project, and one record that names it by none of them.
         write_text(dir + "/audit.jsonl",
-                   R"({"time":"t1","request":"0123456789ab","msg":"client request started","op":"run","argv":["exec","-project","p","--","sh","-c","echo s3cret"]})" "\n"
-                   R"({"time":"t2","request":"0123456789ab","op":"run","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x"})" "\n"
-                   R"({"time":"t3","request":"fedcba987654","msg":"client request started","op":"daemon","argv":{"command":"status","args":0,"ref":"000000000002"}})" "\n"
+                   R"({"time":"t1","level":"INFO","msg":"picked by project","project":"alpha","request":"0123456789ab"})" "\n"
+                   R"({"time":"t2","level":"INFO","msg":"picked by argv","argv":["down","-project","alpha"],"request":"0123456789ab"})" "\n"
+                   R"({"time":"t3","level":"INFO","msg":"picked by snapshot","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
+                   R"({"time":"t4","level":"INFO","msg":"not picked: taskfile","train":"alphabet","request":"0123456789ab"})" "\n"
+                   R"({"time":"t5","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x","request":"0123456789ab"})" "\n"
                    "{not json\n"
-                   R"({"time":"t4","request":"abababababab","msg":"served","project":"alpha"})" "\n",
+                   R"({"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"})" "\n",
                    0640);
         write_text(dir + "/requests/abababababab.log",
                    "time=2026-12-14T08:00:00Z level=INFO msg=\"started\" component=workspaced op=exec\n"
@@ -186,23 +191,17 @@ std::vector<std::string> split_lines(const std::string &text) {
 /// The recording daemon's request id: the 12-hex value after "request=" in
 /// the golden's stderr (every record of the request carries it).
 std::string golden_request_id(const std::string &golden_in) {
-    // The recording daemon's id: 12 hex after an attribute " request=" or
-    // after the banner's "request " / "explain ".
-    std::string id;
-    for (const std::string &mark : {std::string(" request="), std::string("request "), std::string("explain ")}) {
-        std::size_t at = 0;
-        while ((at = golden_in.find(mark, at)) != std::string::npos) {
-            const std::size_t begin = at + mark.size();
-            ++at;
-            if (begin + 12 > golden_in.size()) {
-                break;
-            }
-            id = golden_in.substr(begin, 12);
-            if (std::all_of(id.begin(), id.end(), [](char c) {
-                    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                })) {
-                return id;
-            }
+    // The recording daemon's id: reply.request's value, which readAudit's
+    // records and the banner both carry.
+    for (const std::string &line : split_lines(golden_in)) {
+        if (!line.starts_with("reply.request: ")) {
+            continue;
+        }
+        const std::string id = line.substr(15);
+        if (id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            })) {
+            return id;
         }
     }
     return {};
@@ -353,6 +352,7 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         {"config-empty", "aaaaaaaaaaac"},          {"config-project-stored", "aaaaaaaaaaad"},
         {"logs-missing", "aaaaaaaaaaae"},          {"logs-old", "aaaaaaaaaaaf"},
         {"logs-transcript", "aaaaaaaaaaa0"},       {"logs-full-argv", "aaaaaaaaaaa1"},
+        {"logs-project", "aaaaaaaaaaa2"},
     };
     int equal = 0;
     for (const auto &[name, request_id] : cases) {
@@ -377,7 +377,9 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         // The golden holds the recording daemon's own request id: blank it
         // too, or it survives beside this child's.
         const std::string golden_id = golden_request_id(golden);
-        std::fprintf(stderr, "DBG id=[%s] golden=[%s]\n", golden_id.c_str(), golden.substr(0, 400).c_str());
+        // The recording's id is the run's own value wherever it stands (this
+        // fixture has one record id, 0123456789ab); the id a case looks up
+        // (5f5f5f5f5f5f) is the request's argument and stays.
         std::string golden_text = golden;
         for (std::size_t at = 0; !golden_id.empty() && (at = golden_text.find(golden_id, at)) != std::string::npos;) {
             golden_text.replace(at, golden_id.size(), "<request-id>");

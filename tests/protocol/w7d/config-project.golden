@@ -2,11 +2,11 @@ argv: config -project alpha
 fds: stdin stdout stderr
 quiet: false
 framing: 
-reply.request: <request-id>
+reply.request: aaaaaaaaaaaa
 reply.exit: 0
 reply.error: 
 stdout: |
   version: 1
   project: alpha
   path: <tmpdir>/src/alpha
-stderr: workspaced: request <request-id> (explain: workspaced explain <request-id>)
+stderr: workspaced: request aaaaaaaaaaaa (explain: workspaced explain aaaaaaaaaaaa)
