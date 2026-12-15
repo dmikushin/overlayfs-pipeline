@@ -6,6 +6,7 @@
 // TestFolderShadowBoundaryIsThePublishedTip.
 
 #include "core/folder_rechain.hpp"
+#include "core/folder_gitstate.hpp"
 #include "core/folder_shadow.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
@@ -578,6 +579,36 @@ std::string mk_commit(const std::string &canon, const std::string &scratch,
         args.push_back(p);
     }
     return git_id(canon, args);
+}
+
+TEST(GitState, RepoRunnerReadsStashNotesAndHelpers) {
+    ws::test::TempDir dir;
+    const std::string repo = dir("repo.git");
+    const std::string canon = dir("canon.git");
+    std::filesystem::create_directories(repo);
+    std::filesystem::create_directories(canon);
+    git_id(repo, {"init", "-q", "--bare"});
+    git_id(canon, {"init", "-q", "--bare"});
+    const std::string commit = mk_commit(repo, dir.path(), {{"a", "100644", "A\n"}}, "state", {});
+    const std::string note = mk_commit(repo, dir.path(), {{"note", "100644", "N\n"}}, "note", {});
+    git_id(repo, {"update-ref", "HEAD", commit});
+    git_id(repo, {"update-ref", "refs/stash", commit});
+    git_id(repo, {"update-ref", "refs/notes/test", note});
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = repo;
+    folder.git->canonical = canon;
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, repo, {}, repo + "/objects", {canon + "/objects"}};
+    EXPECT_EQ(state.rev("HEAD"), commit);
+    EXPECT_EQ(state.stash(), std::vector<std::string>({commit}));
+    EXPECT_EQ(state.notes(), std::vector<std::string>({note}));
+    EXPECT_EQ(ws::git_state_unique_strings({"", commit, note, commit}), std::vector<std::string>({commit, note}));
+    EXPECT_EQ(ws::git_state_first_n(commit, 12), commit.substr(0, 12));
+    EXPECT_EQ(ws::git_state_waiting("objects of refs (deadbeef)"),
+              "objects of refs (deadbeef): not in the service's repositories (the shadow repository, the canonical objects); "
+              "the engine does not read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)");
 }
 
 TEST(FolderShadow, ExcludesPublishedLineNotTheBase) {
