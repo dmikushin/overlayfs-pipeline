@@ -12,6 +12,7 @@
 
 #include "core/archive_transient.hpp"
 #include "core/handover.hpp"
+#include "core/killpoint.hpp"
 #include "core/mount_worker.hpp"
 #include "core/path_util.hpp"
 #include "core/snapshot_chain.hpp"
@@ -127,6 +128,7 @@ std::expected<ArchiveResult, IoError> archive_snapshot(const Layout &layout, Sna
     if (!digest) {
         return std::unexpected(digest.error());
     }
+    WS_KILL_POINT("archive-partial");
     if (::link(partial.c_str(), std::string(output).c_str()) != 0) {
         return std::unexpected(error(errno, "archive: publish " + std::string(output) + ": " + go_errno_text(errno)));
     }
