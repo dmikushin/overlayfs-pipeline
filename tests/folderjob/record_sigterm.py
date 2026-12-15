@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Record Go and C++ folder-job SIGTERM behaviour in delegated transient scopes.
+
+Each case is a real `folder-job -id fj` rechain.  Its configured FUSE executable
+is a fixture program that starts a TERM-ignoring child and grandchild, then stays
+alive.  The job therefore has real descendants when the recorder sends SIGTERM.
+The recorder creates only its own systemd --user --scope and signals only the
+job PID written by its scope wrapper.
+
+The output JSON has measured exit status, stderr, elapsed signal-to-exit time,
+and the fixture PIDs' post-exit /proc existence.  The records for Go and C++
+are comparable after volatile PIDs and paths are normalized by `compare`.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run(command, *, cwd=None, env=None):
+    return subprocess.run(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+
+
+def wait_for(path, process):
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        if process.poll() is not None:
+            raise RuntimeError(f"scope command exited before {path.name}: {process.stderr.read()}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"fixture did not create {path}")
+        time.sleep(0.01)
+
+
+def make_fixture(work):
+    state = work / "state"
+    folders = state / "folders"
+    root = work / "root"
+    projects = work / "projects"
+    control = work / "run" / "svc" / "control.sock"
+    store = root / "folders" / "fj"
+    repo = work / "private" / "folders" / "fj.git"
+    empty_hooks = work / "hooks"
+    shadow = work / "private" / "shadows" / "fj.git"
+    for directory in (folders, root, projects, control.parent, store / "upper", store / "work", store / "trash", empty_hooks, repo, shadow):
+        directory.mkdir(parents=True, exist_ok=True)
+    run(["git", "init", "-q", str(repo)])
+    run(["git", "-C", str(repo), "config", "user.email", "folderjob@example"])
+    run(["git", "-C", str(repo), "config", "user.name", "folderjob"])
+    (repo / "file").write_text("fixture\n")
+    run(["git", "-C", str(repo), "add", "file"])
+    run(["git", "-C", str(repo), "commit", "-q", "-m", "fixture"])
+    base = run(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
+    lower = work / "lower"
+    lower.mkdir()
+    started = work / "started"
+    children = work / "children"
+    fuse = work / "fuse"
+    fuse.write_text("#!/bin/sh\n"
+                    "set -eu\n"
+                    "trap '' TERM INT\n"
+                    f"child_file={children}\n"
+                    "( trap '' TERM INT; ( trap '' TERM INT; exec sleep 600 ) & grand=$!; printf '%s\\n' \"$grand\" > \"$child_file\"; wait \"$grand\" ) & child=$!\n"
+                    "printf '%s\\n' \"$child\" >> \"$child_file\"\n"
+                    f"touch {started}\n"
+                    "wait $child\n")
+    fuse.chmod(0o700)
+    record = {
+        "id": "fj", "project": "p", "owner_uid": os.getuid(), "owner_gid": os.getgid(), "kind": "git",
+        "generation": "p.1.git-fixture", "lowers": [str(lower)], "view": "folder-fj", "views": 1,
+        "mount": str(work / "mount"), "parent": str(work / "mount-parent"), "path_in_container": "/workspace",
+        "store": str(store), "max_upper_bytes": 1048576, "trash_max_bytes": 1048576,
+        "created": "2026-12-11T00:00:00Z", "pending": {"op": "rechain", "base": base, "new_lowers": [str(lower)]},
+        "git": {"base": base, "gen_commit": base, "head": base, "repo": str(repo),
+                "repo_parent": str(work / "repo-parent"), "repo_mount": str(work / "repo-mount"),
+                "empty_hooks": str(empty_hooks), "canonical": str(repo), "rechains": 0},
+    }
+    (folders / "fj.json").write_text(json.dumps(record, indent=1) + "\n")
+    project_file = f"version: 1\nproject: p\npath: {work}/project-tree\n"
+    (projects / "p.json").write_text(json.dumps({"file": project_file, "epoch": 1, "down": False}) + "\n")
+    config = {"root": str(root), "socket": str(control), "state": str(state), "view": str(work / "view"),
+              "control": str(control), "projects": str(projects), "fuse_overlayfs": str(fuse), "project_paths": [str(work)],
+              "log_max_bytes": 4096, "log_keep": 1, "checkpoint_depth": 2, "user_quota": "off",
+              "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1,
+              "max_clients": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1,
+              "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1}
+    config_path = work / "config.json"
+    config_path.write_text(json.dumps(config) + "\n")
+    return config_path, started, children
+
+
+def record(side, binary, output):
+    with tempfile.TemporaryDirectory(prefix="folderjob-sigterm-", dir=os.environ.get("OVERLAYFS_PIPELINE_SCRATCH", str(Path.home() / "scratch"))) as raw:
+        work = Path(raw)
+        config, started, children = make_fixture(work)
+        pidfile = work / "job.pid"
+        unit = f"folderjob-sigterm-{uuid.uuid4().hex[:12]}"
+        command = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", "Delegate=yes",
+                   "sh", "-c", "printf '%s\\n' \"$$$$\" > \"$1\"; shift; exec \"$@\"", "sh", str(pidfile),
+                   str(binary), "folder-job", "-config", str(config), "-id", "fj"]
+        env = os.environ | {"FOLDERJOB_STARTED": str(started), "FOLDERJOB_CHILDREN": str(children)}
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            wait_for(pidfile, process)
+            wait_for(started, process)
+            job_pid = int(pidfile.read_text().strip())
+            child_pids = [int(x) for x in children.read_text().split()]
+            before = {pid: Path(f"/proc/{pid}").exists() for pid in child_pids}
+            began = time.monotonic()
+            os.kill(job_pid, signal.SIGTERM)
+            stdout, stderr = process.communicate()
+            elapsed = time.monotonic() - began
+            survivors = [pid for pid in child_pids if Path(f"/proc/{pid}").exists()]
+            payload = {"side": side, "exit": process.returncode, "elapsed_seconds": elapsed, "stdout": stdout,
+                       "stderr": stderr, "children_before": before, "survivors": survivors}
+        except Exception:
+            if process.poll() is None and pidfile.exists():
+                os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
+            stdout, stderr = process.communicate()
+            raise RuntimeError(f"folder-job fixture failed: stdout={stdout!r} stderr={stderr!r}")
+        finally:
+            if process.poll() is None:
+                os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
+                process.communicate()
+        output.write_text(json.dumps(payload, indent=2) + "\n")
+        return payload
+
+
+def normalize(record):
+    text = record["stderr"]
+    for pid in record["children_before"]:
+        text = text.replace(str(pid), "<pid>")
+    return {"exit": record["exit"], "stderr": text, "children_before": sorted(record["children_before"].values()),
+            "survivors": len(record["survivors"]), "timing_bound": 3 <= record["elapsed_seconds"] <= 5.5}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--side", choices=("go", "cpp"), required=True)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--compare", type=Path)
+    args = parser.parse_args()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    observed = record(args.side, args.binary, args.output)
+    if args.compare:
+        reference = json.loads(args.compare.read_text())
+        if normalize(observed) != normalize(reference):
+            raise SystemExit("folder-job SIGTERM record differs from reference")
+    if observed["exit"] != 128 + signal.SIGTERM or observed["survivors"] or not 3 <= observed["elapsed_seconds"] <= 5.5:
+        raise SystemExit("folder-job SIGTERM record violates Go #111 bounds")
+
+if __name__ == "__main__":
+    main()
