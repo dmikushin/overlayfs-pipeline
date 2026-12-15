@@ -3791,18 +3791,30 @@ bool snapshot_name_ok(const std::string &name) {
     return std::regex_match(name, snapshot_name) && !std::regex_search(name, managed_name);
 }
 
-ArchiveHeadroom archive_headroom(const EngineConfig &cfg) {
+std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store) {
     struct statfs fs {};
     ArchiveHeadroom out;
     if (::statfs(cfg.root.c_str(), &fs) != 0) {
-        return out;
+        return std::unexpected(IoError{errno, "space check: statfs " + cfg.root + ": " + go_errno_text(errno)});
     }
     out.fs_avail = static_cast<uint64_t>(fs.f_bavail) * static_cast<uint64_t>(fs.f_bsize);
-    const QuotaSettings quota{cfg.user_quota, 0};
+    const QuotaSettings quota{cfg.user_quota, cfg.quota_bytes};
     const QuotaObservation observation = measure_quota(quota, cfg.root, out.fs_avail, QuotaReads::on_this_host());
+    if (!observation.error.empty()) {
+        return std::unexpected(IoError{observation.refusal ? 0 : EIO, observation.error});
+    }
     out.quota_checked = observation.checked;
     out.quota_limit = observation.limit;
     out.quota_used = observation.used;
+    if (cfg.max_backend_bytes != 0) {
+        auto usage = backend_usage(store);
+        if (!usage) {
+            return std::unexpected(IoError{usage.error().errno_value,
+                                           "space check: backend usage: " + usage.error().text});
+        }
+        out.backend_bytes = *usage;
+        out.backend_known = true;
+    }
     return out;
 }
 
@@ -3832,8 +3844,10 @@ int cmd_archive(const EngineConfig &cfg, const RequestFlagSet &flags) {
         return fail_with(store.error().text);
     }
     const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
+    auto headroom = archive_headroom(cfg, *store);
+    if (!headroom) return archive_restore_error(headroom.error());
     auto archived = archive_snapshot(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, admission,
-                                     archive_headroom(cfg), flags.positional[0], output_path,
+                                     *headroom, flags.positional[0], output_path,
                                      std::chrono::seconds{cfg.lock_timeout_seconds});
     if (!archived) {
         return archive_restore_error(archived.error());
@@ -3868,8 +3882,17 @@ int cmd_restore(const EngineConfig &cfg, const RequestFlagSet &flags) {
         return fail_with(store.error().text);
     }
     const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
+    if (input_path.empty() || input_path.front() != '/') {
+        return archive_restore_error(IoError{EINVAL, "restore requires an absolute -i path"});
+    }
+    struct stat input_info {};
+    if (::stat(input_path.c_str(), &input_info) != 0) {
+        return archive_restore_error(IoError{errno, "restore: stat " + input_path + ": " + go_errno_text(errno)});
+    }
+    auto headroom = archive_headroom(cfg, *store);
+    if (!headroom) return archive_restore_error(headroom.error());
     auto restored = restore_snapshot(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, admission,
-                                     archive_headroom(cfg), flags.positional[0], input_path, set_head, expect,
+                                     *headroom, flags.positional[0], input_path, set_head, expect,
                                      std::chrono::seconds{cfg.lock_timeout_seconds});
     if (!restored) {
         return archive_restore_error(restored.error());
@@ -4140,6 +4163,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.user_quota = source.user_quota;
     cfg.min_free_bytes = source.min_free_bytes;
     cfg.max_backend_bytes = source.max_backend_bytes;
+    cfg.quota_bytes = source.quota_bytes;
     cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
     cfg.log_keep = static_cast<uint64_t>(source.log_keep);
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);

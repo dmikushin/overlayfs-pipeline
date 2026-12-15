@@ -61,6 +61,7 @@ struct EngineConfig {
     int64_t request_timeout_seconds = 0;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
+    uint64_t quota_bytes = 0;
     /// log_max_bytes truncates the audit log and one request transcript (Go's
     /// LogMaxBytes); log_keep is how many rotated logs (and, multiplied by
     /// log_max_bytes, the budget of the request transcripts) the reader walks
