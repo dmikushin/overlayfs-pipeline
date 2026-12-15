@@ -613,6 +613,35 @@ TEST(OverlayBase, RootsAndGenerationFollowTheStore) {
     EXPECT_NE(std::find(roots->begin(), roots->end(), "flat-ov.1.dir-9"), roots->end());
 }
 
+// Go's overlayUp reaches preparePath after receiving and validating the tar.
+// An absent path reaches preparePath as filepath.Clean("") == "."; Openat2
+// opens "/" then ".", therefore its ownership check precedes no absolute-path
+// rejection and preserves "." in the refusal.
+TEST(OverlayBase, MissingPathChecksTheCleanedDotOwnerLikeGo) {
+    ASSERT_NE(::geteuid(), 0u) << "the Go oracle needs a non-root service uid";
+    ws::test::TempDir dir;
+    ws::OverlayConfig cfg = config_of(dir.path());
+    const std::string tar = ustar({{"a.txt", '0', "a"}});
+    const std::string spec = "version: 1\nproject: ov\n";
+    const int sink = ::open(dir("sink").c_str(), O_CREAT | O_RDWR, 0600);
+    ASSERT_GE(sink, 0);
+    const int tar_fd = pipe_of(tar);
+    auto mismatch = ws::receive_overlay_tar(cfg, tar_fd, static_cast<int64_t>(tar.size()), std::string(64, '0'), sink);
+    ::close(tar_fd);
+    ::close(sink);
+    ASSERT_FALSE(mismatch.has_value());
+    const std::string prefix = "overlay create: the tar's sha256 is ";
+    const auto at = mismatch.error().to_string().find(prefix);
+    ASSERT_NE(at, std::string::npos) << mismatch.error().to_string();
+    const std::string sha = mismatch.error().to_string().substr(at + prefix.size(), 64);
+    auto up = ws::overlay_up(cfg, pipe_of(spec), pipe_of(tar), static_cast<int64_t>(tar.size()), sha,
+                             [](const ws::OverlayProject &, std::string_view, int64_t, std::string_view) {
+                                 return std::expected<void, ws::IoError>{};
+                             });
+    ASSERT_FALSE(up.has_value());
+    EXPECT_EQ(up.error().to_string(), "up: path . belongs to uid 0, not to the service");
+}
+
 TEST(OverlayBase, OversizedDeclarationCreatesNothing) {
     ws::test::TempDir dir;
     ws::OverlayConfig cfg = config_of(dir.path());
