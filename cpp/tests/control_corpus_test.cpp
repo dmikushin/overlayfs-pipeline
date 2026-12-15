@@ -185,57 +185,7 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
             }
         }
         s = replace_bounded(s, request, "<request-id>");
-        static const std::set<std::string> volatile_keys{
-            "time", "pid", "daemon_pid", "peer_pid", "child", "seconds", "boot_id", "invocation", "daemon_started",
-            "daemon_uptime_seconds", "started", "used_bytes", "used_inodes", "free_bytes", "free_inodes", "release",
-            "daemon_release", "fs_avail_bytes", "memory_current_bytes", "memory_limit_bytes", "space", "space_breakdown", "quota"};
-        std::function<ws::json::Value(const ws::json::Value &)> normalize_json = [&](const ws::json::Value &value) {
-            if (value.is_object()) {
-                std::vector<std::pair<std::string, ws::json::Value>> fields;
-                for (const auto &[key, child] : value.object()) {
-                    fields.emplace_back(key, volatile_keys.contains(key) ? ws::json::Value::string("<" + key + ">")
-                                                                          : normalize_json(child));
-                }
-                return ws::json::Value::object(std::move(fields));
-            }
-            if (value.is_array()) {
-                std::vector<ws::json::Value> values;
-                for (const auto &child : value.array()) {
-                    values.push_back(normalize_json(child));
-                }
-                return ws::json::Value::array(std::move(values));
-            }
-            return value;
-        };
-        std::string normalized;
-        std::size_t json_begin = 0;
-        while (json_begin <= s.size()) {
-            const std::size_t end = s.find('\n', json_begin);
-            std::string line = s.substr(json_begin, end == std::string::npos ? std::string::npos : end - json_begin);
-            const std::size_t first = line.find_first_not_of(" \t");
-            if (first != std::string::npos) {
-                const std::string trimmed = line.substr(first);
-                if (trimmed.front() == '{' || trimmed.front() == '[') {
-                    if (const auto parsed = ws::json::parse(trimmed)) {
-                        line.replace(first, trimmed.size(), normalize_json(*parsed).dump());
-                    }
-                }
-            }
-            normalized += line;
-            if (end == std::string::npos) {
-                break;
-            }
-            normalized += '\n';
-            json_begin = end + 1;
-        }
-        s = std::move(normalized);
-        for (const auto &[escaped, literal] : std::vector<std::pair<std::string, std::string>>{
-                 {"\\u003c", "<"}, {"\\u003e", ">"}, {"\\u0026", "&"}}) {
-            for (std::size_t at = 0; (at = s.find(escaped, at)) != std::string::npos;) {
-                s.replace(at, escaped.size(), literal);
-                at += literal.size();
-            }
-        }
+        s = ws::test::normalize_corpus_json(std::move(s));
         if (s.find("max_clients_per_uid") != std::string::npos) {
             const std::string uid = "uid " + std::to_string(::getuid());
             for (std::size_t at = 0; (at = s.find(uid, at)) != std::string::npos;) {
