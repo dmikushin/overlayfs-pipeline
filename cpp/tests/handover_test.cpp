@@ -560,20 +560,23 @@ TEST(Handover, ZeroCutAndRecord) {
     const pid_t successor = static_cast<pid_t>(new_pid->integer());
     ASSERT_TRUE(started.add(successor)) << "the handover's successor is not running: " << successor << " " << record;
     Stopped new_server(successor);
-    for (int i = 0; i < 200; ++i) {
-        int status = 0;
-        if (::waitpid(pid, &status, WNOHANG) == pid) {
-            old_server.pid = -1;
-            break;
-        }
-        ::poll(nullptr, 0, 10);
-    }
 
     ::poll(nullptr, 0, 50);
     run.store(false);
     for (std::thread &client : clients) {
         client.join();
     }
+    bool old_exited = false;
+    for (int i = 0; i < 200; ++i) {
+        int status = 0;
+        if (::waitpid(pid, &status, WNOHANG) == pid) {
+            old_server.pid = -1;
+            old_exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            break;
+        }
+        ::poll(nullptr, 0, 10);
+    }
+    EXPECT_TRUE(old_exited) << "the predecessor did not drain and join its connection threads: " << pid;
     const int sent = count.sent.load();
     const int replied = count.replied.load();
     const int refused = count.refused.load();
