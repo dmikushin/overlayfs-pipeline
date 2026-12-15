@@ -1,0 +1,50 @@
+# `run -commit` port plan
+
+## Reference
+
+Go dispatches `run` in `internal/engine/main.go:516-527`: it requires a command
+and `-commit`, validates `commit`, `generation`, and every `protect` name with
+`checkName`, then calls `runBuild`. `runBuild` is in
+`internal/engine/publication.go:160-303`.
+
+The expected command path is:
+
+1. validate command, snapshot names, and destination absence;
+2. retain shared leases for `-protect`, `-generation`, and destination;
+3. admit the build and take the shared maintenance lock;
+4. resolve a physical parent, checkpoint if the chain is too deep, and prepare
+   `build-<id>`;
+5. mount the prepared snapshot and execute the command in its namespace;
+6. restore work directories, abort the active snapshot on every failed path, or
+   commit it to `-commit` after success.
+
+## Inventory at `swarm/RESTORERT` base `6d9b3117`
+
+| Go responsibility | C++ status | Location / next step |
+| --- | --- | --- |
+| `run` flag parsing and dispatch | missing | `commands::request_main` has no `run`; add after independent helpers have a public interface. |
+| `checkName` | missing | port with Go value tests before dispatch. |
+| destination/parent depth resolution | missing | `SnapshotStore::{stat,prepare,commit,remove}` exist; implement `resolve_build` without mounting. |
+| `-protect`, parent, destination leases | partly present | `project_flock` and lease machinery exist in `project.cpp`; the run-specific ownership/cleanup protocol is missing. |
+| admission | partly present | `count_admission` is in `publication.cpp`; pause, space sampling, and maintenance request wiring are not a standalone Go-equivalent `admit` yet. |
+| active snapshot prepare/commit/abort | primitives present | `SnapshotStore::{prepare,commit,remove}` exist; compose only after execution becomes available. |
+| checkpoint | absent | Go `checkpoint` is out of the independently runnable subset. |
+| audit/log records | primitives present | audit and request logging exist; exact `runBuild` records require the run execution path. |
+| snapshot mount and command execution | unavailable on main | `swarm/ARCH` owns `cpp/core/mount_worker.{hpp,cpp}` (not landed). Its public interface is `run_mount_worker(target, snapshot, argv)`. |
+| `build-exec-gate` | independently port-able | Go `main.go:1077-1096`: fd 3 byte gate then exec. Its meaningful success path is exercised by ARCH's mount worker; unit refusal/argument cases can be ported now. |
+
+## Ordered testable steps
+
+1. `check_name` and `resolve_build`: Go-recorded table tests including reserved
+   names, duplicate destination, missing/non-committed parent, flat checkpoint,
+   and checkpoint-depth boundary. These do not need a namespace.
+2. `build-exec-gate`: Go-recorded usage and closed-gate refusal tests. The
+   successful exec handoff test is deferred until `swarm/ARCH` lands because the
+   worker owns fd 3 and namespace entry.
+3. After `swarm/ARCH` lands, compose preparation, worker execution, abort and
+   commit as `runBuild`; then expose `run` dispatch and test the source seed
+   request path.
+
+No direct filesystem checkout substitutes for Go's `run -commit`: Go materializes
+inside the snapshot mount and its namespace, so doing that on the host would add
+a mechanism the reference does not have.
