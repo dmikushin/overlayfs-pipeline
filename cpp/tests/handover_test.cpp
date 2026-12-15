@@ -691,7 +691,7 @@ TEST(Handover, GoDaemonHandsToCpp) {
     // file holds its stdin, stdout and stderr, so the daemon never holds
     // ctest's output pipe.
     //
-    // A started Go daemon logs both "serving" from cmd/workspaced/main.go:851
+    // A started Go daemon logs both "serving" from internal/engine/main.go:851
     // and "daemon listening" from internal/engine/daemon.go:797. The test
     // waits for the latter because the handover goroutine requires its plugin
     // server to have started successfully.
@@ -920,7 +920,12 @@ TEST(Handover, BadReleaseKeepsServing) {
         write_file(binary, bytes);
     }
     ::chmod(binary.c_str(), 0755);
-    write_file(release + "/SHA256SUMS", std::string(64, '0') + "  workspaced\n");
+    // Keep the first handover in check_release while SIGUSR2 is sent again.
+    // Its reader holds this FIFO's inode; replacing the pathname before closing
+    // the writer makes the first attempt consume the bad checksum and the
+    // buffered retry consume the good regular file.
+    const std::string sums = release + "/SHA256SUMS";
+    ASSERT_EQ(::mkfifo(sums.c_str(), 0600), 0) << std::strerror(errno);
     std::filesystem::create_directory_symlink(release, dir.walk("p") + "/current");
     // dir("run"), created for its mode: the plugin socket's parent.
     std::filesystem::create_directories(dir("run"));
@@ -932,30 +937,45 @@ TEST(Handover, BadReleaseKeepsServing) {
     Stopped server(pid);
     ASSERT_TRUE(wait_file(ready, 3000)) << slurp(dir("server.log"));
     ASSERT_EQ(::kill(pid, SIGUSR2), 0);
-    ASSERT_TRUE(wait_file(sock + ".handover", 5000));
-    const std::string record = slurp(sock + ".handover");
-    EXPECT_NE(record.find("\"outcome\":\"failed: "), std::string::npos) << record;
-    EXPECT_EQ(record.find("\"new_pid\""), std::string::npos) << record;
-    ClientCount count;
-    // No cut assertion: one_request adds the refusal to cut and to refused, so
-    // the refusal of a failed handover reads as a cut (run3.log measured cut=1
-    // with this request failing; the one below succeeded).
-    EXPECT_TRUE(one_request(sock, count));
-    EXPECT_EQ(count.refused.load(), 0);
-
-    // The failed handover's thread has returned, so Go's handover goroutine
-    // accepts a later SIGUSR2. Repair the selected release and prove that the
-    // next signal writes a successful record, starts its successor, and ends
-    // this predecessor.
-    write_file(release + "/SHA256SUMS", ws::handover::sha256_hex(slurp(binary)) + "  workspaced\n");
-    ASSERT_EQ(::unlink((sock + ".handover").c_str()), 0) << std::strerror(errno);
+    // Wait until the first handover is inside check_release, then queue its
+    // one permitted retry before its failure record can exist.
+    int fifo_writer = -1;
+    for (int i = 0; i < 500 && fifo_writer < 0; ++i) {
+        fifo_writer = ::open(sums.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fifo_writer < 0 && errno == ENXIO) {
+            ::poll(nullptr, 0, 10);
+            continue;
+        }
+    }
+    ASSERT_GE(fifo_writer, 0) << std::strerror(errno);
     ASSERT_EQ(::kill(pid, SIGUSR2), 0);
+    ASSERT_EQ(::write(fifo_writer, std::string(64, '0').data(), 64), 64) << std::strerror(errno);
+    ASSERT_EQ(::unlink(sums.c_str()), 0) << std::strerror(errno);
+    write_file(sums, ws::handover::sha256_hex(slurp(binary)) + "  workspaced\n");
+    ASSERT_EQ(::close(fifo_writer), 0) << std::strerror(errno);
+    // The failure record is the completion barrier: only after it exists may
+    // the C++ accept loop observe and start the queued retry.
     ASSERT_TRUE(wait_file(sock + ".handover", 5000)) << slurp(dir("server.log"));
-    const std::string repaired_record = slurp(sock + ".handover");
+
+    std::string repaired_record;
+    bool retried = false;
+    for (int i = 0; i < 500 && !retried; ++i) {
+        if (::access((sock + ".handover").c_str(), R_OK) == 0) {
+            repaired_record = slurp(sock + ".handover");
+            auto record = ws::json::parse(repaired_record);
+            retried = record && record->is_object() && record->field("outcome") != nullptr &&
+                      record->field("outcome")->str() == "handed over";
+        }
+        if (!retried) {
+            ::poll(nullptr, 0, 10);
+        }
+    }
+    ASSERT_TRUE(retried) << slurp(dir("server.log")) << " record=" << repaired_record;
     auto repaired = ws::json::parse(repaired_record);
     ASSERT_TRUE(repaired) << repaired.error() << " body=" << repaired_record;
     ASSERT_TRUE(repaired->is_object());
-    ASSERT_EQ(repaired->field("outcome")->str(), "handed over") << repaired_record;
+    EXPECT_NE(slurp(dir("server.log")).find("handover failed; this daemon keeps serving"), std::string::npos)
+        << "the first handover did not fail";
     const ws::json::Value *new_pid = repaired->field("new_pid");
     ASSERT_TRUE(new_pid != nullptr && new_pid->kind() == ws::json::Value::Kind::Int) << repaired_record;
     const pid_t successor = static_cast<pid_t>(new_pid->integer());
