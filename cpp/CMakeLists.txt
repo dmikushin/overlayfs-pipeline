@@ -179,6 +179,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_config.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_sweep.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/commands_ops.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/handover.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
@@ -293,17 +294,17 @@ endif()
 # owner's rule: /tmp is RAM-backed tmpfs, swept hourly). ws::test::TempDir
 # reads it and refuses to make a dir without it (tests/support.hpp).
 #
-# <scratch>/t/<config>-<8 hex of the build root>, never under the build
+# /dev/shm/ovp-t/<config>-<8 hex of the build root>, never under the build
 # directory: a test binds a control socket under its temp dir and
 # sockaddr_un.sun_path holds 107 bytes, which a build root as short as
 # swarm/tmpx/build already broke at 107 for testhooks (2026-12-14). The scratch
-# root is the one WS_FUSE_BIN is resolved against, and cpp/run-tests.sh computes
-# this same value, creates the directory and removes it after the run.
-if(DEFINED ENV{OVERLAYFS_PIPELINE_SCRATCH} AND NOT "$ENV{OVERLAYFS_PIPELINE_SCRATCH}" STREQUAL "")
-    set(_ws_tmp_scratch "$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
-else()
-    set(_ws_tmp_scratch "${CMAKE_CURRENT_SOURCE_DIR}/../.scratch")
-endif()
+# disk's fsyncs stalled for seconds under parallel load: on this host,
+# DaemonRecovery.ServeStartSweepsTheLeftoversAndAnswersStatus timed out its
+# 10-second server start after 14 seconds there, but passed in 20 ms on tmpfs.
+# Keep WS_FUSE_BIN on its scratch root; only test-temporary state belongs in this
+# short tmpfs root. cpp/run-tests.sh computes this same value, creates its
+# directory empty and removes it after the run.
+#
 # The absolute parent path with its leading slash: run-tests.sh hashes exactly
 # this string. A split/join on "/" dropped the leading slash and the two hashes
 # disagreed (TMPX review, 2026-12-14).
@@ -311,7 +312,7 @@ get_filename_component(_ws_build_config "${CMAKE_BINARY_DIR}" NAME)
 get_filename_component(_ws_build_root "${CMAKE_BINARY_DIR}" DIRECTORY)
 string(SHA1 _ws_build_hex "${_ws_build_root}")
 string(SUBSTRING "${_ws_build_hex}" 0 8 _ws_build_hex)
-set(WS_TEST_TMPDIR "${_ws_tmp_scratch}/t/${_ws_build_config}-${_ws_build_hex}")
+set(WS_TEST_TMPDIR "/dev/shm/ovp-t/${_ws_build_config}-${_ws_build_hex}")
 message(STATUS "wscore: test TMPDIR ${WS_TEST_TMPDIR}")
 # The directory itself is made here rather than by a test that runs first,
 # because ctest's own tests (CTest.NoTmpdirFailsWhenAsked) need it to exist too
