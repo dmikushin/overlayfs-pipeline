@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -80,6 +81,14 @@ std::string normalize_time(std::string text) {
             text.replace(at + key.size(), value_end - at - key.size(), "<value>");
             at += key.size() + sizeof("<value>") - 1;
         }
+    }
+    // os.CreateTemp chooses a random decimal suffix; compare the operation and
+    // path shape, not independent random names.
+    for (std::size_t at = 0; (at = text.find(".paused-", at)) != std::string::npos;) {
+        std::size_t end = at + sizeof(".paused-") - 1;
+        while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end]))) ++end;
+        text.replace(at, end - at, ".paused-<random>");
+        at += sizeof(".paused-<random>") - 1;
     }
     return text;
 }
@@ -185,5 +194,51 @@ TEST_F(OperatorCommandsGo, GenerationRefusesNewerState) { equal_with_format("gen
 TEST_F(OperatorCommandsGo, ProjectRefusesNewerState) { equal_with_format("project"); }
 TEST_F(OperatorCommandsGo, ProjectStopsConfigScanAtDoubleDash) { equal_command("project", {"--", "-config"}); }
 TEST_F(OperatorCommandsGo, ProjectAcceptsThreeDashConfig) { equal_command("project", {"---config"}); }
+TEST_F(OperatorCommandsGo, PauseFormatGatePrecedesPositionals) {
+    ws::test::TempDir dir;
+    equal_command_in(dir, "pause", {"-reason", "x", "-config", config_with_format(dir, 2), "extra"});
+}
+TEST_F(OperatorCommandsGo, ProjectFormatGatePrecedesPositionals) {
+    ws::test::TempDir dir;
+    equal_command_in(dir, "project", {"-config", config_with_format(dir, 2), "extra"});
+}
+TEST_F(OperatorCommandsGo, GenerationFormatGatePrecedesPositionals) {
+    ws::test::TempDir dir;
+    equal_command_in(dir, "generation", {"-config", config_with_format(dir, 2), "extra"});
+}
+TEST_F(OperatorCommandsGo, StateFormatReadDirectory) {
+    ws::test::TempDir dir;
+    const std::string config = config_with_format(dir, 1);
+    ASSERT_EQ(::unlink((dir.path() + "/state/format_version").c_str()), 0);
+    ASSERT_EQ(::mkdir((dir.path() + "/state/format_version").c_str(), 0700), 0);
+    equal_command_in(dir, "check-state", {"-config", config});
+    equal_command_in(dir, "pause", {"-reason", "x", "-config", config});
+}
+TEST_F(OperatorCommandsGo, PauseWriteErrorNamesCreateTempPath) {
+    ws::test::TempDir dir;
+    const std::string config = config_with_format(dir, 1);
+    ASSERT_EQ(::unlink((dir.path() + "/state/format_version").c_str()), 0);
+    ASSERT_EQ(::rmdir((dir.path() + "/state").c_str()), 0);
+    equal_command_in(dir, "pause", {"-reason", "x", "-config", config});
+}
+TEST_F(OperatorCommandsGo, ResumeRemovesEmptyPausedDirectory) {
+    ws::test::TempDir dir;
+    const std::string config = config_with_format(dir, 1);
+    ASSERT_EQ(::mkdir((dir.path() + "/state/paused").c_str(), 0700), 0);
+    equal_command_in(dir, "resume", {"-config", config});
+}
+TEST_F(OperatorCommandsGo, ResumeRefusesNonemptyPausedDirectory) {
+    ws::test::TempDir dir;
+    const std::string config = config_with_format(dir, 1);
+    ASSERT_EQ(::mkdir((dir.path() + "/state/paused").c_str(), 0700), 0);
+    std::ofstream(dir.path() + "/state/paused/item") << "x";
+    equal_command_in(dir, "resume", {"-config", config});
+}
+TEST_F(OperatorCommandsGo, InitFileAncestorNamesFullDirectory) {
+    ws::test::TempDir dir;
+    const std::string root = std::filesystem::canonical(dir.path()).string();
+    std::ofstream(root + "/file") << "x";
+    equal_command_in(dir, "init", {"-config", root + "/config.json", "-root", root + "/file/root", "-socket", root + "/socket", "-state", root + "/state", "-view", root + "/view", "-user-quota", "off", "-min-free-bytes", "0"});
+}
 
 } // namespace

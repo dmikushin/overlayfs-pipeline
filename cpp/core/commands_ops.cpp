@@ -570,6 +570,8 @@ void early_failure(std::string_view message, int code) {
 
 // ---- state format (identity.go readStateFormat, statefmt.go checkState) ---------
 
+std::string go_path_error(std::string_view operation, const std::string &path, int error);
+
 struct FormatRecord {
     int version = 1;
     bool recorded = false;
@@ -590,7 +592,9 @@ FormatRecord read_state_format(const std::string &state) {
         if (read.error() == ENOENT) {
             return out; // format 1, no record
         }
-        out.error = "state format: read " + path + ": " + ovl::sys::stdfs::io_error_text(read.error());
+        // checkStateFormat wraps os.ReadFile's PathError, whose own text also
+        // names the read and path.
+        out.error = "state format: read " + path + ": " + go_path_error("read", path, read.error());
         return out;
     }
     const std::string text =
@@ -819,13 +823,14 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
         early_failure(error, kExitFailure);
         return kExitFailure;
     }
+    if (const auto format_error = check_state_format(cfg); format_error) {
+        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
+        session.failure(*format_error, code);
+        return code;
+    }
     if (!flags.positional.empty()) {
         session.failure(op + " takes no positional arguments", kExitUsage);
         return kExitUsage;
-    }
-    if (const auto format_error = check_state_format(cfg); format_error) {
-        session.failure(*format_error, kExitRefused);
-        return kExitRefused;
     }
     if (pause) {
         if (trim_space(reason).empty()) {
@@ -843,8 +848,10 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
         return 0;
     }
     const std::string path = join_path(cfg.state, "paused");
-    if (auto removed = ovl::sys::stdfs::remove_file(path); !removed && removed.error() != ENOENT) {
-        session.failure("resume: " + go_path_error("remove", path, removed.error()), kExitFailure);
+    // os.Remove unlinks files and removes an empty directory; unlink alone
+    // reports EISDIR where Go resumes admission successfully.
+    if (::remove(path.c_str()) != 0 && errno != ENOENT) {
+        session.failure("resume: " + go_path_error("remove", path, errno), kExitFailure);
         return kExitFailure;
     }
     session.record("INFO", "admission resumed", {});
@@ -940,13 +947,14 @@ int run_project(const std::vector<std::string> &args) {
         early_failure(error, kExitFailure);
         return kExitFailure;
     }
+    if (const auto format_error = check_state_format(cfg); format_error) {
+        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
+        session.failure(*format_error, code);
+        return code;
+    }
     if (!flags.positional.empty()) {
         session.failure("project takes no positional arguments", kExitUsage);
         return kExitUsage;
-    }
-    if (const auto format_error = check_state_format(cfg); format_error) {
-        session.failure(*format_error, kExitRefused);
-        return kExitRefused;
     }
     // projectCommand (project.go:564): no name lists every stored project.
     if (project_flag.empty()) {
@@ -997,13 +1005,14 @@ int run_generation(const std::vector<std::string> &args) {
         early_failure(error, kExitFailure);
         return kExitFailure;
     }
+    if (const auto format_error = check_state_format(cfg); format_error) {
+        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
+        session.failure(*format_error, code);
+        return code;
+    }
     if (!flags.positional.empty()) {
         session.failure("generation takes no positional arguments", kExitUsage);
         return kExitUsage;
-    }
-    if (const auto format_error = check_state_format(cfg); format_error) {
-        session.failure(*format_error, kExitRefused);
-        return kExitRefused;
     }
     auto loaded = load_project(project_config_of(cfg), project_flag);
     if (!loaded) {
@@ -1322,6 +1331,32 @@ std::string config_json(const InitConfig &c) {
 std::expected<void, std::string> mkdir_all_mode(const std::string &path, mode_t mode) {
     if (path.empty()) {
         return std::unexpected(ovl::sys::stdfs::io_error_text(ENOENT));
+    }
+    // os.MkdirAll first stats PATH itself. This matters when an ancestor is a
+    // file: Go reports PATH as "not a directory", rather than reporting that
+    // ancestor's mkdir EEXIST.
+    struct stat target {};
+    if (::stat(path.c_str(), &target) == 0) {
+        if (S_ISDIR(target.st_mode)) {
+            return {};
+        }
+        return std::unexpected(go_path_error("mkdir", path, ENOTDIR));
+    }
+    if (errno != ENOENT) {
+        // os.MkdirAll's initial Stat sees ENOTDIR for an ancestor file, then
+        // starts at the parent and returns the file component's mkdir error.
+        std::string ancestor = path;
+        while (true) {
+            const std::size_t slash = ancestor.rfind('/');
+            if (slash == std::string::npos || slash == 0) {
+                break;
+            }
+            ancestor.resize(slash);
+            if (::stat(ancestor.c_str(), &target) == 0 && !S_ISDIR(target.st_mode)) {
+                return std::unexpected(go_path_error("mkdir", ancestor, ENOTDIR));
+            }
+        }
+        return std::unexpected(go_path_error("mkdir", path, errno));
     }
     std::string partial;
     struct stat st {};
