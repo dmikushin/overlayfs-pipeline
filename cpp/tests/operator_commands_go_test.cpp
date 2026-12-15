@@ -60,10 +60,11 @@ Result invoke(const std::vector<std::string> &words, const std::string &dir, con
 
 std::string normalize_time(std::string text) {
     const std::string key = "time=";
-    for (std::size_t at; (at = text.find(key)) != std::string::npos;) {
+    for (std::size_t at = 0; (at = text.find(key, at)) != std::string::npos;) {
         const std::size_t end = text.find(' ', at);
         if (end == std::string::npos) break;
         text.replace(at + key.size(), end - at - key.size(), "<time>");
+        at += key.size() + sizeof("<time>") - 1;
     }
     return text;
 }
