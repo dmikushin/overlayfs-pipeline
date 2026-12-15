@@ -4,6 +4,7 @@
 #include "core/mount_worker.hpp"
 
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <limits.h>
@@ -203,39 +204,48 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
 int mount_worker_main(int argc, char **argv) {
     // mounted(ctx,args), Go main.go:938: PATH, JSON []Mount, JSON isolation,
     // then command and arguments. archiveSnapshot and restoreSnapshot pass null.
+    int status = 1;
     if (argc < 4 || argv[0][0] != '/') {
         std::fprintf(stderr, "invalid mount-worker arguments\n");
-        return 2;
-    }
-    if (std::string_view(argv[2]) != "null") {
+        status = 2;
+    } else if (std::string_view(argv[2]) != "null") {
         std::fprintf(stderr, "invalid character in isolation JSON\n");
-        return 1;
-    }
-    auto parsed = json::parse(argv[1]);
-    if (!parsed || !parsed->is_array()) {
+    } else if (auto parsed = json::parse(argv[1]); !parsed || !parsed->is_array()) {
         std::fprintf(stderr, "invalid mount JSON\n");
-        return 1;
-    }
-    std::vector<SnapMount> mounts;
-    for (const json::Value &row : parsed->array()) {
-        if (!row.is_object()) return 1;
-        const json::Value *type = row.field("Type");
-        const json::Value *source = row.field("Source");
-        const json::Value *options = row.field("Options");
-        if (type == nullptr || source == nullptr || options == nullptr || type->kind() != json::Value::Kind::String ||
-            source->kind() != json::Value::Kind::String || options->kind() != json::Value::Kind::Array) return 1;
-        SnapMount mount;
-        mount.type = type->str();
-        mount.source = source->str();
-        for (const json::Value &option : options->array()) {
-            if (option.kind() != json::Value::Kind::String) return 1;
-            mount.options.push_back(option.str());
+    } else {
+        std::vector<SnapMount> mounts;
+        bool valid = true;
+        for (const json::Value &row : parsed->array()) {
+            if (!row.is_object()) { valid = false; break; }
+            const json::Value *type = row.field("Type");
+            const json::Value *source = row.field("Source");
+            const json::Value *options = row.field("Options");
+            if (type == nullptr || source == nullptr || options == nullptr || type->kind() != json::Value::Kind::String ||
+                source->kind() != json::Value::Kind::String || options->kind() != json::Value::Kind::Array) {
+                valid = false;
+                break;
+            }
+            SnapMount mount;
+            mount.type = type->str();
+            mount.source = source->str();
+            for (const json::Value &option : options->array()) {
+                if (option.kind() != json::Value::Kind::String) { valid = false; break; }
+                mount.options.push_back(option.str());
+            }
+            if (!valid) break;
+            mounts.push_back(std::move(mount));
         }
-        mounts.push_back(std::move(mount));
+        if (valid) {
+            std::vector<std::string> command;
+            for (int i = 3; i < argc; ++i) command.emplace_back(argv[i]);
+            status = worker(argv[0], mounts, command);
+        }
     }
-    std::vector<std::string> command;
-    for (int i = 3; i < argc; ++i) command.emplace_back(argv[i]);
-    return worker(argv[0], mounts, command);
+    if (status != 0) {
+        std::fputs(slog_text_line("exit status " + std::to_string(status),
+                                  {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
+    }
+    return status;
 }
 
 } // namespace ws
