@@ -209,6 +209,40 @@ TEST(SpaceLoop, DelegationCheckUsesFixturePathsAndGoPidsSentence) {
     EXPECT_EQ(check("memory", "11758\n" + self + "\n541360\n"),
               prefix + "the cgroup also holds pids 11758,541360" + suffix);
     EXPECT_EQ(check("memory", self), "");
+    EXPECT_EQ(read_text(host + "/sys/fs/cgroup" + own + "/cgroup.subtree_control"), "+memory");
+}
+
+// Every setupJobCgroups failure which can be stood up without moving this test
+// process matches Go's fmt.Errorf text. The fixture supplies its own cgroup
+// files, so it does not depend on host delegation.
+TEST(SpaceLoop, DelegationCheckFailureBranchesUseGoText) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    const std::string host = dir.path() + "/host";
+    const std::string own = "/user.slice/user@1000.service/w9h.scope";
+    const std::string base = host + "/sys/fs/cgroup" + own;
+    const std::string prefix = "per-job cgroups unavailable under " + base + ": ";
+    const std::string suffix = "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
+    const std::string self = std::to_string(::getpid());
+    const auto check = [&] { return ws::commands::cgroup_delegation_check(f.inputs); };
+
+    f.inputs.cgroup_paths.cgroup_root = host + "/sys/fs/cgroup";
+    f.inputs.cgroup_paths.proc_self_cgroup = host + "/proc/self/cgroup";
+    write_text(host + "/proc/self/cgroup", "");
+    EXPECT_EQ(check(), "the daemon's cgroup v2 is unknown (/proc/self/cgroup)");
+
+    cgroup_fixture(host, own, "memory", self);
+    ::unlink((base + "/cgroup.controllers").c_str());
+    EXPECT_EQ(check(), prefix + "open " + base + "/cgroup.controllers: no such file or directory" + suffix);
+
+    cgroup_fixture(host, own, "memory", self);
+    ::unlink((base + "/cgroup.procs").c_str());
+    EXPECT_EQ(check(), prefix + "open " + base + "/cgroup.procs: no such file or directory" + suffix);
+
+    cgroup_fixture(host, own, "memory", self);
+    ::unlink((base + "/cgroup.controllers").c_str());
+    std::filesystem::create_directory(base + "/cgroup.controllers");
+    EXPECT_EQ(check(), prefix + "read " + base + "/cgroup.controllers: is a directory" + suffix);
 }
 
 TEST(SpaceLoop, OneIterationPublishesTheView) {
@@ -431,9 +465,6 @@ TEST(SpaceLoopProbe, OneIterationOnTheFixturesHost) {
     ASSERT_TRUE(cfg.has_value()) << (cfg ? "" : cfg.error());
     ws::SpaceLoopInputs inputs = ws::commands::space_loop_inputs(*cfg);
     inputs.cgroup_paths.cgroup_root = "/sys/fs/cgroup";
-    // Go's probe replaces /proc/self/cgroup with the fixture before its own
-    // setupJobCgroups call. Feed this same fixture to the port's check; the
-    // real /proc describes the test runner rather than W9G's daemon leaf.
     inputs.cgroup_paths.proc_self_cgroup = data + "/proc/self/cgroup";
     const std::string own = ws::self_cgroup(inputs.cgroup_paths);
     ASSERT_EQ(own, "/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope/daemon");

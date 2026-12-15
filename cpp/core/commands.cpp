@@ -3787,7 +3787,12 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
     const auto read = [](const std::string &path) -> std::expected<std::string, std::string> {
         auto bytes = ovl::sys::stdfs::read(path);
         if (!bytes) {
-            return std::unexpected("open " + path + ": " + std::strerror(bytes.error()));
+            const char *operation = bytes.error() == EISDIR ? "read " : "open ";
+            std::string text = std::strerror(bytes.error());
+            if (!text.empty() && text.front() >= 'A' && text.front() <= 'Z') {
+                text.front() = static_cast<char>(text.front() - 'A' + 'a');
+            }
+            return std::unexpected(std::string(operation) + path + ": " + text);
         }
         return std::string(bytes->begin(), bytes->end());
     };

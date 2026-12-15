@@ -84,6 +84,7 @@ def main():
 
     # the system cgroup tree: the daemon's leaf, capped by 64 GiB.
     leaf = cgroup + "/user.slice/user@1000.service/w9g.scope/daemon"
+    write(cgroup, "user.slice/user@1000.service/w9g.scope/cgroup.controllers", "cgroup\n")
     write(cgroup, "user.slice/user@1000.service/w9g.scope/daemon/memory.max", "68719476736\n")
     write(cgroup, "user.slice/user@1000.service/w9g.scope/daemon/memory.current", "12345\n")
     # The probe process's own leash, as setupJobCgroups sees a daemon already
