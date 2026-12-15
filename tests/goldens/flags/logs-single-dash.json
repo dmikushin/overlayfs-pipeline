@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "logs",
+    "-"
+  ],
+  "audit": "",
+  "exit": 2,
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\ntime=<time> level=ERROR msg=\"logs takes -project P (its last 200 records) or one request id (all its records and its transcript)\" component=workspaced op=logs request=0123456789ab invocation=<invocation> pid=<pid> exit=2\n",
+  "stdout": ""
+}

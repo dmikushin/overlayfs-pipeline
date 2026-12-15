@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "logs",
+    "-config="
+  ],
+  "audit": "",
+  "exit": 1,
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\ntime=<time> level=ERROR msg=\"open <fixture>/audit.jsonl: no such file or directory\" component=workspaced op=logs request=0123456789ab invocation=<invocation> pid=<pid> exit=1\n",
+  "stdout": ""
+}

@@ -32,7 +32,12 @@ struct GcSweepLog {
 
 /// A filesystem failure of this core: the errno of the call that failed.
 struct IoError {
+    enum class Classification { Default, Usage };
+
     int errno_value = 0;
+    /// An explicit main.go error class when errno cannot represent Go's wrapper.
+    /// Default leaves the command dispatcher to classify the underlying errno.
+    Classification classification = Classification::Default;
     /// Go's error text for the failure: a refusal sentence, or for a syscall
     /// failure the os.PathError form "<op> <path>: <errno text>" that Go's
     /// writeAtomic returns.
