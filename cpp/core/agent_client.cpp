@@ -159,10 +159,36 @@ int pack_delivery(const std::string &gitdir, const std::vector<std::string> &arg
 int main(int argc, char **argv) {
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
-    if (args.empty()) { std::fprintf(stderr, "usage: agent sync | status | ls [-json] | explain KEY | undelete [PATH...]\n"); return 2; }
+    const auto fail = [](std::string_view message, int code) {
+        const std::string invocation = control::new_request_id();
+        std::fputs(slog_text_line(message,
+                                  {{"component", "workspaced"}, {"op", "agent"},
+                                   {"request", invocation}, {"invocation", invocation},
+                                   {"pid", std::to_string(static_cast<long>(::getpid()))},
+                                   {"exit", std::to_string(code)}})
+                       .c_str(), stderr);
+        return code;
+    };
+    if (!args.empty() && args[0] == "--") args.erase(args.begin());
+    if (!args.empty() && args[0].starts_with('-')) {
+        const std::string message = args[0] == "-h" || args[0] == "--help"
+                                        ? "flag: help requested"
+                                        : "flag provided but not defined: " + args[0];
+        if (args[0] != "-h" && args[0] != "--help") std::fputs((message + "\n").c_str(), stderr);
+        std::fputs("Usage of agent:\n", stderr);
+        return fail(message, 2);
+    }
+    if (args.empty()) return fail("usage: agent sync | status | ls [-json] | explain KEY | undelete [PATH...]", 2);
     if (args[0] == "explain" && args.size() > 1 && !oid(args[1]) && !request_id(args[1])) {
         auto resolved = git_in_dir("", {"rev-parse", "--verify", args[1] + "^{commit}"});
-        if (!resolved) { std::fprintf(stderr, "%s\n", resolved.error().to_string().c_str()); return 1; }
+        if (!resolved) {
+            const std::string diagnostic = resolved.error().to_string();
+            const std::size_t status = diagnostic.find(": exit status ");
+            const std::size_t suffix = status == std::string::npos ? std::string::npos : diagnostic.find(": ", status + 1);
+            if (suffix != std::string::npos) std::fputs((diagnostic.substr(suffix + 2) + "\n").c_str(), stderr);
+            return fail("git rev-parse --verify " + args[1] + "^{commit}: exit status " +
+                        diagnostic.substr(status + 14, diagnostic.find(':', status + 14) - (status + 14)), 128);
+        }
         args[1] = *resolved;
     }
     auto gitdir = git_in_dir("", {"rev-parse", "--absolute-git-dir"});
@@ -188,22 +214,19 @@ int main(int argc, char **argv) {
     }
     const control::Outcome out = control::call(call);
     if (pack >= 0) ::close(pack);
-    if (out.usage || !out.replied) {
-        const int code = out.usage ? 2 : 1;
-        const std::string invocation = control::new_request_id();
-        std::fputs(slog_text_line(out.error,
-                                  {{"component", "workspaced"}, {"op", "agent"},
-                                   {"request", invocation}, {"invocation", invocation},
-                                   {"pid", std::to_string(static_cast<long>(::getpid()))},
-                                   {"exit", std::to_string(code)}})
-                       .c_str(),
-                   stderr);
-        return code;
-    }
+    if (out.usage || !out.replied) return fail(out.error, out.usage ? 2 : 1);
     if (in_repo) {
         const std::string path = *gitdir + "/" + std::string(kHeadFile);
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd >= 0) { for (const auto &head : out.reply.folder_head) { (void)::write(fd, head.data(), head.size()); (void)::write(fd, "\n", 1); } ::close(fd); }
+        if (fd >= 0) {
+            for (std::size_t i = 0; i < out.reply.folder_head.size(); ++i) {
+                if (i != 0) (void)::write(fd, "\n", 1);
+                const auto &head = out.reply.folder_head[i];
+                (void)::write(fd, head.data(), head.size());
+            }
+            (void)::write(fd, "\n", 1);
+            ::close(fd);
+        }
     }
     return out.exit_code;
 }
