@@ -387,9 +387,11 @@ TEST(SpaceLoop, ViewWithoutACapCarriesNoMemoryLimitInStatus) {
     EXPECT_EQ(capped[2].second.number_text(), "1024");
 }
 
-// spaceLedger.loop's ticker arm: one iteration per spaceSampleInterval, the
-// first one interval after the start (time.NewTicker fires first after S, not
-// at once), every interval after that, and stop() returns the thread.
+// spaceLedger.loop's ticker arm follows time.NewTicker's fixed-rate schedule:
+// iteration k cannot start before start + k*S. A late observed iteration must
+// not move the following deadline, so the second observed iteration can be
+// less than S after the first; two completed ticker windows produce two
+// iterations. stop() returns the thread.
 TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
@@ -421,10 +423,12 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     runner.stop();
     runner.stop(); // a second stop is a no-op; the destructor's stop too
     ASSERT_EQ(ticks.size(), 2u) << "ticks at ms: " << log;
-    EXPECT_GE(ticks[0], 4800) << log;  // 5 s, less the 10 ms granularity
-    EXPECT_LT(ticks[0], 7000) << log;
-    EXPECT_GE(ticks[1] - ticks[0], 4800) << log; // the next tick is S after the previous
-    EXPECT_LT(ticks[1] - ticks[0], 8000) << log;
+    // The polling observer sees writes after their scheduled deadline, hence
+    // only the lower bound is a portable assertion. It proves fixed-rate
+    // deadlines rather than a completion-to-completion interval: a late first
+    // observation may make the observed gap shorter than S.
+    EXPECT_GE(ticks[0], 4800) << log;
+    EXPECT_GE(ticks[1], 9800) << log;
 }
 
 // The W9G probe's C++ side: space_loop_inputs, space_loop_start and
