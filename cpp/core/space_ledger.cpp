@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
+#include <functional>
 
 #include "core/audit.hpp"
 
@@ -414,135 +415,51 @@ std::size_t number_token_end(std::string_view data, std::size_t at) {
     return at;
 }
 
-/// One token under encoding/json's rules: a string inside an array, so its
-/// escapes and UTF-8 are json::parse's own.
-std::expected<json::Value, std::string> parse_token(std::string_view token) {
-    auto parsed = token.starts_with('"') ? json::parse("[" + std::string(token) + "]") : json::parse(token);
-    if (!parsed) {
-        return parsed;
-    }
-    if (token.starts_with('"')) {
-        return std::move(parsed->array().front());
-    }
-    return parsed;
-}
-
-std::size_t nested_end(std::string_view data, std::size_t at, char open, char close) {
-    int depth = 0;
-    while (at < data.size()) {
-        if (data[at] == '"') {
-            at = string_token_end(data, at);
-            continue;
-        }
-        if (data[at] == open) {
-            ++depth;
-        } else if (data[at] == close) {
-            if (--depth == 0) {
-                return at + 1;
-            }
-        }
-        ++at;
-    }
-    return at;
-}
-
 } // namespace
 
 std::expected<json::Value, std::string> parse_space_view(std::string_view data) {
-    std::size_t i = 0;
-    const auto ws = [&] {
-        while (i < data.size() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r')) {
-            ++i;
-        }
-    };
-    ws();
-    if (i >= data.size() || data[i] != '{') {
-        // Unmarshal into map[string]any of a document that is no object.
-        return std::unexpected(std::string("space view: not a JSON object"));
-    }
-    ++i;
-    std::vector<std::pair<std::string, json::Value>> object;
-    ws();
-    if (i < data.size() && data[i] == '}') {
-        ++i;
-    } else {
-        while (true) {
-            if (i >= data.size() || data[i] != '"') {
-                return std::unexpected(std::string("space view: expected a key"));
-            }
-            const std::size_t key_end = string_token_end(data, i);
-            auto key = parse_token(data.substr(i, key_end - i));
-            if (!key || key->kind() != json::Value::Kind::String) {
-                return std::unexpected(key ? std::string("space view: a key is not a string") : key.error());
-            }
-            i = key_end;
-            ws();
-            if (i >= data.size() || data[i] != ':') {
-                return std::unexpected(std::string("space view: expected ':'"));
-            }
-            ++i;
-            ws();
-            if (i >= data.size()) {
-                return std::unexpected(std::string("space view: expected a value"));
-            }
-            json::Value value;
-            std::size_t end = i;
-            const char c = data[i];
-            if (c == '"') {
-                end = string_token_end(data, i);
-            } else if (c == '{') {
-                end = nested_end(data, i, '{', '}');
-            } else if (c == '[') {
-                end = nested_end(data, i, '[', ']');
-            } else if (c == '-' || (c >= '0' && c <= '9')) {
-                end = number_token_end(data, i);
-            } else if (data.substr(i, 4) == "true" || data.substr(i, 4) == "null") {
-                end = i + 4;
-            } else if (data.substr(i, 5) == "false") {
-                end = i + 5;
-            } else {
-                return std::unexpected("space view: unexpected byte at " + std::to_string(i));
-            }
-            const std::string_view token = data.substr(i, end - i);
-            if (c == '-' || (c >= '0' && c <= '9')) {
-                // json.Unmarshal into map[string]any decodes every JSON number
-                // as float64, including an integer token. json::parse is an
-                // integer tree, so parse and re-emit it as Go's float64 here.
-                const std::string number_text(token);
-                errno = 0;
-                char *number_end = nullptr;
-                const double number = std::strtod(number_text.c_str(), &number_end);
-                if (errno != 0 || number_end == nullptr || *number_end != '\0') {
-                    return std::unexpected("space view: invalid JSON number");
+    // Status needs encoding/json's map[string]any tree: objects and arrays may
+    // contain float values too, so rebuild the entire document with numbers
+    // represented by their float64 encoding before handing it to json::parse.
+    std::function<std::expected<std::string, std::string>(std::string_view)> normalize_numbers;
+    normalize_numbers = [&](std::string_view source) -> std::expected<std::string, std::string> {
+        std::string out;
+        for (std::size_t pos = 0; pos < source.size();) {
+            if (source[pos] == '"') {
+                const std::size_t end = string_token_end(source, pos);
+                if (end == source.size()) {
+                    return std::unexpected("space view: unterminated string");
                 }
-                value = json::Value::number(json_float_text(number));
-            } else {
-                auto parsed = parse_token(token);
-                if (!parsed) {
-                    return std::unexpected(parsed.error());
-                }
-                value = std::move(*parsed);
-            }
-            i = end;
-            object.emplace_back(key->str(), std::move(value));
-            ws();
-            if (i < data.size() && data[i] == ',') {
-                ++i;
-                ws();
+                out.append(source.substr(pos, end - pos));
+                pos = end;
                 continue;
             }
-            if (i < data.size() && data[i] == '}') {
-                ++i;
-                break;
+            if (source[pos] == '-' || (source[pos] >= '0' && source[pos] <= '9')) {
+                const std::size_t end = number_token_end(source, pos);
+                const std::string token(source.substr(pos, end - pos));
+                errno = 0;
+                char *number_end = nullptr;
+                const double number = std::strtod(token.c_str(), &number_end);
+                if (end == pos || errno != 0 || number_end == nullptr || *number_end != '\0') {
+                    return std::unexpected("space view: invalid JSON number");
+                }
+                out += json_float_text(number);
+                pos = end;
+                continue;
             }
-            return std::unexpected(std::string("space view: expected ',' or '}'"));
+            out.push_back(source[pos++]);
         }
+        return out;
+    };
+    auto normalized = normalize_numbers(data);
+    if (!normalized) {
+        return std::unexpected(normalized.error());
     }
-    ws();
-    if (i != data.size()) {
-        return std::unexpected(std::string("space view: trailing bytes after the object"));
+    auto parsed = json::parse(*normalized);
+    if (!parsed || !parsed->is_object()) {
+        return std::unexpected(parsed ? std::string("space view: not a JSON object") : parsed.error());
     }
-    return json::Value::object(std::move(object));
+    return std::move(*parsed);
 }
 
 std::expected<void, IoError> publish_space_view(std::string_view state_path,
