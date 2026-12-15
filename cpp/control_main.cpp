@@ -125,5 +125,9 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "control: --control PATH is required\n");
         return 2;
     }
+    if (options.config_path.empty()) {
+        std::fprintf(stderr, "control: --config FILE is required\n");
+        return 2;
+    }
     return ws::control::serve(options);
 }

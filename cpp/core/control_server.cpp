@@ -697,19 +697,10 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
-    // daemon.go supplies cfg.path for a configured service. The protocol corpus
-    // deliberately exercises a framing-only server with the same inherited
-    // default that Go's request child reads; preserve it in explicit argv.
-    const std::string config_path = options.config_path.empty()
-                                        ? sysx::get_env("BUILD_SNAPSHOTTER_CONFIG")
-                                        : options.config_path;
-    // Status/ps/list/head and up/down run in a request child only when the
-    // daemon itself has an explicit config. The inherited corpus default is
-    // deliberately only sweep's operator config, not a daemon configuration.
-    const bool domain = !options.config_path.empty() && !request.argv.empty() &&
+    const std::string &config_path = options.config_path;
+    const bool domain = !request.argv.empty() &&
                         (commands::domain_command(request.argv[0]) || request.argv[0] == "project" ||
                          request.argv[0] == "folder" || ws::request::handles(request.argv[0]));
-    // Sweep remains a request child for a framing-only corpus server.
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
     // daemon.go runRequest: this outer child is one request supervisor.  Its
     // inner PID-namespace init receives the previous request-child argv.
@@ -755,9 +746,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (request.quiet) {
         set(kRequestQuietEnv, "1");
     }
-    if (!options.config_path.empty()) {
-        set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
-    }
+    set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
     // The child is the request's first process, so setupLogging's topOfRequest
     // must see no inherited marker. A test binary can itself inherit either
     // marker; retaining it suppresses this request's Go banner and error log.
