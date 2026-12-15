@@ -6,6 +6,7 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/quota.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,9 @@ int main(int argc, char **argv) {
         std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
             args.emplace_back(argv[i]);
+        }
+        if (mode == "check-quota-mount") {
+            return ws::check_quota_mount_main(args);
         }
         if (mode == "pause") {
             return ws::commands::run_pause(args);

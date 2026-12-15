@@ -16,8 +16,6 @@
 
 #include "core/control_sweep.hpp"
 
-#include "core/go_tables.inc"
-
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -113,40 +111,6 @@ std::string flag_defaults() {
 // from here; this port used to, and does not.
 std::string flag_usage() { return "Usage of sweep:\n" + flag_defaults(); }
 
-// time.Now() as slog's TextHandler writes it: RFC 3339 with milliseconds in
-// the host's zone (log/slog TextHandler's appendTime).
-std::string slog_time() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
-    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
-    std::tm local {};
-    ::localtime_r(&seconds, &local);
-    char date[64];
-    std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &local);
-    char zone[16];
-    std::strftime(zone, sizeof zone, "%z", &local);
-    std::string offset(zone);
-    if (offset.size() == 5) {
-        offset.insert(3, ":"); // Go prints -07:00; strftime's %z is -0700
-    }
-    char out[96];
-    std::snprintf(out, sizeof out, "%s.%03lld%s", date, static_cast<long long>(millis), offset.c_str());
-    return out;
-}
-
-// slog.TextHandler's quoting (needsQuoting): a bare token when every
-// byte is printable ASCII except space, '=', '"' and the escaping set; else
-// strconv.Quote's text.
-std::string slog_value(std::string_view value) {
-    bool bare = !value.empty();
-    for (unsigned char ch : value) {
-        if (ch < 0x20 || ch >= 0x7f || ch == ' ' || ch == '=' || ch == '"' || ch == '\\') {
-            bare = false;
-            break;
-        }
-    }
-    return bare ? std::string(value) : control::go_quote(value);
-}
 
 // The logger this process builds BEFORE setupLogging runs (setupLogging,
 // ops.go:82-148, is called at main.go:386, after the flags at :350 and the
@@ -157,13 +121,9 @@ std::string slog_value(std::string_view value) {
 // flag and config refusals print "component=workspaced exit=N" and no more.
 std::string slog_line_early(std::string_view level, const std::string &message,
                             const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
-    out += " component=" + slog_value(kProgram);
-    for (const auto &[key, value] : attrs) {
-        out += " " + key + "=" + slog_value(value);
-    }
-    out += "\n";
-    return out;
+    std::vector<std::pair<std::string, std::string>> all = {{"component", std::string(kProgram)}};
+    all.insert(all.end(), attrs.begin(), attrs.end());
+    return slog_text_line(message, all, level);
 }
 
 // One slog text record as this command writes it after setupLogging (ops.go:
@@ -174,17 +134,12 @@ std::string slog_line_early(std::string_view level, const std::string &message,
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
                       const std::string &invocation,
                       const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
-    out += " component=" + slog_value(kProgram);
-    out += " op=" + slog_value("sweep");
-    out += " request=" + slog_value(request.empty() ? invocation : request);
-    out += " invocation=" + slog_value(invocation);
-    out += " pid=" + std::to_string(static_cast<long>(::getpid()));
-    for (const auto &[key, value] : attrs) {
-        out += " " + key + "=" + slog_value(value);
-    }
-    out += "\n";
-    return out;
+    std::vector<std::pair<std::string, std::string>> all = {
+        {"component", std::string(kProgram)}, {"op", "sweep"},
+        {"request", request.empty() ? invocation : request}, {"invocation", invocation},
+        {"pid", std::to_string(static_cast<long>(::getpid()))}};
+    all.insert(all.end(), attrs.begin(), attrs.end());
+    return slog_text_line(message, all, level);
 }
 
 // The flags `sweep` accepts (main.go:333-337): -config, -apply, -everything.
@@ -374,47 +329,9 @@ bool atoi_go_impl(std::string_view text, int64_t &out) {
     return true;
 }
 
-// Whether RUNE is printable as the Go toolchain's strconv.IsPrint says: below
-// U+10000 the code must sit in a printable run of isPrint16 and outside every
-// run of isNotPrint16; from U+10000 it must sit in a run of isPrint32 and
-// outside isNotPrint32, all searched with a binary search as quote.go does.
-// The tables are the toolchain's (go_tables.inc).
-bool strconv_printable(char32_t rune) {
-    auto found = [](const auto &table, char32_t v) {
-        std::size_t i = 0;
-        std::size_t j = std::size(table);
-        while (i < j) {
-            const std::size_t h = i + (j - i) / 2;
-            if (table[h] < v) {
-                i = h + 1;
-            } else {
-                j = h;
-            }
-        }
-        return i < j && table[i] == v;
-    };
-    if (rune < 0x10000) {
-        const std::size_t i = static_cast<std::size_t>(
-            std::partition_point(std::begin(kGoPrint16), std::end(kGoPrint16),
-                                 [rune](char32_t v) { return v < rune; }) -
-            std::begin(kGoPrint16));
-        if (i >= std::size(kGoPrint16) || rune < kGoPrint16[i & ~std::size_t{1}] || kGoPrint16[i | 1] < rune) {
-            return false;
-        }
-        return !found(kGoNotPrint16, rune);
-    }
-    const std::size_t i = static_cast<std::size_t>(
-        std::partition_point(std::begin(kGoPrint32), std::end(kGoPrint32),
-                             [rune](char32_t v) { return v < rune; }) -
-        std::begin(kGoPrint32));
-    if (i >= std::size(kGoPrint32) || rune < kGoPrint32[i & ~std::size_t{1}] || kGoPrint32[i | 1] < rune) {
-        return false;
-    }
-    if (rune >= 0x20000) {
-        return true;
-    }
-    return !found(kGoNotPrint32, static_cast<char32_t>(rune - 0x10000));
-}
+// strconv.Quote's printable decision is shared with the slog text writer,
+// which is also defined by Go's Unicode print tables.
+bool strconv_printable(char32_t rune) { return go_printable(rune); }
 
 // strconv.Quote of the trimmed text, which identity.go's unsupportedFormat
 // takes as its %s: a code point strconv.IsPrint does not print is written

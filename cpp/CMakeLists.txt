@@ -266,6 +266,9 @@ add_executable(wscore_tests ${WS_TEST_SOURCES})
 # order decides for or against archive members (control: WS_BUILD_FORK_SOURCES); the group
 # makes the member set independent of search order.
 target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::gtest GTest::gtest_main)
+# QuotaMount executes the operator binary, so the test target must rebuild it
+# with the library rather than inheriting a stale wscore_control from an earlier target build.
+add_dependencies(wscore_tests wscore_control)
 # The samples program built FROM THIS LIBRARY: the strings test reads exactly
 # the binary the release configuration (or the testhooks one) produces.
 # The fork binary the folder FUSE tests mount with: the pinned build, named as

@@ -1,3 +1,5 @@
+//go:build testhooks
+
 package engine
 
 // W9G probe: the host paths of the sampler and of setupJobCgroups read a tree

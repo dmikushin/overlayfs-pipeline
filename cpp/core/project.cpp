@@ -27,6 +27,9 @@
 
 namespace ws {
 
+std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+                           std::string_view level);
+
 std::expected<ProjectFile, IoError> decode_project_yaml(std::string_view data);
 
 std::expected<void, IoError> import_modules_in(const GitSourceProject &project, const std::string *modules,
@@ -474,12 +477,15 @@ std::string record_path(const Layout &layout, std::string_view name) {
 }
 
 void warn_line(std::string_view msg, std::string_view project, std::string_view extra = {}) {
-    std::fprintf(stderr, "component=workspaced level=WARN msg=\"%.*s\" project=%.*s", static_cast<int>(msg.size()),
-                 msg.data(), static_cast<int>(project.size()), project.data());
+    std::vector<std::pair<std::string, std::string>> attrs = {
+        {"component", "workspaced"}, {"project", std::string(project)}};
     if (!extra.empty()) {
-        std::fprintf(stderr, " %.*s", static_cast<int>(extra.size()), extra.data());
+        const std::size_t equals = extra.find('=');
+        if (equals != std::string_view::npos) {
+            attrs.emplace_back(extra.substr(0, equals), extra.substr(equals + 1));
+        }
     }
-    std::fprintf(stderr, "\n");
+    std::fputs(ws::slog_text_line(msg, attrs, "WARN").c_str(), stderr);
 }
 
 bool record_exists(const Layout &layout, std::string_view name) {
