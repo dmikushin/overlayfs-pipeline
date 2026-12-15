@@ -4,6 +4,7 @@
 // fail before a store opens; a peer that accepts but never answers expires the
 // configured readonly-plugin deadline.
 
+#include "core/json_go.hpp"
 #include "core/snapclient.hpp"
 #include "support.hpp"
 
@@ -57,9 +58,17 @@ private:
     pid_t pid_ = -1;
 };
 
-std::string missing_error(const std::string &socket) {
-    return "plugin socket " + socket +
-           " is missing or not a socket (is `serve` running?): stat " + socket + ": no such file or directory";
+std::string golden(const char *name, const std::string &socket) {
+    const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/plugin_dial.json"));
+    EXPECT_TRUE(parsed.has_value());
+    const ws::json::Value *value = parsed ? parsed->field(name) : nullptr;
+    EXPECT_NE(value, nullptr);
+    std::string text = value == nullptr ? "" : value->str();
+    const std::string marker = "<socket>";
+    for (std::size_t at = text.find(marker); at != std::string::npos; at = text.find(marker, at + socket.size())) {
+        text.replace(at, marker.size(), socket);
+    }
+    return text;
 }
 
 TEST(PluginDial, GoGoldenMissingAndStaleSocket) {
@@ -69,12 +78,12 @@ TEST(PluginDial, GoGoldenMissingAndStaleSocket) {
 
     auto missing = ws::dial_snapshot_plugin(socket, 1);
     ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(missing.error(), missing_error(socket));
+    EXPECT_EQ(missing.error(), golden("missing", socket));
 
     ASSERT_EQ(::close(::open(socket.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600)), 0);
     auto stale = ws::dial_snapshot_plugin(socket, 1);
     ASSERT_FALSE(stale.has_value());
-    EXPECT_EQ(stale.error(), "plugin socket " + socket + " is missing or not a socket (is `serve` running?): <nil>");
+    EXPECT_EQ(stale.error(), golden("stale-file", socket));
 }
 
 TEST(PluginDial, GoGoldenSilentPluginTimesOut) {
@@ -87,7 +96,7 @@ TEST(PluginDial, GoGoldenSilentPluginTimesOut) {
 
     auto result = ws::dial_snapshot_plugin(socket, 1);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), "plugin unresponsive: Stat timed out after 1 s");
+    EXPECT_EQ(result.error(), golden("silent", socket));
 }
 
 } // namespace
