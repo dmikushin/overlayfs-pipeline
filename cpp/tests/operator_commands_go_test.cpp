@@ -72,7 +72,7 @@ Result invoke(const std::vector<std::string> &words, const char *cwd = nullptr) 
             const ssize_t n = ::read(fd.fd, buffer, sizeof(buffer));
             if (n > 0) {
                 (fd.fd == out[0] ? result.out : result.err).append(buffer, static_cast<std::size_t>(n));
-            } else {
+            } else if (n == 0 || errno != EINTR) {
                 ::close(fd.fd);
                 fd.fd = -1;
                 --open;
