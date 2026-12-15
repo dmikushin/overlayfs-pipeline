@@ -7,6 +7,8 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 
+#include "core/request_updown.hpp"
+
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -652,16 +654,20 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
-    const bool domain = !options.config_path.empty() && !request.argv.empty() &&
-                        commands::domain_command(request.argv[0]);
-    const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
     // daemon.go supplies cfg.path for a configured service. The protocol corpus
     // deliberately exercises a framing-only server with the same inherited
-    // default that Go's sweep command reads; preserve it in the child's explicit
-    // `COMMAND -config FILE` argv rather than dropping the command or its path.
+    // default that Go's request child reads; preserve it in explicit argv.
     const std::string config_path = options.config_path.empty()
                                         ? sysx::get_env("BUILD_SNAPSHOTTER_CONFIG")
                                         : options.config_path;
+    // Status/ps/list/head and up/down run in a request child only when the
+    // daemon itself has an explicit config. The inherited corpus default is
+    // deliberately only sweep's operator config, not a daemon configuration.
+    const bool domain = !options.config_path.empty() && !request.argv.empty() &&
+                        (commands::domain_command(request.argv[0]) ||
+                         ws::request::handles(request.argv[0]));
+    // Sweep remains a request child for a framing-only corpus server.
+    const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
     // daemon.go runRequest: this outer child is one request supervisor.  Its
     // inner PID-namespace init receives the previous request-child argv.
     argv.push_back(options.stub_path);
@@ -984,6 +990,20 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
         reply_refused(kExitUsage, why, {});
         return;
+    }
+    // daemon.go:1228-1249: the daemon owns an up's first project-file read,
+    // so oversize, idle and I/O refusals are reply errors and the child has no
+    // client stderr. It replaces fd 3 with a seekable identical copy; YAML
+    // errors deliberately remain for the child to report.
+    if (!options.config_path.empty()) {
+        auto config = commands::load_config(options.config_path);
+        if (config) {
+            const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
+            if (!precheck.error.empty()) {
+                reply_refused(precheck.exit, precheck.error, {});
+                return;
+            }
+        }
     }
     // The document this daemon was given does not load (Go's config loader
     // refuses it in every request). The request still runs, as it does in Go:

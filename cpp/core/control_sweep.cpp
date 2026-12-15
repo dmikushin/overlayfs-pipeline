@@ -16,8 +16,11 @@
 
 #include "core/control_sweep.hpp"
 
+#include "core/commands.hpp"
+#include "core/audit.hpp"
 #include "core/go_tables.inc"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -113,40 +116,6 @@ std::string flag_defaults() {
 // from here; this port used to, and does not.
 std::string flag_usage() { return "Usage of sweep:\n" + flag_defaults(); }
 
-// time.Now() as slog's TextHandler writes it: RFC 3339 with milliseconds in
-// the host's zone (log/slog TextHandler's appendTime).
-std::string slog_time() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
-    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
-    std::tm local {};
-    ::localtime_r(&seconds, &local);
-    char date[64];
-    std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &local);
-    char zone[16];
-    std::strftime(zone, sizeof zone, "%z", &local);
-    std::string offset(zone);
-    if (offset.size() == 5) {
-        offset.insert(3, ":"); // Go prints -07:00; strftime's %z is -0700
-    }
-    char out[96];
-    std::snprintf(out, sizeof out, "%s.%03lld%s", date, static_cast<long long>(millis), offset.c_str());
-    return out;
-}
-
-// slog.TextHandler's quoting (needsQuoting): a bare token when every
-// byte is printable ASCII except space, '=', '"' and the escaping set; else
-// strconv.Quote's text.
-std::string slog_value(std::string_view value) {
-    bool bare = !value.empty();
-    for (unsigned char ch : value) {
-        if (ch < 0x20 || ch >= 0x7f || ch == ' ' || ch == '=' || ch == '"' || ch == '\\') {
-            bare = false;
-            break;
-        }
-    }
-    return bare ? std::string(value) : control::go_quote(value);
-}
 
 // The logger this process builds BEFORE setupLogging runs (setupLogging,
 // ops.go:82-148, is called at main.go:386, after the flags at :350 and the
@@ -157,13 +126,9 @@ std::string slog_value(std::string_view value) {
 // flag and config refusals print "component=workspaced exit=N" and no more.
 std::string slog_line_early(std::string_view level, const std::string &message,
                             const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
-    out += " component=" + slog_value(kProgram);
-    for (const auto &[key, value] : attrs) {
-        out += " " + key + "=" + slog_value(value);
-    }
-    out += "\n";
-    return out;
+    std::vector<std::pair<std::string, std::string>> all = {{"component", std::string(kProgram)}};
+    all.insert(all.end(), attrs.begin(), attrs.end());
+    return slog_text_line(message, all, level);
 }
 
 // One slog text record as this command writes it after setupLogging (ops.go:
@@ -174,91 +139,12 @@ std::string slog_line_early(std::string_view level, const std::string &message,
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
                       const std::string &invocation,
                       const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::string out = "time=" + slog_time() + " level=" + std::string(level) + " msg=" + slog_value(message);
-    out += " component=" + slog_value(kProgram);
-    out += " op=" + slog_value("sweep");
-    out += " request=" + slog_value(request.empty() ? invocation : request);
-    out += " invocation=" + slog_value(invocation);
-    out += " pid=" + std::to_string(static_cast<long>(::getpid()));
-    for (const auto &[key, value] : attrs) {
-        out += " " + key + "=" + slog_value(value);
-    }
-    out += "\n";
-    return out;
-}
-
-// The flags `sweep` accepts (main.go:333-337): -config, -apply, -everything.
-struct SweepFlags {
-    std::string config;
-    bool apply = false;
-    bool everything = false;
-    std::vector<std::string> positional;
-};
-
-// flag.FlagSet.Parse with ContinueOnError: what it prints before the usage
-// (FLAG_STDERR) and the error it returns.
-std::expected<SweepFlags, Fault> parse_sweep_flags(const std::vector<std::string> &args, std::string &flag_stderr) {
-    SweepFlags out;
-    bool positional_only = false;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        const std::string &arg = args[i];
-        if (positional_only || arg.size() < 2 || arg[0] != '-') {
-            out.positional.push_back(arg);
-            continue;
-        }
-        if (arg == "--") {
-            positional_only = true;
-            continue;
-        }
-        std::string name = arg.substr(arg.starts_with("--") ? 2 : 1);
-        // flag.parseOne: an empty name, or one that starts with '-' or '=',
-        // is "bad flag syntax".
-        if (name.empty() || name[0] == '-' || name[0] == '=') {
-            flag_stderr = "bad flag syntax: " + arg + "\n";
-            return std::unexpected(Fault{ErrorKind::Usage, "bad flag syntax: " + arg});
-        }
-        std::string value;
-        bool has_value = false;
-        // An '=' in the first position cannot split: the loop starts at 1.
-        if (const auto eq = name.find('=', 1); eq != std::string::npos) {
-            value = name.substr(eq + 1);
-            name = name.substr(0, eq);
-            has_value = true;
-        }
-        if (name == "apply" || name == "everything") {
-            if (has_value) {
-                // flag.Value.Set's bool error is strconv.ParseBool's
-                // ErrSyntax, whose text is "parse error".
-                flag_stderr = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error\n";
-                return std::unexpected(Fault{ErrorKind::Usage, "invalid boolean value " + control::go_quote(value) +
-                                                                   " for -" + name + ": parse error"});
-            }
-            (name == "apply" ? out.apply : out.everything) = true;
-            continue;
-        }
-        if (name == "config") {
-            if (!has_value) {
-                if (i + 1 >= args.size()) {
-                    flag_stderr = "flag needs an argument: -config\n";
-                    return std::unexpected(Fault{ErrorKind::Usage, "flag needs an argument: -config"});
-                }
-                value = args[++i];
-            }
-            out.config = value;
-            continue;
-        }
-        if (name == "help" || name == "h") {
-            // flag.ErrHelp: flag.Parse writes the usage and returns ErrHelp,
-            // and dispatch returns nil on it (main.go:350-353), so the
-            // command succeeds. Parse printed the usage; the command does
-            // not print it again.
-            flag_stderr = flag_usage();
-            return std::unexpected(Fault{ErrorKind::Help, ""});
-        }
-        flag_stderr = "flag provided but not defined: -" + name + "\n";
-        return std::unexpected(Fault{ErrorKind::Usage, "flag provided but not defined: -" + name});
-    }
-    return out;
+    std::vector<std::pair<std::string, std::string>> all = {
+        {"component", std::string(kProgram)}, {"op", "sweep"},
+        {"request", request.empty() ? invocation : request}, {"invocation", invocation},
+        {"pid", std::to_string(static_cast<long>(::getpid()))}};
+    all.insert(all.end(), attrs.begin(), attrs.end());
+    return slog_text_line(message, all, level);
 }
 
 // strings.TrimSpace: the leading and trailing run of code points
@@ -374,47 +260,9 @@ bool atoi_go_impl(std::string_view text, int64_t &out) {
     return true;
 }
 
-// Whether RUNE is printable as the Go toolchain's strconv.IsPrint says: below
-// U+10000 the code must sit in a printable run of isPrint16 and outside every
-// run of isNotPrint16; from U+10000 it must sit in a run of isPrint32 and
-// outside isNotPrint32, all searched with a binary search as quote.go does.
-// The tables are the toolchain's (go_tables.inc).
-bool strconv_printable(char32_t rune) {
-    auto found = [](const auto &table, char32_t v) {
-        std::size_t i = 0;
-        std::size_t j = std::size(table);
-        while (i < j) {
-            const std::size_t h = i + (j - i) / 2;
-            if (table[h] < v) {
-                i = h + 1;
-            } else {
-                j = h;
-            }
-        }
-        return i < j && table[i] == v;
-    };
-    if (rune < 0x10000) {
-        const std::size_t i = static_cast<std::size_t>(
-            std::partition_point(std::begin(kGoPrint16), std::end(kGoPrint16),
-                                 [rune](char32_t v) { return v < rune; }) -
-            std::begin(kGoPrint16));
-        if (i >= std::size(kGoPrint16) || rune < kGoPrint16[i & ~std::size_t{1}] || kGoPrint16[i | 1] < rune) {
-            return false;
-        }
-        return !found(kGoNotPrint16, rune);
-    }
-    const std::size_t i = static_cast<std::size_t>(
-        std::partition_point(std::begin(kGoPrint32), std::end(kGoPrint32),
-                             [rune](char32_t v) { return v < rune; }) -
-        std::begin(kGoPrint32));
-    if (i >= std::size(kGoPrint32) || rune < kGoPrint32[i & ~std::size_t{1}] || kGoPrint32[i | 1] < rune) {
-        return false;
-    }
-    if (rune >= 0x20000) {
-        return true;
-    }
-    return !found(kGoNotPrint32, static_cast<char32_t>(rune - 0x10000));
-}
+// strconv.Quote's printable decision is shared with the slog text writer,
+// which is also defined by Go's Unicode print tables.
+bool strconv_printable(char32_t rune) { return go_printable(rune); }
 
 // strconv.Quote of the trimmed text, which identity.go's unsupportedFormat
 // takes as its %s: a code point strconv.IsPrint does not print is written
@@ -554,30 +402,21 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         return run;
     };
 
-    std::string flag_stderr;
-    auto flags = parse_sweep_flags(args, flag_stderr);
-    if (!flags) {
-        // What Parse wrote: the flag's message, or for -h/-help the usage
-        // alone (failf, flag.go). The error it returns is logged as it is
-        // (main.go:350-354, 415).
-        run.stderr_text += flag_stderr;
-        if (flags.error().kind == ErrorKind::Help) {
-            run.code = 0; // flag.ErrHelp: dispatch returns nil (main.go:350-353)
-            return run;
-        }
-        // failf writes the usage after the message (flag.go, a ErrHelp does
-        // not reach it).
+    const commands::RequestFlagSet flags = commands::parse_flags(args, {"config", "apply", "everything"}, {"apply", "everything"});
+    if (flags.help) {
         run.stderr_text += flag_usage();
-        return fail_early(flags.error());
+        return run;
     }
-    // The config (main.go:364-372): a load failure is a usage error (Go's
-    // loadConfig answers usageError).
-    // config.go:262-274: parseConfig's errors carry no usageError, so a
-    // refused config is exit 1 (exitCode's default), not 2. Measured with the
-    // w8a Go probe: an unknown key, a malformed value and a broken rule all
-    // exit 1. Only a missing config (loadConfig's own usageError, config.go:243)
-    // is exit 2.
-    auto cfg = load_control_config(flags->config);
+    if (!flags.error.empty()) {
+        run.stderr_text += flags.error + "\n" + flag_usage();
+        return fail_early(Fault{ErrorKind::Usage, flags.error});
+    }
+    // Go's loadConfig performs the empty -config fallback itself; preserve its
+    // empty argument here so a cleared environment reaches the same usage error.
+    const std::string config_path = flags.values.count("config") != 0
+                                        ? flags.values.at("config")
+                                        : sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
+    auto cfg = load_control_config(config_path);
     if (!cfg) {
         const ErrorKind kind =
             cfg.error().starts_with("no config: pass -config") ? ErrorKind::Usage : ErrorKind::Failure;
@@ -595,6 +434,18 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         const int code = exit_code_of(fault);
         run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
                                      {{"exit", std::to_string(code)}});
+        if (!cfg->log_file.empty()) {
+            LogConfig log_config;
+            log_config.log_file = cfg->log_file;
+            log_config.state_dir = cfg->state;
+            log_config.log_max_bytes = cfg->log_max_bytes;
+            log_config.log_keep = static_cast<int>(cfg->log_keep);
+            log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
+            if (auto audit = AuditSession::open(std::move(log_config), "sweep")) {
+                (*audit)->record(Level::Error, fault.text, {Attr::integer("exit", code)});
+                (*audit)->flush();
+            }
+        }
         run.code = code;
         return run;
     };
@@ -619,7 +470,8 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     const auto stop_at = std::chrono::system_clock::now() + std::chrono::seconds(timeout_s);
     const auto lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
     auto swept =
-        gc_sweep(sweep_cfg, flags->positional, flags->apply, flags->everything, stop_at, timeout_s, lock_timeout);
+        gc_sweep(sweep_cfg, flags.positional, flags.bools.count("apply") != 0 && flags.bools.at("apply"),
+                 flags.bools.count("everything") != 0 && flags.bools.at("everything"), stop_at, timeout_s, lock_timeout);
     GcSweepResult result;
     if (swept) {
         result = *swept;
@@ -645,7 +497,7 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     char line[256];
     std::snprintf(line, sizeof line, "kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%s\n",
                   result.kept, result.eligible, result.removed, result.failed, result.left, result.leases_removed,
-                  flags->apply ? "true" : "false");
+                  flags.bools.count("apply") != 0 && flags.bools.at("apply") ? "true" : "false");
     run.stdout_text += line;
     if (swept) {
         run.code = 0;

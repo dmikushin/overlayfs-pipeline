@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "remove",
+    "-h=1"
+  ],
+  "audit": "",
+  "exit": 0,
+  "stderr": "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n",
+  "stdout": ""
+}

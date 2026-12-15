@@ -80,6 +80,7 @@ if(WS_CCACHE)
 endif()
 
 find_package(Threads REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(YAML yaml-0.1 REQUIRED)
 if(NOT YAML_FOUND)
@@ -162,6 +163,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_cache.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
@@ -177,6 +179,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/supervisor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/commands.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/request_updown.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_config.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_sweep.cpp"
@@ -267,6 +270,9 @@ add_executable(wscore_tests ${WS_TEST_SOURCES})
 # order decides for or against archive members (control: WS_BUILD_FORK_SOURCES); the group
 # makes the member set independent of search order.
 target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::gtest GTest::gtest_main)
+# QuotaMount executes the operator binary, so the test target must rebuild it
+# with the library rather than inheriting a stale wscore_control from an earlier target build.
+add_dependencies(wscore_tests wscore_control)
 # The samples program built FROM THIS LIBRARY: the strings test reads exactly
 # the binary the release configuration (or the testhooks one) produces.
 # The fork binary the folder FUSE tests mount with: the pinned build, named as
@@ -363,6 +369,12 @@ target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMM
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+add_test(NAME WorkspaceCache.Golden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/record.py"
+        --verify "$<TARGET_FILE:wscore_client>"
+        --golden "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/golden.json")
+set_tests_properties(WorkspaceCache.Golden PROPERTIES
+    ENVIRONMENT "OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
 # The refusal: a test binary started with no TMPDIR must fail the test that asks
 # for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
 # is replaced here, which is also how a caller's TMPDIR stops mattering.

@@ -6,6 +6,8 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/quota.hpp"
+#include "core/request_updown.hpp"
 #include "core/supervisor.hpp"
 
 #include <cstdio>
@@ -37,7 +39,7 @@ int main(int argc, char **argv) {
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
         }
-        if (ws::commands::domain_command(mode)) {
+        if (ws::commands::domain_command(mode) || ws::request::handles(mode)) {
             // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
             // command and every following word intact while adapting only the
             // request_main entry marker; in particular, -config is part of the
@@ -56,6 +58,9 @@ int main(int argc, char **argv) {
         std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
             args.emplace_back(argv[i]);
+        }
+        if (mode == "check-quota-mount") {
+            return ws::check_quota_mount_main(args);
         }
         if (mode == "pause") {
             return ws::commands::run_pause(args);

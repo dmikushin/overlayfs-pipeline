@@ -482,7 +482,8 @@ std::string normalize_audit(const std::string &data) {
         if (kind == "clock" && clock_value(value)) {
             repl = "\"<volatile:clock>\"";
         } else if (kind == "pid" && json_int(value)) {
-            repl = "<volatile:pid>";
+            // Retain the JSON number form while masking the process value.
+            repl = "0";
         } else if (kind == "short_id" && hex_id(value)) {
             repl = "\"<volatile:short_id>\"";
         }

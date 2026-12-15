@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <expected>
+#include <string>
+#include <string_view>
+
+#include "core/atomic_write.hpp"
+
+namespace ws {
+
+std::expected<std::string, IoError> workspace_cache_path(std::string_view name);
+std::expected<std::string, IoError> workspace_cache_create(std::string_view name, std::string_view socket);
+std::expected<std::string, IoError> workspace_cache_rm(std::string_view name);
+
+} // namespace ws
