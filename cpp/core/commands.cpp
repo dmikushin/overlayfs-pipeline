@@ -4,6 +4,7 @@
 // the descriptors the client sent, and the exit code is the reply's exit.
 
 #include "core/commands.hpp"
+#include "core/folder_overlay.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -4125,6 +4126,15 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         auto done = run_restore_job(*record, record->pending->old_base);
         if (!done) { write_fd(STDERR_FILENO, done.error().text); return done.error().status; }
         write_fd(STDOUT_FILENO, *done); return 0;
+    }
+    if (op == "undelete") {
+        auto done = folder_undelete(*record);
+        if (!done) {
+            write_fd(STDERR_FILENO, done.error().to_string() + "\n");
+            return kExitFailure;
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
     }
     if (op == "settle") {
         const std::string scratch = record->store + "/scratch";
