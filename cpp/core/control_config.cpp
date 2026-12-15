@@ -930,7 +930,6 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     cfg.control = text_of("control");
     cfg.projects = text_of("projects");
     cfg.shadow_root = text_of("shadow_root");
-    cfg.folders = text_of("folders");
     cfg.fuse_overlayfs = text_of("fuse_overlayfs");
     cfg.previous_log_file = text_of("previous_log_file");
     cfg.log_file = text_of("log_file");
@@ -951,6 +950,7 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     };
     cfg.project_paths = strings_of("project_paths");
     cfg.protect = strings_of("protect");
+    cfg.folders = strings_of("folders");
     // A key the file does not name is the struct's zero: config.go declares
     // no tag defaults (600 and 60 are initPipeline's write, not the struct's),
     // and validate judges an unnamed key's zero like any other value
