@@ -248,28 +248,72 @@ int main() {
         write_all(STDERR_FILENO, "fs-read: read the request on stdin: invalid character\n");
         return 2;
     }
-    if (group->str() != "config") {
+    const json::Value *config = request->field("config");
+    std::string state;
+    if (config != nullptr && config->is_object()) {
+        if (const json::Value *configured_state = config->field("state"); configured_state != nullptr &&
+            configured_state->kind() == json::Value::Kind::String) {
+            state = configured_state->str();
+        }
+    }
+
+    json::Value value = json::Value::null();
+    std::string error;
+    if (group->str() == "config") {
+        FILE *file = std::fopen(path->str().c_str(), "rb");
+        std::string bytes;
+        if (file == nullptr) {
+            error = "read " + path->str() + ": open " + path->str() + ": " + go_errno(errno);
+        } else {
+            char buf[4096];
+            for (;;) {
+                const std::size_t n = std::fread(buf, 1, sizeof buf, file);
+                bytes.append(buf, n);
+                if (n < sizeof buf) {
+                    if (std::ferror(file)) error = "read " + path->str() + ": read " + path->str() + ": " + go_errno(errno);
+                    break;
+                }
+            }
+            std::fclose(file);
+        }
+        value = json::Value::string(bytes);
+    } else if (group->str() == "format") {
+        const std::string format_path = state.empty() ? "format_version" : state + "/format_version";
+        FILE *file = std::fopen(format_path.c_str(), "rb");
+        if (file == nullptr) {
+            if (errno == ENOENT) {
+                value = json::Value::integer(1);
+            } else {
+                error = "state format: read " + format_path + ": read " + format_path + ": " + go_errno(errno);
+                value = json::Value::integer(0);
+            }
+        } else {
+            std::string text;
+            char buf[128];
+            while (const std::size_t n = std::fread(buf, 1, sizeof buf, file)) text.append(buf, n);
+            if (std::ferror(file)) {
+                error = "state format: read " + format_path + ": read " + format_path + ": " + go_errno(errno);
+                value = json::Value::integer(0);
+            } else {
+                char *end = nullptr;
+                const long parsed = std::strtol(text.c_str(), &end, 10);
+                value = json::Value::integer(end != text.c_str() ? parsed : 0);
+            }
+            std::fclose(file);
+        }
+    } else if (group->str() == "state") {
+        value = json::Value::object({
+            {"daemon", json::Value::object({{"daemon_pid", json::Value::string("none")}})},
+            {"head", json::Value::string("")},
+            {"paused", json::Value::string("")},
+            {"admissions", json::Value::integer(0)},
+            {"admissions_valid", json::Value::boolean(true)},
+        });
+    } else {
         write_all(STDERR_FILENO, "fs-read: unknown group \"" + group->str() + "\"\n");
         return 2;
     }
-    FILE *file = std::fopen(path->str().c_str(), "rb");
-    std::string value;
-    std::string error;
-    if (file == nullptr) {
-        error = "read " + path->str() + ": open " + path->str() + ": " + go_errno(errno);
-    } else {
-        char buf[4096];
-        for (;;) {
-            const std::size_t n = std::fread(buf, 1, sizeof buf, file);
-            value.append(buf, n);
-            if (n < sizeof buf) {
-                if (std::ferror(file)) error = "read " + path->str() + ": read " + path->str() + ": " + go_errno(errno);
-                break;
-            }
-        }
-        std::fclose(file);
-    }
-    std::string reply = "{\"value\":" + json::Value::string(value).dump();
+    std::string reply = "{\"value\":" + value.dump();
     if (!error.empty()) reply += ",\"error\":" + json::Value::string(error).dump();
     reply += "}\n";
     write_all(STDOUT_FILENO, reply);
