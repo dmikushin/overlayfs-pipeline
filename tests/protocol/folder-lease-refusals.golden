@@ -1,0 +1,14 @@
+[status-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=649693686954 invocation=649693686954 pid=1320682 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=649693686954 invocation=649693686954 pid=1320682 exit=2\n'
+
+[lease-no-pid]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=bd064383412a invocation=bd064383412a pid=1320735 exit=2\ntime=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=bd064383412a invocation=bd064383412a pid=1320735 exit=2\n'
+
+[unlease-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=f279443e0611 invocation=f279443e0611 pid=1320791 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=f279443e0611 invocation=f279443e0611 pid=1320791 exit=2\n'

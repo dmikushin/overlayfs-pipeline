@@ -4125,21 +4125,26 @@ int request_main(int argc, char **argv) {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
         if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() ||
-            (op->second != "ls" && op->second != "status")) {
+            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease")) {
             code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
-        } else if (op->second == "status") {
+        } else {
             const auto id = folder.values.find("id");
-            if (id == folder.values.end() || id->second.empty()) {
-                code = command_usage_error("folder", "folder -op status needs -id");
-            } else {
+            if ((op->second == "status" || op->second == "lease" || op->second == "unlease") &&
+                (id == folder.values.end() || id->second.empty())) {
+                code = command_usage_error("folder", "folder -op " + op->second + " needs -id");
+            } else if (op->second == "lease" &&
+                       (folder.values.find("pid") == folder.values.end() || folder.values.at("pid").empty() ||
+                        std::strtol(folder.values.at("pid").c_str(), nullptr, 10) <= 0)) {
+                code = command_usage_error("folder", "folder lease " + id->second + " needs -pid");
+            } else if (op->second == "status" || op->second == "unlease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto record = load_folder_record(layout, id->second);
                 if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
                 else if (!record) code = fail_with("folder: " + record.error().text);
-                else code = fail_with("folder status not implemented");
+                else code = fail_with("folder " + op->second + " not implemented");
+            } else {
+                code = fail_with("folder lease not implemented");
             }
-        } else {
-            code = 0;
         }
     } else if (command == "sweep") {
         // The operator's sweep (W8A, control_sweep.hpp): its run writes the

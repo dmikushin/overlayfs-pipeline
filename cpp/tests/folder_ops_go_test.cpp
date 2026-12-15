@@ -32,7 +32,7 @@ std::string fold(std::string text) {
     return text;
 }
 
-Result folder_status_missing(const ws::test::TempDir &dir) {
+Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::string> &command) {
     const std::string state = dir("state");
     EXPECT_EQ(::mkdir(state.c_str(), 0700), 0);
     std::ofstream(state + "/format_version") << "1\n";
@@ -54,7 +54,11 @@ Result folder_status_missing(const ws::test::TempDir &dir) {
         if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent || ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) ::_exit(127);
         ::clearenv(); ::setenv("PATH", "/usr/bin:/bin", 1);
         // Copy tests/record_folderops_go.py: it directly invokes folder.
-        std::vector<char *> argv{const_cast<char *>(WS_CONTROL), const_cast<char *>("folder"), const_cast<char *>("-config"), const_cast<char *>(config.c_str()), const_cast<char *>("-op"), const_cast<char *>("status"), const_cast<char *>("-id"), const_cast<char *>("missing"), nullptr};
+        std::vector<std::string> arguments{WS_CONTROL, "folder", "-config", config};
+        arguments.insert(arguments.end(), command.begin(), command.end());
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
         ::execv(WS_CONTROL, argv.data()); ::_exit(127);
     }
     int status = 0;
@@ -62,16 +66,23 @@ Result folder_status_missing(const ws::test::TempDir &dir) {
     return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, ws::test::read_file(out_path), ws::test::read_file(err_path)};
 }
 
-TEST(FolderOpsGo, StatusMissingMatchesRecordedGo) {
-    ws::test::TempDir dir;
-    const Result run = folder_status_missing(dir);
-    const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-status-missing.golden");
-    const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
-                               "\nstderr=" + fold(run.err) + "\n";
-    EXPECT_EQ(actual.find("exit=2\n"), 0u) << "Go golden:\n" << want << "C++ result:\n" << actual;
-    EXPECT_TRUE(run.out.empty()) << "Go golden:\n" << want << "C++ result:\n" << actual;
-    EXPECT_NE(want.find("folder missing does not exist"), std::string::npos);
-    EXPECT_NE(fold(run.err).find("folder missing does not exist"), std::string::npos) << "Go golden:\n" << want << "C++ result:\n" << actual;
+TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
+    const std::vector<std::pair<std::string, std::vector<std::string>>> cases{
+        {"lease-no-pid", {"-op", "lease", "-id", "missing"}},
+        {"unlease-missing", {"-op", "unlease", "-id", "missing"}},
+    };
+    const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-lease-refusals.golden");
+    for (const auto &[name, command] : cases) {
+        ws::test::TempDir dir;
+        const Result run = folder_refusal(dir, command);
+        const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
+                                   "\nstderr=" + fold(run.err) + "\n";
+        EXPECT_EQ(actual.find("exit=2\n"), 0u) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+        EXPECT_TRUE(run.out.empty()) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+        const auto marker = name == "lease-no-pid" ? "folder lease missing needs -pid" : "folder missing does not exist";
+        EXPECT_NE(want.find(marker), std::string::npos) << name;
+        EXPECT_NE(fold(run.err).find(marker), std::string::npos) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+    }
 }
 
 } // namespace

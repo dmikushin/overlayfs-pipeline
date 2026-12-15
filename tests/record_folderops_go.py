@@ -30,8 +30,16 @@ def main() -> int:
     binary = out / "workspaced"
     env = os.environ | {"GO111MODULE": "on"}
     subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=env, check=True)
-    result = subprocess.run([str(binary), "folder", "-config", str(config), "-op", "status", "-id", "missing"], cwd=repo, env=env, text=True, capture_output=True)
-    args.golden.write_text(f"exit={result.returncode}\nstdout={result.stdout!r}\nstderr={clean(result.stderr)!r}\n")
+    cases = {
+        "status-missing": ["-op", "status", "-id", "missing"],
+        "lease-no-pid": ["-op", "lease", "-id", "missing"],
+        "unlease-missing": ["-op", "unlease", "-id", "missing"],
+    }
+    lines = []
+    for name, command in cases.items():
+        result = subprocess.run([str(binary), "folder", "-config", str(config), *command], cwd=repo, env=env, text=True, capture_output=True)
+        lines.append(f"[{name}]\nexit={result.returncode}\nstdout={result.stdout!r}\nstderr={clean(result.stderr)!r}\n")
+    args.golden.write_text("\n".join(lines))
     return 0
 
 
