@@ -335,8 +335,13 @@ std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderReco
 }
 
 std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout,
-                                                                  SnapReapReport report) {
+                                                                  SnapReapReport report, const std::atomic<bool> *cancelled) {
     SnapReapResult result;
+    // store.Walk checks ctx.Err once before it reads the metadata. Its callback
+    // receives the context but reaper.go does not inspect it there.
+    if (cancelled != nullptr && cancelled->load()) {
+        return result;
+    }
     std::vector<std::string> names;
     auto walked = store.walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
         ++result.walked;
@@ -355,6 +360,10 @@ std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore 
         // Go skips both a busy lock and any non-timeout probe error.
         if (!probe || probe->held) {
             continue;
+        }
+        // store.Remove checks ctx.Err immediately before it takes metadata.lock.
+        if (cancelled != nullptr && cancelled->load()) {
+            return result;
         }
         auto removed = store.remove(name);
         if (!removed) {
@@ -424,10 +433,10 @@ void SnapshotReaper::stop() {
         stopping_ = true;
         wake_.notify_one();
     }
-    // Unlike Go's context-aware snapshotter RPCs, SnapshotStore exposes neither
-    // a cancellation token nor interruptible Walk/Remove calls. stop() cancels
-    // a waiting pass, but cannot cancel one blocked inside local store I/O.
-    // A cancellation-capable SnapshotStore API is required for Go parity.
+    // Go's local store observes ctx before Walk and each Remove, never while
+    // inside its metadata lock. The token provides those same cancellation
+    // points; a syscall already inside the local store still completes.
+    cancelled_.store(true);
     if (thread_.joinable()) {
         thread_.join();
     }
@@ -437,16 +446,15 @@ void SnapshotReaper::run() {
     const auto started = std::chrono::steady_clock::now();
     int walked = 0;
     int removed = 0;
-    // The C++ port has no plugin-socket client, Stat RPC probe, or cancellable
-    // Walk/Remove API. SnapshotStore::open_meta is only an independent local
-    // metadata handle: it deliberately does not take open_shared's boot lock.
-    // Therefore Go's dial sequence (socket dial, Stat probe, shared boot lock,
-    // cleanup-timeout context) cannot be ported without those missing pieces.
+    // PORTMAP.md "startReaper": this local metadata handle remains until the
+    // NOT-PORTED plugin serve port supplies the socket dial, Stat readiness
+    // probe, shared boot lock, and cleanup-timeout context. open_meta therefore
+    // deliberately does not take open_shared's boot lock.
     auto store = SnapshotStore::open_meta(layout_.root);
     if (!store) {
         report_(Level::Error, "reaper: dial plugin", {Attr::str("error", store.error().text)});
     } else {
-        auto reaped = reap_abandoned_snapshots(*store, layout_, report_);
+        auto reaped = reap_abandoned_snapshots(*store, layout_, report_, &cancelled_);
         if (!reaped) {
             report_(Level::Error, "reaper: list snapshots", {Attr::str("error", reaped.error().text)});
         } else {

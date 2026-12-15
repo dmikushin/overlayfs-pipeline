@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -91,8 +92,13 @@ struct SnapReapResult {
 /// is left. The lease file is state/leases/<key>.lease.
 using SnapReapReport = std::function<void(Level, std::string_view, std::vector<Attr>)>;
 
+/// CANCELLED is the daemon shutdown token, checked at exactly Go's observable
+/// context checkpoints: before Walk and once before every Remove. A true value
+/// stops the pass without a further removal; Walk callbacks are not cancellation
+/// points in Go.
 std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout,
-                                                                  SnapReapReport report = {});
+                                                                  SnapReapReport report = {},
+                                                                  const std::atomic<bool> *cancelled = nullptr);
 
 /// startReaper: run once at daemon start, after each request, and every interval.
 /// trigger() is non-blocking and coalesces any number of kicks while a run is
@@ -122,6 +128,7 @@ private:
     std::thread thread_;
     bool kicked_ = false;
     bool stopping_ = false;
+    std::atomic<bool> cancelled_{false};
 };
 
 } // namespace ws

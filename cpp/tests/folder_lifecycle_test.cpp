@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <fstream>
 #include <future>
 #include <set>
@@ -583,6 +584,34 @@ TEST(Reaper, AbandonedTransientSnapshotGoesAndAHeldLeaseStays) {
     EXPECT_TRUE(stayed) << (stayed ? "" : stayed.error().text);
     ::flock(fd, LOCK_UN);
     ::close(fd);
+    store->close();
+}
+
+// Go store.Remove checks ctx.Err before every removal (snapstore.go:570-575).
+// Cancelling from the first successful removal therefore leaves all later
+// snapshots for a following reaper pass; the Walk itself already enumerated all.
+TEST(Reaper, CancellationStopsAtTheNextRemoveCheckpoint) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/leases");
+    auto store = ws::SnapshotStore::open_meta(dir("snaps"));
+    ASSERT_TRUE(store);
+    const std::string first = "build-" + std::string(32, 'a');
+    const std::string second = "ckpt-" + std::string(32, 'b');
+    ASSERT_TRUE(store->prepare(first, ""));
+    ASSERT_TRUE(store->prepare(second, ""));
+    std::atomic<bool> cancelled{false};
+    auto report = [&](ws::Level level, std::string_view message, std::vector<ws::Attr>) {
+        if (level == ws::Level::Info && message == "reaper: removed abandoned transient snapshot") {
+            cancelled.store(true);
+        }
+    };
+    auto reaped = ws::reap_abandoned_snapshots(*store, layout, report, &cancelled);
+    ASSERT_TRUE(reaped) << reaped.error().text;
+    EXPECT_EQ(reaped->removed, 1);
+    EXPECT_FALSE(store->stat(first));
+    EXPECT_TRUE(store->stat(second));
     store->close();
 }
 
