@@ -54,16 +54,23 @@
 #include "core/atomic_write.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/git_source.hpp"
+#include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/project.hpp"
+#include "core/overlay_base.hpp"
+#include "core/runtime_state.hpp"
+#include "core/folder_restore_state.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
 #include "sys/stdfs.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -438,6 +445,19 @@ void git_repo(const std::string &repo) {
     put(repo + "/HEAD", "ref: refs/heads/main\n");
 }
 
+struct AuditRecorder final : ws::AuditRecordSink {
+    struct Line {
+        ws::Level level;
+        std::string message;
+        std::vector<ws::Attr> attrs;
+    };
+    std::vector<Line> lines;
+
+    void record(ws::Level level, std::string_view message, std::vector<ws::Attr> attrs) override {
+        lines.push_back({level, std::string(message), std::move(attrs)});
+    }
+};
+
 struct Fixture {
     ws::test::TempDir *dir = nullptr;
     std::string root;
@@ -588,6 +608,260 @@ TEST(DaemonRecovery, StoreRecoveryLeavesWhatGoLeaves) {
     EXPECT_TRUE(exists(f.projects() + "/.incoming/sp1"));
     EXPECT_TRUE(exists(f.projects() + "/alpha.git/objects/incoming-q"));
     EXPECT_TRUE(exists(f.state() + "/archives/a1.json"));
+}
+
+// checkRuntimes' first step: a lease that names no snapshot and is older than
+// one minute is dropped; a
+// fresh, held, and snapshot-backed lease remain. Go logs the drop to both its
+// audit logger and daemon logger. This direct test isolates the ticker step;
+// RecoveryRunner wires it on each later reap tick.
+TEST(CheckRuntimes, EnforceGitFsyncMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    std::filesystem::create_directories(root);
+    std::filesystem::create_directories(state);
+    std::filesystem::create_directories(projects);
+    ASSERT_EQ(::system(("git init -q --bare " + projects + "/base.git").c_str()), 0);
+    ASSERT_EQ(::system(("git -C " + projects + "/base.git config core.fsync false").c_str()), 0);
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    ws::commands::run_check_runtimes(cfg, nullptr);
+    const auto got = ws::git_capture({"-C", projects + "/base.git", "config", "--get", "core.fsync"});
+    ASSERT_EQ(got.code, 0) << got.err;
+    EXPECT_EQ(got.out, std::string(ws::kGitFsync) + "\n");
+}
+
+TEST(CheckRuntimes, AdoptionLossMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    const std::string landing = dir("landing");
+    std::filesystem::create_directories(root);
+    std::filesystem::create_directories(state);
+    std::filesystem::create_directories(projects);
+    ASSERT_EQ(::mkdir(landing.c_str(), 0700), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    cfg.socket = dir("run/plugin.sock");
+    cfg.project_paths = {dir.path()};
+    ws::ProjectConfig project_cfg;
+    project_cfg.layout = {root, state, projects, cfg.socket};
+    project_cfg.project_paths = cfg.project_paths;
+    ws::ProjectRecord project;
+    project.name = "lost";
+    project.file_text = "version: 1\nproject: lost\npath: " + landing + "\n";
+    project.epoch = 4;
+    project.kind = "overlay";
+    ASSERT_TRUE(ws::save_project_state(project_cfg, project));
+    ws::OverlayConfig overlay;
+    overlay.layout = project_cfg.layout;
+    ws::OverlayVersions versions;
+    versions.versions_null = false;
+    versions.versions.push_back({4, "lost.4.dir-1", "", 0});
+    ASSERT_TRUE(ws::save_overlay_versions(overlay, project.name, versions));
+    put(state + "/store-adopt-pending", "2026-12-15T15:00:00Z adoption-1\n");
+    put(root + "/.store-id", "cccccccccccccccccccccccccccccccc\n");
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+
+    auto losses = ws::read_losses(project_cfg.layout);
+    ASSERT_TRUE(losses) << losses.error().to_string();
+    ASSERT_EQ(losses->size(), 1u);
+    EXPECT_EQ(losses->front().time, "2026-12-15T15:00:00Z");
+    EXPECT_EQ(losses->front().cause, ws::kLossAdopted);
+    EXPECT_EQ(losses->front().store_id, "cccccccccccccccccccccccccccccccc");
+    EXPECT_EQ(losses->front().projects, std::vector<std::string>{"lost"});
+    EXPECT_EQ(losses->front().adoption, "adoption-1");
+    EXPECT_FALSE(exists(state + "/store-adopt-pending"));
+}
+
+TEST(CheckRuntimes, ProjectLoopShowsPresentAndMissingRuntimeAsGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    const std::string present = dir("present");
+    ASSERT_EQ(::mkdir(root.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(projects.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(present.c_str(), 0700), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    cfg.socket = dir("run/plugin.sock");
+    cfg.project_paths = {dir.path()};
+    ws::ProjectConfig project_cfg;
+    project_cfg.layout = {root, state, projects, cfg.socket};
+    project_cfg.project_paths = cfg.project_paths;
+
+    ws::ProjectRecord up;
+    up.name = "present";
+    up.kind = "overlay";
+    up.epoch = 1;
+    up.file_text = "version: 1\nproject: present\npath: " + present + "\nrestart: no\n";
+    ASSERT_TRUE(ws::save_project_state(project_cfg, up));
+    ws::ProjectRecord missing;
+    missing.name = "missing";
+    missing.kind = "overlay";
+    missing.epoch = 1;
+    missing.file_text = "version: 1\nproject: missing\npath: " + dir("gone") + "\n";
+    ASSERT_TRUE(ws::save_project_state(project_cfg, missing));
+
+    ws::OverlayConfig overlay;
+    overlay.layout = project_cfg.layout;
+    ws::OverlayVersions versions;
+    versions.versions_null = false;
+    versions.versions.push_back({1, "present.1.dir-1", "", 0});
+    ASSERT_TRUE(ws::save_overlay_versions(overlay, up.name, versions));
+    auto store = ws::SnapshotStore::open_meta(root);
+    ASSERT_TRUE(store) << store.error().text;
+    ASSERT_TRUE(store->prepare("seed-present", ""));
+    ASSERT_TRUE(store->commit("present.1.dir-1", "seed-present"));
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+
+    const auto shown_up = ws::read_runtime_state(project_cfg.layout, up.name);
+    ASSERT_TRUE(shown_up) << shown_up.error().to_string();
+    EXPECT_EQ(shown_up->state, "up");
+    EXPECT_EQ(shown_up->detail, "");
+    const auto shown_missing = ws::read_runtime_state(project_cfg.layout, missing.name);
+    ASSERT_TRUE(shown_missing) << shown_missing.error().to_string();
+    EXPECT_EQ(shown_missing->state, "restoring");
+    EXPECT_EQ(shown_missing->detail, "its path " + dir("gone") + ", the snapshot of its published line (epoch 1)");
+    const ws::LoadedRestores restores = ws::load_restores(project_cfg.layout);
+    ASSERT_EQ(restores.series.size(), 1u);
+    EXPECT_EQ(restores.series[0].first, missing.name);
+    EXPECT_EQ(restores.series[0].second.attempts, 1);
+    EXPECT_TRUE(restores.series[0].second.failed.empty());
+    // startRestore would now call superviseRestore. C++ intentionally stops at
+    // this boundary until that Go runner has a C++ counterpart.
+}
+
+TEST(CheckRuntimes, RestoreSeriesSurvivesTwoTicksAndForgetsCompletedRuntime) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    const std::string present = dir("present");
+    ASSERT_EQ(::mkdir(root.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(projects.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(present.c_str(), 0700), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    cfg.socket = dir("run/plugin.sock");
+    cfg.project_paths = {dir.path()};
+    ws::ProjectConfig project_cfg;
+    project_cfg.layout = {root, state, projects, cfg.socket};
+    project_cfg.project_paths = cfg.project_paths;
+    for (const auto &[name, path] : std::vector<std::pair<std::string, std::string>>{{"present", present}, {"missing", dir("gone")}, {"no-restart", dir("no-gone")}}) {
+        ws::ProjectRecord record;
+        record.name = name;
+        record.kind = "overlay";
+        record.epoch = 1;
+        record.file_text = "version: 1\nproject: " + name + "\npath: " + path + "\n" +
+                           (name == "no-restart" ? "restart: no\n" : "");
+        ASSERT_TRUE(ws::save_project_state(project_cfg, record));
+    }
+    ws::OverlayConfig overlay;
+    overlay.layout = project_cfg.layout;
+    for (const char *name : {"present", "missing", "no-restart"}) {
+        ws::OverlayVersions versions;
+        versions.versions_null = false;
+        versions.versions.push_back({1, std::string(name) + ".1.dir-1", "", 0});
+        ASSERT_TRUE(ws::save_overlay_versions(overlay, name, versions));
+    }
+    auto store = ws::SnapshotStore::open_meta(root);
+    ASSERT_TRUE(store) << store.error().text;
+    ASSERT_TRUE(store->prepare("seed", ""));
+    ASSERT_TRUE(store->commit("present.1.dir-1", "seed"));
+
+    ws::RestoreState complete;
+    complete.since = 1000;
+    complete.attempts = 2;
+    ASSERT_TRUE(ws::persist_restore(project_cfg.layout, "present", &complete));
+    ws::RestoreState backed_off;
+    backed_off.since = 1000;
+    backed_off.attempts = 3;
+    backed_off.failed = "boom";
+    backed_off.next = 4102444800;
+    ASSERT_TRUE(ws::persist_restore(project_cfg.layout, "missing", &backed_off));
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+    EXPECT_FALSE(exists(state + "/restore/present.json"));
+    const std::string backed_off_after_first = ws::test::read_file(state + "/restore/missing.json");
+    EXPECT_EQ(backed_off_after_first, ws::marshal_restore_record(backed_off));
+    const auto no_restart = ws::read_runtime_state(project_cfg.layout, "no-restart");
+    ASSERT_TRUE(no_restart) << no_restart.error().to_string();
+    EXPECT_EQ(no_restart->state, "down (runtime missing)");
+    EXPECT_NE(no_restart->detail.find("restart policy is no"), std::string::npos);
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+    EXPECT_EQ(ws::test::read_file(state + "/restore/missing.json"), backed_off_after_first);
+}
+
+TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    ASSERT_EQ(::mkdir(root.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir((state + "/leases").c_str(), 0700), 0);
+
+    auto store = ws::SnapshotStore::open_meta(root);
+    ASSERT_TRUE(store) << store.error().text;
+    constexpr std::string_view active = "seed-0123456789abcdef0123456789abcdef";
+    constexpr std::string_view committed = "ckpt-0123456789abcdef0123456789abcdef";
+    ASSERT_TRUE(store->prepare(active, ""));
+    ASSERT_TRUE(store->commit(committed, active));
+
+    const std::string stale = state + "/leases/orphan.lease";
+    const std::string fresh = state + "/leases/fresh.lease";
+    const std::string live = state + "/leases/" + ws::gc_lease_key(committed) + ".lease";
+    const std::string held = state + "/leases/held.lease";
+    put(stale, "", 120);
+    put(fresh, "");
+    put(live, "", 120);
+    put(held, "", 120);
+    const int held_fd = ::open(held.c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(held_fd, 0);
+    ASSERT_EQ(::flock(held_fd, LOCK_EX | LOCK_NB), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    AuditRecorder audit;
+    ws::commands::run_check_runtimes(cfg, &audit);
+
+    EXPECT_FALSE(exists(stale));
+    EXPECT_TRUE(exists(fresh));
+    EXPECT_TRUE(exists(live));
+    EXPECT_TRUE(exists(held));
+    ASSERT_EQ(audit.lines.size(), 1u);
+    EXPECT_EQ(audit.lines[0].level, ws::Level::Info);
+    EXPECT_EQ(audit.lines[0].message, "stale lease dropped: its snapshot no longer exists");
+    ASSERT_EQ(audit.lines[0].attrs.size(), 1u);
+    EXPECT_EQ(audit.lines[0].attrs[0].key, "lease");
+    EXPECT_EQ(audit.lines[0].attrs[0].text, "orphan");
+    ::close(held_fd);
 }
 
 // startMaintenance's recovery pass over the same fixture (after the start
@@ -798,6 +1072,9 @@ TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
     ASSERT_GE(idle, 0);
     char first[256] {};
     ASSERT_GT(::read(idle, first, sizeof first), 0);
+    // Go's signal goroutine logs SIGHUP but does not cancel refuseAll: it
+    // continues to own the listener and refuses the next client.
+    ASSERT_EQ(::kill(server.pid(), SIGHUP), 0) << std::strerror(errno);
     const SocketReply next = request_reply(sock, f.root, {"status"});
     EXPECT_EQ(next.exit, 75);
     EXPECT_NE(next.error.find("state format 2 is not supported by this release"), std::string::npos) << next.error;
@@ -870,6 +1147,24 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     Started server;
     ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
                              log, ready, false));
+    // Race only after listen_socket has bound the path, the same boundary as
+    // startrace: a signal before exec would exercise the test child's default
+    // disposition rather than the daemon handler.
+    bool bound = false;
+    for (int i = 0; i < 200; ++i) {
+        if (::access(sock.c_str(), F_OK) == 0) {
+            bound = true;
+            break;
+        }
+        ::usleep(5000);
+    }
+    ASSERT_TRUE(bound);
+    // HUP races the initial start attempt before the test waits for its first
+    // refusal. The old shared-pipe implementation stopped the starter here;
+    // Go's signal goroutine leaves runStart alive.
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_EQ(::kill(server.pid(), SIGHUP), 0) << std::strerror(errno);
+    }
     // startGate has four states. The recorded oracle is the initial running
     // attempt, but its scheduling is deliberately unconstrained by Go. Wait
     // for the deterministic state after this failed attempt instead: Go
@@ -900,6 +1195,11 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     expected_before.replace(work_at, recorded_root.size(), dir.path());
     EXPECT_EQ(normalize_startgate(before.error), expected_before)
         << "reply error=" << before.error << "\nserver log:\n" << log.take();
+    // The main signal loop must consume HUP without cancelling the start
+    // attempt; the repaired root's next attempt still writes readiness.
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_EQ(::kill(server.pid(), SIGHUP), 0) << std::strerror(errno);
+    }
     ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
     ASSERT_TRUE(::mkdir(f.s("root").c_str(), 0700) == 0) << std::strerror(errno);
     SocketReply after;

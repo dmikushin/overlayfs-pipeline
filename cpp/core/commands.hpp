@@ -166,6 +166,11 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
 /// one step moves nothing else. Every other step runs exactly as Go's does.
 void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit);
 
+/// checkRuntimes' first operation, dropStaleLeases (storeloss.go): remove an
+/// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
+/// Go's auditLogger; the daemon log is written to stderr alongside it.
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit);
+
 /// The pass the daemon runs: at the start attempt and every reap interval,
 /// until PANIC returns (the server's stop pipe). It runs one pass at once,
 /// before start() returns, as Go's startMaintenance calls recoveryPass before

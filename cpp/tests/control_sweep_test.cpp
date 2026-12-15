@@ -214,6 +214,39 @@ void populate(const ws::test::TempDir &dir) {
 // The corpus case (tests/protocol/sweep.golden), without the config file:
 // nothing to plan from is the command's own refusal, exit 1, with the result
 // line Go prints before it.
+// Go probe4's orphan fixture: planSweep logs each unmanaged snapshot as it
+// encounters it, then refuses when protecting an unmanaged active reaches its
+// missing parent. Its WARN records precede the request error on both stderr
+// and audit; a result-only plan would lose them on the refusal path.
+TEST(ControlSweepGoValues, AnUnmanagedSnapshotWarningPrecedesItsPlanRefusal) {
+    ws::test::TempDir dir;
+    const std::string config = write_config(dir);
+    {
+        ws::SnapshotStore store = open_store(dir("root"));
+        commit_snapshot(store, "free", "");
+        ASSERT_TRUE(store.prepare("stray-active", "free"));
+        store.close();
+    }
+    const std::string metadata = dir("root/metadata.db");
+    std::string bytes = ws::test::read_file(metadata);
+    ASSERT_NE(bytes.find("\"parent\":\"free\""), std::string::npos);
+    bytes.replace(bytes.find("\"parent\":\"free\""), std::string("\"parent\":\"free\"").size(),
+                  "\"parent\":\"gone\"");
+    std::ofstream(metadata, std::ios::binary | std::ios::trunc) << bytes;
+
+    const ChildRun run = request_child({"sweep", "-apply", "-config", config, "free"}, daemon_env());
+    EXPECT_EQ(run.code, 1) << run.err;
+    EXPECT_EQ(run.out, "kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=true\n");
+    EXPECT_EQ(lines_of(run.err),
+              (std::vector<std::string>{
+                  kIdLine,
+                  "time=<time> level=WARN msg=\"unmanaged non-committed snapshot kept\" component=workspaced op=sweep "
+                  "request=0123456789ab invocation=<invocation> pid=<pid> snapshot=stray-active kind=Active",
+                  "time=<time> level=ERROR msg=\"protected snapshot or ancestor \\\"gone\\\" is missing; refusing deletion\" "
+                  "component=workspaced op=sweep request=0123456789ab invocation=<invocation> pid=<pid> exit=1"}))
+        << run.err;
+}
+
 TEST(ControlSweepGoValues, NoRootsIsExitOneWithTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);

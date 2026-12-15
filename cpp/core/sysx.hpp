@@ -81,10 +81,11 @@ int quotactl_fd_getquota(int fd, uint32_t uid, Dqblk &q) noexcept;
 /// errno and _exit(127); a successful exec closes the pipe and the parent
 /// reads EOF. Returns the same Spawned the fork's spawn returns.
 /// git_source's git_run and folder_rechain's rechain_git_capture use this.
+/// MERGE_STDERR makes child stderr share stdout's pipe, matching exec.Cmd.CombinedOutput.
 std::expected<ovl::sys::Spawned, int>
 spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
                     const std::vector<std::pair<std::string, std::string>> &env_add,
-                    std::string_view cwd);
+                    std::string_view cwd, bool merge_stderr = false);
 
 /// Start PROGRAM in a session of its own while retaining this process's stdin,
 /// stdout and stderr. The child reports a setsid or exec failure over a private
