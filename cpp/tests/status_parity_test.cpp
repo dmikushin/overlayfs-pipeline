@@ -57,6 +57,258 @@ namespace {
 using ws::slurp;
 using ws::round_trip_status;
 
+std::string request_line(const std::vector<std::string> &argv) {
+    std::vector<std::pair<std::string, ws::json::Value>> fields;
+    fields.emplace_back("argv", ws::json::Value::strings(argv));
+    return ws::json::Value::object(std::move(fields)).dump() + "\n";
+}
+
+int connect_sock(const std::string &path) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof addr.sun_path) {
+        ::close(fd);
+        return -1;
+    }
+    std::memcpy(addr.sun_path, path.data(), path.size());
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+std::string read_line(int fd, int seconds) {
+    timeval tv {};
+    tv.tv_sec = seconds;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    std::string out;
+    char buf[4096];
+    while (out.find('\n') == std::string::npos) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+        if (out.size() > 1 << 22) {
+            break;
+        }
+    }
+    return out;
+}
+
+bool send_with_fds(int fd, const std::string &bytes, const std::vector<int> &rights) {
+    iovec iov {};
+    iov.iov_base = const_cast<char *>(bytes.data());
+    iov.iov_len = bytes.size();
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    std::vector<char> control(CMSG_SPACE(rights.size() * sizeof(int)));
+    if (!rights.empty()) {
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(rights.size() * sizeof(int));
+        std::memcpy(CMSG_DATA(cmsg), rights.data(), rights.size() * sizeof(int));
+    }
+    return ::sendmsg(fd, &msg, 0) == static_cast<ssize_t>(bytes.size());
+}
+
+struct Reply {
+    int exit = -1;
+    std::string stdout_text;
+    std::string stderr_text;
+    std::string fail;
+};
+
+class Server {
+public:
+    explicit Server(std::string dir) : dir_(std::move(dir)) {}
+    ~Server() { stop(); }
+    Server(const Server &) = delete;
+    Server &operator=(const Server &) = delete;
+
+    bool start(const std::string &config) {
+        const std::string sock = dir_ + "/s/control.sock";
+        const std::string ready = dir_ + "/ready";
+        const std::string log = dir_ + "/server.log";
+        const pid_t parent = ::getpid();
+        pid_ = ::fork();
+        if (pid_ < 0) {
+            return false;
+        }
+        if (pid_ == 0) {
+            // SIGTERM, not the suite's SIGKILL: this test attaches gdb to the
+            // server while it runs, and the kernel does not allow ptrace of a
+            // process that carries a death signal it cannot receive (EACCES,
+            // "Operation not permitted"). SIGTERM is what the server handles
+            // anyway (serve() stops on it), so a killed test still reaps it.
+            if (!ws::test::set_parent_death_signal(SIGTERM) || ::getppid() != parent) {
+                ::_exit(127);
+            }
+            // The ready file's inode is this test's own: a file left in the same
+            // directory by an earlier test (Server::start writes one, and a
+            // directory is unique per test) is never what this loop waits for.
+            ::unlink(ready.c_str());
+            const int logfd = ::open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+            if (logfd >= 0) {
+                ::dup2(logfd, STDOUT_FILENO);
+                ::dup2(logfd, STDERR_FILENO);
+            }
+            // The daemon name a start records in its log ("daemon listening",
+            // "store recovery...") is the program's: Go's is workspaced.
+            if (::setenv("BUILD_SNAPSHOTTER_DATA", "workspaced", 1) != 0) {
+                ::_exit(127);
+            }
+            const char *argv[] = {WS_CONTROL,     "--control",       sock.c_str(),           "--ready",
+                                  ready.c_str(), "--config",        config.c_str(),         "--request-timeout-seconds",
+                                  "5",           "--max-clients",   "8",                    "--max-clients-per-uid",
+                                  "8",           "--read-only-clients", "8",               "--cleanup-timeout-seconds",
+                                  "1",           nullptr};
+            ::execv(argv[0], const_cast<char **>(argv));
+            ::_exit(127);
+        }
+        // Ready AND the pid reaped-then-checked: waitpid() reaps an exited
+        // child, so asking it first and then looking for the file reads a
+        // server that has already gone as one that is starting (under a
+        // sanitizer build this test then sent its request to a dead server and
+        // saw "read config ...: no such file").
+        bool exited = false;
+        for (int i = 0; i < 4000; ++i) {
+            if (::waitpid(pid_, nullptr, WNOHANG) == pid_) {
+                exited = true;
+                break;
+            }
+            if (::access(ready.c_str(), R_OK) == 0) {
+                break;
+            }
+            ::usleep(5000);
+        }
+        if (exited || ::access(ready.c_str(), R_OK) != 0) {
+            pid_ = -1;
+            return false;
+        }
+        // The child writes the ready file before it listens; the connect below
+        // is what makes the next request's connection succeed.
+        for (int i = 0; i < 3000; ++i) {
+            const int fd = connect_sock(sock);
+            if (fd >= 0) {
+                ::close(fd);
+                break;
+            }
+            ::usleep(2000);
+        }
+        return true;
+    }
+
+    // socket: a path to the same server through another name (a symlink).
+    // stdin_stdout_stderr: where the request's three descriptors land. A test
+    // whose request is expected to fail writes /dev/null, so one file it reads
+    // keeps no other test's output.
+    Reply request(const std::vector<std::string> &argv, const std::string &socket = {},
+                  const std::string &stdin_stdout_stderr = {}) {
+        Reply reply;
+        const int fd = connect_sock(socket.empty() ? dir_ + "/s/control.sock" : socket);
+        if (fd < 0) {
+            reply.fail = "connect";
+            return reply;
+        }
+        std::vector<std::string> paths;
+        std::vector<int> rights;
+        ++requests_;
+        for (const char *name : {"stdin", "stdout", "stderr"}) {
+            if (!stdin_stdout_stderr.empty()) {
+                // The file grows behind any output already in it: the read
+                // below starts at its start, and a reply's lines come last.
+                rights.push_back(::open(stdin_stdout_stderr.c_str(), O_RDWR | O_CLOEXEC));
+                continue;
+            }
+            // One set of files per request, numbered: a test asks twice and
+            // reads each reply's output back with those files.
+            const std::string path = dir_ + "/" + std::to_string(requests_) + "-" + name;
+            paths.push_back(path);
+            rights.push_back(::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
+        }
+        const std::string line = request_line(argv);
+        if (!send_with_fds(fd, line, rights)) {
+            reply.fail = "sendmsg";
+        } else {
+            std::string wire;
+            const int seconds = 20;
+            for (int tries = 0; tries < seconds * 5 && wire.find('\n') == std::string::npos; ++tries) {
+                const std::string chunk = read_line(fd, 1);
+                wire += chunk.find('\n') == std::string::npos ? chunk : chunk.substr(0, chunk.find('\n'));
+                if (wire.empty()) {
+                    // The server answers only when the start completes.
+                    ::usleep(200000);
+                }
+            }
+            auto parsed = ws::json::parse(wire);
+            if (!parsed || !parsed->is_object()) {
+                reply.fail = "reply not json: " + wire;
+            } else if (const ws::json::Value *code = parsed->field("exit")) {
+                reply.exit = static_cast<int>(code->integer());
+            }
+        }
+        ::close(fd);
+        for (int file : rights) {
+            ::close(file);
+        }
+        if (paths.size() == 3) {
+            reply.stdout_text = slurp(paths[1]);
+            reply.stderr_text = slurp(paths[2]);
+        } else if (!stdin_stdout_stderr.empty()) {
+            // One shared file: the reply is the LAST line, so what came before
+            // it in the file is dropped. Read only after the connection closed,
+            // which the server does after both its reply and its shutdown.
+            const std::string all = slurp(stdin_stdout_stderr);
+            const auto last = all.rfind('\n', all.size() >= 2 ? all.size() - 2 : 0);
+            reply.stdout_text = all.substr(last == std::string::npos ? 0 : last + 1);
+            reply.stderr_text = all;
+        }
+        return reply;
+    }
+
+    pid_t pid() const { return pid_; }
+
+    // The stdout/stderr of request NUMBER, named as request() names them, so a
+    // caller reads one request's output after later requests too.
+    std::string stdout_of(int request) const { return stdio_of(request, "stdout"); }
+    std::string stderr_of(int request) const { return stdio_of(request, "stderr"); }
+    std::string log() const { return slurp(dir_ + "/server.log"); }
+
+    // stop ends the server here rather than in the destructor: SIGTERM, then
+    // SIGKILL if it outlives a short grace, then the wait that reaps it.
+    void stop() {
+        if (pid_ <= 0) {
+            return;
+        }
+        ::kill(pid_, SIGTERM);
+        for (int i = 0; i < 100 && ::waitpid(pid_, nullptr, WNOHANG) != pid_; ++i) {
+            ::usleep(5000);
+        }
+        ::kill(pid_, SIGKILL);
+        ::waitpid(pid_, nullptr, 0);
+        pid_ = -1;
+    }
+
+private:
+    std::string stdio_of(int request, const char *stream) const {
+        return dir_ + "/" + std::to_string(request) + "-" + stream;
+    }
+
+    std::string dir_;
+    pid_t pid_ = -1;
+    // The number the last request() took; the first is 1.
+    int requests_ = 0;
+};
 
 void write_file(const std::string &path, const std::string &body) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -146,17 +398,48 @@ std::string quota_header(const std::string &config) {
     return out.substr(at + 7, stop - at - 7);
 }
 
-// The config document probe6.py write_config writes for a fixture at DIR.
-std::string config_doc(const std::string &d, const std::string &user_quota) {
+// The config document probe6.py write_config writes for a fixture at DIR: the
+// probe's fields under their Go names, in this order. USER_QUOTA is the
+// document's quota, and REAP its reap_interval_seconds (Go's validate refuses
+// "0"). The fields are a list of names and values rather than one text, so a
+// test states the one value it refuses and nothing else moves.
+std::string config_doc(const std::string &d, const std::string &user_quota, const std::string &reap = "3600") {
+    struct Field {
+        const char *go_name;
+        std::string value;
+    };
+    const std::string q = "\"";
+    const std::vector<Field> fields{
+        {"root", q + d + "/root" + q},
+        {"socket", q + d + "/s/plugin.sock" + q},
+        {"control", q + d + "/s/control.sock" + q},
+        {"state", q + d + "/state" + q},
+        {"view", q + d + "/view" + q},
+        {"projects", q + d + "/projects" + q},
+        {"log_file", q + d + "/audit.jsonl" + q},
+        {"user_quota", q + user_quota + q},
+        {"min_free_bytes", "0"},
+        {"max_backend_bytes", "0"},
+        {"project_paths", "[" + q + d + "/src" + q + "]"},
+        {"log_max_bytes", "16777216"},
+        {"log_keep", "4"},
+        {"checkpoint_depth", "2"},
+        {"maintenance_every", "1"},
+        {"maintenance_min_interval_seconds", "3600"},
+        {"lock_timeout_seconds", "5"},
+        {"publication_wait_seconds", "5"},
+        {"max_clients", "8"},
+        {"sweep_timeout_seconds", "5"},
+        {"reap_interval_seconds", reap},
+        {"request_timeout_seconds", "5"},
+        {"cleanup_timeout_seconds", "1"},
+    };
     std::ostringstream doc;
-    doc << "{\"root\":\"" << d << "/root\",\"socket\":\"" << d << "/s/plugin.sock\",\"control\":\"" << d
-        << "/s/control.sock\",\"state\":\"" << d << "/state\",\"view\":\"" << d << "/view\",\"projects\":\"" << d
-        << "/projects\",\"log_file\":\"" << d << "/audit.jsonl\",\"user_quota\":\"" << user_quota
-        << "\",\"min_free_bytes\":0,\"max_backend_bytes\":0,\"project_paths\":[\"" << d
-        << "/src\"],\"log_max_bytes\":16777216,\"log_keep\":4,\"checkpoint_depth\":2,\"maintenance_every\":1,"
-           "\"maintenance_min_interval_seconds\":3600,\"lock_timeout_seconds\":5,\"publication_wait_seconds\":5,"
-           "\"max_clients\":8,\"sweep_timeout_seconds\":5,\"reap_interval_seconds\":3600,\"request_timeout_seconds\":5,"
-           "\"cleanup_timeout_seconds\":1}\n";
+    doc << "{";
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        doc << (i == 0 ? "" : ",") << q << fields[i].go_name << q << ":" << fields[i].value;
+    }
+    doc << "}\n";
     return doc.str();
 }
 
@@ -542,18 +825,21 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
     EXPECT_EQ(facts->field("backend_dirs")->integer(), 1) << reply.stdout_text;
     EXPECT_EQ(facts->field("broken_projects")->object().size(), 1u) << reply.stdout_text;
     EXPECT_EQ(facts->field("errors")->object().size(), 0u) << reply.stdout_text;
-    // Nothing of the request is in the server's own log: the request child
-    // wrote it, and it ended when the reply did.
-    EXPECT_TRUE(slurp(dir.path() + "/server.log").empty()) << slurp(dir.path() + "/server.log");
+    // Nothing of the REQUEST is in the server's own log: the request child
+    // wrote it, and it ended when the reply did. The server's stderr is Go's
+    // log stream, so its start is there (ServerLogIsTheDaemonsOwnStderr holds
+    // what) and no record of this request is.
+    EXPECT_EQ(slurp(dir.path() + "/server.log").find("client request"), std::string::npos)
+        << slurp(dir.path() + "/server.log");
     EXPECT_TRUE(children_of(server.pid()).empty()) << "request children still running under the server";
     server.stop();
 }
 
 // The config loader's refusal (probe6.py badquota). Go reads the configuration
 // inside every request (daemon.go runRequestRaw -> runtimeGate ->
-// loadRuntimeConfig), so a daemon given a document validate refuses keeps
-// serving: each request answers exit 1 with the loader's sentence as ONE slog
-// text record, the WHOLE sentence as the message.
+// loadRuntimeConfig), so a document rewritten after a successful daemon start
+// is refused by that request: it answers exit 1 with the loader's sentence as
+// ONE slog text record, the WHOLE sentence as the message.
 //
 // The record is not clipped, and that is measured: the Go daemon on the
 // probe's badquota fixture prints the sentence from its first byte to its last
@@ -567,17 +853,21 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
 TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    const std::string config = make_fixture(dir, "sometimes");
+    const std::string config = make_fixture(dir, "off");
     // The sentence's first 64 bytes reach past the fixed wording into the
     // path, so a clip of any part of it (the whole error, the path alone)
     // shows as "...(N more bytes)".
     ASSERT_GT(std::string("config loader: ").size() + config.size(), 64u) << config;
-    ws::Server server(dir.path());
+    Server server(dir.path());
     // A document the loader refuses does not stop the daemon: Go serves and
     // refuses each request, with the loader's sentence as the reply's error.
     ASSERT_TRUE(server.start(config)) << server.log();
+    write_file(config, config_doc(dir.path(), "sometimes"));
     EXPECT_EQ(round_trip_status(dir.path()), 1);
-    EXPECT_TRUE(slurp(dir.path() + "/server.log").empty()) << slurp(dir.path() + "/server.log");
+    // The server's stderr is the daemon's own log (Go's stream): the request
+    // wrote nothing there, and the start's records are what it holds.
+    EXPECT_EQ(slurp(dir.path() + "/server.log").find("client request"), std::string::npos)
+        << slurp(dir.path() + "/server.log");
 
     // The record is the request child's stderr (the reply carries only the exit
     // code), and the child is gone once the reply is sent: the files named
@@ -602,6 +892,63 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     EXPECT_EQ(err.find("request="), std::string::npos) << err;
     // Stopped here, not in the destructor: the server's own shutdown runs
     // inside this test rather than in whatever runs next.
+    server.stop();
+}
+
+// The server's stderr is the daemon's own log, as Go's is (ops.go: the logger's
+// writer is os.Stderr): the start writes its records there, the request adds
+// none, and a second start over the same state writes the same phase again.
+// The expectations are the phases the Go daemon wrote on THIS fixture, run by
+// ~/scratch/overlayfs-pipeline/swarm/wire2/go-probe/probe_status.py with the Go
+// release built at d657a51 (two runs, one start each; probe-status.json):
+//
+//   start   10 records: the cgroup ERROR (this start runs outside the unit's
+//           cgroup), "control socket open...", "no boot id recorded: ...",
+//           "serving", "stored project skipped..." (alpha's file names a path
+//           under the pipeline's own directory), "reaper: run finished",
+//           "daemon listening", "background maintenance", "sweep planned",
+//           "sweep finished".
+//   request 3 records, none of them about the request being the SERVER's:
+//           "client request started", "client request finished" -- both carry
+//           the peer, the argv, and the id of the request -- and one
+//           "reaper: run finished" of the maintenance pass.
+//   stop    2 records: "daemon stopping" (signal=terminated), "daemon
+//           stopped".
+//   run 2   start again 10, request 3, stop 2: a second start over the state
+//           the first left writes the same phases (the probe ran both in one
+//           go-probe pair, and neither phase count moved).
+//
+// This port registers the recovery pass only (journal.go:51-62); the reaper,
+// the sweep and the cgroup setup are not its mechanisms, so the start's
+// records here are the pass's (the passes' finishUps warnings and the
+// journal.go lines) and not Go's ten. What this holds is the property that
+// broke the old --lines design: the start's records are on the server's own
+// stderr, the request adds no record, and a second start has the state the
+// first left (its recovery records differ from the first start's, whose
+// store-loss and rollbacks are gone).
+TEST(StatusParity, ServerLogIsTheDaemonsOwnStderr) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string config = make_fixture(dir, "off");
+    Server server(dir.path());
+    ASSERT_TRUE(server.start(config)) << server.log();
+    const std::string start = server.log();
+    const Reply status = server.request({"status"});
+    ASSERT_TRUE(status.fail.empty()) << status.fail;
+    EXPECT_EQ(status.exit, 0) << status.stderr_text;
+    const std::string after = server.log();
+    EXPECT_EQ(after.substr(0, start.size()), start) << "the request rewrote what the start had already written";
+    EXPECT_FALSE(start.empty()) << "the start wrote nothing to the server's stderr, where Go writes its log";
+    // The request adds no line about the server: the request's records go to
+    // the audit log through the request's own sink (daemon.go handle's
+    // logger.With), and the reply's three descriptors, not the server's stderr.
+    // The lines a later maintenance pass adds, if any, are the pass's.
+    const std::string added = after.substr(start.size());
+    EXPECT_EQ(added.find("client request"), std::string::npos) << added;
+    EXPECT_EQ(added.find("request refused"), std::string::npos) << added;
+    // The server's log is not a stream this program's own refusals use for the
+    // start: the log is the daemon's.
+    EXPECT_EQ(after.find("control: refusing"), std::string::npos) << after;
     server.stop();
 }
 

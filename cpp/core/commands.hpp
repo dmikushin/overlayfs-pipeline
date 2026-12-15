@@ -43,6 +43,9 @@ struct EngineConfig {
     std::string view;
     std::string projects;
     std::string log_file;
+    /// previous_log_file (Go's Config PreviousLogFile): where the audit log was
+    /// before log_file moved; readAudit reads its rotations first.
+    std::string previous_log_file;
     std::string user_quota;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
@@ -62,10 +65,11 @@ struct EngineConfig {
     /// file's path must lie under.
     std::vector<std::string> project_paths;
     /// error is the loader's own refusal (Go's "config loader: <path>: ...")
-    /// when the document the daemon was given is not acceptable. Go reads the
-    /// file inside every request child, so its daemon keeps serving and each
-    /// request answers exit 75 with this text; this program refuses to serve
-    /// that document and says so. Empty when the document loaded.
+    /// when the document the daemon was given is not acceptable. The request
+    /// child answers its own request with this text (exit 1 for a loader
+    /// refusal). At the server's start a refused document stops the server
+    /// before it listens, as Go's daemon start does (ruling R19). Empty when
+    /// the document loaded.
     std::string error;
     /// error_record is stderr's text when `error` is the config loader's own
     /// record (slog text with time=, level=ERROR, msg=, component=, exit=);
@@ -193,12 +197,10 @@ int request_main(int argc, char **argv);
 /// plain line. Called by the request child and by the server's own start.
 std::string config_refusal_text(const std::string &error);
 
-/// load_serving_config reads the daemon's document at PATH the way the Go
-/// daemon's start does: a document that does not parse, or that validate
-/// refuses, does not stop the daemon (Go reads the file again in every
-/// request and refuses the request instead). Only a file that cannot be read
-/// at all is returned as an error; otherwise the config carries the loader's
-/// refusal in `error` and every request answers exit 1 with the record.
+/// load_serving_config reads the daemon's document at PATH. The server refuses
+/// its start for any returned error or a config whose `error` is non-empty,
+/// before it binds its control socket. After a successful start, each request
+/// still reloads PATH and reports a later loader refusal with exit 1.
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path);
 
 } // namespace ws::commands
