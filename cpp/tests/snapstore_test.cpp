@@ -51,6 +51,18 @@ std::string subst_unixns(const std::string &bytes) {
 
 std::string meta_path(const std::string &root) { return root + "/metadata.db"; }
 
+std::string snapstore_go_value(const std::string &key) {
+    static const std::string values = ws::test::read_file(std::string(WS_REPO) + "/tests/snapstore/go-values.golden");
+    const std::string prefix = key + "=";
+    const std::size_t pos = values.find(prefix);
+    EXPECT_NE(pos, std::string::npos) << "missing Go-recorded value " << key;
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const std::size_t end = values.find('\n', pos);
+    return values.substr(pos + prefix.size(), end - pos - prefix.size());
+}
+
 void expect_contains(const std::string &text, const std::string &needle) {
     EXPECT_NE(text.find(needle), std::string::npos) << text;
 }
@@ -197,17 +209,17 @@ TEST(SnapshotChain, MatchesGoCheckpointSelectionAndStoredUsage) {
 
     auto depth = ws::snapshot_depth(store, "tip");
     ASSERT_TRUE(depth) << depth.error().text;
-    EXPECT_EQ(depth->source, "flat-tip");
-    EXPECT_EQ(depth->depth, 1);
+    EXPECT_EQ(depth->source, snapstore_go_value("checkpoint_source"));
+    EXPECT_EQ(depth->depth, std::stoi(snapstore_go_value("checkpoint_depth")));
 
     auto usage = ws::chain_usage(store, "tip");
     ASSERT_TRUE(usage) << usage.error().text;
-    EXPECT_EQ(*usage, 18u);
+    EXPECT_EQ(*usage, std::stoull(snapstore_go_value("chain_usage")));
 
     auto empty = ws::snapshot_depth(store, "");
     ASSERT_TRUE(empty) << empty.error().text;
-    EXPECT_EQ(empty->source, "");
-    EXPECT_EQ(empty->depth, 0);
+    EXPECT_EQ(empty->source, snapstore_go_value("empty_source"));
+    EXPECT_EQ(empty->depth, std::stoi(snapstore_go_value("empty_depth")));
 }
 
 TEST(SnapshotChain, RejectsInvalidCheckpointAndActiveParentLikeGo) {
@@ -224,13 +236,13 @@ TEST(SnapshotChain, RejectsInvalidCheckpointAndActiveParentLikeGo) {
 
     auto checkpoint = ws::snapshot_depth(store, "tip");
     ASSERT_FALSE(checkpoint);
-    EXPECT_EQ(checkpoint.error().text, "invalid checkpoint \"flat-tip\"");
+    EXPECT_EQ(checkpoint.error().text, snapstore_go_value("invalid_checkpoint"));
 
     doc.snaps.pop_back();
     ASSERT_TRUE(store.save_doc(doc));
     auto parent = ws::snapshot_depth(store, "tip");
     ASSERT_FALSE(parent);
-    EXPECT_EQ(parent.error().text, "parent \"tip\" is not committed");
+    EXPECT_EQ(parent.error().text, snapstore_go_value("active_parent"));
 }
 
 TEST(RestoreSnapshot, RejectsRelativeInputExistingNameAndShortSpaceLikeGo) {
@@ -241,7 +253,7 @@ TEST(RestoreSnapshot, RejectsRelativeInputExistingNameAndShortSpaceLikeGo) {
     const ws::ArchiveHeadroom headroom{1000, false, 0, 0, 0, false};
     auto relative = ws::restore_snapshot(layout, store, admission, headroom, "restored", "in.tar", false, "", std::chrono::milliseconds{100});
     ASSERT_FALSE(relative);
-    EXPECT_EQ(relative.error().text, "restore requires an absolute -i path");
+    EXPECT_EQ(relative.error().text, snapstore_go_value("restore_relative"));
 
     const std::string input = dir.path() + "/in.tar";
     ASSERT_TRUE(ovl::sys::stdfs::write(input, "1234567890"));
@@ -249,13 +261,13 @@ TEST(RestoreSnapshot, RejectsRelativeInputExistingNameAndShortSpaceLikeGo) {
     ASSERT_TRUE(store.commit("restored", "active"));
     auto exists = ws::restore_snapshot(layout, store, admission, headroom, "restored", input, false, "", std::chrono::milliseconds{100});
     ASSERT_FALSE(exists);
-    EXPECT_EQ(exists.error().text, "restore: snapshot \"restored\" already exists");
+    EXPECT_EQ(exists.error().text, snapstore_go_value("restore_exists"));
 
     auto short_space = ws::restore_snapshot(layout, store, {layout.root, 1000, 0}, {100, false, 0, 0, 0, false},
                                                     "other", input, false, "", std::chrono::milliseconds{100});
     ASSERT_FALSE(short_space);
     EXPECT_EQ(short_space.error().text,
-              "restore of 10-byte archive refused (space): filesystem of " + layout.root + " has 100 bytes available, need 1010");
+              std::regex_replace(snapstore_go_value("restore_short_space"), std::regex("/corpus/store"), layout.root));
 }
 
 TEST(ArchiveSnapshot, RejectsRelativeAndExistingOutputLikeGo) {
@@ -266,32 +278,28 @@ TEST(ArchiveSnapshot, RejectsRelativeAndExistingOutputLikeGo) {
     const ws::ArchiveHeadroom headroom{UINT64_MAX, false, 0, 0, 0, false};
     auto relative = ws::archive_snapshot(layout, store, admission, headroom, "missing", "out.tar", std::chrono::milliseconds{100});
     ASSERT_FALSE(relative);
-    EXPECT_EQ(relative.error().text, "archive requires an absolute -o path");
+    EXPECT_EQ(relative.error().text, snapstore_go_value("archive_relative"));
 
     const std::string output = dir.path() + "/out.tar";
     ASSERT_TRUE(ovl::sys::stdfs::write(output, "already there"));
     auto exists = ws::archive_snapshot(layout, store, admission, headroom, "missing", output, std::chrono::milliseconds{100});
     ASSERT_FALSE(exists);
-    EXPECT_EQ(exists.error().text, "archive: " + output + " exists; refusing to overwrite");
+    EXPECT_EQ(exists.error().text,
+              std::regex_replace(snapstore_go_value("archive_exists"), std::regex("/corpus"), dir.path()));
 }
 
 TEST(ArchiveAdmission, MatchesGoHeadroomAndSameFilesystemShortfall) {
     const ws::ArchiveAdmissionConfig cfg{"/backend", 100, 500};
     const ws::ArchiveHeadroom h{80, true, 300, 250, 450, true};
-    EXPECT_EQ(ws::archive_available(h), 50u);
-    EXPECT_EQ(ws::archive_shortfall(h, cfg, 60),
-              "filesystem of /backend has 80 bytes available, need 160; user quota has 50 of 300 bytes left, need 160; "
-              "backend holds 450 bytes (+60 needed), cap max_backend_bytes=500");
-    EXPECT_EQ(ws::archive_space_refusal(h, cfg, 60, true, "/archive", 999),
-              "archive of up to 60 bytes refused (space): filesystem of /backend has 80 bytes available, need 160; "
-              "user quota has 50 of 300 bytes left, need 160; backend holds 450 bytes (+60 needed), cap max_backend_bytes=500");
+    EXPECT_EQ(ws::archive_available(h), std::stoull(snapstore_go_value("archive_available")));
+    EXPECT_EQ(ws::archive_shortfall(h, cfg, 60), snapstore_go_value("archive_shortfall"));
+    EXPECT_EQ(ws::archive_space_refusal(h, cfg, 60, true, "/archive", 999), snapstore_go_value("archive_same_fs"));
 }
 
 TEST(ArchiveAdmission, MatchesGoDifferentFilesystemRule) {
     const ws::ArchiveAdmissionConfig cfg{"/backend", 1000, 1};
     const ws::ArchiveHeadroom h{0, true, 1, 1, 1, true};
-    EXPECT_EQ(ws::archive_space_refusal(h, cfg, 80, false, "/archive", 79),
-              "archive of up to 80 bytes refused (space): /archive has 79 bytes available");
+    EXPECT_EQ(ws::archive_space_refusal(h, cfg, 80, false, "/archive", 79), snapstore_go_value("archive_different_fs"));
     EXPECT_EQ(ws::archive_space_refusal(h, cfg, 80, false, "/archive", 80), "");
 }
 
