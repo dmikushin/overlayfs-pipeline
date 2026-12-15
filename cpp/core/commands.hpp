@@ -61,6 +61,7 @@ struct EngineConfig {
     /// refuses (a document the loader refuses does not run the pass).
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
+    int cleanup_timeout_seconds = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;
