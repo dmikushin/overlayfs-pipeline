@@ -9,6 +9,7 @@
 #include <regex>
 #include <string>
 
+#include "core/archive_transient.hpp"
 #include "core/snapstore.hpp"
 #include "core/snapshot_chain.hpp"
 #include "core/store_loss.hpp"
@@ -227,6 +228,44 @@ TEST(SnapshotChain, RejectsInvalidCheckpointAndActiveParentLikeGo) {
     auto parent = ws::snapshot_depth(store, "tip");
     ASSERT_FALSE(parent);
     EXPECT_EQ(parent.error().text, "parent \"tip\" is not committed");
+}
+
+TEST(ArchiveTransient, OwnsLeaseMountpointAndTrackedSnapshots) {
+    ws::test::TempDir dir;
+    const ws::Layout layout{dir.path() + "/store", dir.path() + "/state", "", ""};
+    auto store = must_open(layout.root);
+    auto transient = ws::ArchiveTransient::create(layout, store, "arch", std::chrono::milliseconds{100});
+    ASSERT_TRUE(transient) << transient.error().text;
+    EXPECT_TRUE(std::regex_match(transient->id(), std::regex("arch-[0-9a-f]{32}"))) << transient->id();
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(transient->mountpoint()));
+    EXPECT_TRUE(ovl::sys::stdfs::path_exists(layout.state + "/leases/" + transient->id() + ".lease"));
+
+    ASSERT_TRUE(store.prepare(transient->id() + "-root", ""));
+    transient->track(transient->id() + "-root");
+    transient->close();
+    EXPECT_FALSE(store.stat(transient->id() + "-root"));
+    EXPECT_FALSE(ovl::sys::stdfs::path_exists(transient->mountpoint()));
+    EXPECT_FALSE(ovl::sys::stdfs::path_exists(layout.state + "/leases/" + transient->id() + ".lease"));
+}
+
+TEST(ArchiveTransient, ForgetPreservesCommittedSnapshotAndSharedMaintenanceUsesTheGate) {
+    ws::test::TempDir dir;
+    const ws::Layout layout{dir.path() + "/store", dir.path() + "/state", "", ""};
+    auto store = must_open(layout.root);
+    auto transient = ws::ArchiveTransient::create(layout, store, "rest", std::chrono::milliseconds{100});
+    ASSERT_TRUE(transient) << transient.error().text;
+    const std::string active = transient->id() + "-root";
+    ASSERT_TRUE(store.prepare(active, ""));
+    transient->track(active);
+    ASSERT_TRUE(store.commit("restored", active));
+    transient->forget(active);
+    transient->close();
+    EXPECT_TRUE(store.stat("restored"));
+
+    auto first = ws::lock_maintenance_shared(layout, std::chrono::milliseconds{100});
+    ASSERT_TRUE(first) << first.error().text;
+    auto second = ws::lock_maintenance_shared(layout, std::chrono::milliseconds{100});
+    ASSERT_TRUE(second) << second.error().text;
 }
 
 TEST(Snapstore, KilledFirstPrepareMarkedOrphanIsCleanedAndIdNotReused) {
