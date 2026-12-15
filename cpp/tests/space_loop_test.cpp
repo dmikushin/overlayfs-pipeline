@@ -502,11 +502,13 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     }
     runner.stop();
     runner.stop(); // a second stop is a no-op; the destructor's stop too
-    ASSERT_FALSE(ticks.empty()) << "ticks at ms: " << log;
+    ASSERT_EQ(ticks.size(), 2u) << "ticks at ms: " << log;
     // The polling observer sees writes after their scheduled deadline, hence
-    // only the lower bound is a portable assertion. The overrun test above
-    // independently proves that a late iteration cannot create a burst.
+    // only lower bounds are portable: tick k comes no earlier than start + k*S
+    // (Go's time.Ticker schedule). The overrun test above independently proves
+    // that a late iteration cannot create a burst.
     EXPECT_GE(ticks[0], 4800) << log;
+    EXPECT_GE(ticks[1], 9800) << log;
 }
 
 // The W9G probe's C++ side: space_loop_inputs, space_loop_start and
