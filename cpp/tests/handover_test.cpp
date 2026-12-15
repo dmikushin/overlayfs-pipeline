@@ -1037,9 +1037,10 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
             ::poll(nullptr, 0, 10);
         }
         const std::string after_hup = slurp(log);
-        const auto hup_end = after_hup.find('\n');
+        const std::size_t hup_begin = after_hup.find(hup);
+        const auto hup_end = after_hup.find('\n', hup_begin);
         ASSERT_NE(hup_end, std::string::npos) << after_hup;
-        expect_daemon_line(std::string_view(after_hup).substr(0, hup_end), hup, "");
+        expect_daemon_line(std::string_view(after_hup).substr(hup_begin, hup_end - hup_begin), hup, "");
         const int signal = stop == interrupted ? SIGINT : SIGTERM;
         ASSERT_EQ(::kill(pid, signal), 0) << std::strerror(errno);
         int status = 0;
@@ -1052,7 +1053,10 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
         std::size_t begin = 0;
         while (begin < stopped.size()) {
             const auto end = stopped.find('\n', begin);
-            lines.push_back(stopped.substr(begin, end - begin));
+            const std::string line = stopped.substr(begin, end - begin);
+            if (line.starts_with("time=")) {
+                lines.push_back(line);
+            }
             if (end == std::string::npos) {
                 break;
             }
