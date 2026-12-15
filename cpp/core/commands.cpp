@@ -2601,12 +2601,12 @@ std::string service_cgroup() { return {}; }
 /// Under what service Cgroups.service would be after setupJobCgroups
 /// (jobcgroup.go): OWN, or its parent when OWN is already the leaf.
 std::string service_cgroup_of(const std::string &own) {
-    const std::size_t slash = own.rfind('/');
-    const std::string_view base = own.substr(slash == std::string::npos ? 0 : slash + 1);
-    if (base != "daemon") {
+    // Go's filepath.Base(own) == "daemon". Test the complete suffix rather
+    // than retaining a view into a temporary substring.
+    if (!own.ends_with("/daemon")) {
         return own;
     }
-    return own.substr(0, slash);
+    return own.substr(0, own.size() - std::string_view("/daemon").size());
 }
 
 /// strings.Fields: the runs of Go's White_Space (space, tab, newline, the

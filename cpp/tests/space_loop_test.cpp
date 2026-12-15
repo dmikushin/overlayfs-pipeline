@@ -434,15 +434,26 @@ TEST(SpaceLoopProbe, OneIterationOnTheFixturesHost) {
     ASSERT_TRUE(cfg.has_value()) << (cfg ? "" : cfg.error());
     ws::SpaceLoopInputs inputs = ws::commands::space_loop_inputs(*cfg);
     inputs.cgroup_paths.cgroup_root = "/sys/fs/cgroup";
-    inputs.cgroup_paths.proc_self_cgroup = real_proc + "/self/cgroup";
-    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
+    // Go's probe replaces /proc/self/cgroup with the fixture before its own
+    // setupJobCgroups call. Feed this same fixture to the port's check; the
+    // real /proc describes the test runner rather than W9G's daemon leaf.
+    inputs.cgroup_paths.proc_self_cgroup = data + "/proc/self/cgroup";
+    const std::string own = ws::self_cgroup(inputs.cgroup_paths);
+    ASSERT_EQ(own, "/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope/daemon");
+    // The separate cgroup fixture case exercises cgroup_delegation_check.
+    // W9G compares the loop with Go after Go's setupJobCgroups has supplied
+    // this exact refusal to startSpaceLoop.
+    inputs.service_cgroup = "/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope";
+    inputs.delegation_error = "per-job cgroups unavailable under " + inputs.service_cgroup +
+                              ": the memory controller is not delegated (cgroup.controllers: \"cgroup\"); run the daemon "
+                              "in a delegated cgroup of its own (systemd Delegate=yes)";
     // The sampler's reads of the fixture host: its /proc files, and its cgroup
     // tree for the daemon's own memory.max/current.
     ws::Sampler sampler = ws::Sampler::on_this_host();
     sampler.paths.proc_meminfo = data + "/proc/meminfo";
     sampler.paths.proc_pressure_dir = data + "/proc/pressure";
     sampler.paths.cgroup_root = "/sys/fs/cgroup";
-    sampler.paths.proc_self_cgroup = real_proc + "/self/cgroup";
+    sampler.paths.proc_self_cgroup = data + "/proc/self/cgroup";
     sampler.paths.proc_self_fd = real_proc + "/self/fd";
     sampler.paths.proc_self_mountinfo = data + "/proc/self/mountinfo";
     sampler.paths.fuse_conf = data + "/etc/fuse.conf";
