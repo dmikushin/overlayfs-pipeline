@@ -21,6 +21,7 @@
 #include "sys/process.hpp"
 
 #include <cstddef>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -33,6 +34,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
+#include <climits>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -48,6 +51,22 @@
 #include <vector>
 
 namespace ws::control {
+
+bool parse_supervisor_report(std::string_view report, int &code) {
+    size_t begin = 0;
+    size_t end_at = report.size();
+    while (begin < end_at && std::isspace(static_cast<unsigned char>(report[begin]))) ++begin;
+    while (end_at > begin && std::isspace(static_cast<unsigned char>(report[end_at - 1]))) --end_at;
+    if (begin == end_at) return false;
+    std::string text(report.substr(begin, end_at - begin));
+    char *end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != '\0' || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return false;
+    code = static_cast<int>(parsed);
+    return true;
+}
+
 namespace {
 
 int g_stop_pipe = -1;
@@ -628,31 +647,46 @@ void kill_children() {
 
 struct Spawned {
     int pid = -1;
+    int report_fd = -1;
     std::string error;
 };
 
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
-    // status/ps/list/head and up/down run in the request child when the child
-    // has a document to run them with (options.config_path): Go's dispatch
-    // needs -config or $BUILD_SNAPSHOTTER_CONFIG for both groups, and says so
-    // otherwise (config.go loadConfig's "no config"). The sweep below is the
-    // one command dispatched without it.
+    // daemon.go supplies cfg.path for a configured service. The protocol corpus
+    // deliberately exercises a framing-only server with the same inherited
+    // default that Go's request child reads; preserve it in explicit argv.
+    const std::string config_path = options.config_path.empty()
+                                        ? sysx::get_env("BUILD_SNAPSHOTTER_CONFIG")
+                                        : options.config_path;
+    // Status/ps/list/head and up/down run in a request child only when the
+    // daemon itself has an explicit config. The inherited corpus default is
+    // deliberately only sweep's operator config, not a daemon configuration.
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
                         (commands::domain_command(request.argv[0]) ||
                          ws::request::handles(request.argv[0]));
-    // The sweep runs in the request child whether or not this server was
-    // started with --config: the child reads its config from
-    // $BUILD_SNAPSHOTTER_CONFIG (request_main), which the corpus server sets
-    // in its own environment (write_corpus_config), and main.go's dispatch
-    // gates only status/ps/list/head/config/logs on the server's config.
-    // Before this, a sweep through a --config-less server fell to the stub's
-    // stateless report and the corpus golden (ControlCorpus.Refusals...) could
-    // never match.
+    // Sweep remains a request child for a framing-only corpus server.
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
+    // daemon.go runRequest: this outer child is one request supervisor.  Its
+    // inner PID-namespace init receives the previous request-child argv.
     argv.push_back(options.stub_path);
-    argv.push_back(options.stub_hold ? "--request-stub-hold" : ((domain || sweep) ? "--request" : "--request-stub"));
+    argv.push_back("request-supervisor");
+    argv.push_back(std::to_string(options.cleanup_timeout_seconds));
+    argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
+    argv.push_back(options.stub_path);
+    if (domain || sweep) {
+        argv.push_back(request.argv.front());
+        argv.push_back("-config");
+        argv.push_back(config_path);
+    } else {
+        argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+    }
+    if (domain || sweep) {
+        argv.insert(argv.end(), request.argv.begin() + 1, request.argv.end());
+    } else {
+        argv.insert(argv.end(), request.argv.begin(), request.argv.end());
+    }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
     // it, and it would land between "--request" and the command name, which
@@ -661,7 +695,6 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
-    argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
     // The server's values replace any inherited entry of the same name: an
     // appended duplicate is shadowed by the first one getenv finds (W7A review:
@@ -695,25 +728,33 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         argv_p.push_back(arg.data());
     }
     argv_p.push_back(nullptr);
+    int report[2] = {-1, -1};
+    int exec_error[2] = {-1, -1};
+    if (::pipe2(report, O_CLOEXEC) != 0 || ::pipe2(exec_error, O_CLOEXEC) != 0) {
+        if (report[0] >= 0) ::close(report[0]);
+        if (report[1] >= 0) ::close(report[1]);
+        if (exec_error[0] >= 0) ::close(exec_error[0]);
+        if (exec_error[1] >= 0) ::close(exec_error[1]);
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
+    }
+    set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(static_cast<int>(fds.size())));
     std::vector<char *> env_p;
     env_p.reserve(env.size() + 1);
     for (std::string &item : env) {
         env_p.push_back(item.data());
     }
     env_p.push_back(nullptr);
-
-    int report[2] = {-1, -1};
-    if (::pipe2(report, O_CLOEXEC) != 0) {
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
-    }
     const pid_t pid = ::fork();
     if (pid < 0) {
         const int err = errno;
         ::close(report[0]);
         ::close(report[1]);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        ::close(exec_error[0]);
+        ::close(exec_error[1]);
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
     }
     if (pid == 0) {
+        ::close(exec_error[0]);
         ::setsid();
         ::prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (::getppid() == 1) {
@@ -727,32 +768,31 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
             ::fcntl(dst, F_SETFD, 0);
             ++dst;
         }
-        const int keep = dst;
-        if (report[1] >= keep) {
-            if (report[1] > keep) {
-                ::close_range(static_cast<unsigned>(keep), static_cast<unsigned>(report[1] - 1), 0);
-            }
-            ::close_range(static_cast<unsigned>(report[1] + 1), ~0U, 0);
-        } else {
-            ::close_range(static_cast<unsigned>(keep), ~0U, 0);
+        const int report_dst = dst;
+        if (report[1] != report_dst) {
+            ::dup2(report[1], report_dst);
         }
+        ::fcntl(report_dst, F_SETFD, 0);
+        ::close_range(static_cast<unsigned>(report_dst + 1), ~0U, 0);
         ::execve(argv_p[0], argv_p.data(), env_p.data());
         const int err = errno;
-        const ssize_t n = ::write(report[1], &err, sizeof err);
+        const ssize_t n = ::write(exec_error[1], &err, sizeof err);
         (void)n;
         ::_exit(127);
     }
     ::close(report[1]);
+    ::close(exec_error[1]);
     int err = 0;
-    const ssize_t n = ::read(report[0], &err, sizeof err);
-    ::close(report[0]);
+    const ssize_t n = ::read(exec_error[0], &err, sizeof err);
+    ::close(exec_error[0]);
     if (n == static_cast<ssize_t>(sizeof err)) {
+        ::close(report[0]);
         int status = 0;
         ::waitpid(pid, &status, 0);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
     }
     track_child(pid);
-    return {pid, {}};
+    return {pid, report[0], {}};
 }
 
 int wait_status(int status) {
@@ -763,6 +803,100 @@ int wait_status(int status) {
         return 128 + WTERMSIG(status);
     }
     return kExitFailure;
+}
+
+std::string proc_link(int pid, const char *leaf) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/" + leaf;
+    char value[256]{};
+    const ssize_t n = ::readlink(path.c_str(), value, sizeof value - 1);
+    return n < 0 ? std::string() : std::string(value, static_cast<size_t>(n));
+}
+
+char proc_state(int pid, const char *task = nullptr) {
+    const std::string path = task == nullptr ? "/proc/" + std::to_string(pid) + "/stat"
+                                             : "/proc/" + std::to_string(pid) + "/task/" + task + "/stat";
+    std::ifstream in(path);
+    std::string stat;
+    std::getline(in, stat);
+    const size_t close = stat.rfind(')');
+    return close == std::string::npos || close + 2 >= stat.size() ? 0 : stat[close + 2];
+}
+
+int proc_parent(int pid) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+    std::ifstream in(path);
+    std::string stat;
+    std::getline(in, stat);
+    const size_t close = stat.rfind(')');
+    if (close == std::string::npos) return 0;
+    char state = 0;
+    int parent = 0;
+    std::sscanf(stat.c_str() + close + 1, " %c %d", &state, &parent);
+    return parent;
+}
+
+// daemon.go requestStuck: every process but the PID namespace init is D, Z or
+// X. A failed /proc read is deliberately not evidence that a request is stuck.
+bool request_stuck(int outer) {
+    DIR *proc = ::opendir("/proc");
+    if (proc == nullptr) return false;
+    std::vector<int> pids;
+    int inner = 0;
+    while (dirent *entry = ::readdir(proc)) {
+        char *end = nullptr;
+        const long value = std::strtol(entry->d_name, &end, 10);
+        if (*entry->d_name == '\0' || *end != '\0' || value <= 0) continue;
+        const int pid = static_cast<int>(value);
+        pids.push_back(pid);
+        if (inner == 0 && proc_parent(pid) == outer) inner = pid;
+    }
+    ::closedir(proc);
+    if (inner == 0) return false;
+    const std::string ns = proc_link(inner, "ns/pid");
+    if (ns.empty()) return false;
+    int left = 0;
+    for (const int pid : pids) {
+        if (pid == outer || pid == inner || proc_link(pid, "ns/pid") != ns) continue;
+        const std::string tasks_path = "/proc/" + std::to_string(pid) + "/task";
+        DIR *tasks = ::opendir(tasks_path.c_str());
+        if (tasks == nullptr) continue;
+        bool stuck = true;
+        while (dirent *task = ::readdir(tasks)) {
+            if (task->d_name[0] == '.') continue;
+            switch (proc_state(pid, task->d_name)) {
+            case 'D': case 'Z': case 'X': case 0: break;
+            default: stuck = false; break;
+            }
+            if (!stuck) break;
+        }
+        ::closedir(tasks);
+        if (!stuck) return false;
+        ++left;
+    }
+    return left > 0;
+}
+
+bool await_supervisor(const ServerOptions &options, int pid, int &status) {
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(options.cleanup_timeout_seconds + options.request_timeout_seconds);
+    int stuck_polls = 0;
+    for (;;) {
+        const pid_t got = ::waitpid(pid, &status, WNOHANG);
+        if (got == pid || (got < 0 && errno == ECHILD)) return true;
+        if (std::chrono::steady_clock::now() >= limit) return false;
+        pollfd unused{};
+        unused.fd = -1;
+        ::poll(&unused, 0, 100);
+        stuck_polls = request_stuck(pid) ? stuck_polls + 1 : 0;
+        if (stuck_polls >= 2) return false;
+    }
+}
+
+void reap_supervisor_later(int pid) {
+    std::thread([pid] {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        untrack_child(pid);
+    }).detach();
 }
 
 void signal_group(int pid, int sig) {
@@ -942,25 +1076,44 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
         }
     });
-    int status = 0;
-    if (::waitpid(child.pid, &status, 0) < 0) {
-        status = 0;
+    // daemon.go reads one 16-byte report, rather than to EOF: this command
+    // status is the request completion boundary even while PID 1 reaps its
+    // namespace's remaining descendants.
+    char report[16]{};
+    ssize_t report_size = -1;
+    if (child.report_fd >= 0) {
+        do {
+            report_size = ::read(child.report_fd, report, sizeof report);
+        } while (report_size < 0 && errno == EINTR);
+        ::close(child.report_fd);
     }
-    untrack_child(child.pid);
+    int code = kExitFailure;
+    if (report_size > 0) {
+        (void)parse_supervisor_report(std::string_view(report, static_cast<size_t>(report_size)), code);
+    }
+    int status = 0;
+    const bool exited = await_supervisor(options, child.pid, status);
+    std::string supervisor_signal;
+    if (exited) {
+        untrack_child(child.pid);
+        code = wait_status(status);
+        if (WIFSIGNALED(status)) supervisor_signal = ::strsignal(WTERMSIG(status));
+    } else {
+        // daemon.go awaitSupervisor: keep a reaper for an uninterruptible
+        // supervisor, but release the client and its admission slot now.
+        log.warn("request supervisor has not exited; answering the client without it (a leftover stuck in the kernel?)",
+                 {Attr::argv("argv", read.request.argv), Attr::integer("child", child.pid),
+                  Attr::integer("exit", code), Attr::integer("bound_s", options.request_timeout_seconds)});
+        reap_supervisor_later(child.pid);
+    }
     // Wake the killer if the client is still connected, so it does not sit in read.
     const char done = 'd';
     const ssize_t woke = ::write(hangup[1], &done, 1);
     (void)woke;
     killer.join();
-    const int code = wait_status(status);
-    // daemon.go:1336. supervisor_signal: the request's supervisor itself died
-    // by a signal (empty: it exited and relayed its command's status). This
-    // server has no supervisor process: the child IS the request process, so a
-    // supervisor's own death by signal is not something it can observe, and
-    // the field keeps the shape of the record with its empty value.
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
-              Attr::str("supervisor_signal", "")});
+              Attr::str("supervisor_signal", supervisor_signal)});
     reply_admitted(Reply{code, {}, {}});
     // The records this request produced (started/finished, the argv ref) are
     // on disk before a reader can observe the reply's effect (daemon.go:1338).

@@ -3820,6 +3820,19 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
+    // sweep owns its flags and config loading before setupLogging. Its flag and
+    // missing-config refusals therefore carry neither a request banner nor the
+    // generic request child's exit-1 config record.
+    if (command == "sweep") {
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
+        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+        write_fd(STDOUT_FILENO, run.stdout_text);
+        write_fd(STDERR_FILENO, run.stderr_text);
+        return run.code;
+    }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
     RequestFlagSet early_flags;
@@ -3874,8 +3887,7 @@ int request_main(int argc, char **argv) {
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = early_flags.values.count("config") != 0 &&
-                                            !early_flags.values.at("config").empty()
+    const std::string config_path = early_flags.values.count("config") != 0
                                         ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
     auto cfg = load_config(config_path);
