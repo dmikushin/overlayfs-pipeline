@@ -591,6 +591,39 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     EXPECT_NE(::kill(was, 0), 0) << "the server outlived its stop";
 }
 
+// The recovery ticker is not a stop source: Go runs recoveryPass on every
+// reap tick while the daemon keeps its control socket open (daemon.go:855-865).
+// WIRE1 incorrectly wrote a stop-pipe byte before every pass, so the serve loop
+// stopped at its first tick. Five one-second periods make the former failure
+// deterministic and also prove the process still serves after repeated passes.
+TEST(DaemonRecovery, ReapTicksKeepServingStatus) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    Fixture f = make_fixture(dir, true);
+    const std::string doc = replace_value(ws::test::read_file(f.config), "reap_interval_seconds", "1");
+    ASSERT_FALSE(doc.empty());
+    put(f.config, doc);
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    ASSERT_GE(log.fd(), 0);
+    const std::string ready = f.s("ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config,
+                              "--request-timeout-seconds", "20", "--max-clients", "2",
+                              "--max-clients-per-uid", "2", "--read-only-clients", "2",
+                              "--cleanup-timeout-seconds", "1"},
+                             log, ready))
+        << "the server did not start: " << log.take();
+    for (int tick = 0; tick != 5; ++tick) {
+        ::usleep(1000000);
+    }
+    EXPECT_EQ(request_exit(sock, f.root, {"status"}), 0) << log.take();
+    const pid_t was = server.pid();
+    server.stop();
+    EXPECT_NE(::kill(was, 0), 0) << "the server outlived its stop";
+}
+
 // loadConfig runs before Go creates the daemon, so every validate refusal exits
 // 1 on stderr before a control socket exists. The three values below were
 // measured against the Go daemon in wire2r: reap_interval_seconds=0,

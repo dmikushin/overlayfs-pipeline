@@ -7,6 +7,8 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 
+#include "core/audit.hpp"
+
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -53,20 +55,47 @@ int g_stop_pipe = -1;
 // The handler only selects a byte and writes the self-pipe. Logging belongs to
 // serve(), where stdio and the logger's formatting are safe to use.
 void on_stop_signal(int sig) {
+    const int saved_errno = errno;
     if (g_stop_pipe >= 0) {
         const char byte = sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't');
         const ssize_t n = ::write(g_stop_pipe, &byte, 1);
         (void)n;
     }
+    errno = saved_errno;
 }
 
-void log_ignored_hup() {
-    std::fprintf(stderr, "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"\n");
+std::string daemon_log_line(Level level, std::string_view message, std::string_view invocation,
+                            std::string_view extra = {}) {
+    const sysx::Realtime ts = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(ts.sec);
+    const std::string time = local.ok
+                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
+                                                       local.second, ts.nsec, local.offset_seconds)
+                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
+    std::string line = "time=" + time + " level=";
+    line += level == Level::Warn ? "WARN" : "INFO";
+    line += " msg=" + slog_json_string(message) + " component=workspaced op=daemon invocation=" +
+            std::string(invocation) + " pid=" + std::to_string(sysx::get_pid());
+    line += extra;
+    line.push_back('\n');
+    return line;
 }
 
-void log_stopping(char signal) {
+void log_ignored_hup(std::string_view invocation) {
+    const std::string line = daemon_log_line(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
+                                             invocation);
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopping(char signal, std::string_view invocation) {
     const char *name = signal == 'i' ? "interrupt" : "terminated";
-    std::fprintf(stderr, "level=INFO msg=\"daemon stopping\" signal=%s\n", name);
+    const std::string line = daemon_log_line(Level::Info, "daemon stopping", invocation, " signal=" + std::string(name));
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopped(std::string_view invocation) {
+    const std::string line = daemon_log_line(Level::Info, "daemon stopped", invocation);
+    std::fputs(line.c_str(), stderr);
 }
 
 std::string errno_text(int err) {
@@ -1206,6 +1235,7 @@ int serve(const ServerOptions &options) {
     // handled, and closed after the last worker has returned (daemon.go
     // setupLogging's audit.Close in the command's defer). A server given no
     // log file and no sink keeps no audit session, as Go's logCfg nil does.
+    const std::string daemon_invocation = new_short_id();
     std::unique_ptr<AuditSession> session;
     if (!options.log_file.empty()) {
         LogConfig log_config;
@@ -1338,9 +1368,9 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<commands::RecoveryRunner> recovery;
     if (serving_config && recovery_has_config) {
         recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
-        recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
-                        std::chrono::seconds{serving_config->reap_interval_seconds});
+        recovery->start(std::chrono::seconds{serving_config->reap_interval_seconds});
     }
+    bool stopped_by_signal = false;
     int rc = 0;
     for (;;) {
         pollfd pfds[2] {};
@@ -1365,11 +1395,14 @@ int serve(const ServerOptions &options) {
             if (count > 0) {
                 for (ssize_t i = 0; i < count; ++i) {
                     if (bytes[i] == 'h') {
-                        log_ignored_hup();
+                        log_ignored_hup(daemon_invocation);
                         continue;
                     }
-                    log_stopping(bytes[i]);
-                    stopping.store(true);
+                    if (bytes[i] == 'i' || bytes[i] == 't') {
+                        log_stopping(bytes[i], daemon_invocation);
+                        stopped_by_signal = true;
+                        stopping.store(true);
+                    }
                 }
             }
         }
@@ -1458,6 +1491,9 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     recovery.reset();
+    if (stopped_by_signal) {
+        log_stopped(daemon_invocation);
+    }
     g_stop_pipe = -1;
     ::close(pipes[0]);
     ::close(pipes[1]);

@@ -6,6 +6,7 @@
 
 #include "core/handover.hpp"
 
+#include "core/audit.hpp"
 #include "core/control_protocol.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
@@ -392,6 +393,7 @@ std::atomic<int> g_signal_pipe[2][2] = {{std::atomic<int> {-1}, std::atomic<int>
 namespace {
 
 void on_signal(int sig) {
+    const int saved_errno = errno;
     // The slot holds -1 or a number this process never closes (SignalPipe):
     // the write cannot land on a number a later open took. The handler only
     // writes; the serve loop logs SIGHUP and stop signals.
@@ -401,15 +403,37 @@ void on_signal(int sig) {
         const ssize_t n = ::write(fd, &byte, 1);
         (void)n;
     }
+    errno = saved_errno;
 }
 
-void log_ignored_hup() {
-    std::fprintf(stderr, "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"\n");
+std::string daemon_log_line(const char *level, std::string_view message, std::string_view invocation,
+                            std::string_view extra = {}) {
+    const sysx::Realtime ts = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(ts.sec);
+    const std::string time = local.ok
+                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
+                                                       local.second, ts.nsec, local.offset_seconds)
+                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
+    return "time=" + time + " level=" + level + " msg=" + slog_json_string(message) +
+           " component=workspaced op=daemon invocation=" + std::string(invocation) +
+           " pid=" + std::to_string(sysx::get_pid()) + std::string(extra) + "\n";
 }
 
-void log_stopping(char signal) {
+void log_ignored_hup(std::string_view invocation) {
+    const std::string line = daemon_log_line("WARN", "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
+                                             invocation);
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopping(char signal, std::string_view invocation) {
     const char *name = signal == 'i' ? "interrupt" : "terminated";
-    std::fprintf(stderr, "level=INFO msg=\"daemon stopping\" signal=%s\n", name);
+    const std::string line = daemon_log_line("INFO", "daemon stopping", invocation, " signal=" + std::string(name));
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopped(std::string_view invocation) {
+    const std::string line = daemon_log_line("INFO", "daemon stopped", invocation);
+    std::fputs(line.c_str(), stderr);
 }
 
 int bind_listener(const std::string &path, std::string &error) {
@@ -1002,10 +1026,12 @@ int serve(const ServeOptions &options) {
         }
     }
 
+    const std::string daemon_invocation = new_short_id();
     std::atomic<int64_t> in_flight {0};
     std::mutex conns_mu;
     std::vector<int> conns;
     std::atomic<bool> stopping {false};
+    bool stopped_by_signal = false;
     auto drain = [&] {
         while (in_flight.load() > 0) {
             ::poll(nullptr, 0, 1);
@@ -1036,11 +1062,14 @@ int serve(const ServeOptions &options) {
             if (count > 0) {
                 for (ssize_t i = 0; i < count; ++i) {
                     if (bytes[i] == 3) {
-                        log_ignored_hup();
+                        log_ignored_hup(daemon_invocation);
                         continue;
                     }
-                    log_stopping(bytes[i]);
-                    stopping.store(true);
+                    if (bytes[i] == 'i' || bytes[i] == 't') {
+                        log_stopping(bytes[i], daemon_invocation);
+                        stopped_by_signal = true;
+                        stopping.store(true);
+                    }
                 }
             }
             if (stopping.load()) {
@@ -1132,6 +1161,9 @@ int serve(const ServeOptions &options) {
         }
     }
     drain();
+    if (stopped_by_signal) {
+        log_stopped(daemon_invocation);
+    }
     // The pipes are not closed: they close with this process.
     return 0;
 }

@@ -901,13 +901,20 @@ TEST(Handover, BadReleaseKeepsServing) {
 }
 
 TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
-    // Recorded from the Go daemon in this source tree (daemon.go:264-275):
-    // SIGHUP logs this warning and keeps serving; SIGTERM/SIGINT log the
-    // signal's Go name before stopping. wscore_control deliberately has no
-    // SIGUSR2 case: unlike wscore_handover it owns no handover state.
-    constexpr std::string_view hup = "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"\n";
-    constexpr std::string_view terminated = "level=INFO msg=\"daemon stopping\" signal=terminated\n";
-    constexpr std::string_view interrupted = "level=INFO msg=\"daemon stopping\" signal=interrupt\n";
+    // Recorded from the Go daemon in this source tree (daemon.go:245-275):
+    // every daemon record carries this daemon's component/op/invocation/pid;
+    // SIGHUP keeps it serving, SIGTERM/SIGINT name their signal, and a clean
+    // return emits the terminal record. wscore_control has no SIGUSR2 route.
+    constexpr std::string_view hup = "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"";
+    constexpr std::string_view terminated = "level=INFO msg=\"daemon stopping\"";
+    constexpr std::string_view interrupted = "level=INFO msg=\"daemon stopping\"";
+    const auto expect_daemon_line = [](std::string_view line, std::string_view expected, std::string_view extra) {
+        EXPECT_EQ(line.rfind("time=", 0), 0u) << line;
+        EXPECT_NE(line.find(expected), std::string_view::npos) << line;
+        EXPECT_NE(line.find("component=workspaced op=daemon invocation="), std::string_view::npos) << line;
+        EXPECT_NE(line.find(" pid="), std::string_view::npos) << line;
+        EXPECT_NE(line.find(extra), std::string_view::npos) << line;
+    };
     ws::test::TempDir dir;
     ws::test::TestStarted started;
 
@@ -925,7 +932,10 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
         for (int i = 0; i < 100 && slurp(log).find(hup) == std::string::npos; ++i) {
             ::poll(nullptr, 0, 10);
         }
-        EXPECT_EQ(slurp(log), hup) << slurp(log);
+        const std::string after_hup = slurp(log);
+        const auto hup_end = after_hup.find('\n');
+        ASSERT_NE(hup_end, std::string::npos) << after_hup;
+        expect_daemon_line(std::string_view(after_hup).substr(0, hup_end), hup, "");
         const int signal = stop == interrupted ? SIGINT : SIGTERM;
         ASSERT_EQ(::kill(pid, signal), 0) << std::strerror(errno);
         int status = 0;
@@ -933,7 +943,21 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
             ::poll(nullptr, 0, 10);
         }
         ASSERT_FALSE(ws::test::alive(pid)) << slurp(log);
-        EXPECT_EQ(slurp(log), std::string(hup) + std::string(stop)) << slurp(log);
+        const std::string stopped = slurp(log);
+        std::vector<std::string> lines;
+        std::size_t begin = 0;
+        while (begin < stopped.size()) {
+            const auto end = stopped.find('\n', begin);
+            lines.push_back(stopped.substr(begin, end - begin));
+            if (end == std::string::npos) {
+                break;
+            }
+            begin = end + 1;
+        }
+        ASSERT_EQ(lines.size(), 3u) << stopped;
+        expect_daemon_line(lines[0], hup, "");
+        expect_daemon_line(lines[1], stop, stop == interrupted ? " signal=interrupt" : " signal=terminated");
+        expect_daemon_line(lines[2], "level=INFO msg=\"daemon stopped\"", "");
     };
 
     const std::string control = dir.walk("r") + "/c.sock";

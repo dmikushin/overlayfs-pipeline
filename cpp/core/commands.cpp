@@ -3769,8 +3769,7 @@ RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool ne
 
 RecoveryRunner::~RecoveryRunner() { stop(); }
 
-void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds interval) {
-    panic_ = std::move(panic);
+void RecoveryRunner::start(std::chrono::seconds interval) {
     interval_ = interval;
     // startMaintenance: recoveryPass(ctx, cfg) before the ticker, then one
     // per tick. The first pass is here, on the caller's thread, so nothing
@@ -3784,12 +3783,8 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
                 break;
             }
             lock.unlock();
-            const bool done = panic_ && panic_();
             run_recovery_pass(cfg_, audit_, needs_audit_);
             lock.lock();
-            if (done) {
-                break;
-            }
         }
     });
 }
