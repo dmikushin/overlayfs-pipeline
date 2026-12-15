@@ -454,11 +454,11 @@ public:
     }
 
 private:
-    /// failf: the message, after the usage on stderr; the exit is 2 (a
-    /// usageError in dispatch).
+    /// Go's failf writes the parse sentence before invoking Usage; dispatch
+    /// later records that same sentence through main's logger.
     std::optional<int> fail(const std::string &message) {
-        write_fd(STDERR_FILENO, usage_text());
         write_fd(STDERR_FILENO, message + "\n");
+        write_fd(STDERR_FILENO, usage_text());
         failure_text = message;
         return kExitUsage;
     }
