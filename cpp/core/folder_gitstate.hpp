@@ -36,4 +36,10 @@ std::vector<std::string> git_state_unique_strings(const std::vector<std::string>
 std::string git_state_first_n(std::string_view text, std::size_t n);
 std::string git_state_waiting(std::string_view what);
 
+/// gitStateMissing: direct missing tips first, then missing objects reachable
+/// from TIPS but not from PUBLISHED. A Git failure means every tip is unknown,
+/// except rev-list whose Go diagnostic is returned as its sole missing entry.
+std::vector<std::string> git_state_missing(const GitStateRepo &repo, const std::vector<std::string> &tips,
+                                           std::string_view published);
+
 } // namespace ws

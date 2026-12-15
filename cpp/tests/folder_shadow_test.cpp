@@ -609,6 +609,9 @@ TEST(GitState, RepoRunnerReadsStashNotesAndHelpers) {
     EXPECT_EQ(ws::git_state_waiting("objects of refs (deadbeef)"),
               "objects of refs (deadbeef): not in the service's repositories (the shadow repository, the canonical objects); "
               "the engine does not read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)");
+    EXPECT_TRUE(ws::git_state_missing(state, {commit, commit}, {}).empty());
+    ASSERT_TRUE(std::filesystem::remove(repo + "/objects/" + commit.substr(0, 2) + "/" + commit.substr(2)));
+    EXPECT_EQ(ws::git_state_missing(state, {commit, commit}, {}), std::vector<std::string>({commit}));
 }
 
 TEST(FolderShadow, ExcludesPublishedLineNotTheBase) {

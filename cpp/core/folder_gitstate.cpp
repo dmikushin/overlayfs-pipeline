@@ -128,4 +128,52 @@ std::string git_state_waiting(std::string_view what) {
            "read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)";
 }
 
+std::vector<std::string> git_state_missing(const GitStateRepo &repo, const std::vector<std::string> &tips,
+                                           std::string_view published) {
+    const std::vector<std::string> unique = git_state_unique_strings(tips);
+    if (unique.empty()) {
+        return {};
+    }
+    std::string input;
+    for (const std::string &tip : unique) {
+        input += tip;
+        input.push_back('\n');
+    }
+    auto checked = repo.git(input, {}, {"cat-file", "--batch-check"});
+    if (!checked) {
+        return unique;
+    }
+    std::vector<std::string> missing;
+    std::istringstream lines(*checked);
+    std::string line;
+    while (std::getline(lines, line)) {
+        constexpr std::string_view suffix = " missing";
+        if (line.size() >= suffix.size() && line.ends_with(suffix)) {
+            const std::size_t space = line.find(' ');
+            if (space != std::string::npos) {
+                missing.push_back(line.substr(0, space));
+            }
+        }
+    }
+    if (!missing.empty()) {
+        return missing;
+    }
+    if (!published.empty()) {
+        input += "^";
+        input += published;
+        input.push_back('\n');
+    }
+    auto walked = repo.git(input, {}, {"rev-list", "--objects", "--missing=print", "--stdin"});
+    if (!walked) {
+        return {"(rev-list: " + walked.error().to_string() + ")"};
+    }
+    std::istringstream objects(*walked);
+    while (std::getline(objects, line)) {
+        if (!line.empty() && line.front() == '?') {
+            missing.push_back(line.substr(1));
+        }
+    }
+    return missing;
+}
+
 } // namespace ws
