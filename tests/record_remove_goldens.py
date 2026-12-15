@@ -72,10 +72,20 @@ def state(fixture: Path, name: str) -> dict:
     doc = json.loads((fixture / "root" / "metadata.db").read_text())
     lease = fixture / "state" / "leases" / f"{name}.lease"
     audit = fixture / "audit.jsonl"
+    records = []
+    if audit.exists():
+        for line in audit.read_text().splitlines():
+            record = json.loads(line)
+            if record.get("request") != REQUEST:
+                continue
+            for key, replacement in (("time", "<time>"), ("invocation", "<invocation>"), ("pid", "<pid>")):
+                if key in record:
+                    record[key] = replacement
+            records.append(json.dumps(record, separators=(",", ":")) + "\n")
     return {
         "snapshots": sorted(x["name"] for x in doc["snaps"]),
         "lease_exists": lease.exists(),
-        "audit": fold(audit.read_text() if audit.exists() else "", fixture),
+        "audit": fold("".join(records), fixture),
     }
 
 
