@@ -54,6 +54,7 @@
 #include "core/atomic_write.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/gc_plan.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
@@ -63,6 +64,7 @@
 #include "sys/stdfs.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -324,6 +326,19 @@ void git_repo(const std::string &repo) {
     put(repo + "/HEAD", "ref: refs/heads/main\n");
 }
 
+struct AuditRecorder final : ws::AuditRecordSink {
+    struct Line {
+        ws::Level level;
+        std::string message;
+        std::vector<ws::Attr> attrs;
+    };
+    std::vector<Line> lines;
+
+    void record(ws::Level level, std::string_view message, std::vector<ws::Attr> attrs) override {
+        lines.push_back({level, std::string(message), std::move(attrs)});
+    }
+};
+
 struct Fixture {
     ws::test::TempDir *dir = nullptr;
     std::string root;
@@ -474,6 +489,58 @@ TEST(DaemonRecovery, StoreRecoveryLeavesWhatGoLeaves) {
     EXPECT_TRUE(exists(f.projects() + "/.incoming/sp1"));
     EXPECT_TRUE(exists(f.projects() + "/alpha.git/objects/incoming-q"));
     EXPECT_TRUE(exists(f.state() + "/archives/a1.json"));
+}
+
+// checkRuntimes' first step, recorded from a Go daemon over the same state:
+// a lease that names no snapshot and is older than one minute is dropped; a
+// fresh, held, and snapshot-backed lease remain. Go logs the drop to both its
+// audit logger and daemon logger. This direct test isolates the ticker step;
+// RecoveryRunner wires it on each later reap tick.
+TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    ASSERT_EQ(::mkdir(root.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir((state + "/leases").c_str(), 0700), 0);
+
+    auto store = ws::SnapshotStore::open_meta(root);
+    ASSERT_TRUE(store) << store.error().text;
+    constexpr std::string_view active = "seed-0123456789abcdef0123456789abcdef";
+    constexpr std::string_view committed = "ckpt-0123456789abcdef0123456789abcdef";
+    ASSERT_TRUE(store->prepare(active, ""));
+    ASSERT_TRUE(store->commit(committed, active));
+
+    const std::string stale = state + "/leases/orphan.lease";
+    const std::string fresh = state + "/leases/fresh.lease";
+    const std::string live = state + "/leases/" + ws::gc_lease_key(committed) + ".lease";
+    const std::string held = state + "/leases/held.lease";
+    put(stale, "", 120);
+    put(fresh, "");
+    put(live, "", 120);
+    put(held, "", 120);
+    const int held_fd = ::open(held.c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(held_fd, 0);
+    ASSERT_EQ(::flock(held_fd, LOCK_EX | LOCK_NB), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    AuditRecorder audit;
+    ws::commands::run_check_runtimes(cfg, &audit);
+
+    EXPECT_FALSE(exists(stale));
+    EXPECT_TRUE(exists(fresh));
+    EXPECT_TRUE(exists(live));
+    EXPECT_TRUE(exists(held));
+    ASSERT_EQ(audit.lines.size(), 1u);
+    EXPECT_EQ(audit.lines[0].level, ws::Level::Info);
+    EXPECT_EQ(audit.lines[0].message, "stale lease dropped: its snapshot no longer exists");
+    ASSERT_EQ(audit.lines[0].attrs.size(), 1u);
+    EXPECT_EQ(audit.lines[0].attrs[0].key, "lease");
+    EXPECT_EQ(audit.lines[0].attrs[0].text, "orphan");
+    ::close(held_fd);
 }
 
 // startMaintenance's recovery pass over the same fixture (after the start

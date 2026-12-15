@@ -34,6 +34,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/git_source.hpp"
+#include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
@@ -3729,7 +3730,65 @@ std::string config_refusal_text(const std::string &error) {
     return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
 }
 
-// --- the recovery pass (journal.go recoveryPass) -----------------------------
+// --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --
+
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
+    // dropStaleLeases is deliberately before every later checkRuntimes step.
+    // Go returns silently if state/leases cannot be listed or is empty.
+    const std::string leases = join_path(cfg.state, "leases");
+    auto entries = ovl::sys::stdfs::read_dir(leases);
+    if (!entries || entries->empty()) {
+        return;
+    }
+
+    auto store = SnapshotStore::open_shared(cfg.root);
+    if (!store) {
+        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: dial\" error=%s\n",
+                     store.error().text.c_str());
+        return;
+    }
+    std::set<std::string> keys;
+    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        keys.insert(gc_lease_key(info.name));
+        return {};
+    });
+    if (!walked) {
+        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: records\" error=%s\n",
+                     walked.error().text.c_str());
+        return;
+    }
+
+    const time_t now = ::time(nullptr);
+    for (const auto &entry : *entries) {
+        constexpr std::string_view suffix = ".lease";
+        if (!entry.name.ends_with(suffix)) {
+            continue;
+        }
+        const std::string key = entry.name.substr(0, entry.name.size() - suffix.size());
+        if (keys.contains(key)) {
+            continue;
+        }
+        const std::string path = join_path(leases, entry.name);
+        struct stat st {};
+        // A lease younger than a minute may have been created but not flocked.
+        if (::stat(path.c_str(), &st) != 0 || now - st.st_mtime < 60) {
+            continue;
+        }
+        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0 && ::unlink(path.c_str()) == 0) {
+            constexpr std::string_view message = "stale lease dropped: its snapshot no longer exists";
+            if (audit != nullptr) {
+                audit->record(Level::Info, message, std::vector<Attr>{Attr::str("lease", key)});
+            }
+            std::fprintf(stderr, "component=workspaced level=INFO msg=\"%.*s\" lease=%.*s\n",
+                         static_cast<int>(message.size()), message.data(), static_cast<int>(key.size()), key.data());
+        }
+        ::close(fd);
+    }
+}
 
 void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
     Layout layout;
@@ -3785,6 +3844,9 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
             }
             lock.unlock();
             const bool done = panic_ && panic_();
+            // Go's maintenance ticker calls checkRuntimes first, then the
+            // separately-started recoveryPass ticker. Both use reap_interval.
+            run_check_runtimes(cfg_, audit_);
             run_recovery_pass(cfg_, audit_, needs_audit_);
             lock.lock();
             if (done) {
