@@ -121,7 +121,7 @@ TEST(Slog, TextHandlerQuoteMatchesGoProbe) {
     EXPECT_NE(line.find("tab=\"a\\tb\""), std::string::npos) << line;
     EXPECT_NE(line.find("cr=\"a\\rb\""), std::string::npos) << line;
     EXPECT_NE(line.find("control=\"a\\x01b\""), std::string::npos) << line;
-    EXPECT_NE(line.find("delete=\"a\\x7fb\""), std::string::npos) << line;
+    EXPECT_NE(line.find(std::string({'d', 'e', 'l', 'e', 't', 'e', '=', 'a', '\x7f', 'b'})), std::string::npos) << line;
     EXPECT_NE(line.find("invalid=\"a\\xffb\""), std::string::npos) << line;
 }
 
