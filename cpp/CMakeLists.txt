@@ -162,6 +162,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_plan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapshot_chain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_cache.cpp"

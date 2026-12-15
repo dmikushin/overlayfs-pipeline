@@ -10,6 +10,7 @@
 #include <string>
 
 #include "core/snapstore.hpp"
+#include "core/snapshot_chain.hpp"
 #include "core/store_loss.hpp"
 #include "support.hpp"
 #include "sys/stdfs.hpp"
@@ -176,6 +177,56 @@ TEST(Snapstore, PrepareThenCommitUnderAnotherNameIsCommitted) {
     }));
     ASSERT_EQ(listed.size(), 1u);
     EXPECT_EQ(listed[0], "v1:Committed");
+}
+
+TEST(SnapshotChain, MatchesGoCheckpointSelectionAndStoredUsage) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    ws::MetaDoc doc;
+    doc.snaps_nil = false;
+    doc.snaps = {
+        {"1", "base", "", "committed", 7, 101, 0, 0},
+        {"2", "tip", "base", "committed", 11, 202, 0, 0},
+        {"3", "flat-tip", "", "committed", 13, 303, 0, 0},
+    };
+    ASSERT_TRUE(store.save_doc(doc));
+
+    auto depth = ws::snapshot_depth(store, "tip");
+    ASSERT_TRUE(depth) << depth.error().text;
+    EXPECT_EQ(depth->source, "flat-tip");
+    EXPECT_EQ(depth->depth, 1);
+
+    auto usage = ws::chain_usage(store, "tip");
+    ASSERT_TRUE(usage) << usage.error().text;
+    EXPECT_EQ(*usage, 18u);
+
+    auto empty = ws::snapshot_depth(store, "");
+    ASSERT_TRUE(empty) << empty.error().text;
+    EXPECT_EQ(empty->source, "");
+    EXPECT_EQ(empty->depth, 0);
+}
+
+TEST(SnapshotChain, RejectsInvalidCheckpointAndActiveParentLikeGo) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    ws::MetaDoc doc;
+    doc.snaps_nil = false;
+    doc.snaps = {
+        {"1", "base", "", "committed", 1, 1, 0, 0},
+        {"2", "tip", "base", "active", 1, 1, 0, 0},
+        {"3", "flat-tip", "base", "committed", 1, 1, 0, 0},
+    };
+    ASSERT_TRUE(store.save_doc(doc));
+
+    auto checkpoint = ws::snapshot_depth(store, "tip");
+    ASSERT_FALSE(checkpoint);
+    EXPECT_EQ(checkpoint.error().text, "invalid checkpoint \"flat-tip\"");
+
+    doc.snaps.pop_back();
+    ASSERT_TRUE(store.save_doc(doc));
+    auto parent = ws::snapshot_depth(store, "tip");
+    ASSERT_FALSE(parent);
+    EXPECT_EQ(parent.error().text, "parent \"tip\" is not committed");
 }
 
 TEST(Snapstore, KilledFirstPrepareMarkedOrphanIsCleanedAndIdNotReused) {
