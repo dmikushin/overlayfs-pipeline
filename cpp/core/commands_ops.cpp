@@ -1362,12 +1362,8 @@ int run_init(const std::vector<std::string> &args) {
     flags.string_flag("user-quota", "auto, required or off", &cfg.user_quota);
     flags.string_flag("control", "the daemon's control socket for clients", &cfg.control);
     if (auto code = flags.parse(args); code) {
-        // init's dispatch prints the usage of the program on an unknown command
-        // only; a flag error is flag.ExitOnError's os.Exit(2) after the flag
-        // package wrote its own messages, and the record is main's (main.go:134
-        // is not reached: initPipeline exits). Measured: `init -bogus` prints
-        // the usage block and "flag provided but not defined: -bogus" on stderr
-        // and exits 2, with no slog record.
+        // initPipeline calls FlagSet.Parse directly: its parse refusal exits
+        // before main's deferred logger records an error.
         return *code;
     }
     // The flag values land in cfg through the spec's parsed int/uint values.

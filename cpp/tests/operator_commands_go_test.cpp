@@ -76,7 +76,7 @@ protected:
 
     static void SetUpTestSuite() {
         go_dir = std::make_unique<ws::test::TempDir>();
-        go_bin = (*go_dir)("go-workspaced");
+        go_bin = (*go_dir)("workspaced");
         const Result built = invoke({"/usr/bin/go", "build", "-o", go_bin, "./cmd/workspaced"}, (*go_dir)("build"), WS_REPO);
         ASSERT_EQ(built.code, 0) << built.out << built.err;
     }
