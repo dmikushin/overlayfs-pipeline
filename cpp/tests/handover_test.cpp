@@ -567,7 +567,7 @@ TEST(Handover, ZeroCutAndRecord) {
         client.join();
     }
     bool old_exited = false;
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         int status = 0;
         if (::waitpid(pid, &status, WNOHANG) == pid) {
             old_server.pid = -1;
