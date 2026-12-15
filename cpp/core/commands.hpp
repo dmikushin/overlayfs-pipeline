@@ -231,7 +231,7 @@ int request_main(int argc, char **argv);
 /// exit=1, since Go's loader logs through the package logger before dispatch
 /// runs; a sentence this program wrote itself (prefix "commands:") keeps its
 /// plain line. Called by the request child and by the server's own start.
-std::string config_refusal_text(const std::string &error);
+std::string config_refusal_text(const std::string &error, int code = 1);
 
 /// load_serving_config reads the daemon's document at PATH. The server refuses
 /// its start for any returned error or a config whose `error` is non-empty,

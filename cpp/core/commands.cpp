@@ -4076,8 +4076,9 @@ int dispatch_main(int argc, char **argv) {
         if (bounded_config && error.starts_with("config loader: read ")) {
             error = "config loader: " + error;
         }
-        write_fd(STDERR_FILENO, config_refusal_text(error));
-        return kExitFailure;
+        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
+        write_fd(STDERR_FILENO, config_refusal_text(error, code));
+        return code;
     }
     // main.go keeps setupLogging on its discard logger for every read-only
     // command. logs -full-argv enables its audit sink in cmd_logs because
@@ -4489,17 +4490,14 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     return {};
 }
 
-std::string config_refusal_text(const std::string &error) {
-    // The configuration is read before main.go's dispatch, in its config
-    // loader, so no request id is set and the package logger carries no
-    // op/request/invocation/pid: slog's TextHandler prints the message (the
-    // WHOLE loader sentence, as in config_loader_record) and the program as
-    // "component", and the loader's error wraps validate's sentence, which
-    // is not a usageError, so exitCode answers exitFailure.
+std::string config_refusal_text(const std::string &error, int code) {
+    // Configuration parsing is before dispatch, so the package logger carries
+    // no op/request/invocation/pid. Go classifies absent configuration as a
+    // usage error; malformed or unreadable configuration remains exit 1.
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    return slog_text(error, {{"exit", std::to_string(kExitFailure)}});
+    return slog_text(error, {{"exit", std::to_string(code)}});
 }
 
 // --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --
