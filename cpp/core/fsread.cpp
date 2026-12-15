@@ -57,6 +57,11 @@ std::string go_errno(int err) {
     return text;
 }
 
+std::string go_duration(int milliseconds) {
+    if (milliseconds % 1000 == 0) return std::to_string(milliseconds / 1000) + "s";
+    return std::to_string(milliseconds) + "ms";
+}
+
 std::string self_path() {
     std::array<char, 4096> buf{};
     const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
@@ -153,8 +158,8 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
                 std::chrono::steady_clock::now() - started);
             return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
                                    "): the helper of an earlier command has not returned for " +
-                                   std::to_string((waited.count() + 50) / 100 * 100) + "ms (bound " +
-                                   std::to_string(bound_ms) + "ms; one in flight per group)");
+                                   go_duration(static_cast<int>(waited.count())) + " (bound " +
+                                   go_duration(bound_ms) + "; one in flight per group)");
         }
         ::poll(nullptr, 0, 20);
     }
@@ -218,8 +223,8 @@ std::expected<std::string, std::string> read_bounded(const std::string &group, c
             }
             close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); ::close(mark); ::close(abandon);
             return std::unexpected("filesystem unresponsive: fs-read " + group + " (" + path +
-                                   ") has not returned for " + std::to_string((waited.count() + 50) / 100 * 100) +
-                                   "ms (bound " + std::to_string(bound_ms) + "ms); its helper pid " + std::to_string(pid) +
+                                   ") has not returned for " + go_duration(static_cast<int>(waited.count())) +
+                                   " (bound " + go_duration(bound_ms) + "); its helper pid " + std::to_string(pid) +
                                    " is killed and left to die when its I/O returns");
         }
     }
@@ -325,15 +330,42 @@ int main() {
         }
         value = json::Value::string(bytes);
     } else if (group->str() == "format") {
-        Layout layout;
-        layout.state = state;
-        auto found = check_state_format(layout);
-        if (found) {
-            value = json::Value::integer(*found);
+        const std::string format_path = state.empty() ? "format_version" : state + "/format_version";
+        FILE *file = std::fopen(format_path.c_str(), "rb");
+        if (file == nullptr) {
+            if (errno == ENOENT) {
+                value = json::Value::integer(1);
+            } else {
+                error = "state format: read " + format_path + ": open " + format_path + ": " + go_errno(errno);
+                value = json::Value::integer(0);
+            }
         } else {
-            value = json::Value::integer(0);
-            error = found.error().text;
-            refusal = found.error().errno_value == ETIMEDOUT;
+            std::string text;
+            char buf[128];
+            while (const std::size_t n = std::fread(buf, 1, sizeof buf, file)) text.append(buf, n);
+            if (std::ferror(file)) {
+                error = "state format: read " + format_path + ": read " + format_path + ": " + go_errno(errno);
+                value = json::Value::integer(0);
+            } else {
+                const auto first = text.find_first_not_of(" \t\n\v\f\r");
+                const auto last = text.find_last_not_of(" \t\n\v\f\r");
+                text = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
+                char *end = nullptr;
+                errno = 0;
+                const long parsed = std::strtol(text.c_str(), &end, 10);
+                const bool numeric = end != text.c_str() && *end == '\0' && errno != ERANGE && parsed >= 1 && parsed <= INT_MAX;
+                if (!numeric || parsed != kStateFormatVersion) {
+                    const std::string shown = numeric ? std::to_string(parsed) : json::Value::string(text).dump();
+                    error = "state format " + shown + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
+                            " reads format " + std::to_string(kStateFormatVersion) +
+                            " and migrates older ones at the daemon's start): activate a release that supports format " + shown;
+                    value = json::Value::integer(numeric ? parsed : 0);
+                    refusal = true;
+                } else {
+                    value = json::Value::integer(parsed);
+                }
+            }
+            std::fclose(file);
         }
     } else {
         write_all(STDERR_FILENO, "fs-read: unknown group \"" + group->str() + "\"\n");
