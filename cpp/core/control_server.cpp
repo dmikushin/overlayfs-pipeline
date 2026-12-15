@@ -1242,7 +1242,6 @@ int serve(const ServerOptions &options) {
     // no audit session without a log file and its auditLogger is then the
     // discard handler (ops.go setupLogging): the pass gets null and writes
     // its stderr warnings only.
-    AuditRecordSink *const recovery_audit = session.get();
     // The pass needs the document it recovers for: a refused one is not the
     // one Go would recover against, so the start without a loadable config
     // (no --config, or one validate refuses) keeps finish_ups' journals.
@@ -1291,10 +1290,10 @@ int serve(const ServerOptions &options) {
                     }
                 }
                 if (failure.empty()) {
-                    // startMaintenance calls recoveryPass only after the first
-                    // successful startAttempt. Running it here preserves that
-                    // ordering: a failed recovery never mutates its journals.
-                    commands::run_recovery_pass(*serving_config, recovery_audit, true);
+                    // A completed start attempt makes the control socket
+                    // usable. Recovery maintenance is separate background
+                    // work; it must not keep the start gate armed after the
+                    // successful store and prepare steps.
                     start_gate.open();
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
