@@ -136,5 +136,4 @@ try:
     for name, setup, repair in (("state-format", future, None), ("start-gate", broken_store, repair_store)):
         (args.out / f"{name}.json").write_text(json.dumps(normalize(record_case(name, setup, repair)), indent=2, sort_keys=True) + "\n")
 finally:
-    if sys.exc_info()[0] is None:
-        shutil.rmtree(WORK, ignore_errors=True)
+    shutil.rmtree(WORK, ignore_errors=True)
