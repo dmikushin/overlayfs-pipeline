@@ -43,6 +43,7 @@
 #include "core/git_source.hpp"
 #include "core/folder_lifecycle.hpp"
 #include "core/folder_rechain.hpp"
+#include "core/folder_repo.hpp"
 #include "core/folder_restore.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -4054,6 +4055,34 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return kExitFailure;
     }
     const std::string &op = record->pending->op;
+    if (op == "rechain") {
+        ProjectConfig project_cfg;
+        project_cfg.layout.root = cfg->root;
+        project_cfg.layout.state = cfg->state;
+        project_cfg.layout.projects = cfg->projects;
+        project_cfg.project_paths = cfg->project_paths;
+        project_cfg.config_path = cfg->path;
+        auto project = load_project(project_cfg, record->project);
+        if (!project) {
+            write_fd(STDERR_FILENO, project.error().to_string() + "\n");
+            return kExitFailure;
+        }
+        if (record->git && !record->git->repo.empty()) {
+            auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks);
+            if (!sanitized) {
+                write_fd(STDERR_FILENO, sanitized.error().to_string() + "\n");
+                return kExitFailure;
+            }
+        }
+        auto ran = run_rechain(*record, fuse, "rechain", project->repo + "/objects", record->lowers,
+                               record->pending->new_lowers, record->pending->base);
+        if (!ran) {
+            write_fd(STDERR_FILENO, ran.error().to_string() + "\n");
+            return kExitFailure;
+        }
+        write_fd(STDOUT_FILENO, ran->json);
+        return 0;
+    }
     if (op == "remove") {
         auto done = folder_remove_job(*record);
         if (!done) { write_fd(STDERR_FILENO, done.error().to_string() + "\n"); return kExitFailure; }
