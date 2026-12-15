@@ -71,6 +71,9 @@ struct ControlConfig {
 /// The error text is Go's: a usage sentence without a config path, else
 /// "config loader: ..." naming the operation that failed.
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path);
+/// Decode and validate DATA read from PATH. The fs-read parent uses this after
+/// its helper has bounded the filesystem operation, so it never reopens PATH.
+std::expected<ControlConfig, std::string> parse_control_config(const std::string &path, std::string_view data);
 
 /// One member of a JSON document decoded by Go's encoding/json contract.
 struct JsonMember {

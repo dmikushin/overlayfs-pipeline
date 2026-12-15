@@ -38,6 +38,7 @@
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/fsread.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
@@ -3809,18 +3810,26 @@ int request_main(int argc, char **argv) {
     const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
                                         ? remove_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
-    auto cfg = load_config(config_path);
     // main.go's status plus readOnlyHelped commands load through
-    // loadConfigBounded. That helper adds exactly one outer "config loader:"
-    // only when its fs-read operation could not read the file; parseConfig's
-    // refusal remains unchanged.
+    // loadConfigBounded. The helper owns the filesystem operation; this
+    // parent parses only its returned bytes and never reopens config_path.
     const bool bounded_config = command == "status" || command == "ps" || command == "list" ||
                                 command == "head" || command == "config" || command == "logs" || command == "explain";
+    std::expected<EngineConfig, std::string> cfg = std::unexpected("");
+    if (bounded_config && !config_path.empty()) {
+        auto data = fsread::read_config_bounded(config_path);
+        if (!data) {
+            cfg = std::unexpected("config loader: " + data.error());
+        } else {
+            auto parsed = parse_control_config(config_path, *data);
+            cfg = parsed ? std::expected<EngineConfig, std::string>(engine_config(*parsed))
+                         : std::expected<EngineConfig, std::string>(std::unexpected(parsed.error()));
+        }
+    } else {
+        cfg = load_config(config_path);
+    }
     if (!cfg) {
         std::string error = cfg.error();
-        if (bounded_config && error.starts_with("config loader: read ")) {
-            error = "config loader: " + error;
-        }
         write_fd(STDERR_FILENO, config_refusal_text(error));
         return kExitFailure;
     }

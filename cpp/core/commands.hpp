@@ -28,6 +28,7 @@
 
 namespace ws {
 class AuditRecordSink;
+struct ControlConfig;
 }
 
 namespace ws::commands {
@@ -84,6 +85,8 @@ bool domain_command(std::string_view name);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+/// Convert the validated config decoder's document into request-command fields.
+EngineConfig engine_config(const ControlConfig &source);
 
 /// What the Go daemon writes before it serves: daemon.json, the reserve pool
 /// (fillReserve: counter and four spares), an empty snapshot store, the lease

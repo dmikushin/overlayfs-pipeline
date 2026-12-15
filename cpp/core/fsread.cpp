@@ -4,11 +4,23 @@
 
 #include <unistd.h>
 
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <string>
 
+#include "core/handover.hpp"
 #include "core/json_go.hpp"
 
 namespace ws::fsread {
@@ -43,7 +55,184 @@ std::string go_errno(int err) {
     return text;
 }
 
+std::string self_path() {
+    std::array<char, 4096> buf{};
+    const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
+    return n > 0 ? std::string(buf.data(), static_cast<std::size_t>(n)) : std::string();
+}
+
+std::string fs_read_name(const std::string &path) {
+    return "@overlayfs-pipeline-fs-read/" + std::to_string(::getuid()) + "/" +
+           handover::sha256_hex(path).substr(0, 16) + "/config";
+}
+
+bool unix_addr(const std::string &name, sockaddr_un &addr, socklen_t &len) {
+    if (name.empty() || name.size() >= sizeof addr.sun_path) return false;
+    std::memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    std::memcpy(addr.sun_path + 1, name.data() + 1, name.size() - 1);
+    len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + name.size());
+    return true;
+}
+
+void close_fd(int &fd) {
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
+std::string read_ready(int fd, bool &closed) {
+    std::string text;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n > 0) { text.append(buf, static_cast<std::size_t>(n)); continue; }
+        if (n == 0) { closed = true; return text; }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return text;
+        closed = true;
+        return text;
+    }
+}
+
 } // namespace
+
+std::expected<std::string, std::string> read_config_bounded(const std::string &path) {
+    constexpr int bound_ms = 10000; // Go's configReadBound.
+    const auto started = std::chrono::steady_clock::now();
+    const std::string name = fs_read_name(path);
+    const std::string abandoned = name + "/abandoned";
+    auto listening = [](const std::string &socket_name) {
+        sockaddr_un addr{};
+        socklen_t len = 0;
+        if (!unix_addr(socket_name, addr, len)) return false;
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return false;
+        const bool yes = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), len) == 0;
+        ::close(fd);
+        return yes;
+    };
+    if (listening(abandoned)) {
+        return std::unexpected("filesystem unresponsive: fs-read config (" + path +
+                               "): the helper of an earlier command has not returned yet (abandoned past its bound; one in flight per group)");
+    }
+    const int mark = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int abandon = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (mark < 0 || abandon < 0) {
+        const int err = errno;
+        if (mark >= 0) ::close(mark);
+        if (abandon >= 0) ::close(abandon);
+        return std::unexpected("fs-read config (" + path + "): socket for the in-flight mark: " + go_errno(err));
+    }
+    sockaddr_un mark_addr{};
+    socklen_t mark_len = 0;
+    if (!unix_addr(name, mark_addr, mark_len)) {
+        ::close(mark); ::close(abandon);
+        return std::unexpected("fs-read config (" + path + "): bind the in-flight mark: invalid argument");
+    }
+    while (::bind(mark, reinterpret_cast<sockaddr *>(&mark_addr), mark_len) != 0) {
+        if (errno != EADDRINUSE) {
+            const std::string error = go_errno(errno);
+            ::close(mark); ::close(abandon);
+            return std::unexpected("fs-read config (" + path + "): bind the in-flight mark: " + error);
+        }
+        if (listening(abandoned)) {
+            ::close(mark); ::close(abandon);
+            return std::unexpected("filesystem unresponsive: fs-read config (" + path +
+                                   "): the helper of an earlier command has not returned yet (abandoned past its bound; one in flight per group)");
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        if (elapsed >= bound_ms) {
+            ::close(mark); ::close(abandon);
+            return std::unexpected("filesystem unresponsive: fs-read config (" + path +
+                                   "): the helper of an earlier command has not returned for 10s (bound 10s; one in flight per group)");
+        }
+        ::poll(nullptr, 0, 20);
+    }
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, exec[2] = {-1, -1};
+    if (::pipe2(in, O_CLOEXEC) != 0 || ::pipe2(out, O_CLOEXEC) != 0 || ::pipe2(err, O_CLOEXEC) != 0 || ::pipe2(exec, O_CLOEXEC) != 0) {
+        const std::string error = go_errno(errno);
+        for (int *fd : {&in[0], &in[1], &out[0], &out[1], &err[0], &err[1], &exec[0], &exec[1]}) close_fd(*fd);
+        ::close(mark); ::close(abandon);
+        return std::unexpected("fs-read config (" + path + "): start the helper: " + error);
+    }
+    const std::string self = self_path();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::setsid();
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (::getppid() == 1) ::_exit(127);
+        ::setenv(kHelperEnv, "1", 1);
+        ::dup2(in[0], STDIN_FILENO); ::dup2(out[1], STDOUT_FILENO); ::dup2(err[1], STDERR_FILENO);
+        ::fcntl(mark, F_SETFD, 0); ::fcntl(abandon, F_SETFD, 0);
+        for (int fd : {in[0], in[1], out[0], out[1], err[0], err[1], exec[0]}) if (fd > STDERR_FILENO) ::close(fd);
+        char *const argv[] = {const_cast<char *>(self.c_str()), const_cast<char *>("fs-read"), nullptr};
+        ::execve(argv[0], argv, environ);
+        const int why = errno;
+        (void)::write(exec[1], &why, sizeof why);
+        ::_exit(127);
+    }
+    if (pid < 0) {
+        const std::string error = go_errno(errno);
+        for (int *fd : {&in[0], &in[1], &out[0], &out[1], &err[0], &err[1], &exec[0], &exec[1]}) close_fd(*fd);
+        ::close(mark); ::close(abandon);
+        return std::unexpected("fs-read config (" + path + "): start the helper: " + error);
+    }
+    close_fd(in[0]); close_fd(out[1]); close_fd(err[1]); close_fd(exec[1]);
+    const std::string request = "{\"group\":\"config\",\"config_path\":" + json::Value::string(path).dump() + "}";
+    (void)::write(in[1], request.data(), request.size());
+    close_fd(in[1]);
+    ::fcntl(out[0], F_SETFL, ::fcntl(out[0], F_GETFL) | O_NONBLOCK);
+    ::fcntl(err[0], F_SETFL, ::fcntl(err[0], F_GETFL) | O_NONBLOCK);
+    bool out_closed = false, err_closed = false, exited = false;
+    std::string stdout_text, stderr_text;
+    int status = 0;
+    while (!out_closed || !err_closed || !exited) {
+        pollfd fds[] = {{out[0], POLLIN | POLLHUP, 0}, {err[0], POLLIN | POLLHUP, 0}};
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        const int left = std::max(0, bound_ms - static_cast<int>(elapsed));
+        (void)::poll(fds, 2, left);
+        if (!out_closed) stdout_text += read_ready(out[0], out_closed);
+        if (!err_closed) stderr_text += read_ready(err[0], err_closed);
+        if (!exited && ::waitpid(pid, &status, WNOHANG) == pid) exited = true;
+        if (std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(bound_ms) && (!out_closed || !err_closed || !exited)) {
+            ::kill(-pid, SIGKILL);
+            sockaddr_un abandon_addr{};
+            socklen_t abandon_len = 0;
+            if (unix_addr(abandoned, abandon_addr, abandon_len) && ::bind(abandon, reinterpret_cast<sockaddr *>(&abandon_addr), abandon_len) == 0) {
+                (void)::listen(abandon, 1);
+            }
+            close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); ::close(mark); ::close(abandon);
+            return std::unexpected("filesystem unresponsive: fs-read config (" + path +
+                                   ") has not returned for 10s (bound 10s); its helper pid " + std::to_string(pid) +
+                                   " is killed and left to die when its I/O returns");
+        }
+    }
+    close_fd(out[0]); close_fd(err[0]);
+    int exec_error = 0;
+    const ssize_t exec_n = ::read(exec[0], &exec_error, sizeof exec_error);
+    close_fd(exec[0]); ::close(mark); ::close(abandon);
+    if (exec_n == static_cast<ssize_t>(sizeof exec_error)) {
+        return std::unexpected("fs-read config (" + path + "): start the helper: " + go_errno(exec_error));
+    }
+    const auto reply = json::parse(stdout_text);
+    if (!reply || !reply->is_object()) {
+        return std::unexpected("fs-read config (" + path + "): the helper gave no reply (invalid character; exit " +
+                               std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)) + "): " + stderr_text);
+    }
+    const json::Value *value = reply->field("value");
+    const json::Value *error = reply->field("error");
+    if (value == nullptr || value->kind() != json::Value::Kind::String) {
+        return std::unexpected("fs-read config (" + path + "): the helper gave no reply (invalid character; exit " +
+                               std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)) + "): " + stderr_text);
+    }
+    if (error != nullptr && error->kind() == json::Value::Kind::String) {
+        return std::unexpected(error->str());
+    }
+    return value->str();
+}
 
 int main() {
     const std::string input = stdin_text();

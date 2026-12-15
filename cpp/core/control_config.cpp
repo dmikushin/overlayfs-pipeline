@@ -805,30 +805,7 @@ bool go_json_int64_takes(std::string_view text) { return int64_takes(text); }
 
 int64_t go_json_int64(std::string_view text) { return int64_value(text); }
 
-std::expected<ControlConfig, std::string> load_control_config(const std::string &path) {
-    std::string at = path;
-    if (at.empty()) {
-        at = sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
-    }
-    if (at.empty()) {
-        // config.go:243: a usage error, exit 2.
-        return std::unexpected("no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)");
-    }
-    int err = 0;
-    const std::string data = read_file(at, err);
-    if (err != 0) {
-        // os.ReadFile returns an *os.PathError whose Error includes operation
-        // and pathname. Do not use IoError here: its Rust-compatible suffix
-        // "(os error N)" is not part of Go's os.PathError text.
-        // syscall.Errno.Error supplies the lowercase text without the fork's
-        // Rust-style "(os error N)" suffix. Existing C++ request paths use
-        // the same first-byte normalization for a Go errno sentence.
-        std::string errno_text = std::strerror(err);
-        if (!errno_text.empty() && errno_text[0] >= 'A' && errno_text[0] <= 'Z') {
-            errno_text[0] = static_cast<char>(errno_text[0] - 'A' + 'a');
-        }
-        return std::unexpected("config loader: read " + at + ": open " + at + ": " + errno_text);
-    }
+std::expected<ControlConfig, std::string> parse_control_config(const std::string &at, std::string_view data) {
     // json.NewDecoder(...).Decode: the whole text is parsed first, so a
     // syntax error anywhere is reported before any member is judged
     // ("invalid character '}' in numeric literal" for a 1e the scanner could
@@ -1117,6 +1094,27 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         return std::unexpected("config loader: " + at + ": " + joined);
     }
     return cfg;
+}
+
+std::expected<ControlConfig, std::string> load_control_config(const std::string &path) {
+    std::string at = path;
+    if (at.empty()) {
+        at = sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
+    }
+    if (at.empty()) {
+        // config.go:243: a usage error, exit 2.
+        return std::unexpected("no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)");
+    }
+    int err = 0;
+    const std::string data = read_file(at, err);
+    if (err != 0) {
+        std::string errno_text = std::strerror(err);
+        if (!errno_text.empty() && errno_text[0] >= 'A' && errno_text[0] <= 'Z') {
+            errno_text[0] = static_cast<char>(errno_text[0] - 'A' + 'a');
+        }
+        return std::unexpected("config loader: read " + at + ": open " + at + ": " + errno_text);
+    }
+    return parse_control_config(at, data);
 }
 
 } // namespace ws
