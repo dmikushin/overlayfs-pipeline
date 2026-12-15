@@ -92,7 +92,10 @@ std::string look_path(const char *name) {
         std::fprintf(stderr, "request-supervisor: mount the request's /proc: %s\n", std::strerror(errno));
         _exit(1);
     }
-    ::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+    if (::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
+        std::fprintf(stderr, "request-supervisor: clear ambient capabilities: %s\n", errno_text(errno).c_str());
+        _exit(1);
+    }
     const int report = report_fd(extra);
     ::unsetenv(kReportEnv);
     const pid_t pid = ::fork();
@@ -153,8 +156,8 @@ std::string look_path(const char *name) {
     ::signal(SIGHUP, SIG_IGN);
     ::close(ready[0]);
     const std::string base = "/proc/" + std::to_string(child) + "/";
-    const std::string uid = "0 " + std::to_string(::getuid()) + " 1\n";
-    const std::string gid = "0 " + std::to_string(::getgid()) + " 1\n";
+    const std::string uid = std::to_string(::getuid()) + " " + std::to_string(::getuid()) + " 1\n";
+    const std::string gid = std::to_string(::getgid()) + " " + std::to_string(::getgid()) + " 1\n";
     auto put = [&](const char *leaf, const std::string &value) { int fd = ::open((base + leaf).c_str(), O_WRONLY); if (fd < 0) return false; const bool ok = ::write(fd, value.data(), value.size()) == static_cast<ssize_t>(value.size()); ::close(fd); return ok; };
     if (!put("uid_map", uid) || !put("setgroups", "deny\n") || !put("gid_map", gid)) {
         const int err = errno;
