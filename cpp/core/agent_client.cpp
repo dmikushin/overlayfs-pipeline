@@ -17,8 +17,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -43,33 +45,22 @@ bool needs_pack(const std::vector<std::string> &args) {
     return !args.empty() && (args[0] == "explain" || args[0] == "sync");
 }
 
-// SHA-1 for Go's emptyClientPack. The pack payload itself is exactly the twelve
-// bytes below, and Git verifies its trailing SHA-1 before accepting it.
-std::array<unsigned char, 20> sha1(std::string_view text) {
-    uint32_t h[] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
-    std::vector<unsigned char> b(text.begin(), text.end());
-    const uint64_t bits = static_cast<uint64_t>(b.size()) * 8;
-    b.push_back(0x80); while ((b.size() % 64) != 56) b.push_back(0);
-    for (int i = 7; i >= 0; --i) b.push_back(static_cast<unsigned char>(bits >> (i * 8)));
-    for (std::size_t at = 0; at < b.size(); at += 64) {
-        uint32_t w[80]{};
-        for (int i = 0; i < 16; ++i) w[i] = (uint32_t(b[at + 4*i]) << 24) | (uint32_t(b[at + 4*i+1]) << 16) | (uint32_t(b[at + 4*i+2]) << 8) | b[at + 4*i+3];
-        for (int i = 16; i < 80; ++i) { uint32_t x = w[i-3]^w[i-8]^w[i-14]^w[i-16]; w[i] = (x << 1) | (x >> 31); }
-        uint32_t a=h[0], c=h[2], d=h[3], e=h[4], f, k, q=h[1];
-        for (int i = 0; i < 80; ++i) { if (i<20) {f=(q&c)|(~q&d);k=0x5a827999;} else if(i<40){f=q^c^d;k=0x6ed9eba1;} else if(i<60){f=(q&c)|(q&d)|(c&d);k=0x8f1bbcdc;} else {f=q^c^d;k=0xca62c1d6;} uint32_t r=((a<<5)|(a>>27))+f+e+k+w[i]; e=d; d=c; c=(q<<30)|(q>>2); q=a; a=r; }
-        h[0]+=a; h[1]+=q; h[2]+=c; h[3]+=d; h[4]+=e;
-    }
-    std::array<unsigned char,20> out{}; for(int i=0;i<5;++i) for(int j=0;j<4;++j) out[4*i+j]=static_cast<unsigned char>(h[i]>>(24-8*j)); return out;
+int temp_pack() {
+    const std::string dir = sysx::get_env("TMPDIR").empty() ? "/tmp" : sysx::get_env("TMPDIR");
+    const int fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    return fd;
 }
 
 int empty_pack() {
-    const int fd = ::memfd_create("empty-pack", MFD_CLOEXEC);
-    if (fd < 0) return -1;
-    const std::string hdr("PACK\0\0\0\2\0\0\0\0", 12);
-    const auto digest = sha1(hdr);
-    if (::write(fd, hdr.data(), hdr.size()) != static_cast<ssize_t>(hdr.size()) ||
-        ::write(fd, digest.data(), digest.size()) != static_cast<ssize_t>(digest.size()) || ::lseek(fd, 0, SEEK_SET) < 0) {
-        ::close(fd); return -1;
+    // Go's sha1.Sum of the fixed 12-byte empty pack header.
+    static constexpr std::array<unsigned char, 32> bytes = {
+        'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 0,
+        0x02, 0x9d, 0x08, 0x82, 0x3b, 0x4d, 0x7f, 0x75, 0x4b, 0x33, 0x4e, 0x70, 0xa2, 0xb8, 0x5b, 0x64, 0x74, 0xb3, 0x42, 0xc9};
+    const int fd = temp_pack();
+    if (fd < 0 || ::write(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) || ::lseek(fd, 0, SEEK_SET) < 0) {
+        if (fd >= 0) ::close(fd);
+        return -1;
     }
     return fd;
 }
@@ -140,16 +131,22 @@ int pack_delivery(const std::string &gitdir, const std::vector<std::string> &arg
     if (tips.size() > 1024) tips.clear();
     std::vector<std::string> revs = tips;
     const auto head = gitdir + "/" + std::string(kHeadFile);
-    if (int hfd = ::open(head.c_str(), O_RDONLY | O_CLOEXEC); hfd >= 0) {
-        char data[8192]; const ssize_t n = ::read(hfd, data, sizeof data); ::close(hfd);
-        if (n > 0) { std::string text(data, n), word; for (char c : text + " ") if (c == ' ' || c == '\n' || c == '\t') { if (!word.empty()) { if (git_in_dir("", {"cat-file", "-e", word + "^{commit}"})) revs.push_back("^" + word); word.clear(); } } else word += c; }
+    std::ifstream heads(head);
+    if (heads) {
+        const std::string text((std::istreambuf_iterator<char>(heads)), {});
+        const auto checked = git_capture({"cat-file", "--batch-check=%(objectname) %(objecttype)"}, [&] {
+            std::string input; for (const auto &word : words(text)) input += word + "\n"; return input; }());
+        if (checked.code == 0) {
+            const auto held = words(checked.out);
+            for (std::size_t i = 0; i + 1 < held.size(); i += 2) if (held[i + 1] == "commit" && oid(held[i])) revs.push_back("^" + held[i]);
+        }
     }
     const auto staged = staged_blobs();
     revs.insert(revs.end(), staged.begin(), staged.end());
     std::string input; for (const auto &r : revs) input += r + "\n";
     const GitCaptured packed = git_capture({"pack-objects", "--stdout", "--revs", "--local", "-q"}, input);
     if (packed.code != 0) return -1;
-    const int fd = ::memfd_create("objects", MFD_CLOEXEC); if (fd < 0) return -1;
+    const int fd = temp_pack(); if (fd < 0) return -1;
     if (::write(fd, packed.out.data(), packed.out.size()) != static_cast<ssize_t>(packed.out.size()) || ::lseek(fd, 0, SEEK_SET) < 0) { ::close(fd); return -1; }
     return fd;
 }
