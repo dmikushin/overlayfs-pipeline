@@ -21,4 +21,4 @@ audit: |
   {"time":"t10","level":"ERROR","msg":"client request refused: paused","error":"paused by operator","request":"222222222222","invocation":"refuse","op":"up"}
   {not json
   {"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"}
-  {"time":"2026-12-15T15:55:34.994706753+01:00","level":"ERROR","msg":"explain takes one request id (12 hex digits), or one full commit id","component":"workspaced","op":"explain","request":"000000000015","invocation":"67d4d81f377c","pid":4055638,"exit":2}
+  {"time":"2026-12-15T17:32:44.000269371+01:00","level":"ERROR","msg":"explain takes one request id (12 hex digits), or one full commit id","component":"workspaced","op":"explain","request":"000000000015","invocation":"59063102ccec","pid":374055,"exit":2}

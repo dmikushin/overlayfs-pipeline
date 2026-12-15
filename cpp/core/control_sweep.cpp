@@ -344,8 +344,9 @@ std::string trim_space(std::string_view text) {
 }
 
 // strconv.Atoi: optional sign, then digits only, and int64's range (the port
-// is 64-bit like Go on this host). True only then; OUT is the value.
-bool atoi_go(std::string_view text, int64_t &out) {
+// is 64-bit like Go on this host). True only then; OUT is the value. Public
+// wrapper below (control_sweep.hpp).
+bool atoi_go_impl(std::string_view text, int64_t &out) {
     if (text.empty()) {
         return false;
     }
@@ -418,8 +419,9 @@ bool strconv_printable(char32_t rune) {
 // strconv.Quote of the trimmed text, which identity.go's unsupportedFormat
 // takes as its %s: a code point strconv.IsPrint does not print is written
 // as \x, \u or \U, and \a \b \f \n \r \t \v have their short forms
-// (quote.go appendEscapedRune, measured with probe S7).
-std::string go_rune_quote(std::string_view text) {
+// (quote.go appendEscapedRune, measured with probe S7). Public: the commands
+// of commands_ops.cpp quote their %q with it (control_sweep.hpp).
+std::string go_rune_quote_impl(std::string_view text) {
     std::string out = "\"";
     for (std::size_t at = 0; at < text.size();) {
         const auto lead = static_cast<unsigned char>(text[at]);
@@ -503,7 +505,7 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
     const std::string text =
         trim_space(std::string_view(reinterpret_cast<const char *>(read->data()), read->size()));
     int64_t found = 0;
-    const bool numeric = atoi_go(text, found);
+    const bool numeric = atoi_go_impl(text, found);
     auto unsupported = [&](const std::string &shown) {
         const std::string release = release_id(WS_RELEASE_COMMIT);
         return Fault{ErrorKind::Refusal,
@@ -524,6 +526,12 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
 }
 
 } // namespace
+
+// The two helpers commands_ops.cpp shares (control_sweep.hpp): at namespace ws,
+// outside the anonymous namespace above, because the ported commands call them.
+std::string go_rune_quote(std::string_view text) { return ::ws::go_rune_quote_impl(text); }
+
+bool atoi_go(std::string_view text, int64_t &out) { return ::ws::atoi_go_impl(text, out); }
 
 ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long peer_uid) {
     ControlSweepRun run;

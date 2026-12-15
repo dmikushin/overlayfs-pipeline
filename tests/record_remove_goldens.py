@@ -78,7 +78,9 @@ def state(fixture: Path, name: str) -> dict:
             record = json.loads(line)
             if record.get("request") != REQUEST:
                 continue
-            for key, replacement in (("time", "<time>"), ("invocation", "<invocation>"), ("pid", "<pid>")):
+            # Keep pid numeric while masking its volatile value: a string pid is
+            # a different slog JSON record and must fail the C++ comparison.
+            for key, replacement in (("time", "<time>"), ("invocation", "<invocation>"), ("pid", 0)):
                 if key in record:
                     record[key] = replacement
             records.append(json.dumps(record, separators=(",", ":")) + "\n")

@@ -33,8 +33,9 @@ struct GcSweepLog {
 /// A filesystem failure of this core: the errno of the call that failed.
 struct IoError {
     int errno_value = 0;
-    /// Non-empty when the failure is a refusal sentence (Go's error text), not a
-    /// bare errno. Empty for a syscall failure.
+    /// Go's error text for the failure: a refusal sentence, or for a syscall
+    /// failure the os.PathError form "<op> <path>: <errno text>" that Go's
+    /// writeAtomic returns.
     std::string text;
     /// The log records the failing operation had already made when it gave up,
     /// in the order it made them (the sweep's; gc_sweep.hpp: Go's sweep logs
