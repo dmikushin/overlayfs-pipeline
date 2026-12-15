@@ -424,6 +424,10 @@ void SnapshotReaper::stop() {
         stopping_ = true;
         wake_.notify_one();
     }
+    // Unlike Go's context-aware snapshotter RPCs, SnapshotStore exposes neither
+    // a cancellation token nor interruptible Walk/Remove calls. stop() cancels
+    // a waiting pass, but cannot cancel one blocked inside local store I/O.
+    // A cancellation-capable SnapshotStore API is required for Go parity.
     if (thread_.joinable()) {
         thread_.join();
     }
