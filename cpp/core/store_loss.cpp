@@ -241,9 +241,8 @@ std::expected<void, IoError> reset_boot(const Layout &layout) {
         return {};
     }
     if (recorded.empty()) {
-        note_from(kProgramName, "WARN", "no boot id recorded: per-boot state kept as it is (its holders may be alive); "
-                     "recording this boot boot_id=" +
-                         *boot);
+        note_from(kProgramName, "WARN", "no boot id recorded: per-boot state kept as it is (its holders may be alive); recording this boot",
+                  {{"boot_id", *boot}});
         if (auto made = mkdir_all_0700(layout.state); !made) {
             return std::unexpected(made.error());
         }

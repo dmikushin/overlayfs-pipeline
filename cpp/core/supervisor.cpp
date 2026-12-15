@@ -95,7 +95,7 @@ int report_fd(int extra) {
     return static_cast<int>(fd);
 }
 
-void killable_by_oom() {
+void make_killable_by_oom() {
     const int read_fd = ::open("/proc/self/oom_score_adj", O_RDONLY | O_CLOEXEC);
     if (read_fd < 0) return;
     char text[32]{};
@@ -364,6 +364,8 @@ std::string look_path(const char *name) {
 }
 } // namespace
 
+void killable_by_oom() { make_killable_by_oom(); }
+
 int supervise_request(int argc, char **argv) {
     if (argc < 4) {
         log_error("request-supervisor SECONDS EXTRA COMMAND...", 2);
@@ -388,7 +390,7 @@ int supervise_request(int argc, char **argv) {
         log_error("request-supervisor: bad SECONDS or EXTRA: " + errors, 2);
         return 2;
     }
-    if (std::getenv(kInitEnv) == nullptr) killable_by_oom();
+    if (std::getenv(kInitEnv) == nullptr) make_killable_by_oom();
     if (std::getenv(kInitEnv) != nullptr) inner(seconds, extra, argv + 3);
     outer(seconds, extra, argv + 3);
 }
