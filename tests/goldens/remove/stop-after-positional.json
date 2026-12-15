@@ -1,0 +1,12 @@
+{
+  "exit": 2,
+  "state": {
+    "audit": "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"remove requires exactly one snapshot name\",\"component\":\"workspaced\",\"op\":\"remove\",\"request\":\"0123456789ab\",\"invocation\":\"<invocation>\",\"pid\":0,\"exit\":2}\n",
+    "lease_exists": false,
+    "snapshots": [
+      "free"
+    ]
+  },
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\ntime=<time> level=ERROR msg=\"remove requires exactly one snapshot name\" component=workspaced op=remove request=0123456789ab invocation=<invocation> pid=<pid> exit=2\n",
+  "stdout": ""
+}

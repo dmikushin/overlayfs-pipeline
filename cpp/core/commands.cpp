@@ -135,10 +135,6 @@ std::string json_string(const json::Value *field) {
     return field->str();
 }
 
-bool has_flag(const std::vector<std::string> &args, std::string_view name) {
-    return std::find(args.begin(), args.end(), name) != args.end();
-}
-
 json::Value sorted_object(std::vector<std::pair<std::string, json::Value>> fields) {
     std::sort(fields.begin(), fields.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -1350,6 +1346,9 @@ void log_failure(std::string_view command, std::string_view message, int code) {
                                             {"exit", std::to_string(code)}}));
 }
 
+std::string flag_usage(std::string_view command);
+int command_usage_error(std::string_view command, std::string_view message);
+
 int cmd_head(const EngineConfig &cfg) {
     auto head = read_head(cfg);
     if (!head) {
@@ -1361,7 +1360,15 @@ int cmd_head(const EngineConfig &cfg) {
 }
 
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const bool usage = has_flag(args, "-usage");
+    const RequestFlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("list"));
+        return 0;
+    }
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
+    }
+    const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
@@ -1474,7 +1481,15 @@ int cmd_ps(const EngineConfig &cfg) {
 }
 
 int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const bool as_json = has_flag(args, "-json");
+    const RequestFlagSet flags = parse_flags(args, {"config", "json"}, {"json"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("status"));
+        return 0;
+    }
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("status", flags.error.empty() ? "status takes no positional arguments" : flags.error);
+    }
+    const bool as_json = flags.bools.count("json") != 0 && flags.bools.at("json");
     std::vector<std::pair<std::string, json::Value>> fields;
     std::vector<std::pair<std::string, json::Value>> errs;
 
@@ -2043,21 +2058,8 @@ const json::Value *field_of(const RecordFields &fields, std::string_view key) {
     return nullptr;
 }
 
-/// The flags of one command line as main.go's flag package parses them.
-struct FlagSet {
-    std::map<std::string, std::string> values;
-    std::vector<std::string> positional;
-    std::string error;
-    bool help = false;
-};
-
-/// parse_flags parses ARGV as Go's flag package does for a flag set that
-/// defines only DEFINED (those in BOOLS take no value): -NAME VALUE,
-/// -NAME=VALUE, --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is
-/// ErrHelp; a flag the set does not define and a flag given twice are errors
-/// (the set is the command's, so both are its usage errors).
-FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
-                    const std::vector<std::string> &bools);
+/// parse_flags is declared in commands.hpp so control_sweep uses the same Go
+/// flag semantics as every request-child command.
 
 /// usageError for one command (main.go:560-561, ops.go:35): the message Go
 /// returned, which main.go's deferred func records.
@@ -3298,24 +3300,60 @@ int show_config(const EngineConfig &cfg, const std::string &name) {
 /// usageError for one command (main.go:560-561, ops.go:35): the message alone,
 /// which main.go's deferred func records. Measured on the daemon: a bad
 /// positional answers with the message only, no usage text.
+std::string flag_usage(std::string_view command) {
+    if (command == "config") {
+        return "Usage of config:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "logs") {
+        return "Usage of logs:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -full-argv\n    \tlogs REQUEST: keep the full command lines in the records (audited)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "status") {
+        return "Usage of status:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -json\n    \tprint one JSON object\n";
+    }
+    if (command == "list") {
+        return "Usage of list:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -usage\n    \tadd size and inode columns (scans active uppers)\n";
+    }
+    if (command == "explain") {
+        return "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n";
+    }
+    return {};
+}
+
 int command_usage_error(std::string_view command, std::string_view message) {
     (void)command;
     g_last_error = std::string(message);
     return kExitUsage;
 }
 
-/// parse_flags parses ARGV as Go's flag package does for a flag set DEFINING
-/// only DEFINED (those in BOOLS take no value): -NAME VALUE, -NAME=VALUE,
-/// --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is ErrHelp; a flag the
-/// set does not define and a flag given twice are errors, as the set is the
-/// command's and has no other.
-FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
+/// parse_flags implements flag.RequestFlagSet.Parse with ContinueOnError for the
+/// supplied definitions. Go accepts one or two leading dashes, stops at the
+/// first positional argument, and lets a defined flag be set repeatedly.
+} // namespace
+
+RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                     const std::vector<std::string> &bools) {
-    FlagSet out;
-    const auto is_defined = [&defined](const std::string &n) {
-        return std::find(defined.begin(), defined.end(), n) != defined.end();
+    RequestFlagSet out;
+    const auto is_defined = [&defined](const std::string &name) {
+        return std::find(defined.begin(), defined.end(), name) != defined.end();
     };
-    std::set<std::string> seen;
+    const auto is_bool = [&bools](const std::string &name) {
+        return std::find(bools.begin(), bools.end(), name) != bools.end();
+    };
+    const auto parse_bool = [](std::string_view value) -> std::optional<bool> {
+        if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
+            return true;
+        }
+        if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") {
+            return false;
+        }
+        return std::nullopt;
+    };
     std::size_t i = 0;
     for (; i < argv.size(); ++i) {
         const std::string &arg = argv[i];
@@ -3323,61 +3361,55 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
             ++i;
             break;
         }
-        if (arg.size() < 2 || arg[0] != '-') {
+        if (arg.size() < 2 || arg[0] != '-' || arg == "-") {
             break;
         }
         std::string name = arg.substr(1);
-        bool dashed = false;
         if (!name.empty() && name[0] == '-') {
-            dashed = true;
             name.erase(0, 1);
-            if (name.empty()) {
-                break; // "--" alone was handled above; a lone "--x" is a flag
-            }
-            if (!is_defined(name) && name.find('=') == std::string::npos) {
-                break;
-            }
+        }
+        if (name.empty() || name[0] == '-' || name[0] == '=') {
+            out.error = "bad flag syntax: " + arg;
+            return out;
         }
         std::string value;
         bool has_value = false;
-        const auto eq = name.find('=');
-        if (eq != std::string::npos) {
-            value = name.substr(eq + 1);
-            name = name.substr(0, eq);
+        if (const std::size_t equal = name.find('=', 1); equal != std::string::npos) {
+            value = name.substr(equal + 1);
+            name.resize(equal);
             has_value = true;
         }
         if (!is_defined(name)) {
-            if (!dashed && !has_value && (name == "h" || name == "help")) {
+            if (name == "h" || name == "help") {
                 out.help = true;
                 return out;
             }
             out.error = "flag provided but not defined: -" + name;
             return out;
         }
-        if (seen.count(name) != 0) {
-            out.error = "flag redefined: " + name;
-            return out;
-        }
-        seen.insert(name);
-        const bool is_bool = std::find(bools.begin(), bools.end(), name) != bools.end();
-        if (!has_value) {
-            if (is_bool) {
-                value = "true";
-            } else {
-                if (i + 1 >= argv.size()) {
-                    out.error = "flag needs an argument: -" + name;
-                    return out;
-                }
-                value = argv[++i];
+        if (is_bool(name)) {
+            const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
+            if (!parsed) {
+                out.error = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error";
+                return out;
             }
+            out.bools[name] = *parsed;
+            continue;
         }
-        out.values[name] = value;
+        if (!has_value) {
+            if (i + 1 == argv.size()) {
+                out.error = "flag needs an argument: -" + name;
+                return out;
+            }
+            value = argv[++i];
+        }
+        out.values[name] = std::move(value);
     }
-    for (; i < argv.size(); ++i) {
-        out.positional.push_back(argv[i]);
-    }
+    out.positional.insert(out.positional.end(), argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
     return out;
 }
+
+namespace {
 
 /// logger_warn: a WARN record through auditLogger after the request's own
 /// attributes (component, op, request, invocation, pid). auditLogger is not
@@ -3408,11 +3440,14 @@ void logger_warn(std::string_view message, const std::vector<std::pair<std::stri
 // when there is no record), or every stored project's file in name order,
 // each named on stderr when it does not load.
 int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const FlagSet flags = parse_flags(args, {"config", "project"}, {});
+    const RequestFlagSet flags = parse_flags(args, {"config", "project"}, {});
     if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("config"));
+        g_recorded = true;
         return 0;
     }
     if (!flags.error.empty()) {
+        write_fd(STDERR_FILENO, flags.error + "\n" + flag_usage("config"));
         return command_usage_error("config", flags.error);
     }
     if (!flags.positional.empty()) {
@@ -3425,11 +3460,11 @@ int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // request and its transcript (logsOfRequest); logs -project P, the log's last
 // 200 records about P (git_source.go logs); logs, all of the last 200.
 int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const FlagSet flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+    const RequestFlagSet flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
     if (flags.help) {
         return 0;
     }
-    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    const bool full = flags.bools.count("full-argv") != 0 && flags.bools.at("full-argv");
     // main.go gives a read-only logs request no audit logger, except that
     // -full-argv must audit both its disclosure and a possible failure.
     if (full) {
@@ -3457,18 +3492,12 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // whose records mention one full commit id. It is read-only unless -full-argv
 // deliberately discloses service-only argv data.
 int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const FlagSet flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
-    if (flags.help) {
-        return 0;
-    }
-    if (!flags.error.empty()) {
-        return command_usage_error("explain", flags.error);
-    }
+    const RequestFlagSet flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
     if (flags.positional.size() != 1 || !(request_id_ok(flags.positional[0]) || oid_pattern(flags.positional[0]))) {
         return command_usage_error("explain", "explain takes one request id (12 hex digits), or one full commit id");
     }
     const std::string key = flags.positional[0];
-    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    const bool full = flags.bools.count("full-argv") != 0 && flags.bools.at("full-argv");
     std::map<std::string, std::vector<std::string>> full_args;
     if (full) {
         // explain.go records disclosure before attempting to read the protected
@@ -3581,7 +3610,7 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
 int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    const FlagSet flags = parse_flags(args, {"config"}, {});
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
     // request_main parsed pin's flags before setupLogging, as Go does.
     // flag.Parse consumes the first -- before dispatch gives pin its positionals.
     if (flags.positional.size() < 3 || flags.positional[1] != "--") {
@@ -3714,11 +3743,12 @@ int remove_usage_error(std::string_view message) {
     return kExitUsage;
 }
 
-int cmd_remove(const EngineConfig &cfg, const FlagSet &flags) {
+int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     if (flags.positional.size() != 1) {
-        return command_usage_error("remove", "remove requires exactly one snapshot name");
+        g_last_error = "remove requires exactly one snapshot name";
+        return kExitUsage;
     }
-    const bool apply = flags.values.count("apply") != 0 && flags.values.at("apply") == "true";
+    const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
@@ -3775,39 +3805,60 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // main.go parses remove's flags before loadConfig and setupLogging. Flag
-    // refusals therefore have neither a request banner nor a request-id record;
-    // -h/-help prints only Go flag's usage and exits successfully.
-    FlagSet remove_flags;
+    // main.go parses every command's flag set before loadConfig and
+    // setupLogging. A flag refusal therefore prints no request banner.
+    RequestFlagSet early_flags;
+    std::string early_usage;
     if (command == "remove") {
-        remove_flags = parse_flags(args, {"apply", "config"}, {"apply"});
-        if (remove_flags.help) {
-            write_fd(STDERR_FILENO, remove_usage());
-            return 0;
-        }
-        if (!remove_flags.error.empty()) {
-            return remove_usage_error(remove_flags.error);
-        }
+        early_flags = parse_flags(args, {"apply", "config"}, {"apply"});
+        early_usage = remove_usage();
+    } else if (command == "sweep") {
+        early_flags = parse_flags(args, {"config", "apply", "everything"}, {"apply", "everything"});
+        early_usage = "Usage of sweep:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
+                      "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+                      "  -everything\n    \tallow a sweep with no roots at all\n";
+    } else if (command == "config") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage("config");
+    } else if (command == "logs") {
+        early_flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+        early_usage = flag_usage("logs");
+    } else if (command == "status") {
+        early_flags = parse_flags(args, {"config", "json"}, {"json"});
+        early_usage = flag_usage("status");
+    } else if (command == "list") {
+        early_flags = parse_flags(args, {"config", "usage"}, {"usage"});
+        early_usage = flag_usage("list");
+    } else if (command == "explain") {
+        early_flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
+        early_usage = flag_usage("explain");
     }
     if (command == "pin") {
-        const FlagSet pin_flags = parse_flags(args, {"config"}, {});
-        if (pin_flags.help) {
-            write_fd(STDERR_FILENO, "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
-            return 0;
-        }
-        if (!pin_flags.error.empty()) {
-            write_fd(STDERR_FILENO, pin_flags.error + "\nUsage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
-            write_fd(STDERR_FILENO, slog_text_line(pin_flags.error,
-                                                   {{"component", std::string(kProgramName)}, {"exit", "2"}}));
-            return kExitUsage;
-        }
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    if (!early_usage.empty() && early_flags.help) {
+        write_fd(STDERR_FILENO, early_usage);
+        return 0;
+    }
+    if (!early_usage.empty() && !early_flags.error.empty()) {
+        if (command == "remove") {
+            return remove_usage_error(early_flags.error);
+        }
+        write_fd(STDERR_FILENO, early_flags.error + "\n" + early_usage);
+        write_fd(STDERR_FILENO, slog_text_line(early_flags.error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
+    const RequestFlagSet &remove_flags = early_flags;
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
-                                        ? remove_flags.values.at("config")
+    const std::string config_path = early_flags.values.count("config") != 0 &&
+                                            !early_flags.values.at("config").empty()
+                                        ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
     auto cfg = load_config(config_path);
     // main.go's status plus readOnlyHelped commands load through
@@ -3835,8 +3886,8 @@ int request_main(int argc, char **argv) {
     // main.go enables the audit sink before dispatch for any -full-argv
     // request, so even an argument or service-only-file refusal is recorded.
     if (command == "logs" || command == "explain") {
-        const FlagSet disclosure = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
-        if (disclosure.values.count("full-argv") != 0 && disclosure.values.at("full-argv") == "true") {
+        const RequestFlagSet disclosure = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+        if (disclosure.bools.count("full-argv") != 0 && disclosure.bools.at("full-argv")) {
             g_log_cfg = &*cfg;
         }
     }
@@ -3880,11 +3931,9 @@ int request_main(int argc, char **argv) {
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // explain's usageError is returned to main.go's deferred logger and must
-    // reach the client and audit sink; remove keeps its own usage record.
-    if (code == kExitUsage && command != "remove" && command != "explain" && command != "pin") {
-        g_recorded = true;
-    }
+    // Flag-parser refusals returned before setupLogging. Command argument
+    // refusals reach main.go's deferred logger; pin has its own audited usage
+    // error path through the same deferred record.
     if (code != 0 && !g_recorded) {
         if (g_pin_cancelled != 0) {
             log_cancelled(code);
@@ -3908,7 +3957,7 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "explain" || name == "sweep" || name == "remove";
+           name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "pin";
 }
 
 EngineConfig engine_config(const ControlConfig &source) {

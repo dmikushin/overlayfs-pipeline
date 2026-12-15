@@ -1,0 +1,12 @@
+{
+  "argv": [
+    "config",
+    "item",
+    "-config",
+    "x"
+  ],
+  "audit": "",
+  "exit": 2,
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\ntime=<time> level=ERROR msg=\"config takes no positional arguments\" component=workspaced op=config request=0123456789ab invocation=<invocation> pid=<pid> exit=2\n",
+  "stdout": ""
+}
