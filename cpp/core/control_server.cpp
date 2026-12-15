@@ -1194,10 +1194,20 @@ int serve(const ServerOptions &options) {
             const std::string reason = migrated.error();
             std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
             struct RefuseState {
+                explicit RefuseState(int stop) : stop_fd(stop) {}
+                ~RefuseState() { ::close(stop_fd); }
                 std::atomic<int> count = 0;
-                std::atomic<bool> stopping = false;
+                int stop_fd = -1;
             };
-            const auto refusing = std::make_shared<RefuseState>();
+            const int refuse_stop = ::fcntl(pipes[0], F_DUPFD_CLOEXEC, 3);
+            if (refuse_stop < 0) {
+                ::close(listen_fd);
+                ::close(pipes[0]);
+                ::close(pipes[1]);
+                g_stop_pipe = -1;
+                return 1;
+            }
+            const auto refusing = std::make_shared<RefuseState>(refuse_stop);
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
                 if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
@@ -1230,23 +1240,15 @@ int serve(const ServerOptions &options) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
                         write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
-                        const auto deadline = std::chrono::steady_clock::now() +
-                                              std::chrono::seconds{refusal_options.request_timeout_seconds};
-                        char ignored = 0;
-                        while (!refusing->stopping.load()) {
-                            const ssize_t n = ::recv(fd, &ignored, 1, MSG_DONTWAIT);
-                            if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
-                                std::chrono::steady_clock::now() >= deadline) {
-                                break;
-                            }
-                            ::usleep(5000);
+                        pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
+                        const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
+                        while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
                         }
                         ::close(fd);
                         --refusing->count;
                     }).detach();
                 }
             }
-            refusing->stopping.store(true);
             ::close(listen_fd);
             ::close(pipes[0]);
             ::close(pipes[1]);
@@ -1328,14 +1330,28 @@ int serve(const ServerOptions &options) {
             const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
             const auto deadline = std::chrono::seconds{30};
             const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
+            struct AttemptState {
+                AttemptState(int done_read, int done_write) : done_read(done_read), done_write(done_write) {}
+                ~AttemptState() {
+                    ::close(done_read);
+                    ::close(done_write);
+                }
+                std::mutex mu;
+                std::string failure;
+                int done_read = -1;
+                int done_write = -1;
+            };
             bool attempt_inflight = false;
-            std::future<std::string> attempt_result;
+            std::shared_ptr<AttemptState> attempt;
             while (!start_stop.load()) {
                 if (!attempt_inflight) {
-                    auto done = std::make_shared<std::promise<std::string>>();
-                    attempt_result = done->get_future();
+                    int done_pipe[2] = {-1, -1};
+                    if (::pipe2(done_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+                        return;
+                    }
+                    attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
-                    std::thread([config, done] {
+                    std::thread([config, attempt] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1352,25 +1368,35 @@ int serve(const ServerOptions &options) {
                                 failure = prepared.error();
                             }
                         }
-                        done->set_value(std::move(failure));
+                        {
+                            std::lock_guard lock(attempt->mu);
+                            attempt->failure = std::move(failure);
+                        }
+                        const char done = 1;
+                        const ssize_t wrote = ::write(attempt->done_write, &done, 1);
+                        (void)wrote;
                     }).detach();
                     attempt_inflight = true;
                 }
                 std::string failure;
-                const auto attempt_deadline = std::chrono::steady_clock::now() + deadline;
-                for (;;) {
-                    if (start_stop.load()) {
-                        return;
-                    }
-                    if (attempt_result.wait_for(std::chrono::milliseconds{100}) == std::future_status::ready) {
-                        failure = attempt_result.get();
-                        attempt_inflight = false;
-                        break;
-                    }
-                    if (std::chrono::steady_clock::now() >= attempt_deadline) {
-                        failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
-                        break;
-                    }
+                pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {pipes[0], POLLIN, 0}};
+                const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
+                if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
+                    return;
+                }
+                if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
+                    char done = 0;
+                    (void)::read(attempt->done_read, &done, 1);
+                    std::lock_guard lock(attempt->mu);
+                    failure = attempt->failure;
+                    attempt_inflight = false;
+                    attempt.reset();
+                } else if (waited == 0) {
+                    failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    return;
                 }
                 if (failure.empty()) {
                     // Go starts every maintenance loop only after the first
