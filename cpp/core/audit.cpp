@@ -1072,11 +1072,7 @@ std::string audit_json_record(const LogIdentity &identity, Level level, std::str
         line.push_back(',');
         line += json_string(attr.key, false);
         line.push_back(':');
-        if (!attr.text.empty() && attr.text[0] == '\x01') {
-            line.append(attr.text, 1);
-        } else {
-            line += encode_attr(attr);
-        }
+        line += encode_attr(attr);
     }
     line += "}\n";
     return line;
@@ -1114,9 +1110,7 @@ void AuditSession::record(Level level, std::string_view message, std::vector<Att
                 argv_item.line = argv_line(words, false, attr.key, ref, argv_request);
                 enqueue(std::move(argv_item));
             }
-            // '\x01' marks text as an already-encoded JSON value (the redacted
-            // group). A string attribute is quoted; this one must be inlined.
-            Attr group = Attr::str(attr.key, std::string(1, '\x01') + redacted_group(words, ref, with_command));
+            Attr group = Attr::json(attr.key, redacted_group(words, ref, with_command));
             rendered.push_back(std::move(group));
             continue;
         }
