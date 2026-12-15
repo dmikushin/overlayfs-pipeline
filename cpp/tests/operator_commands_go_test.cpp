@@ -62,6 +62,16 @@ Result invoke(const std::vector<std::string> &words, const char *cwd = nullptr) 
     return result;
 }
 
+std::string normalize_time(std::string text) {
+    const std::string key = "time=";
+    for (std::size_t at; (at = text.find(key)) != std::string::npos;) {
+        const std::size_t end = text.find(' ', at);
+        if (end == std::string::npos) break;
+        text.replace(at + key.size(), end - at - key.size(), "<time>");
+    }
+    return text;
+}
+
 void equal_command(const std::string &name, const std::vector<std::string> &args) {
     ws::test::TempDir dir;
     const std::string go_bin = dir("go-workspaced");
@@ -75,7 +85,7 @@ void equal_command(const std::string &name, const std::vector<std::string> &args
     const Result actual = invoke(cpp);
     EXPECT_EQ(actual.code, expected.code);
     EXPECT_EQ(actual.out, expected.out);
-    EXPECT_EQ(actual.err, expected.err);
+    EXPECT_EQ(normalize_time(actual.err), normalize_time(expected.err));
 }
 
 TEST(OperatorCommandsGo, Pause) { equal_command("pause", {"-bad"}); }
