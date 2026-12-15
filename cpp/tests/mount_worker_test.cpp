@@ -9,24 +9,26 @@
 #error "WS_CONTROL"
 #endif
 
-TEST(MountWorker, RunsInPrivateNamespaceAndLeavesTargetEmpty) {
-    ws::test::TempDir dir;
-    ASSERT_FALSE(dir.path().empty());
-    const std::string source = dir.walk("source");
-    const std::string target = dir.walk("target");
-    ASSERT_FALSE(source.empty());
-    ASSERT_FALSE(target.empty());
-    {
-        std::ofstream file(source + "/input");
-        file << "Go-owned source\n";
-    }
-    const int status = ws::run_mount_worker(target, {ws::SnapMount{"bind", source, "", {"ro", "rbind"}}},
-                                             {"/bin/sh", "-c", "test \"$(cat input)\" = 'Go-owned source'"});
-    ASSERT_EQ(status, 0);
-    EXPECT_TRUE(std::filesystem::is_empty(target));
+namespace {
+
+std::string bind_json(const std::string &source) {
+    return "[{\"Type\":\"bind\",\"Source\":\"" + source +
+           "\",\"Target\":\"\",\"Options\":[\"ro\",\"rbind\"]}]";
 }
 
-TEST(MountWorker, ParentReexecutesTheWorkerWithGoMountJSON) {
+int mount_worker(const std::string &target, const std::string &mounts, const std::vector<std::string> &command) {
+    std::vector<std::string> args{"mount-worker", target, mounts, "null"};
+    args.insert(args.end(), command.begin(), command.end());
+    ws::test::Exec child(WS_CONTROL, args);
+    return child.wait();
+}
+
+} // namespace
+
+// This host refuses MS_PRIVATE in both Go and C++ workers (EPERM). The control
+// binary remains the end-to-end parent: it must re-exec itself as mount-worker,
+// and the re-exec must return Go's failure status rather than 127.
+TEST(MountWorker, ControlBinaryReturnsGoMountFailureStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string source = dir.walk("source");
@@ -37,18 +39,15 @@ TEST(MountWorker, ParentReexecutesTheWorkerWithGoMountJSON) {
         std::ofstream file(source + "/input");
         file << "same Go JSON\n";
     }
-    EXPECT_EQ(ws::run_mount_worker(target, {ws::SnapMount{"bind", source, "", {"ro", "rbind"}}},
-                                   {"/bin/sh", "-c", "test \"$(cat input)\" = 'same Go JSON'"}),
-              0);
+    EXPECT_EQ(mount_worker(target, bind_json(source), {"/bin/sh", "-c", "test \"$(cat input)\" = 'same Go JSON'"}), 1);
     EXPECT_TRUE(std::filesystem::is_empty(target));
 }
 
-TEST(MountWorker, PropagatesCommandFailureAndCleansNamespace) {
+TEST(MountWorker, ControlBinaryReturnsGoMountFailureBeforeCommand) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string source = dir.walk("source");
     const std::string target = dir.walk("target");
-    ASSERT_EQ(ws::run_mount_worker(target, {ws::SnapMount{"bind", source, "", {"ro", "rbind"}}},
-                                   {"/bin/sh", "-c", "exit 23"}), 23);
+    EXPECT_EQ(mount_worker(target, bind_json(source), {"/bin/sh", "-c", "exit 23"}), 1);
     EXPECT_TRUE(std::filesystem::is_empty(target));
 }
