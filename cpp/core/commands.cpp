@@ -3150,6 +3150,15 @@ std::string shown_command(const RequestSummary &summary, bool full) {
     return out + " (" + go_sprint(count == nullptr ? null : *count) + " arguments; -full-argv shows them)";
 }
 
+// Go queues full-argv's disclosure to its asynchronous audit sink before
+// readAudit. That read cannot observe the just-queued item; this C++ writer
+// appends synchronously, so both readers must explicitly exclude this process's
+// disclosure record.
+bool own_full_argv_disclosure(const RecordFields &fields, bool full, std::string_view subject) {
+    return full && field_str(fields, "msg") == "full argv disclosed" && field_str(fields, "event") == "full_argv" &&
+           field_str(fields, "subject") == subject && field_str(fields, "invocation") == g_invocation;
+}
+
 /// logsOfRequest (explain.go): every audit record of request ID (command
 /// lines redacted unless FULL), then its transcript.
 int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
@@ -3167,13 +3176,7 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
     }
     std::vector<RecordFields> records;
     auto read = read_audit(cfg, [&](const RecordFields &fields) {
-        // Go queues this invocation's disclosure warning before readAudit, so
-        // readAudit does not synchronously observe its own record. The C++
-        // writer has already appended it; exclude that one equivalent record
-        // from the lookup, or an otherwise absent request spuriously succeeds.
-        const bool own_disclosure = full && field_str(fields, "msg") == "full argv disclosed" &&
-                                    field_str(fields, "event") == "full_argv" && field_str(fields, "subject") == id;
-        if (field_str(fields, "request") == id && !own_disclosure) {
+        if (field_str(fields, "request") == id && !own_full_argv_disclosure(fields, full, id)) {
             records.push_back(fields);
         }
     });
@@ -3520,7 +3523,7 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
     std::vector<std::string> carried;
     auto read = read_audit(cfg, [&](const RecordFields &fields) {
         const std::string id = field_str(fields, "request");
-        if (id.empty()) {
+        if (id.empty() || own_full_argv_disclosure(fields, full, key)) {
             return;
         }
         by_id[id].push_back(fields);

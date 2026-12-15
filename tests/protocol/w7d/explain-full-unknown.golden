@@ -1,0 +1,25 @@
+argv: explain -full-argv 777777777777
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 000000000010
+reply.exit: 1
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request 000000000010 (explain: workspaced explain 000000000010)
+  time=<time> level=ERROR msg="explain: no audit record of request 777777777777 in /home/marcusmae/scratch/wst/w7d/serv/f/audit.jsonl (rotated files included)" component=workspaced op=explain request=000000000010 invocation=<invocation> pid=<pid> exit=1
+audit: |
+  {"time":"t1","level":"INFO","msg":"picked by project","project":"alpha","request":"0123456789ab"}
+  {"time":"t2","level":"INFO","msg":"picked by argv","argv":["down","-project","alpha"],"request":"0123456789ab"}
+  {"time":"t3","level":"INFO","msg":"picked by snapshot","snapshot":"alpha.1.git-x","request":"0123456789ab"}
+  {"time":"t4","level":"INFO","msg":"not picked: taskfile","train":"alphabet","request":"0123456789ab"}
+  {"time":"t5","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x","request":"0123456789ab"}
+  {"time":"t7","level":"INFO","msg":"client request started","request":"111111111111","peer_uid":"1000","peer_pid":"42","argv":{"command":"up","project":"alpha","args":2,"ref":"000000000002"},"invocation":"start","op":"up"}
+  {"time":"t8","level":"INFO","msg":"snapshot committed","request":"111111111111","snapshot":"alpha.2.git-finished","invocation":"publish","op":"up"}
+  {"time":"t9","level":"INFO","msg":"client request finished","request":"111111111111","exit":0,"invocation":"finish","op":"up"}
+  {"time":"t10","level":"ERROR","msg":"client request refused: paused","error":"paused by operator","request":"222222222222","invocation":"refuse","op":"up"}
+  {not json
+  {"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"}
+  {"time":"2026-12-15T17:28:48.725944207+01:00","level":"WARN","msg":"full argv disclosed","component":"workspaced","op":"explain","request":"000000000010","invocation":"0953e40db8d0","pid":209156,"event":"full_argv","subject":"777777777777"}
+  {"time":"2026-12-15T17:28:48.729086309+01:00","level":"ERROR","msg":"explain: no audit record of request 777777777777 in /home/marcusmae/scratch/wst/w7d/serv/f/audit.jsonl (rotated files included)","component":"workspaced","op":"explain","request":"000000000010","invocation":"0953e40db8d0","pid":209156,"exit":1}
