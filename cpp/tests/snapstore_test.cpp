@@ -10,6 +10,7 @@
 #include <string>
 
 #include "core/archive_admission.hpp"
+#include "core/archive_snapshot.hpp"
 #include "core/archive_transient.hpp"
 #include "core/snapstore.hpp"
 #include "core/snapshot_chain.hpp"
@@ -229,6 +230,23 @@ TEST(SnapshotChain, RejectsInvalidCheckpointAndActiveParentLikeGo) {
     auto parent = ws::snapshot_depth(store, "tip");
     ASSERT_FALSE(parent);
     EXPECT_EQ(parent.error().text, "parent \"tip\" is not committed");
+}
+
+TEST(ArchiveSnapshot, RejectsRelativeAndExistingOutputLikeGo) {
+    ws::test::TempDir dir;
+    const ws::Layout layout{dir.path() + "/store", dir.path() + "/state", "", ""};
+    auto store = must_open(layout.root);
+    const ws::ArchiveAdmissionConfig admission{layout.root, 0, 0};
+    const ws::ArchiveHeadroom headroom{UINT64_MAX, false, 0, 0, 0, false};
+    auto relative = ws::archive_snapshot(layout, store, admission, headroom, "missing", "out.tar", std::chrono::milliseconds{100});
+    ASSERT_FALSE(relative);
+    EXPECT_EQ(relative.error().text, "archive requires an absolute -o path");
+
+    const std::string output = dir.path() + "/out.tar";
+    ASSERT_TRUE(ovl::sys::stdfs::write(output, "already there"));
+    auto exists = ws::archive_snapshot(layout, store, admission, headroom, "missing", output, std::chrono::milliseconds{100});
+    ASSERT_FALSE(exists);
+    EXPECT_EQ(exists.error().text, "archive: " + output + " exists; refusing to overwrite");
 }
 
 TEST(ArchiveAdmission, MatchesGoHeadroomAndSameFilesystemShortfall) {
