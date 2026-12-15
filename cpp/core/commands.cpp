@@ -4158,9 +4158,9 @@ JobCgroups setup_job_cgroups() {
         return std::string(bytes->begin(), bytes->end());
     };
     const auto write = [&](const std::string &path, std::string_view bytes) -> std::expected<void, std::string> {
-        // cgroup pseudo-files already exist. This preserves Go's PathError
-        // operation and avoids manufacturing a regular file in a bad tree.
-        const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC);
+        // os.WriteFile(path, data, 0): O_WRONLY|O_CREAT|O_TRUNC with mode 0, so
+        // a missing cgroup knob fails EACCES as in Go (cgroupfs refuses create).
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0);
         if (fd < 0) {
             return std::unexpected(path_error("open", path, errno));
         }
@@ -4232,7 +4232,7 @@ std::expected<void, std::string> limit_daemon_leaf(const std::string &service, u
     for (const auto &[name, value] : std::array<std::pair<std::string, std::string>, 2>{{
              {"memory.max", std::to_string(limit)}, {"memory.swap.max", "0"}}}) {
         const std::string path = join_path(leaf, name);
-        const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC);
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0);
         if (fd < 0) {
             return std::unexpected(path + ": open " + path + ": " + go_errno_text(errno));
         }
