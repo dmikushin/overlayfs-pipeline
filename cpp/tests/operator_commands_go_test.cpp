@@ -25,7 +25,7 @@ struct Result {
     std::string err;
 };
 
-Result invoke(const std::vector<std::string> &words) {
+Result invoke(const std::vector<std::string> &words, const char *cwd = nullptr) {
     int out[2];
     int err[2];
     EXPECT_EQ(::pipe2(out, O_CLOEXEC), 0);
@@ -38,6 +38,9 @@ Result invoke(const std::vector<std::string> &words) {
         }
         ::dup2(out[1], STDOUT_FILENO);
         ::dup2(err[1], STDERR_FILENO);
+        if (cwd != nullptr && ::chdir(cwd) != 0) {
+            ::_exit(127);
+        }
         std::vector<char *> argv;
         for (const std::string &word : words) argv.push_back(const_cast<char *>(word.c_str()));
         argv.push_back(nullptr);
@@ -61,7 +64,7 @@ Result invoke(const std::vector<std::string> &words) {
 void equal_command(const std::string &name, const std::vector<std::string> &args) {
     ws::test::TempDir dir;
     const std::string go_bin = dir("go-workspaced");
-    const Result built = invoke({"/usr/bin/go", "-C", WS_REPO, "build", "-o", go_bin, "./cmd/workspaced"});
+    const Result built = invoke({"/usr/bin/go", "build", "-o", go_bin, "./cmd/workspaced"}, WS_REPO);
     ASSERT_EQ(built.code, 0) << built.err;
     std::vector<std::string> go{go_bin, name};
     std::vector<std::string> cpp{WS_CONTROL, name};
