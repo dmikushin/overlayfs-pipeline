@@ -54,9 +54,12 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
     SnapListener out;
     out.lock.reset(lock_fd);
     if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        const int lock_error = errno;
         const Holders holders = lock_holders(lock_fd);
-        return std::unexpected("serve: another server holds " + lock_path + " (pids " + holders.pids + "): " +
-                               go_errno_text(errno));
+        const std::string pids = !holders.why.empty() ? holders.why :
+                                                      (holders.pids.empty() ? "none-visible" : holders.pids);
+        return std::unexpected("serve: another server holds " + lock_path + " (pids " + pids + "): " +
+                               go_errno_text(lock_error));
     }
 
     struct stat stale {};
