@@ -40,6 +40,8 @@ extern char **environ;
 
 namespace ws {
 
+std::string trim_space(std::string_view text);
+
 ShadowCaptured shadow_exec_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env,
                                    std::string_view in) {
     ShadowCaptured got;
@@ -106,19 +108,6 @@ std::mutex g_trace_mu;
 std::vector<ShadowGitCall> g_trace;
 
 IoError err_text(std::string text) { return IoError(0, std::move(text)); }
-
-std::string trim_space(std::string s) {
-    const auto sp = [](unsigned char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
-    while (!s.empty() && sp(static_cast<unsigned char>(s.front()))) {
-        s.erase(s.begin());
-    }
-    while (!s.empty() && sp(static_cast<unsigned char>(s.back()))) {
-        s.pop_back();
-    }
-    return s;
-}
 
 std::string join_path(std::string_view a, std::string_view b) {
     if (a.empty() || a == ".") {

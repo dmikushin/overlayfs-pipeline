@@ -22,6 +22,8 @@
 
 namespace ws {
 
+std::string trim_space(std::string_view text);
+
 namespace {
 
 std::mutex g_argv_mu;
@@ -78,17 +80,6 @@ std::string trim_right_nl(std::string s) {
         s.pop_back();
     }
     return s;
-}
-
-std::string trim_space(std::string s) {
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
-        s.pop_back();
-    }
-    std::size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) {
-        ++i;
-    }
-    return s.substr(i);
 }
 
 std::string join_args(const std::vector<std::string> &args) {

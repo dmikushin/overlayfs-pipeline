@@ -27,6 +27,9 @@
 #include "sys/stdfs.hpp"
 
 namespace ws {
+
+std::string trim_space(std::string_view text);
+
 namespace {
 
 constexpr int kMetaVersion = 1;
@@ -41,19 +44,6 @@ std::string join_path(std::string_view dir, std::string_view name) {
     }
     out.append(name);
     return out;
-}
-
-std::string trim_space(std::string_view in) {
-    std::size_t begin = 0;
-    while (begin < in.size() &&
-           std::isspace(static_cast<unsigned char>(in[begin])) != 0) {
-        ++begin;
-    }
-    std::size_t end = in.size();
-    while (end > begin && std::isspace(static_cast<unsigned char>(in[end - 1])) != 0) {
-        --end;
-    }
-    return std::string(in.substr(begin, end - begin));
 }
 
 std::string go_quote(std::string_view s) {
