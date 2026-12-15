@@ -3965,6 +3965,9 @@ int request_main(int argc, char **argv) {
         if (bounded_config) {
             auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
             if (!result) {
+                // fsRead leaves OUT unchanged on helper failure. The status
+                // gate therefore reports its initialized format value, zero.
+                found = 0;
                 format_error = "state format: " + result.error();
                 refusal = true;
             } else {
