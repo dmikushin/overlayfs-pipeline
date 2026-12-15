@@ -8,8 +8,13 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <sys/stat.h>
 
 #include "core/folder_lifecycle.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/folder_restore.hpp"
+#include "core/folder_shadow.hpp"
+#include "core/folder_tick.hpp"
 
 namespace {
 
@@ -38,16 +43,77 @@ ws::LifecycleWorld world_from(const std::map<std::string, std::string> &fields, 
     return world;
 }
 
+int finish_killed_restore(const ws::Layout &layout) {
+    auto record = ws::load_folder_record(layout, "f");
+    if (!record) {
+        std::cerr << "load: " << record.error().to_string() << "\n";
+        return 1;
+    }
+    struct stat plan {};
+    if (::stat((record->store + "/rechain-plan/plan.json").c_str(), &plan) == 0) {
+        const std::string old_base = record->pending ? record->pending->old_base : std::string();
+        auto ran = ws::run_restore_job(*record, old_base);
+        if (!ran) {
+            std::cerr << ran.error().text;
+            return ran.error().status;
+        }
+        return 0;
+    }
+    const std::string why = ws::folder_lost_reason(*record);
+    auto ran = ws::restore_lost(layout, *record, why, {});
+    if (!ran) {
+        std::cerr << "restore_lost: " << ran.error().to_string() << "\n";
+        return 1;
+    }
+    auto saved = ws::save_folder_record(layout, *record);
+    if (!saved) {
+        std::cerr << "save: " << saved.error().to_string() << "\n";
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     if (argc != 3) {
-        std::cerr << "lifecycle_child: usage: create|remove|recover|release ROOT\n";
+        std::cerr << "lifecycle_child: usage: create|remove|recover|release|restore-run|restore-recover ROOT\n";
         return 2;
     }
     const std::string mode = argv[1];
     const std::string root = argv[2];
     const auto fields = load_world(root + "/world.txt");
+    if (mode == "restore-run") {
+        ws::Layout layout;
+        layout.state = fields.count("state") != 0 ? fields.at("state") : root + "/state";
+        auto record = ws::load_folder_record(layout, "f");
+        if (!record) {
+            std::cerr << "load: " << record.error().to_string() << "\n";
+            return 1;
+        }
+        const std::string old_base = record->pending ? record->pending->old_base : std::string();
+        auto ran = ws::run_restore_job(*record, old_base);
+        if (!ran) {
+            std::cerr << ran.error().text;
+            return ran.error().status;
+        }
+        std::cout << *ran;
+        return 0;
+    }
+    if (mode == "restore-recover") {
+        ws::Layout layout;
+        layout.state = fields.count("state") != 0 ? fields.at("state") : root + "/state";
+        ws::LifecycleWorld restore_world;
+        restore_world.layout = layout;
+        restore_world.folders_dir = layout.state + "/folders";
+        restore_world.fuse_bin = "";
+        auto ticked = ws::folder_tick_one(restore_world, "f", 0, 0);
+        if (!ticked) {
+            std::cerr << "tick: " << ticked.error().to_string() << "\n";
+            return 1;
+        }
+        return finish_killed_restore(layout);
+    }
     const std::string snaps_path = fields.count("snaps") != 0 ? fields.at("snaps") : root + "/snaps";
     auto snaps = ws::SnapshotStore::open_meta(snaps_path);
     if (!snaps) {

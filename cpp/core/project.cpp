@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <optional>
 
 #include "core/control_protocol.hpp"
@@ -506,9 +508,7 @@ std::vector<ClaimedProject> recorded_claims(const ProjectConfig &cfg) {
         const std::string name = entry.name.substr(0, entry.name.size() - 5);
         auto loaded = load_project(cfg, name);
         if (!loaded) {
-            if (loaded.error().errno_value != ENOENT) {
-                warn_line("stored project skipped: it does not load", name, "error=" + loaded.error().to_string());
-            }
+            skip_broken_project("project claims", name, loaded.error());
             continue;
         }
         out.emplace_back(name, claim_claims(loaded->file.path));
@@ -636,6 +636,39 @@ struct JournalGuard {
 
 void set_project_recovery_config(std::optional<ProjectConfig> cfg) { recovery_config_slot() = std::move(cfg); }
 
+namespace {
+std::mutex broken_projects_mutex;
+std::map<std::string, std::string> broken_projects;
+}
+
+void skip_broken_project(std::string_view pass, std::string_view name, const IoError &error) {
+    if (error.errno_value == ENOENT) {
+        return;
+    }
+    std::lock_guard lock(broken_projects_mutex);
+    auto [at, inserted] = broken_projects.emplace(std::string(name), error.to_string());
+    if (!inserted && at->second == error.to_string()) {
+        return;
+    }
+    at->second = error.to_string();
+    std::fputs(ws::slog_text_line("stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served",
+                                  {{"component", "workspaced"}, {"project", std::string(name)}, {"pass", std::string(pass)},
+                                   {"error", error.to_string()}},
+                                  "ERROR")
+                   .c_str(),
+               stderr);
+}
+
+void project_loads(std::string_view name) {
+    std::lock_guard lock(broken_projects_mutex);
+    if (broken_projects.erase(std::string(name)) != 0) {
+        std::fputs(ws::slog_text_line("stored project loads again; passes over the projects include it",
+                                      {{"component", "workspaced"}, {"project", std::string(name)}}, "INFO")
+                       .c_str(),
+                   stderr);
+    }
+}
+
 std::string project_state_bytes(std::string_view file, int64_t epoch, bool down, int64_t owner, std::string_view kind) {
     std::vector<std::pair<std::string, json::Value>> fields = {
         {"file", json::Value::string(std::string(file))},
@@ -752,6 +785,7 @@ std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std
         return fail(spec.error().errno_value, "stored file of project " + std::string(name) + ": " + spec.error().to_string());
     }
     record.file = std::move(*spec);
+    project_loads(name);
     return record;
 }
 
@@ -761,6 +795,95 @@ std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const 
     }
     return atomic_write(record_path(cfg.layout, record.name),
                         project_state_bytes(record.file_text, record.epoch, record.down, record.owner, record.kind));
+}
+
+std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project) {
+    MissingRuntime out;
+    if (project.file.path.empty()) {
+        return out;
+    }
+    struct stat path_st {};
+    if (::stat(project.file.path.c_str(), &path_st) != 0) {
+        if (errno == ENOENT) {
+            out.missing = "its path " + project.file.path;
+        } else {
+            return fail(errno, "stat path " + project.file.path + ": " + IoError{errno}.to_string());
+        }
+    }
+
+    auto store = SnapshotStore::open_shared(cfg.layout.root);
+    if (!store) {
+        return std::unexpected(IoError{store.error().errno_value, store.error().text});
+    }
+    std::map<std::string, SnapKind> records;
+    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        records.emplace(info.name, info.kind);
+        return {};
+    });
+    if (!walked) {
+        return fail(walked.error().errno_value, "walk the plugin's snapshot records (" + cfg.socket + "): " +
+                                                   walked.error().text);
+    }
+
+    std::string generation;
+    if (project.kind == "overlay") {
+        OverlayConfig overlay;
+        overlay.layout = cfg.layout;
+        overlay.project_paths = cfg.project_paths;
+        OverlayProject base{project.name, project.epoch, project.owner, project.kind, project.down, project.file_text,
+                            project.file.path};
+        SnapshotRecords snapshots;
+        for (const auto &[name, kind] : records) {
+            snapshots.emplace(name, std::string(snap_kind_label(kind)));
+        }
+        auto got = overlay_generation(overlay, base, snapshots);
+        if (!got) {
+            return std::unexpected(got.error());
+        }
+        generation = *got;
+    } else if (project.kind.empty() || project.kind == "git") {
+        auto published = git_in_dir(project.repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)});
+        if (published) {
+            auto history = git_in_dir(project.repo,
+                                      {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"});
+            if (!history) {
+                return fail(history.error().errno_value, "git: find the generation of " + std::string(kPublishedRef) +
+                                                             " in " + project.repo + ": " + history.error().to_string());
+            }
+            const std::string prefix = project.name + "." + std::to_string(project.epoch) + ".git-";
+            std::size_t at = 0;
+            while (at < history->size()) {
+                const std::size_t end = history->find_first_of(" \t\n", at);
+                const std::string oid = history->substr(at, end - at);
+                const std::string candidate = prefix + oid;
+                if (const auto found = records.find(candidate); found != records.end() && found->second == SnapKind::Committed) {
+                    generation = candidate;
+                    break;
+                }
+                if (const auto flat = records.find("flat-" + candidate);
+                    flat != records.end() && flat->second == SnapKind::Committed) {
+                    generation = candidate;
+                    break;
+                }
+                if (end == std::string::npos) {
+                    break;
+                }
+                at = history->find_first_not_of(" \t\n", end);
+                if (at == std::string::npos) {
+                    break;
+                }
+            }
+        }
+    } else {
+        return fail(EINVAL, "project " + project.name + ": its record names kind " + go_quote(project.kind) +
+                                ", and this release knows \"git\" and \"overlay\"");
+    }
+    out.generation_missing = generation.empty();
+    if (out.generation_missing) {
+        const std::string absent = "the snapshot of its published line (epoch " + std::to_string(project.epoch) + ")";
+        out.missing = out.missing.empty() ? absent : out.missing + ", " + absent;
+    }
+    return out;
 }
 
 std::expected<void, IoError> purge_refusal(std::string_view name, int64_t owner, int uid, bool client) {
@@ -973,7 +1096,7 @@ void finish_releases(const Layout &layout) {
         }
         auto loaded = load_project(cfg, name);
         if (!loaded && loaded.error().errno_value != ENOENT) {
-            warn_line("stored project skipped: it does not load", name, "error=" + loaded.error().to_string());
+            skip_broken_project("finish releases", name, loaded.error());
             lock->release();
             continue;
         }

@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -33,14 +32,6 @@ std::string join_path(std::string_view dir, std::string_view name) {
     }
     out.append(name);
     return out;
-}
-
-std::string go_errno_text(int error) {
-    std::string text = std::strerror(error);
-    if (!text.empty()) {
-        text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
-    }
-    return text;
 }
 
 std::string go_path_error(std::string_view operation, std::string_view path, int error) {
@@ -102,6 +93,53 @@ std::string read_trim(std::string_view path) {
         return {};
     }
     return trim_space(*data);
+}
+
+std::string go_errno_text(int err) {
+    // syscall/zerrors_linux_amd64.go errors: Go's table intentionally has
+    // holes at 0, 41 and 58, and ends at 132. libc's strerror has different
+    // entries (and capitalization), so it cannot implement Errno.Error.
+    static constexpr const char *kErrors[] = {
+        nullptr,
+        "operation not permitted", "no such file or directory", "no such process", "interrupted system call",
+        "input/output error", "no such device or address", "argument list too long", "exec format error",
+        "bad file descriptor", "no child processes", "resource temporarily unavailable", "cannot allocate memory",
+        "permission denied", "bad address", "block device required", "device or resource busy", "file exists",
+        "invalid cross-device link", "no such device", "not a directory", "is a directory", "invalid argument",
+        "too many open files in system", "too many open files", "inappropriate ioctl for device", "text file busy",
+        "file too large", "no space left on device", "illegal seek", "read-only file system", "too many links",
+        "broken pipe", "numerical argument out of domain", "numerical result out of range", "resource deadlock avoided",
+        "file name too long", "no locks available", "function not implemented", "directory not empty",
+        "too many levels of symbolic links", nullptr, "no message of desired type", "identifier removed",
+        "channel number out of range", "level 2 not synchronized", "level 3 halted", "level 3 reset",
+        "link number out of range", "protocol driver not attached", "no CSI structure available", "level 2 halted",
+        "invalid exchange", "invalid request descriptor", "exchange full", "no anode", "invalid request code",
+        "invalid slot", nullptr, "bad font file format", "device not a stream", "no data available", "timer expired",
+        "out of streams resources", "machine is not on the network", "package not installed", "object is remote",
+        "link has been severed", "advertise error", "srmount error", "communication error on send", "protocol error",
+        "multihop attempted", "RFS specific error", "bad message", "value too large for defined data type",
+        "name not unique on network", "file descriptor in bad state", "remote address changed",
+        "can not access a needed shared library", "accessing a corrupted shared library", ".lib section in a.out corrupted",
+        "attempting to link in too many shared libraries", "cannot exec a shared library directly",
+        "invalid or incomplete multibyte or wide character", "interrupted system call should be restarted",
+        "streams pipe error", "too many users", "socket operation on non-socket", "destination address required",
+        "message too long", "protocol wrong type for socket", "protocol not available", "protocol not supported",
+        "socket type not supported", "operation not supported", "protocol family not supported",
+        "address family not supported by protocol", "address already in use", "cannot assign requested address",
+        "network is down", "network is unreachable", "network dropped connection on reset", "software caused connection abort",
+        "connection reset by peer", "no buffer space available", "transport endpoint is already connected",
+        "transport endpoint is not connected", "cannot send after transport endpoint shutdown",
+        "too many references: cannot splice", "connection timed out", "connection refused", "host is down",
+        "no route to host", "operation already in progress", "operation now in progress", "stale file handle",
+        "structure needs cleaning", "not a XENIX named type file", "no XENIX semaphores available", "is a named type file",
+        "remote I/O error", "disk quota exceeded", "no medium found", "wrong medium type", "operation canceled",
+        "required key not available", "key has expired", "key has been revoked", "key was rejected by service",
+        "owner died", "state not recoverable", "operation not possible due to RF-kill",
+    };
+    if (err >= 0 && static_cast<std::size_t>(err) < std::size(kErrors) && kErrors[err] != nullptr) {
+        return kErrors[err];
+    }
+    return "errno " + std::to_string(err);
 }
 
 namespace {
@@ -279,19 +317,45 @@ std::string slog_text_line(std::string_view message, const std::vector<std::pair
     return line;
 }
 
-void note(const char *level, std::string_view msg) { note_from("wscore", level, msg); }
+namespace {
 
-void note_from(std::string_view component, const char *level, std::string_view msg) {
-    // One write(2) of the whole line on stderr, where Go's daemon puts its own
-    // logger lines (ops.go: the handler's writer is os.Stderr). There is no
-    // other destination: Go has none.
-    std::string line = "component=";
-    line.append(component.data(), component.size());
-    line += " level=";
-    line += level;
-    line += " msg=";
-    line.append(msg.data(), msg.size());
-    line.push_back('\n');
+struct DaemonLogIdentity {
+    std::string invocation;
+    int pid = 0;
+};
+
+DaemonLogIdentity &daemon_log_identity() {
+    static DaemonLogIdentity identity;
+    return identity;
+}
+
+} // namespace
+
+void set_daemon_log_identity(std::string_view invocation, int pid) {
+    daemon_log_identity() = {std::string(invocation), pid};
+}
+
+void clear_daemon_log_identity() { daemon_log_identity() = {}; }
+
+void note(const char *level, std::string_view msg) { note_from("wscore", level, msg, {}); }
+
+void note_from(std::string_view component, const char *level, std::string_view msg) { note_from(component, level, msg, {}); }
+
+void note_from(std::string_view component, const char *level, std::string_view msg,
+               const std::vector<std::pair<std::string, std::string>> &attrs) {
+    // ops.go setupLogging writes every engine record through slog's TextHandler.
+    // Startup helpers run before the request loop, so serve supplies its daemon
+    // identity here rather than letting them print an incompatible raw line.
+    std::vector<std::pair<std::string, std::string>> fields;
+    fields.emplace_back("component", component);
+    const DaemonLogIdentity &identity = daemon_log_identity();
+    if (!identity.invocation.empty()) {
+        fields.emplace_back("op", "daemon");
+        fields.emplace_back("invocation", identity.invocation);
+        fields.emplace_back("pid", std::to_string(identity.pid));
+    }
+    fields.insert(fields.end(), attrs.begin(), attrs.end());
+    const std::string line = slog_text_line(msg, fields, level);
     std::size_t at = 0;
     while (at < line.size()) {
         const ssize_t n = ::write(STDERR_FILENO, line.data() + at, line.size() - at);

@@ -241,9 +241,8 @@ std::expected<void, IoError> reset_boot(const Layout &layout) {
         return {};
     }
     if (recorded.empty()) {
-        note_from(kProgramName, "WARN", "no boot id recorded: per-boot state kept as it is (its holders may be alive); "
-                     "recording this boot boot_id=" +
-                         *boot);
+        note_from(kProgramName, "WARN", "no boot id recorded: per-boot state kept as it is (its holders may be alive); recording this boot",
+                  {{"boot_id", *boot}});
         if (auto made = mkdir_all_0700(layout.state); !made) {
             return std::unexpected(made.error());
         }
@@ -309,33 +308,30 @@ std::vector<std::string> projects_up(const Layout &layout) {
     std::sort(names.begin(), names.end());
     for (const std::string &name : names) {
         if (!project_name_ok(name)) {
-            note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+            skip_broken_project("store-loss record", name, IoError(EINVAL, "invalid project name"));
             continue;
         }
         auto data = ovl::sys::stdfs::read_to_string(join_path(layout.projects, name + ".json"));
         if (!data) {
-            if (data.error() != ENOENT) {
-                note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name +
-                                  " pass=store-loss record error=" + ovl::sys::stdfs::io_error_text(data.error()));
-            }
+            skip_broken_project("store-loss record", name, IoError(data.error(), ovl::sys::stdfs::io_error_text(data.error())));
             continue;
         }
         auto parsed = json::parse(*data);
         if (!parsed || !parsed->is_object()) {
-            note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+            skip_broken_project("store-loss record", name, IoError(EINVAL, "parse its record"));
             continue;
         }
         bool down = false;
         if (const json::Value *field = parsed->field("down"); field != nullptr) {
             if (field->kind() != json::Value::Kind::Bool) {
-                note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+                skip_broken_project("store-loss record", name, IoError(EINVAL, "parse its record: down is not a bool"));
                 continue;
             }
             down = field->boolean();
         }
         const json::Value *file = parsed->field("file");
         if (file == nullptr || file->kind() != json::Value::Kind::String || file->str().empty()) {
-            note_from(kProgramName, "ERROR", "stored project skipped: it does not load project=" + name + " pass=store-loss record");
+            skip_broken_project("store-loss record", name, IoError(EINVAL, "parse its record: file is not a string"));
             continue;
         }
         if (!down) {

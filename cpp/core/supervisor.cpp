@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/supervisor.hpp"
+#include "core/path_util.hpp"
 
 #include <cerrno>
 #include <charconv>
@@ -36,15 +37,6 @@ int status_of(int status) {
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
-}
-
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
 }
 
 std::string slog_time() {
@@ -103,7 +95,7 @@ int report_fd(int extra) {
     return static_cast<int>(fd);
 }
 
-void killable_by_oom() {
+void make_killable_by_oom() {
     const int read_fd = ::open("/proc/self/oom_score_adj", O_RDONLY | O_CLOEXEC);
     if (read_fd < 0) return;
     char text[32]{};
@@ -121,14 +113,14 @@ void killable_by_oom() {
                      "time=%s level=WARN msg=\"oom_score_adj stays negative: a memory.max cannot kill this process\" "
                      "component=workspaced value=%d error=%s\n",
                      slog_time().c_str(), value,
-                     slog_quote("write /proc/self/oom_score_adj: " + errno_text(error)).c_str());
+                     slog_quote("write /proc/self/oom_score_adj: " + ws::go_errno_text(error)).c_str());
         return;
     }
     std::fprintf(stderr,
                  "time=%s level=WARN msg=\"oom_score_adj stays negative: a memory.max cannot kill this process\" "
                  "component=workspaced value=%d error=%s\n",
                  slog_time().c_str(), value,
-                 slog_quote("open /proc/self/oom_score_adj: " + errno_text(errno)).c_str());
+                 slog_quote("open /proc/self/oom_score_adj: " + ws::go_errno_text(errno)).c_str());
 }
 
 void close_extra_fds(int extra) {
@@ -175,7 +167,7 @@ std::string look_path(const char *name) {
         _exit(1);
     }
     if (::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
-        std::fprintf(stderr, "request-supervisor: clear ambient capabilities: %s\n", errno_text(errno).c_str());
+        std::fprintf(stderr, "request-supervisor: clear ambient capabilities: %s\n", ws::go_errno_text(errno).c_str());
         _exit(1);
     }
     const int report = report_fd(extra);
@@ -196,7 +188,7 @@ std::string look_path(const char *name) {
     ::sigaction(SIGCHLD, &child_action, nullptr);
     int exec_result[2];
     if (::pipe2(exec_result, O_CLOEXEC) != 0) {
-        std::fprintf(stderr, "request-supervisor: start %s: pipe: %s\n", command[0], errno_text(errno).c_str());
+        std::fprintf(stderr, "request-supervisor: start %s: pipe: %s\n", command[0], ws::go_errno_text(errno).c_str());
         _exit(1);
     }
     const pid_t pid = ::fork();
@@ -224,7 +216,7 @@ std::string look_path(const char *name) {
     ::close(exec_result[1]);
     if (pid < 0) {
         ::close(exec_result[0]);
-        std::fprintf(stderr, "request-supervisor: start %s: fork: %s\n", command[0], errno_text(errno).c_str());
+        std::fprintf(stderr, "request-supervisor: start %s: fork: %s\n", command[0], ws::go_errno_text(errno).c_str());
         _exit(1);
     }
     // A CLOEXEC pipe closes only after execvp succeeded. This is the
@@ -237,7 +229,7 @@ std::string look_path(const char *name) {
         int status;
         (void)::waitpid(pid, &status, 0);
         std::fprintf(stderr, "request-supervisor: start %s: fork/exec %s: %s\n", command[0], command[0],
-                     errno_text(exec_error).c_str());
+                     ws::go_errno_text(exec_error).c_str());
         _exit(1);
     }
     // os.StartProcess duplicates the files into the command, then Go closes its
@@ -290,7 +282,7 @@ std::string look_path(const char *name) {
     ::sigaction(SIGHUP, &terminate_action, nullptr);
     int ready[2];
     if (::pipe2(ready, O_CLOEXEC) != 0) {
-        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(errno).c_str());
+        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", ws::go_errno_text(errno).c_str());
         _exit(1);
     }
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, nullptr));
@@ -304,7 +296,7 @@ std::string look_path(const char *name) {
     if (child < 0) {
         const std::string self = self_path();
         const std::string message = "request-supervisor: start the request's namespace: fork/exec " +
-                                    (self.empty() ? std::string(command[0]) : self) + ": " + errno_text(errno);
+                                    (self.empty() ? std::string(command[0]) : self) + ": " + ws::go_errno_text(errno);
         log_error(message, 1);
         _exit(1);
     }
@@ -324,7 +316,7 @@ std::string look_path(const char *name) {
         ::kill(child, SIGKILL);
         int status;
         ::waitpid(child, &status, 0);
-        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(err).c_str());
+        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", ws::go_errno_text(err).c_str());
         _exit(1);
     }
     const char go = 1;
@@ -334,7 +326,7 @@ std::string look_path(const char *name) {
         ::kill(child, SIGKILL);
         int status;
         ::waitpid(child, &status, 0);
-        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", errno_text(err).c_str());
+        std::fprintf(stderr, "request-supervisor: start the request's namespace: %s\n", ws::go_errno_text(err).c_str());
         _exit(1);
     }
     ::close(ready[1]);
@@ -372,6 +364,8 @@ std::string look_path(const char *name) {
 }
 } // namespace
 
+void killable_by_oom() { make_killable_by_oom(); }
+
 int supervise_request(int argc, char **argv) {
     if (argc < 4) {
         log_error("request-supervisor SECONDS EXTRA COMMAND...", 2);
@@ -396,7 +390,7 @@ int supervise_request(int argc, char **argv) {
         log_error("request-supervisor: bad SECONDS or EXTRA: " + errors, 2);
         return 2;
     }
-    if (std::getenv(kInitEnv) == nullptr) killable_by_oom();
+    if (std::getenv(kInitEnv) == nullptr) make_killable_by_oom();
     if (std::getenv(kInitEnv) != nullptr) inner(seconds, extra, argv + 3);
     outer(seconds, extra, argv + 3);
 }

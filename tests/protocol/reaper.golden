@@ -1,0 +1,6 @@
+time=<time> level=INFO msg=reaper-removed snapshot=build-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+time=<time> level=INFO msg=reaper-finished snapshots=1 removed=1 seconds=<seconds>
+time=<time> level=INFO msg=reaper-removed snapshot=ckpt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+time=<time> level=INFO msg=reaper-finished snapshots=1 removed=1 seconds=<seconds>
+time=<time> level=INFO msg=reaper-removed snapshot=arch-cccccccccccccccccccccccccccccccc
+time=<time> level=INFO msg=reaper-finished snapshots=1 removed=1 seconds=<seconds>

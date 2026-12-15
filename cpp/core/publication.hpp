@@ -29,6 +29,25 @@ std::string publish_lock_path(std::string_view state);
 /// the first word, so a caller matching on it (Go's errors.Is) can.
 inline constexpr std::string_view kStaleHead = "stale generation";
 
+/// checkName (publication.go:20-27). A user-supplied snapshot name must be a
+/// safe lease-file name and must not collide with an engine-managed transient.
+std::expected<void, IoError> check_snapshot_name(std::string_view kind, std::string_view name);
+
+/// resolveBuild's result before prepare (publication.go:305-348). PHYSICAL is
+/// the layer SnapshotStore::prepare takes; PARENT is the logical requested
+/// generation; COMPACT says checkpoint must run before a build may prepare.
+struct BuildResolution {
+    std::string physical;
+    std::string parent;
+    bool compact = false;
+};
+
+class SnapshotStore;
+/// resolveBuild without the checkpoint side effect. The caller must hold the
+/// shared maintenance lock before it acts on this result.
+std::expected<BuildResolution, IoError> resolve_build(SnapshotStore &store, std::string_view name,
+                                                       std::string_view parent, int checkpoint_depth);
+
 /// readHead: the head file's content trimmed, "" when the file is missing. An
 /// existing head that is empty or blank is an error, not "". Its IoError::text
 /// is Go's sentence.

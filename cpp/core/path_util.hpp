@@ -45,6 +45,10 @@ std::string clean_path(const std::string &path);
 /// The file at PATH trimmed, "" when it is missing or unreadable.
 std::string read_trim(std::string_view path);
 
+/// syscall.Errno.Error's exact Linux text for ERR. Go uses its generated
+/// zerrors_linux.go table and formats missing entries as "errno N".
+std::string go_errno_text(int err);
+
 /// One engine log line on stderr. LEVEL is the slog level word (WARN, INFO);
 /// MSG is the message (Go logs the key-value pairs after it; a caller that
 /// has one appends it to MSG as NAME=value, journal.cpp's warn_line shape).
@@ -54,6 +58,16 @@ void note(const char *level, std::string_view msg);
 /// attribute, ops.go newLogger: workspaced in the daemon, workspace in a
 /// project's build).
 void note_from(std::string_view component, const char *level, std::string_view msg);
+
+/// A structured engine log record. ATTRS follow the daemon identity when
+/// set_daemon_log_identity installed it for the serving process.
+void note_from(std::string_view component, const char *level, std::string_view msg,
+               const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// Give startup helpers the fields setupLogging attaches to each Go daemon
+/// record. The server sets this before cgroup and store recovery run.
+void set_daemon_log_identity(std::string_view invocation, int pid);
+void clear_daemon_log_identity();
 
 /// Go slog's TextHandler representation for one string value: needsQuoting and
 /// strconv.Quote, including Go's Unicode tables and malformed UTF-8 handling.

@@ -15,6 +15,8 @@ cases = [(command, args) for command, sets in {
     "ps": [["-h"], ["-h=1"], ["-x"], ["---x"], ["--", "x"], ["x", "-config", "y"], ["-"]],
     "remove": [["-h"], ["-h=1"], ["-x"], ["---x"], ["-apply=yes"]],
     "explain": [["-h"], ["-h=1"], ["-x"], ["---x"], ["-full-argv=yes"], ["--", "x"], ["x", "-full-argv"], ["-"]],
+    "archive": [["-h"], ["-h=1"], ["-x"], ["---x"], ["-o"]],
+    "restore": [["-h"], ["-h=1"], ["-x"], ["---x"], ["-i"]],
 }.items() for args in sets]
 shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
 for name in ("root", "state", "view", "projects", "src"): (root/name).mkdir()
