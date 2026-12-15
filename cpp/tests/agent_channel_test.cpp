@@ -27,7 +27,8 @@ TEST(AgentChannel, GoComparedHarnessRecordsEveryRequiredErrorPath) {
     const pid_t child = ::fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
-        ::execl("/bin/bash", "bash", "tests/agent_channel/run.sh", WS_REPO, WS_CONTROL,
+        const std::string runner = std::string(WS_REPO) + "/tests/agent_channel/run.sh";
+        ::execl("/bin/bash", "bash", runner.c_str(), WS_REPO, WS_CONTROL,
                 output.c_str(), static_cast<char *>(nullptr));
         ::_exit(127);
     }
