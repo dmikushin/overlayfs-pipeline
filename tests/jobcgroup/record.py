@@ -8,6 +8,7 @@ sandbox cannot create user scopes.  Cases requiring an artificial filesystem
 (memory.max EACCES and no cgroup v2) are deliberately not claimed here because
 Go has no mechanism for producing them safely.
 """
+import uuid
 import argparse
 import json
 import os
@@ -80,12 +81,12 @@ def main():
                         env | {"GO111MODULE": "on"}, ROOT)
             if built.returncode:
                 sys.stderr.write(built.stderr); sys.stderr.write(built.stdout); return built.returncode
-            scope = ["systemd-run", "--user", "--scope", "--quiet"]
+            scope = ["systemd-run", "--user", "--scope", "--quiet", f"--unit=jobcgroup-record-{uuid.uuid4().hex[:12]}"]
             if a.delegate: scope += ["-p", "Delegate=yes"]
             r = run(scope + [str(binary), "-test.run=^TestJobCgroupRecorder$", "-test.count=1"], env)
     else:
         if not a.cpp_test: p.error("--cpp-test is required for C++")
-        scope = ["systemd-run", "--user", "--scope", "--quiet"]
+        scope = ["systemd-run", "--user", "--scope", "--quiet", f"--unit=jobcgroup-record-{uuid.uuid4().hex[:12]}"]
         if a.delegate: scope += ["-p", "Delegate=yes"]
         r = run(scope + [a.cpp_test, "--gtest_filter=JobCgroup.RealScopeRecorder"], env)
     if r.returncode:
