@@ -116,6 +116,7 @@ TEST(Pin, MatchesGoRecordedValues) {
     ws::test::TempDir dir;
     const std::string cfg = config(dir);
     const auto values = golden();
+    expect_go(values, "bad_flag", pin(cfg, {"pin", "-x", "--", "/bin/true"}));
     expect_go(values, "invalid", pin(cfg, {"pin", "bad/name", "--", "/bin/true"}));
     expect_go(values, "missing", pin(cfg, {"pin", "alpha", "/bin/true"}));
     expect_go(values, "failure", pin(cfg, {"pin", "alpha", "--", "/bin/sh", "-c", "printf ok; exit 7"}));
@@ -142,12 +143,19 @@ TEST(Pin, HoldsLeaseUntilCommandExitsThenReleases) {
 
 TEST(Pin, KillsTermIgnoringChildAfterCleanupTimeout) {
     ws::test::TempDir dir;
-    const std::string cfg = config(dir), ready = dir("ready");
+    const std::string cfg = config(dir), ready = dir("ready"), child_file = dir("child");
     const pid_t pid = ::fork();
-    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap '' TERM; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap '' TERM; echo $$ > " + child_file + "; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
     while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
-    ::usleep(20'000);
-    ASSERT_EQ(::kill(pid, SIGTERM), 0); int status = 0; ::waitpid(pid, &status, 0);
+    const pid_t child = static_cast<pid_t>(std::stoi(ws::test::read_file(child_file)));
+    const auto cancelled = std::chrono::steady_clock::now();
+    ASSERT_EQ(::kill(pid, SIGTERM), 0);
+    ::usleep(900'000);
+    EXPECT_EQ(::kill(child, 0), 0) << "cmd_pin killed its child before Go's one-second WaitDelay";
+    int status = 0; ::waitpid(pid, &status, 0);
+    const auto elapsed = std::chrono::steady_clock::now() - cancelled;
+    EXPECT_GE(elapsed, std::chrono::milliseconds{1000});
+    EXPECT_LT(elapsed, std::chrono::milliseconds{1500});
     EXPECT_EQ(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), 1);
 }
 

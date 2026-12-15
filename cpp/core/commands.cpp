@@ -2060,7 +2060,7 @@ void log_cancelled(int exit_code) {
     write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=INFO msg=cancelled component=" +
                               std::string(kProgramName) + " op=" + text_value(g_op) +
                               " request=" + text_value(g_request_id) + " invocation=" + text_value(g_invocation) +
-                              " pid=" + std::to_string(pid) + " after=\"context canceled\" exit=" +
+                              " pid=" + std::to_string(pid) + " after=" + text_value(g_last_error) + " exit=" +
                               std::to_string(exit_code) + "\n");
 }
 
@@ -3420,12 +3420,14 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
 int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const FlagSet flags = parse_flags(args, {"config"}, {});
+    // request_main parsed pin's flags before setupLogging, as Go does.
     // flag.Parse consumes the first -- before dispatch gives pin its positionals.
-    if (args.size() < 3 || args[0] == "--" || args[1] != "--") {
+    if (flags.positional.size() < 3 || flags.positional[1] != "--") {
         g_last_error = "pin requires NAME -- command [args...]";
         return kExitUsage;
     }
-    const std::string &name = args[0];
+    const std::string &name = flags.positional[0];
     static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
     static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
     if (!std::regex_match(name, snapshot_name) || std::regex_search(name, managed_name)) {
@@ -3436,24 +3438,16 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     const std::string lease_dir = join_path(cfg.state, "leases");
     if (auto made = mkdir_all_0700(lease_dir); !made) {
-        write_fd(STDERR_FILENO, "mkdir " + lease_dir + ": " + made.error().to_string() + "\n");
+        g_last_error = "mkdir " + lease_dir + ": " + made.error().to_string();
         return kExitFailure;
     }
     const std::string lease = join_path(lease_dir, name + ".lease");
     auto held = lock_verified(lease, LockMode::Shared, std::chrono::seconds{cfg.lock_timeout_seconds}, "lease " + name);
     if (!held) {
-        write_fd(STDERR_FILENO, held.error().to_string() + "\n");
+        g_last_error = held.error().to_string();
         return held.error().errno_value == ETIMEDOUT ? 75 : kExitFailure;
     }
-    std::vector<std::string> command(args.begin() + 2, args.end());
-    log_info("pinned", name);
-    auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
-    if (!child) {
-        std::string reason = std::strerror(child.error());
-        std::transform(reason.begin(), reason.end(), reason.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        g_last_error = "fork/exec " + command[0] + ": " + reason;
-        return kExitFailure;
-    }
+    std::vector<std::string> command(flags.positional.begin() + 2, flags.positional.end());
     struct sigaction action {};
     struct sigaction old_term {};
     struct sigaction old_int {};
@@ -3465,23 +3459,32 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     g_pin_cancelled = 0;
+    log_info("pinned", name);
+    auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
+    if (!child) {
+        (void)::sigaction(SIGTERM, &old_term, nullptr);
+        (void)::sigaction(SIGINT, &old_int, nullptr);
+        std::string reason = std::strerror(child.error());
+        std::transform(reason.begin(), reason.end(), reason.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        g_last_error = "fork/exec " + command[0] + ": " + reason;
+        return kExitFailure;
+    }
     g_pin_child = static_cast<sig_atomic_t>(*child);
     int status = 0;
     bool killed_after_delay = false;
-    std::time_t cancel_at = 0;
+    std::optional<std::chrono::steady_clock::time_point> cancel_at;
     for (;;) {
         const pid_t waited = ::waitpid(*child, &status, WNOHANG);
         if (waited == *child || (waited < 0 && errno != EINTR)) {
             break;
         }
         if (g_pin_cancelled != 0) {
-            const std::time_t now = ::time(nullptr);
-            if (cancel_at == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!cancel_at.has_value()) {
                 cancel_at = now;
-            } else if (now - cancel_at >= cfg.cleanup_timeout_seconds) {
+            } else if (now - *cancel_at >= std::chrono::seconds{cfg.cleanup_timeout_seconds}) {
                 (void)::kill(*child, SIGKILL);
                 killed_after_delay = true;
-                g_pin_cancelled = 0;
             }
         }
         const timespec pause{0, 10'000'000};
@@ -3490,19 +3493,23 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     g_pin_child = -1;
     (void)::sigaction(SIGTERM, &old_term, nullptr);
     (void)::sigaction(SIGINT, &old_int, nullptr);
-    if (g_pin_cancelled != 0 || killed_after_delay) {
-        g_last_error = "context canceled";
-        return kExitFailure;
-    }
-    if (WIFEXITED(status)) {
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        if (g_pin_cancelled != 0) {
+            g_last_error = "exit status " + std::to_string(WEXITSTATUS(status));
+        }
         return WEXITSTATUS(status);
     }
     if (WIFSIGNALED(status)) {
         const int signal = WTERMSIG(status);
         const char *name = signal == SIGKILL ? "killed" : signal == SIGTERM ? "terminated" : ::strsignal(signal);
         g_last_error = "signal: " + std::string(name);
+        return kExitFailure;
     }
-    return kExitFailure;
+    if (g_pin_cancelled != 0 || killed_after_delay) {
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : kExitFailure;
 }
 
 int cmd_sweep(const std::vector<std::string> &argv) {
@@ -3610,6 +3617,19 @@ int request_main(int argc, char **argv) {
             return remove_usage_error(remove_flags.error);
         }
     }
+    if (command == "pin") {
+        const FlagSet pin_flags = parse_flags(args, {"config"}, {});
+        if (pin_flags.help) {
+            write_fd(STDERR_FILENO, "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
+            return 0;
+        }
+        if (!pin_flags.error.empty()) {
+            write_fd(STDERR_FILENO, pin_flags.error + "\nUsage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
+            write_fd(STDERR_FILENO, "time=" + text_value(now_rfc3339()) + " level=ERROR msg=" + text_value(pin_flags.error) +
+                                      " component=" + std::string(kProgramName) + " exit=2\n");
+            return kExitUsage;
+        }
+    }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
@@ -3683,9 +3703,6 @@ int request_main(int argc, char **argv) {
         g_recorded = true;
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
-    }
-    if (code == kExitUsage && command != "remove") {
-        g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
         if (g_last_error == "context canceled") {
