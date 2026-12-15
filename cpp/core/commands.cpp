@@ -59,6 +59,7 @@
 #include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
+#include "core/snapclient.hpp"
 #include "core/space_ledger.hpp"
 #include "core/space_loop.hpp"
 #include "core/sysx.hpp"
@@ -408,6 +409,11 @@ bool managed_name(std::string_view name) {
 
 Walked walk_records(const EngineConfig &cfg) {
     Walked out;
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        out.error = plugin.error();
+        return out;
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         out.error = store.error().text.empty() ? "open snapshot store" : store.error().text;
@@ -1382,6 +1388,11 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        write_fd(STDERR_FILENO, plugin.error() + "\n");
+        return kExitFailure;
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
@@ -1425,6 +1436,11 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     // ps dials the store even when no project is recorded (git_source.go).
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        write_fd(STDERR_FILENO, plugin.error() + "\n");
+        return kExitFailure;
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         write_fd(STDERR_FILENO, store.error().text + "\n");
@@ -4195,6 +4211,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
+    cfg.readonly_plugin_timeout_seconds = source.readonly_plugin_timeout_seconds;
     cfg.project_paths = source.project_paths;
     cfg.control = source.control;
     cfg.line_max_bytes = source.line_max_bytes;

@@ -78,6 +78,8 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    /// readonly_plugin_timeout_seconds (0: Go's 10-second default).
+    int64_t readonly_plugin_timeout_seconds = 0;
     int max_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.

@@ -142,6 +142,9 @@ public:
 
     bool start(const std::string &config) {
         const std::string sock = dir_ + "/s/control.sock";
+        if (!start_plugin()) {
+            return false;
+        }
         const std::string ready = dir_ + "/ready";
         const std::string log = dir_ + "/server.log";
         const pid_t parent = ::getpid();
@@ -293,6 +296,7 @@ public:
     // SIGKILL if it outlives a short grace, then the wait that reaps it.
     void stop() {
         if (pid_ <= 0) {
+            stop_plugin();
             return;
         }
         ::kill(pid_, SIGTERM);
@@ -302,15 +306,69 @@ public:
         ::kill(pid_, SIGKILL);
         ::waitpid(pid_, nullptr, 0);
         pid_ = -1;
+        stop_plugin();
     }
 
 private:
+    bool start_plugin() {
+        const std::string socket = dir_ + "/s/plugin.sock";
+        plugin_pid_ = ::fork();
+        if (plugin_pid_ < 0) {
+            return false;
+        }
+        if (plugin_pid_ == 0) {
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            sockaddr_un address {};
+            address.sun_family = AF_UNIX;
+            std::memcpy(address.sun_path, socket.data(), socket.size());
+            if (fd < 0 || ::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address) != 0 ||
+                ::listen(fd, 8) != 0) {
+                ::_exit(127);
+            }
+            for (;;) {
+                const int client = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (client < 0) {
+                    continue;
+                }
+                char request[5] {};
+                if (::read(client, request, 5) == 5 && std::string_view(request, 5) == "stat\n") {
+                    (void)::write(client, "notfound\n", 9);
+                }
+                ::close(client);
+            }
+        }
+        for (int i = 0; i < 1000; ++i) {
+            if (::access(socket.c_str(), F_OK) == 0) {
+                return true;
+            }
+            if (::waitpid(plugin_pid_, nullptr, WNOHANG) == plugin_pid_) {
+                plugin_pid_ = -1;
+                return false;
+            }
+            ::usleep(2000);
+        }
+        ::kill(plugin_pid_, SIGTERM);
+        ::waitpid(plugin_pid_, nullptr, 0);
+        plugin_pid_ = -1;
+        return false;
+    }
+
+    void stop_plugin() {
+        if (plugin_pid_ <= 0) {
+            return;
+        }
+        ::kill(plugin_pid_, SIGTERM);
+        ::waitpid(plugin_pid_, nullptr, 0);
+        plugin_pid_ = -1;
+    }
+
     std::string stdio_of(int request, const char *stream) const {
         return dir_ + "/" + std::to_string(request) + "-" + stream;
     }
 
     std::string dir_;
     pid_t pid_ = -1;
+    pid_t plugin_pid_ = -1;
     // The number the last request() took; the first is 1.
     int requests_ = 0;
 };
