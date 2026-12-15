@@ -1588,14 +1588,35 @@ int serve(const ServerOptions &options) {
                     reaper = std::make_unique<SnapshotReaper>(
                         std::move(reaper_layout), period,
                         [](Level level, std::string_view message, std::vector<Attr> attrs) {
-                            std::fprintf(stderr, "component=workspaced level=%s msg=%.*s", level == Level::Error ? "ERROR" : "INFO",
-                                         static_cast<int>(message.size()), message.data());
+                            std::vector<std::pair<std::string, std::string>> fields;
+                            fields.emplace_back("component", kProgramName);
                             for (const Attr &attr : attrs) {
-                                if (attr.kind == Attr::Kind::Int) {
-                                    std::fprintf(stderr, " %s=%lld", attr.key.c_str(), static_cast<long long>(attr.i));
+                                switch (attr.kind) {
+                                case Attr::Kind::String:
+                                case Attr::Kind::Json:
+                                    fields.emplace_back(attr.key, attr.text);
+                                    break;
+                                case Attr::Kind::Int:
+                                case Attr::Kind::Duration:
+                                    fields.emplace_back(attr.key, std::to_string(attr.i));
+                                    break;
+                                case Attr::Kind::Uint:
+                                    fields.emplace_back(attr.key, std::to_string(attr.u));
+                                    break;
+                                case Attr::Kind::Float:
+                                    fields.emplace_back(attr.key, attr.text);
+                                    break;
+                                case Attr::Kind::Bool:
+                                    fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                                    break;
+                                case Attr::Kind::List:
+                                    break;
                                 }
                             }
-                            std::fputc('\n', stderr);
+                            std::fputs(slog_text_line(message, fields,
+                                                      level == Level::Info ? "INFO" : level == Level::Warn ? "WARN" : "ERROR")
+                                           .c_str(),
+                                       stderr);
                             std::fflush(stderr);
                         });
                     reaper->start();
