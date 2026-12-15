@@ -13,7 +13,9 @@ cpp=$2
 out=$3
 [ -x "$cpp" ] || { printf 'agent-channel: C++ client is not executable: %s\n' "$cpp" >&2; exit 2; }
 mkdir -p "$out"
-work=$(mktemp -d "$out/source-XXXXXX")
+work="$out/source-$$"
+[ ! -e "$work" ] || { printf 'agent-channel: workspace already exists: %s\n' "$work" >&2; exit 1; }
+mkdir "$work"
 trap 'rm -rf "$work"' EXIT
 
 git -C "$repo" archive --format=tar HEAD | tar -xf - -C "$work"
@@ -23,7 +25,9 @@ cp "$repo/tests/agent_channel/agent_channel_test.go" "$work/internal/engine/agen
     GO111MODULE=on go build -o "$out/workspaced-go" ./cmd/workspaced
 )
 run_one() {
-    local label=$1 client=$2 root="$out/$label"
+    local label=$1
+    local client=$2
+    local root="$out/$label"
     mkdir -p "$root"
     (
         cd "$work"
