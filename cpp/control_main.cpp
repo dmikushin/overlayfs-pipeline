@@ -11,6 +11,7 @@
 #include "core/control_server.hpp"
 #include "core/identity.hpp"
 #include "core/quota.hpp"
+#include "core/path_util.hpp"
 #include "core/request_updown.hpp"
 #include "core/snapserve.hpp"
 #include "core/supervisor.hpp"
@@ -71,8 +72,11 @@ int main(int argc, char **argv) {
             }
             auto report = [&](ws::Level level, const std::string &message, int code) {
                 const auto &id = (*audit)->identity();
-                std::fputs(ws::slog_daemon_text_line(level, message, id.invocation, id.pid,
-                                                      "request=" + id.request + " exit=" + std::to_string(code))
+                std::fputs(ws::slog_text_line(message,
+                                               {{"component", id.component}, {"op", id.op}, {"request", id.request},
+                                                {"invocation", id.invocation}, {"pid", std::to_string(id.pid)},
+                                                {"exit", std::to_string(code)}},
+                                               level == ws::Level::Error ? "ERROR" : "WARN")
                                .c_str(),
                            stderr);
                 (*audit)->record(level, message, {ws::Attr::integer("exit", code)});
