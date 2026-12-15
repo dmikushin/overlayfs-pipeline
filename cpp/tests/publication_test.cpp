@@ -271,9 +271,11 @@ TEST(Publication, ConcurrentAdmissionsLoseNoCount) {
     constexpr int kEvery = 10;
     constexpr int kChildren = 8;
     constexpr int kPerChild = 17;
-    // Longer than the default lock timeout (600 s) nowhere: a child that waits
-    // out a sibling's 20 ms poll still holds well inside this bound.
-    constexpr std::chrono::milliseconds kWait{30000};
+    // countAdmission receives Config.lockTimeout(). Go's default is 600 s
+    // (internal/engine/config.go), so the concurrent regression must use that
+    // production value. The former 30 s test-only value refused children when
+    // atomic_write's fsyncs kept a sibling's lock through its shorter deadline.
+    constexpr std::chrono::milliseconds kWait{std::chrono::minutes{10}};
 
     std::vector<std::unique_ptr<ws::test::Exec>> children;
     for (int i = 0; i < kChildren; ++i) {

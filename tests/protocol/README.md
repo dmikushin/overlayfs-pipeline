@@ -218,17 +218,31 @@ engine's deferred `logger.Error(err, "exit", code)` writes (`main.go:141-135`),
 in slog's text format, where `time`, `invocation` and `pid` are volatile. The
 same record goes to the audit log in slog's JSON format.
 
-The C++ `logs` reads the records the way Go's `readAudit` does (rotations
-oldest first, then the live file; a line that parses as a JSON object of the
-id) and prints each as `redactRecord` shows it (`explain.go`), which for these
-records is the line re-encoded with sorted keys, its `argv` already the
+The C++ `logs` reads the records the way Go's `readAudit` does (the previous
+log's rotations first, then the live log's, each oldest first; a line that
+parses as a JSON object of the id) and prints each as `redactRecord` shows it
+(`explain.go`): the line re-encoded with sorted keys, its `argv` already the
 redacted object, and its volatile values replaced by the key's placeholder as
-this corpus writes them. The transcript line (`# transcript <path>`, then the
-file) is not produced by the C++ port: its request child writes no transcript,
-because the only stderr a command of the ported set writes is the record above,
-which the audit log already holds. A transcript that Go wrote is not printed
-either, since `readTranscript` is not ported; `logs` says so and exits 1
-instead of showing the file as if it were a transcript.
+this corpus writes them. The reader also prints the transcript a recorded
+request left (`# transcript <path>`, then the file's lines, the engine's own
+log lines unredacted and a tool's output with an old exec's secrets hidden) and
+the `# the command's output went to the client and is not retained` line of an
+exec request. The C++ request child itself writes no transcript (its only
+stderr is the banner and the records above); a transcript Go wrote is read back
+by `logs ID` the same way.
+
+The fixtures `w7d/` record what this corpus's daemon answers for `config
+-project`, `logs ID` over rotated logs and a transcript, `logs -project` and
+`logs -full-argv`, over one fixture directory (a stored project, rotation
+`.3`, a legible exec record of an earlier release, a transcript, a malformed
+line). `ExplainPort.MatchesTheGoDaemonOnTheSameFixture` runs the request child
+over a copy of that directory and compares its exit, stdout and stderr with
+the goldens. Measured on the daemon: `logs -full-argv ID` prints the records
+with the full command lines from the argv file and puts the `full argv
+disclosed` record in the audit log only (its stderr is the banner); a
+`-full-argv` request whose argv file cannot be read exits 1 naming the file;
+`config -project P` prints the stored project file, or `project P does not
+exist on this service` (exit 1) when there is no record.
 
 ## Gaps
 
