@@ -73,6 +73,60 @@ int empty_pack() {
     return fd;
 }
 
+std::vector<std::string> words(std::string_view text) {
+    std::vector<std::string> out;
+    std::string word;
+    for (char c : std::string(text) + " ") {
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            if (!word.empty()) { out.push_back(std::move(word)); word.clear(); }
+        } else {
+            word.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> staged_blobs() {
+    std::vector<std::string> oids;
+    auto diff = git_in_dir("", {"diff-index", "--cached", "--no-renames", "--no-abbrev", "HEAD"});
+    if (diff) {
+        for (std::string_view line; !diff->empty();) {
+            const std::size_t end = diff->find('\n');
+            line = std::string_view(*diff).substr(0, end);
+            const auto fields = words(line);
+            if (fields.size() >= 4 && fields[1] != "160000" && fields[3].find_first_not_of('0') != std::string::npos) oids.push_back(fields[3]);
+            if (end == std::string::npos) break;
+            diff->erase(0, end + 1);
+        }
+    } else {
+        auto listed = git_in_dir("", {"ls-files", "-s"});
+        if (listed) {
+            for (std::string_view line; !listed->empty();) {
+                const std::size_t end = listed->find('\n');
+                line = std::string_view(*listed).substr(0, end);
+                const auto fields = words(line);
+                if (fields.size() >= 2 && fields[0] != "160000") oids.push_back(fields[1]);
+                if (end == std::string::npos) break;
+                listed->erase(0, end + 1);
+            }
+        }
+    }
+    if (oids.empty()) return {};
+    std::string input;
+    for (const auto &id : oids) input += id + "\n";
+    const auto checked = git_capture({"cat-file", "--batch-check=%(objectname) %(objecttype)"}, input);
+    if (checked.code != 0) return {};
+    std::vector<std::string> have;
+    for (std::size_t begin = 0; begin < checked.out.size();) {
+        const std::size_t end = checked.out.find('\n', begin);
+        const auto fields = words(std::string_view(checked.out).substr(begin, end == std::string::npos ? std::string::npos : end - begin));
+        if (fields.size() == 2 && fields[1] == "blob") have.push_back(fields[0]);
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    return have;
+}
+
 int pack_delivery(const std::string &gitdir, const std::vector<std::string> &args, std::vector<std::string> &tips) {
     auto refs = git_in_dir("", {"rev-list", "--no-walk", "--all", "--reflog"});
     if (refs) { std::string word; for (char c : *refs + " ") if (c == ' ' || c == '\n' || c == '\t') { if (!word.empty()) { tips.push_back(word); word.clear(); } } else word += c; }
@@ -89,6 +143,8 @@ int pack_delivery(const std::string &gitdir, const std::vector<std::string> &arg
         char data[8192]; const ssize_t n = ::read(hfd, data, sizeof data); ::close(hfd);
         if (n > 0) { std::string text(data, n), word; for (char c : text + " ") if (c == ' ' || c == '\n' || c == '\t') { if (!word.empty()) { if (git_in_dir("", {"cat-file", "-e", word + "^{commit}"})) revs.push_back("^" + word); word.clear(); } } else word += c; }
     }
+    const auto staged = staged_blobs();
+    revs.insert(revs.end(), staged.begin(), staged.end());
     std::string input; for (const auto &r : revs) input += r + "\n";
     const GitCaptured packed = git_capture({"pack-objects", "--stdout", "--revs", "--local", "-q"}, input);
     if (packed.code != 0) return -1;
