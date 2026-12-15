@@ -57,6 +57,7 @@
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/snapstore.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
@@ -589,6 +590,97 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     const pid_t was = server.pid();
     server.stop();
     EXPECT_NE(::kill(was, 0), 0) << "the server outlived its stop";
+}
+
+// Go's reaper starts by putting one value in its one-slot kick channel, accepts
+// post-request kicks without blocking a handler, and ticks at reap_interval.
+// Each phase creates the same free build snapshot only after the preceding
+// sweep completed, so its disappearance identifies that phase rather than a
+// prior kick. The Go recorder for this fixture emitted the same finished line
+// with snapshots=1 and removed=1 for every phase.
+TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    std::string doc = ws::test::read_file(f.config);
+    ASSERT_FALSE(doc.empty());
+    doc = replace_value(std::move(doc), "reap_interval_seconds", "1");
+    ASSERT_FALSE(doc.empty());
+    std::ofstream(f.config, std::ios::binary | std::ios::trunc) << doc;
+    auto store = ws::SnapshotStore::open_meta(f.s("root"));
+    ASSERT_TRUE(store) << store.error().text;
+    const std::string at_start = "build-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    ASSERT_TRUE(store->prepare(at_start, ""));
+    store->close();
+    // SnapshotStore owns its boot-lock fd; release the expected's value before
+    // the server's startup recovery opens the same store.
+    store = std::unexpected(ws::SnapError{});
+    mkdirs(f.state() + "/leases");
+    const std::string sock = f.s("s/reaper.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("reaper.err"));
+    ASSERT_GE(log.fd(), 0);
+    const std::string ready = f.s("reaper.ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "20",
+                              "--max-clients", "2", "--max-clients-per-uid", "2", "--read-only-clients", "2",
+                              "--cleanup-timeout-seconds", "1"},
+                             log, ready))
+        << log.take();
+    auto absent = [&](const std::string &name) {
+        auto opened = ws::SnapshotStore::open_meta(f.s("root"));
+        if (!opened) {
+            ADD_FAILURE() << opened.error().text;
+            return false;
+        }
+        const auto result = opened->stat(name);
+        opened->close();
+        return !result;
+    };
+    for (int i = 0; i < 200; ++i) {
+        if (absent(at_start)) {
+            break;
+        }
+        ::usleep(5000);
+    }
+    EXPECT_TRUE(absent(at_start)) << "start kick did not remove the transient snapshot";
+
+    auto add = [&](const std::string &name) {
+        auto opened = ws::SnapshotStore::open_meta(f.s("root"));
+        ASSERT_TRUE(opened) << opened.error().text;
+        auto prepared = opened->prepare(name, "");
+        ASSERT_TRUE(prepared) << prepared.error().text;
+        opened->close();
+    };
+    const std::string after_request = "ckpt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    add(after_request);
+    ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
+    for (int i = 0; i < 200; ++i) {
+        if (absent(after_request)) {
+            break;
+        }
+        ::usleep(5000);
+    }
+    EXPECT_TRUE(absent(after_request)) << "post-request kick did not remove the transient snapshot";
+
+    // Let any periodic receive already pending at the request boundary finish
+    // before creating the interval-only fixture. Its next removal then must be
+    // caused by a later interval, not by the preceding request kick.
+    ::usleep(2200000);
+    const std::string after_interval = "arch-cccccccccccccccccccccccccccccccc";
+    add(after_interval);
+    for (int i = 0; i < 600; ++i) {
+        if (absent(after_interval)) {
+            break;
+        }
+        ::usleep(5000);
+    }
+    const bool interval_gone = absent(after_interval);
+    const std::string records = log.take();
+    EXPECT_TRUE(interval_gone) << "interval tick did not remove the transient snapshot\n" << records;
+    EXPECT_NE(records.find("reaper: run finished"), std::string::npos) << records;
+    EXPECT_NE(records.find("snapshots=1"), std::string::npos) << records;
+    EXPECT_NE(records.find("removed=1"), std::string::npos) << records;
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits

@@ -14,6 +14,7 @@
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
+#include "core/reaper.hpp"
 #include "core/store_loss.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
@@ -774,7 +775,8 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
     signal_group(pid, SIGKILL);
 }
 
-void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread) {
+void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
+                       SnapshotReaper *reaper) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -944,6 +946,11 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // on disk before a reader can observe the reply's effect (daemon.go:1338).
     if (sink != nullptr) {
         sink->request_flush();
+    }
+    // daemon.go:1392-1394: the request's process group has ended, so trigger
+    // the shared reaper without making this request wait for its sweep.
+    if (reaper != nullptr) {
+        reaper->trigger();
     }
     // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
     replied.store(true);
@@ -1329,6 +1336,37 @@ int serve(const ServerOptions &options) {
         recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
                         std::chrono::seconds{serving_config->reap_interval_seconds});
     }
+    // daemon.go startMaintenance starts the transient snapshot reaper once the
+    // daemon is serving. Its one-slot kick channel runs it at start, after each
+    // request, and once per reap interval; the runner owns that coalescing and
+    // joins before this audit session can close.
+    std::unique_ptr<SnapshotReaper> reaper;
+    if (serving_config) {
+        ws::Layout reaper_layout;
+        reaper_layout.root = serving_config->root;
+        reaper_layout.state = serving_config->state;
+        reaper = std::make_unique<SnapshotReaper>(
+            std::move(reaper_layout), std::chrono::seconds{serving_config->reap_interval_seconds},
+            [recovery_audit](Level level, std::string_view message, std::vector<Attr> attrs) {
+                if (recovery_audit != nullptr) {
+                    recovery_audit->record(level, message, std::move(attrs));
+                    recovery_audit->flush();
+                }
+                // Go's daemon logger is stderr even when its audit logger is
+                // also configured (ops.go setupLogging). This port's server
+                // text logger is stderr; retain the exact message and attrs so
+                // the socket fixture can observe the reaper records there.
+                std::fprintf(stderr, "component=workspaced level=%s msg=%.*s", level == Level::Error ? "ERROR" : "INFO",
+                             static_cast<int>(message.size()), message.data());
+                for (const Attr &attr : attrs) {
+                    if (attr.kind == Attr::Kind::Int) {
+                        std::fprintf(stderr, " %s=%lld", attr.key.c_str(), static_cast<long long>(attr.i));
+                    }
+                }
+                std::fputc('\n', stderr);
+            });
+        reaper->start();
+    }
     int rc = 0;
     for (;;) {
         pollfd pfds[2] {};
@@ -1391,7 +1429,7 @@ int serve(const ServerOptions &options) {
         try {
             std::lock_guard lock(threads_mu);
             threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold));
+                handle_connection(options, fd, *cred, admission, std::move(hold), reaper.get());
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {
@@ -1430,6 +1468,7 @@ int serve(const ServerOptions &options) {
     // The recovery pass stops with the server, before the pipes it watches
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
+    reaper.reset();
     recovery.reset();
     g_stop_pipe = -1;
     ::close(pipes[0]);

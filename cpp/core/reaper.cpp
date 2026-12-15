@@ -352,4 +352,73 @@ std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore 
     return result;
 }
 
+SnapshotReaper::SnapshotReaper(Layout layout, std::chrono::seconds interval, Report report)
+    : layout_(std::move(layout)), interval_(interval), report_(std::move(report)) {}
+
+SnapshotReaper::~SnapshotReaper() { stop(); }
+
+void SnapshotReaper::start() {
+    trigger();
+    thread_ = std::thread([this] {
+        std::unique_lock lock(mu_);
+        while (!stopping_) {
+            if (!kicked_) {
+                // A ticker receive is itself a reap trigger. wait_for's false
+                // return therefore falls through to run(), rather than looping
+                // back and waiting for another whole interval.
+                wake_.wait_for(lock, interval_, [this] { return stopping_ || kicked_; });
+            }
+            if (stopping_) {
+                return;
+            }
+            kicked_ = false;
+            lock.unlock();
+            run();
+            lock.lock();
+        }
+    });
+}
+
+void SnapshotReaper::trigger() {
+    std::lock_guard lock(mu_);
+    kicked_ = true;
+    wake_.notify_one();
+}
+
+void SnapshotReaper::stop() {
+    {
+        std::lock_guard lock(mu_);
+        stopping_ = true;
+        wake_.notify_one();
+    }
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void SnapshotReaper::run() {
+    const auto started = std::chrono::steady_clock::now();
+    int walked = 0;
+    int removed = 0;
+    // Go's reaper dials its own snapshotter connection. The C++ store's
+    // open_shared holds the boot lock for a request lifetime, while remove()
+    // takes its metadata lock; open_meta is the equivalent independent reaper
+    // connection and does not turn the runner into a boot-lock holder.
+    auto store = SnapshotStore::open_meta(layout_.root);
+    if (!store) {
+        report_(Level::Error, "reaper: dial plugin", {Attr::str("error", store.error().text)});
+    } else {
+        auto reaped = reap_abandoned_snapshots(*store, layout_);
+        if (!reaped) {
+            report_(Level::Error, "reaper: list snapshots", {Attr::str("error", reaped.error().text)});
+        } else {
+            walked = reaped->walked;
+            removed = reaped->removed;
+        }
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    report_(Level::Info, "reaper: run finished",
+            {Attr::integer("snapshots", walked), Attr::integer("removed", removed), Attr::floating("seconds", seconds)});
+}
+
 } // namespace ws

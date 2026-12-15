@@ -9,11 +9,17 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include "core/audit.hpp"
 #include "core/folder_lifecycle.hpp"
@@ -84,5 +90,35 @@ struct SnapReapResult {
 /// rest- plus 32 hex) whose lease file is free. A held or unreadable lease
 /// is left. The lease file is state/leases/<key>.lease.
 std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout);
+
+/// startReaper: run once at daemon start, after each request, and every interval.
+/// trigger() is non-blocking and coalesces any number of kicks while a run is
+/// pending or active, like reaper.go's one-slot channel. REPORT receives the
+/// Go logger records for each run; shutdown joins before its sink is destroyed.
+class SnapshotReaper {
+public:
+    using Report = std::function<void(Level, std::string_view, std::vector<Attr>)>;
+
+    SnapshotReaper(Layout layout, std::chrono::seconds interval, Report report);
+    ~SnapshotReaper();
+    SnapshotReaper(const SnapshotReaper &) = delete;
+    SnapshotReaper &operator=(const SnapshotReaper &) = delete;
+
+    void start();
+    void trigger();
+    void stop();
+
+private:
+    void run();
+
+    Layout layout_;
+    std::chrono::seconds interval_;
+    Report report_;
+    std::mutex mu_;
+    std::condition_variable wake_;
+    std::thread thread_;
+    bool kicked_ = false;
+    bool stopping_ = false;
+};
 
 } // namespace ws
