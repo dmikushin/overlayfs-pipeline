@@ -890,7 +890,8 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
                 const DocValue &item = value.items[i];
                 if (item.kind != Kind::String && item.kind != Kind::Null) {
                     return std::unexpected("config loader: parse " + at + ": " +
-                                           type_error(item.kind, {}, field + "." + std::to_string(i), kString, false));
+                                           "json: cannot unmarshal " + json_type_name(item.kind) + " into " +
+                                           field + "." + std::to_string(i) + " of type string");
                 }
             }
             continue;
