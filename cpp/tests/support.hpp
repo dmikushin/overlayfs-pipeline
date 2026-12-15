@@ -80,47 +80,6 @@ public:
     }
     ~TempDir() {
         if (!path_.empty() && ::getpid() == parent_) {
-            if (::getenv("HTRACE") != nullptr) { // TEMP DIAG
-                std::error_code diag_ec;
-                for (const auto &e : std::filesystem::directory_iterator("/proc", diag_ec)) {
-                    const std::string name = e.path().filename().string();
-                    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) {
-                        continue;
-                    }
-                    std::ifstream st(e.path() / "stat");
-                    std::string line;
-                    std::getline(st, line);
-                    const std::size_t close = line.rfind(')');
-                    if (close == std::string::npos || close + 2 >= line.size() || line[close + 2] != 'D') {
-                        continue;
-                    }
-                    std::ifstream wc(e.path() / "wchan");
-                    std::string w;
-                    std::getline(wc, w);
-                    std::ifstream cm(e.path() / "cmdline");
-                    std::string c((std::istreambuf_iterator<char>(cm)), std::istreambuf_iterator<char>());
-                    for (char &ch : c) {
-                        if (ch == '\0') {
-                            ch = ' ';
-                        }
-                    }
-                    std::fprintf(stderr, "HTRACE D pid=%s wchan=%s cmd=%s\n", name.c_str(), w.c_str(), c.c_str());
-                    std::error_code task_ec;
-                    for (const auto &t : std::filesystem::directory_iterator(e.path() / "task", task_ec)) {
-                        std::ifstream ts(t.path() / "stat");
-                        std::string tl;
-                        std::getline(ts, tl);
-                        const std::size_t tc = tl.rfind(')');
-                        std::ifstream tw(t.path() / "wchan");
-                        std::string tws;
-                        std::getline(tw, tws);
-                        if (tc != std::string::npos && tc + 2 < tl.size() && tl[tc + 2] == 'D') {
-                            std::fprintf(stderr, "HTRACE D pid=%s tid=%s wchan=%s\n", name.c_str(),
-                                         t.path().filename().string().c_str(), tws.c_str());
-                        }
-                    }
-                }
-            }
             std::error_code ec;
             std::filesystem::remove_all(path_, ec);
         }

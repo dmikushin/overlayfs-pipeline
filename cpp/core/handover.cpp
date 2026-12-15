@@ -1098,17 +1098,6 @@ int serve(const ServeOptions &options) {
                     std::fprintf(stderr, "handover: write record: %s\n", wrote.error().to_string().c_str());
                 }
                 std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
-                if (const char *trace = ::getenv("HTRACE")) { // TEMP DIAG
-                    const int fd = ::open(trace, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
-                    if (fd >= 0) {
-                        char b[128];
-                        timespec ts {};
-                        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-                        const int n = std::snprintf(b, sizeof b, "server %d record %ld.%09ld\n", int(sysx::get_pid()), long(ts.tv_sec), long(ts.tv_nsec));
-                        (void)::write(fd, b, std::size_t(n > 0 ? n : 0));
-                        ::close(fd);
-                    }
-                }
                 // stopping makes the accept loop's next poll wake return at
                 // once, and it is the loop that closes the listener (this
                 // process's descriptor only; the successor holds its own),
@@ -1137,6 +1126,7 @@ int serve(const ServeOptions &options) {
         {
             std::lock_guard lock(live_mu);
             ++live;
+            in_flight.fetch_add(1);
             std::thread conn([conn = ovl::sys::UniqueFd(fd), &in_flight, &live, &live_mu, &live_done]() mutable {
                 answer(conn.as_raw_fd());
                 ::shutdown(conn.as_raw_fd(), SHUT_RDWR);
@@ -1150,7 +1140,6 @@ int serve(const ServeOptions &options) {
             });
             threads.push_back(std::move(conn));
         }
-        in_flight.fetch_add(1);
     }
     stopping.store(true);
     close_listen();

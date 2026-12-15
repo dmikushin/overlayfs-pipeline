@@ -523,35 +523,9 @@ TEST(Handover, ZeroCutAndRecord) {
         ::poll(nullptr, 0, 5);
         ASSERT_LT(count.sent.load(), 100000) << "clients made no progress";
     }
-    const auto t_signal = std::chrono::steady_clock::now();
     ASSERT_EQ(::kill(pid, SIGUSR2), 0) << std::strerror(errno);
     const std::string record_path = sock + ".handover";
-    const bool waited = wait_file(record_path, 5000);
-    if (!waited) { // TEMP DIAG
-        const auto ms = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_signal).count(); };
-        std::fprintf(stderr, "TDIAG wait over at t=+%lldms access=%d\n", static_cast<long long>(ms()), ::access(record_path.c_str(), R_OK));
-        std::error_code diag_ec;
-        for (const auto &e : std::filesystem::directory_iterator(dir.path(), diag_ec)) {
-            std::fprintf(stderr, "TDIAG entry %s\n", e.path().filename().string().c_str());
-        }
-        const std::string st = ws::test::read_file("/proc/" + std::to_string(pid) + "/stat");
-        std::fprintf(stderr, "TDIAG pred stat: %s\n", st.c_str());
-        std::fprintf(stderr, "TDIAG pred wchan: %s\n", ws::test::read_file("/proc/" + std::to_string(pid) + "/wchan").c_str());
-        for (const auto &t : std::filesystem::directory_iterator("/proc/" + std::to_string(pid) + "/task", diag_ec)) {
-            const std::string ts = ws::test::read_file((t.path() / "stat").string());
-            const std::size_t tc = ts.rfind(')');
-            std::fprintf(stderr, "TDIAG pred task %s state=%c wchan=%s syscall=%s\n", t.path().filename().string().c_str(),
-                         tc != std::string::npos && tc + 2 < ts.size() ? ts[tc + 2] : '?',
-                         ws::test::read_file((t.path() / "wchan").string()).c_str(),
-                         ws::test::read_file((t.path() / "syscall").string()).c_str());
-        }
-        const std::string pid_text = ws::test::read_file(sock + ".pid");
-        std::fprintf(stderr, "TDIAG pidfile=%s\n", pid_text.c_str());
-        const std::string succ_st = ws::test::read_file("/proc/" + pid_text.substr(0, pid_text.find('\n')) + "/stat");
-        std::fprintf(stderr, "TDIAG succ stat: %s\n", succ_st.c_str());
-        std::fprintf(stderr, "TDIAG succ wchan: %s\n", ws::test::read_file("/proc/" + pid_text.substr(0, pid_text.find('\n')) + "/wchan").c_str());
-    }
-    ASSERT_TRUE(waited)
+    ASSERT_TRUE(wait_file(record_path, 5000))
         << "no handover record; the predecessor's log is in " << dir("predecessor.log") << ": "
         << slurp(dir("predecessor.log"));
     const std::string record = slurp(record_path);
