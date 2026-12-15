@@ -433,10 +433,11 @@ void SnapshotReaper::run() {
     const auto started = std::chrono::steady_clock::now();
     int walked = 0;
     int removed = 0;
-    // Go's reaper dials its own snapshotter connection. The C++ store's
-    // open_shared holds the boot lock for a request lifetime, while remove()
-    // takes its metadata lock; open_meta is the equivalent independent reaper
-    // connection and does not turn the runner into a boot-lock holder.
+    // The C++ port has no plugin-socket client, Stat RPC probe, or cancellable
+    // Walk/Remove API. SnapshotStore::open_meta is only an independent local
+    // metadata handle: it deliberately does not take open_shared's boot lock.
+    // Therefore Go's dial sequence (socket dial, Stat probe, shared boot lock,
+    // cleanup-timeout context) cannot be ported without those missing pieces.
     auto store = SnapshotStore::open_meta(layout_.root);
     if (!store) {
         report_(Level::Error, "reaper: dial plugin", {Attr::str("error", store.error().text)});
