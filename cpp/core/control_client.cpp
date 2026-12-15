@@ -8,6 +8,7 @@
 
 #include "core/control_config.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 
 #include <poll.h>
@@ -21,15 +22,6 @@
 
 namespace ws::control {
 namespace {
-
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
-}
 
 const char *program_name(Program program) {
     return program == Program::Workspace ? "workspace" : "workspaced";
@@ -87,7 +79,7 @@ int connect_unix(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         error = "client: connect to the pipeline daemon at " + path + " (set $" + std::string(kControlEnv) +
-                ", or pass -config to run locally): socket: " + errno_text(errno);
+                ", or pass -config to run locally): socket: " + go_errno_text(errno);
         return -1;
     }
     sockaddr_un addr {};
@@ -95,7 +87,7 @@ int connect_unix(const std::string &path, std::string &error) {
     std::memcpy(addr.sun_path, path.data(), path.size());
     if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
         error = "client: connect to the pipeline daemon at " + path + " (set $" + std::string(kControlEnv) +
-                ", or pass -config to run locally): dial unix " + path + ": connect: " + errno_text(errno);
+                ", or pass -config to run locally): dial unix " + path + ": connect: " + go_errno_text(errno);
         ::close(fd);
         return -1;
     }
@@ -126,7 +118,7 @@ bool send_line(int fd, const std::string &bytes, const std::vector<int> &rights,
             // reading; the answer is still read below.
             return true;
         }
-        error = errno_text(errno);
+        error = go_errno_text(errno);
         return false;
     }
     if (static_cast<std::size_t>(n) != bytes.size()) {
@@ -229,7 +221,7 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
             if (errno == EINTR) {
                 continue;
             }
-            return "client: the daemon at " + path + " closed the connection without an exit status: " + errno_text(errno);
+            return "client: the daemon at " + path + " closed the connection without an exit status: " + go_errno_text(errno);
         }
         if (pr == 0) {
             timed_out = true;
@@ -243,7 +235,7 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
                 continue;
             }
             return "client: the daemon at " + path + " closed the connection without an exit status: read unix @->" +
-                   path + ": read: " + errno_text(errno);
+                   path + ": read: " + go_errno_text(errno);
         }
         if (n == 0) {
             return "client: the daemon at " + path + " closed the connection without an exit status: EOF";

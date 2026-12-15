@@ -68,7 +68,7 @@ int empty_pack(std::string &error) {
     int open_error = 0;
     const int fd = temp_pack(open_error);
     if (fd < 0) {
-        error = "agent: an unnamed temporary file in " + temp_dir() + " (O_TMPFILE): " + std::strerror(open_error);
+        error = "agent: an unnamed temporary file in " + temp_dir() + " (O_TMPFILE): " + go_errno_text(open_error);
         return -1;
     }
     if (::write(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) || ::lseek(fd, 0, SEEK_SET) < 0) {
@@ -166,7 +166,7 @@ int pack_delivery(const std::string &gitdir, const std::vector<std::string> &arg
     int open_error = 0;
     const int fd = temp_pack(open_error);
     if (fd < 0) {
-        error = "client: spool objects in " + temp_dir() + " (TMPDIR): open an unnamed file (O_TMPFILE): " + std::strerror(open_error);
+        error = "client: spool objects in " + temp_dir() + " (TMPDIR): open an unnamed file (O_TMPFILE): " + go_errno_text(open_error);
         return -1;
     }
     if (::write(fd, packed.out.data(), packed.out.size()) != static_cast<ssize_t>(packed.out.size()) || ::lseek(fd, 0, SEEK_SET) < 0) { ::close(fd); return -1; }

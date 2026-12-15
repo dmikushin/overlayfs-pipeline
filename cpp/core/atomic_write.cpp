@@ -5,11 +5,11 @@
 // a kill leave either the old file or the new one.
 
 #include "core/atomic_write.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 
 #include <cerrno>
-#include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
@@ -30,11 +30,7 @@ std::expected<void, IoError> fail(int errno_value, std::string text = {}) {
 }
 
 std::string path_error(std::string_view operation, const std::string &path, int error) {
-    std::string text = std::strerror(error);
-    if (!text.empty()) {
-        text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
-    }
-    return std::string(operation) + " " + path + ": " + text;
+    return std::string(operation) + " " + path + ": " + go_errno_text(error);
 }
 
 // The temporary's suffix: kTempDigits random decimal digits.

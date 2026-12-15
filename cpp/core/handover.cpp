@@ -10,6 +10,7 @@
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
@@ -41,15 +42,6 @@ extern char **environ;
 
 namespace ws::handover {
 namespace {
-
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
-}
 
 std::string go_duration(int seconds) {
     if (seconds >= 60 && seconds % 60 == 0) {
@@ -115,7 +107,7 @@ bool send_unix(int fd, std::string_view payload, const int *right, const sockadd
             continue;
         }
         if (n < 0) {
-            error = "notify " + std::string(what) + ": " + errno_text(errno);
+            error = "notify " + std::string(what) + ": " + go_errno_text(errno);
             return false;
         }
         return true;
@@ -125,7 +117,7 @@ bool send_unix(int fd, std::string_view payload, const int *right, const sockadd
 std::string read_file(const std::string &path, std::string &error) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        error = "open " + path + ": " + errno_text(errno);
+        error = "open " + path + ": " + go_errno_text(errno);
         return {};
     }
     std::string out;
@@ -136,7 +128,7 @@ std::string read_file(const std::string &path, std::string &error) {
             if (errno == EINTR) {
                 continue;
             }
-            error = "read " + path + ": " + errno_text(errno);
+            error = "read " + path + ": " + go_errno_text(errno);
             ::close(fd);
             return {};
         }
@@ -293,7 +285,7 @@ std::expected<std::vector<std::string>, std::string> verify_manifest(const std::
 std::expected<void, std::string> check_release(const std::string &path) {
     char resolved[PATH_MAX];
     if (::realpath(path.c_str(), resolved) == nullptr) {
-        return std::unexpected("resolve " + path + ": " + errno_text(errno));
+        return std::unexpected("resolve " + path + ": " + go_errno_text(errno));
     }
     const std::string exe = resolved;
     const std::size_t slash = exe.find_last_of('/');
@@ -320,7 +312,7 @@ std::expected<void, std::string> check_release(const std::string &path) {
             return std::unexpected(bin_names.error());
         }
     } else if (errno != ENOENT) {
-        return std::unexpected("release " + dir + ": " + errno_text(errno) + "; refusing to start it");
+        return std::unexpected("release " + dir + ": " + go_errno_text(errno) + "; refusing to start it");
     }
     // The pipe is owned here for the whole of this function: each end is a
     // UniqueFd that closes it exactly once, on every path (the fork failure
@@ -328,13 +320,13 @@ std::expected<void, std::string> check_release(const std::string &path) {
     // child gets the numbers and exits through _exit, which closes nothing.
     int raw[2] = {-1, -1};
     if (::pipe2(raw, O_CLOEXEC) != 0) {
-        return std::unexpected(std::string("pipe: ") + errno_text(errno));
+        return std::unexpected(std::string("pipe: ") + go_errno_text(errno));
     }
     ovl::sys::UniqueFd rd(raw[0]);
     ovl::sys::UniqueFd wr(raw[1]);
     const pid_t pid = ::fork();
     if (pid < 0) {
-        return std::unexpected(std::string("fork: ") + errno_text(errno));
+        return std::unexpected(std::string("fork: ") + go_errno_text(errno));
     }
     if (pid == 0) {
         ::prctl(PR_SET_PDEATHSIG, 0);
@@ -420,7 +412,7 @@ void wake_loop() {
 int bind_listener(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
-        error = "control: socket: " + errno_text(errno);
+        error = "control: socket: " + go_errno_text(errno);
         return -1;
     }
     sockaddr_un addr {};
@@ -434,18 +426,18 @@ int bind_listener(const std::string &path, std::string &error) {
     ::unlink(path.c_str());
     const socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
     if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), len) != 0) {
-        error = "control: bind " + path + ": " + errno_text(errno);
+        error = "control: bind " + path + ": " + go_errno_text(errno);
         ::close(fd);
         return -1;
     }
     if (::fchmod(fd, 0660) != 0 || ::chmod(path.c_str(), 0660) != 0) {
-        error = "control: chmod " + path + ": " + errno_text(errno);
+        error = "control: chmod " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
     }
     if (::listen(fd, 128) != 0) {
-        error = "control: listen " + path + ": " + errno_text(errno);
+        error = "control: listen " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
@@ -579,7 +571,7 @@ std::expected<std::optional<Inherited>, std::string> take_inherited() {
     };
     auto listener_ok = [&](int fd, const char *name) -> std::expected<void, std::string> {
         if (::fcntl(fd, F_GETFD) < 0) {
-            return fail(fd, name, errno_text(errno));
+            return fail(fd, name, go_errno_text(errno));
         }
         int type = 0;
         socklen_t len = sizeof type;
@@ -600,13 +592,13 @@ std::expected<std::optional<Inherited>, std::string> take_inherited() {
         return std::unexpected(ok.error());
     }
     if (::fcntl(kControlLockFd, F_GETFD) < 0) {
-        return fail(kControlLockFd, "control-lock", errno_text(errno));
+        return fail(kControlLockFd, "control-lock", go_errno_text(errno));
     }
     if (::fcntl(kPluginLockFd, F_GETFD) < 0) {
-        return fail(kPluginLockFd, "plugin-lock", errno_text(errno));
+        return fail(kPluginLockFd, "plugin-lock", go_errno_text(errno));
     }
     if (::fcntl(kReadyFd, F_GETFD) < 0) {
-        return fail(kReadyFd, "handover-ready", errno_text(errno));
+        return fail(kReadyFd, "handover-ready", go_errno_text(errno));
     }
     for (int fd = kControlFd; fd <= kReadyFd; ++fd) {
         ::fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -623,7 +615,7 @@ std::expected<std::optional<Inherited>, std::string> take_inherited() {
 std::expected<int, std::string> dup_listener(int fd, std::string_view name) {
     const int dup = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (dup < 0) {
-        return std::unexpected("dup " + std::string(name) + " listener: " + errno_text(errno));
+        return std::unexpected("dup " + std::string(name) + " listener: " + go_errno_text(errno));
     }
     return dup;
 }
@@ -641,7 +633,7 @@ std::expected<void, std::string> sd_notify(std::string_view state) {
     }
     const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-        return std::unexpected("notify " + path + ": socket: " + errno_text(errno));
+        return std::unexpected("notify " + path + ": socket: " + go_errno_text(errno));
     }
     if (!send_unix(fd, state, nullptr, addr, len, error, path + " \"" + std::string(state) + "\"")) {
         ::close(fd);
@@ -650,7 +642,7 @@ std::expected<void, std::string> sd_notify(std::string_view state) {
     int pipes[2] = {-1, -1};
     if (::pipe2(pipes, O_CLOEXEC | O_NONBLOCK) != 0) {
         ::close(fd);
-        return std::unexpected(std::string("pipe: ") + errno_text(errno));
+        return std::unexpected(std::string("pipe: ") + go_errno_text(errno));
     }
     if (!send_unix(fd, "BARRIER=1", &pipes[1], addr, len, error, path + " BARRIER=1")) {
         ::close(pipes[0]);
@@ -672,7 +664,7 @@ std::expected<void, std::string> sd_notify(std::string_view state) {
     const ssize_t n = ::read(pipes[0], &one, 1);
     ::close(pipes[0]);
     if (n < 0 && errno != EAGAIN) {
-        return std::unexpected("notify: " + errno_text(errno));
+        return std::unexpected("notify: " + go_errno_text(errno));
     }
     return {};
 }
@@ -691,7 +683,7 @@ std::expected<void, std::string> report_ready(ovl::sys::UniqueFd ready, std::str
     // failure path and the success path alike, and the caller has no copy to
     // close again.
     if (!write_all(ready, "ready\n")) {
-        const std::string why = errno_text(errno);
+        const std::string why = go_errno_text(errno);
         return std::unexpected("daemon: handover: readiness not reported; the predecessor keeps serving and stops this daemon: " +
                                why);
     }
@@ -730,7 +722,7 @@ std::expected<Successor, StartFailure> start_successor(const StartRequest &reque
         if (plugin_lock_dup >= 0) {
             ::close(plugin_lock_dup);
         }
-        return fail(std::string("pipe: ") + errno_text(errno));
+        return fail(std::string("pipe: ") + go_errno_text(errno));
     }
     // Built before fork: the child of a multithreaded server may only call
     // async-signal-safe functions before exec (a worker can hold the malloc lock).
@@ -763,7 +755,7 @@ std::expected<Successor, StartFailure> start_successor(const StartRequest &reque
         ::close(plugin_lock_dup);
         ::close(ready[0]);
         ::close(ready[1]);
-        return fail("start " + request.path + ": " + errno_text(errno));
+        return fail("start " + request.path + ": " + go_errno_text(errno));
     }
     if (pid == 0) {
         ::prctl(PR_SET_PDEATHSIG, 0);
@@ -934,21 +926,21 @@ int serve(const ServeOptions &options) {
         }
         if (::flock(held.control_lock, LOCK_EX | LOCK_NB) != 0) {
             std::fprintf(stderr, "daemon: another daemon holds %s.lock: %s\n", options.socket_path.c_str(),
-                         errno_text(errno).c_str());
+                         go_errno_text(errno).c_str());
             return 1;
         }
     } else {
         const std::string lock_path = options.socket_path + ".lock";
         held.control_lock = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (held.control_lock < 0) {
-            std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), errno_text(errno).c_str());
+            std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
             return 1;
         }
         if (::flock(held.control_lock, LOCK_EX | LOCK_NB) != 0) {
             const ws::Holders holders = ws::lock_holders(held.control_lock);
             const std::string pids = !holders.why.empty() ? holders.why : (holders.pids.empty() ? "none-visible" : holders.pids);
             std::fprintf(stderr, "daemon: another daemon holds %s (pids %s): %s\n", lock_path.c_str(), pids.c_str(),
-                         errno_text(errno).c_str());
+                         go_errno_text(errno).c_str());
             return 1;
         }
         std::string error;
@@ -967,7 +959,7 @@ int serve(const ServeOptions &options) {
         const std::string plugin_lock = plugin_path + ".lock";
         held.plugin_lock = ::open(plugin_lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (held.plugin_lock < 0 || ::flock(held.plugin_lock, LOCK_EX | LOCK_NB) != 0) {
-            std::fprintf(stderr, "handover: plugin lock %s: %s\n", plugin_lock.c_str(), errno_text(errno).c_str());
+            std::fprintf(stderr, "handover: plugin lock %s: %s\n", plugin_lock.c_str(), go_errno_text(errno).c_str());
             close_listen();
             return 1;
         }
@@ -980,7 +972,7 @@ int serve(const ServeOptions &options) {
     SignalPipe handover_pipe;
     handover_pipe.make(SignalPipe::Role::Handover);
     if (stop_pipe.read_end() < 0 || handover_pipe.read_end() < 0) {
-        std::fprintf(stderr, "handover: pipe: %s\n", errno_text(errno).c_str());
+        std::fprintf(stderr, "handover: pipe: %s\n", go_errno_text(errno).c_str());
         return 1;
     }
     struct sigaction action {};

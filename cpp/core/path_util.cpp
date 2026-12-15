@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,15 @@ std::string read_trim(std::string_view path) {
         return {};
     }
     return trim_space(*data);
+}
+
+std::string go_errno_text(int err) {
+    const char *raw = std::strerror(err);
+    std::string text = raw == nullptr ? "unknown error" : raw;
+    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
+        text[0] = static_cast<char>(text[0] - 'A' + 'a');
+    }
+    return text;
 }
 
 namespace {

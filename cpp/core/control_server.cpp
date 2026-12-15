@@ -58,15 +58,6 @@ void on_stop_signal(int) {
     }
 }
 
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
-}
-
 // syscall_linux.go anyToSockaddr: a leading NUL is an abstract or unnamed
 // address, rewritten as "@" for display. A pathname stops at the first NUL.
 std::string unix_display(const sockaddr_un &addr, socklen_t len) {
@@ -222,7 +213,7 @@ ReadResult read_request(int fd, const std::string &socket_path, int timeout_seco
                             "): connection reset by peer";
                 return out;
             }
-            out.error = read_op_error(fd, socket_path, errno_text(errno));
+            out.error = read_op_error(fd, socket_path, go_errno_text(errno));
             return out;
         }
         if (msg.msg_controllen > 0) {
@@ -403,7 +394,7 @@ std::string peer_cmdline(int pid) {
     const std::string path = "/proc/" + std::to_string(pid) + "/cmdline";
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return "unreadable: open " + path + ": " + errno_text(errno);
+        return "unreadable: open " + path + ": " + go_errno_text(errno);
     }
     std::string data;
     char buf[4096];
@@ -414,7 +405,7 @@ std::string peer_cmdline(int pid) {
                 continue;
             }
             ::close(fd);
-            return "unreadable: read " + path + ": " + errno_text(errno);
+            return "unreadable: read " + path + ": " + go_errno_text(errno);
         }
         if (n == 0) {
             break;
@@ -696,14 +687,14 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
 
     int report[2] = {-1, -1};
     if (::pipe2(report, O_CLOEXEC) != 0) {
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
+        return {-1, "fork/exec " + options.stub_path + ": " + go_errno_text(errno)};
     }
     const pid_t pid = ::fork();
     if (pid < 0) {
         const int err = errno;
         ::close(report[0]);
         ::close(report[1]);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, "fork/exec " + options.stub_path + ": " + go_errno_text(err)};
     }
     if (pid == 0) {
         ::setsid();
@@ -741,7 +732,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     if (n == static_cast<ssize_t>(sizeof err)) {
         int status = 0;
         ::waitpid(pid, &status, 0);
-        return {-1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, "fork/exec " + options.stub_path + ": " + go_errno_text(err)};
     }
     track_child(pid);
     return {pid, {}};
@@ -888,7 +879,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         int status = 0;
         ::waitpid(child.pid, &status, 0);
         untrack_child(child.pid);
-        reply_admitted(Reply{kExitFailure, "pipe: " + errno_text(errno), {}, {}});
+        reply_admitted(Reply{kExitFailure, "pipe: " + go_errno_text(errno), {}, {}});
         return;
     }
     std::thread killer([&] {
@@ -956,7 +947,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
 int listen_socket(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
-        error = "control: socket: " + errno_text(errno);
+        error = "control: socket: " + go_errno_text(errno);
         return -1;
     }
     sockaddr_un addr {};
@@ -969,18 +960,18 @@ int listen_socket(const std::string &path, std::string &error) {
     std::memcpy(addr.sun_path, path.data(), path.size());
     ::unlink(path.c_str());
     if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
-        error = "control: bind " + path + ": " + errno_text(errno);
+        error = "control: bind " + path + ": " + go_errno_text(errno);
         ::close(fd);
         return -1;
     }
     if (::fchmod(fd, 0660) != 0 || ::chmod(path.c_str(), 0660) != 0) {
-        error = "control: chmod " + path + ": " + errno_text(errno);
+        error = "control: chmod " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
     }
     if (::listen(fd, 128) != 0) {
-        error = "control: listen " + path + ": " + errno_text(errno);
+        error = "control: listen " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
@@ -1085,7 +1076,7 @@ int serve(const ServerOptions &options) {
     ovl::sys::ignore_sigpipe();
     int pipes[2] = {-1, -1};
     if (::pipe2(pipes, O_CLOEXEC | O_NONBLOCK) != 0) {
-        std::fprintf(stderr, "control: pipe: %s\n", errno_text(errno).c_str());
+        std::fprintf(stderr, "control: pipe: %s\n", go_errno_text(errno).c_str());
         return 1;
     }
     g_stop_pipe = pipes[1];
@@ -1110,14 +1101,14 @@ int serve(const ServerOptions &options) {
     instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (instance_lock.fd < 0) {
         // os.OpenFile's PathError: "open <path>: <errno>".
-        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), errno_text(errno).c_str());
+        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
         return 1;
     }
     if (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
         const ws::Holders held = ws::lock_holders(instance_lock.fd);
         const std::string pids = !held.why.empty() ? held.why : (held.pids.empty() ? "none-visible" : held.pids);
         std::fprintf(stderr, "daemon: another daemon holds %s (pids %s): %s\n", lock_path.c_str(), pids.c_str(),
-                     errno_text(errno).c_str());
+                     go_errno_text(errno).c_str());
         return 1;
     }
 
@@ -1347,7 +1338,7 @@ int serve(const ServerOptions &options) {
             if (errno == EINTR) {
                 continue;
             }
-            std::fprintf(stderr, "control: stopping: poll: %s\n", errno_text(errno).c_str());
+            std::fprintf(stderr, "control: stopping: poll: %s\n", go_errno_text(errno).c_str());
             rc = 1;
             break;
         }
