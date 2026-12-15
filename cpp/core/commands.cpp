@@ -76,6 +76,7 @@ constexpr int64_t kDefaultLogMaxBytes = 16LL << 20;
 // usage error (exit 2); anything else that fails is exit 1.
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
+constexpr int kExitRefused = 75;
 constexpr int kExitTemporary = 75;
 
 // g_recorded: the record of this process's failure has been written already
@@ -3912,6 +3913,31 @@ int request_main(int argc, char **argv) {
     }
     g_last_error.clear();
     g_recorded = false;
+    // main.go:390-403 checks every command except daemon/check-state before
+    // dispatch. The seven read-only commands must use the isolated format
+    // reader, because their parent must not open a filesystem path itself.
+    if (command != "daemon" && command != "check-state") {
+        std::optional<std::string> format_error;
+        int found = 0;
+        if (bounded_config) {
+            auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
+            if (result) {
+                found = *result;
+            } else {
+                format_error = result.error();
+            }
+        }
+        if (format_error) {
+            if (command == "status") {
+                write_fd(STDOUT_FILENO, "release=" + release_id("") + "\nstate_format_version=" +
+                                        std::to_string(kStateFormatVersion) + "\nstate_format_supported=" +
+                                        std::to_string(found) + "\nstate_format_error=" + *format_error + "\n");
+            }
+            const int exit = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
+            g_last_error = *format_error;
+            return exit;
+        }
+    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
