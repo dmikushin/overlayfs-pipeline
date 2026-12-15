@@ -3895,6 +3895,11 @@ int cmd_restore(const EngineConfig &cfg, const RequestFlagSet &flags) {
                                      *headroom, flags.positional[0], input_path, set_head, expect,
                                      std::chrono::seconds{cfg.lock_timeout_seconds});
     if (!restored) {
+        // Go logs the committed snapshot before publishHead. A failed CAS keeps
+        // that snapshot, so its INFO record precedes the request's ERROR.
+        if (restored.error().text.find(" kept but not published: ") != std::string::npos) {
+            log_info("restored", {{"snapshot", flags.positional[0]}, {"input", input_path}});
+        }
         return archive_restore_error(restored.error());
     }
     log_info("restored", {{"snapshot", flags.positional[0]}, {"input", input_path}});

@@ -130,6 +130,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             if (::mount(mount.source.c_str(), target.c_str(), "overlay", 0, options.c_str()) != 0) return 1;
         } else return 1;
     }
+    close_on_exec_above2();
     exec_command(argv, target);
 }
 
