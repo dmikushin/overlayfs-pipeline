@@ -32,6 +32,8 @@
 
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
+#include "core/quota.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -45,6 +47,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -53,10 +56,9 @@
 
 namespace {
 
-std::string slurp(const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), {});
-}
+namespace fs = std::filesystem;
+using ws::slurp;
+using ws::round_trip_status;
 
 std::string request_line(const std::vector<std::string> &argv) {
     std::vector<std::pair<std::string, ws::json::Value>> fields;
@@ -404,14 +406,16 @@ std::string quota_header(const std::string &config) {
 // document's quota, and REAP its reap_interval_seconds (Go's validate refuses
 // "0"). The fields are a list of names and values rather than one text, so a
 // test states the one value it refuses and nothing else moves.
-std::string config_doc(const std::string &d, const std::string &user_quota, const std::string &reap = "3600") {
+std::string config_doc(const std::string &d, const std::string &user_quota, const std::string &reap = "3600",
+                       const std::string &root = {}) {
+    const std::string store_root = root.empty() ? d + "/root" : root;
     struct Field {
         const char *go_name;
         std::string value;
     };
     const std::string q = "\"";
     const std::vector<Field> fields{
-        {"root", q + d + "/root" + q},
+        {"root", q + store_root + q},
         {"socket", q + d + "/s/plugin.sock" + q},
         {"control", q + d + "/s/control.sock" + q},
         {"state", q + d + "/state" + q},
@@ -448,11 +452,13 @@ std::string config_doc(const std::string &d, const std::string &user_quota, cons
 // project exist; the head file is left to the caller. LEASES is the probe's
 // state/leases, which the test that reads the dirs group makes and every other
 // test leaves absent, as a fresh store of the Go daemon does.
-std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota, bool leases = false) {
-    const std::string d = dir.path();
+std::string make_fixture_at(const std::string &d, const std::string &user_quota, bool leases = false,
+                            const std::string &root = {}) {
+    const std::string store_root = root.empty() ? d + "/root" : root;
     std::vector<std::pair<std::string, mode_t>> dirs{
-        {"root", 0700}, {"root/snapshots", 0700}, {"root/snapshots/1", 0700}, {"root/snapshots/1/fs", 0750},
-        {"s", 0700}, {"state", 0700}, {"view", 0755}, {"projects", 0750}, {"src", 0700}, {"src/alpha", 0700}};
+        {store_root, 0700}, {store_root + "/snapshots", 0700}, {store_root + "/snapshots/1", 0700},
+        {store_root + "/snapshots/1/fs", 0750}, {"s", 0700}, {"state", 0700}, {"view", 0755}, {"projects", 0750},
+        {"src", 0700}, {"src/alpha", 0700}};
     if (leases) {
         dirs.emplace_back("state/leases", 0700);
     }
@@ -460,13 +466,14 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
         // Every directory mode is probe6.py's, not the test's umask's: the
         // breakdown of the space a directory occupies is not what this test
         // reads, but the server's own store checks are.
-        ::mkdir((d + "/" + sub).c_str(), mode);
-        ::chmod((d + "/" + sub).c_str(), mode);
+        const std::string path = sub.starts_with('/') ? sub : d + "/" + sub;
+        ::mkdir(path.c_str(), mode);
+        ::chmod(path.c_str(), mode);
     }
     const std::string config = d + "/config.json";
-    write_file(config, config_doc(d, user_quota));
+    write_file(config, config_doc(d, user_quota, "3600", store_root));
     write_file(d + "/projects/alpha.json", stored_alpha(d));
-    write_file(d + "/root/metadata.db",
+    write_file(store_root + "/metadata.db",
                "{\"version\": 1, \"next\": 2, \"snaps\": [{\"id\": \"1\", \"name\": \"alpha.3.git-" +
                    std::string(40, 'a') +
                    "\", \"parent\": \"\", \"kind\": \"committed\", \"size\": 4096, \"inodes\": 2, \"created\": 1700000000, "
@@ -477,6 +484,46 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
     set_mtime(d + "/state/maintenance.deferred", 1700000200);
     return config;
 }
+
+std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota, bool leases = false) {
+    return make_fixture_at(dir.path(), user_quota, leases);
+}
+
+class ScratchFixture {
+public:
+    ScratchFixture() {
+        const char *scratch = ::getenv("OVERLAYFS_PIPELINE_SCRATCH");
+        EXPECT_NE(scratch, nullptr) << "StatusParity: OVERLAYFS_PIPELINE_SCRATCH must name the quota fixture filesystem";
+        if (scratch == nullptr || scratch[0] == '\0') {
+            return;
+        }
+        fs::path base(scratch);
+        std::error_code ec;
+        fs::create_directories(base, ec);
+        EXPECT_FALSE(ec) << "StatusParity: create scratch root " << base << ": " << ec.message();
+        if (ec) {
+            return;
+        }
+        std::string pattern = (base / "status-quota-XXXXXX").string();
+        char *made = ::mkdtemp(pattern.data());
+        EXPECT_NE(made, nullptr) << "StatusParity: mkdtemp " << pattern << ": " << std::strerror(errno);
+        if (made != nullptr) {
+            path_ = made;
+        }
+    }
+    ~ScratchFixture() {
+        if (!path_.empty()) {
+            std::error_code ec;
+            fs::remove_all(path_, ec);
+        }
+    }
+    ScratchFixture(const ScratchFixture &) = delete;
+    ScratchFixture &operator=(const ScratchFixture &) = delete;
+    const std::string &path() const { return path_; }
+
+private:
+    std::string path_;
+};
 
 // The pids whose parent is ROOT and which have not exited.
 std::vector<pid_t> children_of(pid_t root) {
@@ -506,40 +553,6 @@ std::vector<pid_t> children_of(pid_t root) {
 // request in 0.08 s (hang/measure.py). A reply that takes longer is a hang.
 constexpr int kReplySeconds = 10;
 
-// round_trip_status sends one request over a fresh connection with the three
-// descriptors on FILES under DIR (1-stdin, 1-stdout, 1-stderr) and returns the
-// reply's exit code, or -1 when the reply is not a JSON object with one.
-int round_trip_status(const std::string &dir) {
-    const int fd = connect_sock(dir + "/s/control.sock");
-    if (fd < 0) {
-        return -1;
-    }
-    std::vector<int> rights;
-    rights.push_back(::open((dir + "/1-stdin").c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
-    rights.push_back(::open((dir + "/1-stdout").c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
-    rights.push_back(::open((dir + "/1-stderr").c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
-    std::string wire;
-    if (send_with_fds(fd, request_line({"status"}), rights)) {
-        // The reply's line, then the server's shutdown of its end. The request
-        // child has exited and closed its descriptors before either, so its
-        // stderr file is complete when the reply line arrives (an HTTP-style
-        // loop that stops at the newline reads before the child flushed).
-        wire = read_line(fd, kReplySeconds);
-        char buf[4096];
-        while (::read(fd, buf, sizeof buf) > 0) {
-        }
-    }
-    ::close(fd);
-    for (int file : rights) {
-        ::close(file);
-    }
-    auto parsed = ws::json::parse(wire.substr(0, wire.find('\n')));
-    if (!parsed || !parsed->is_object() || parsed->field("exit") == nullptr) {
-        return -1;
-    }
-    return static_cast<int>(parsed->field("exit")->integer());
-}
-
 } // namespace
 
 // The facts, then the reserve line and the space lines: the six consumers and
@@ -549,10 +562,10 @@ TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     write_file(dir.path() + "/state/head", "not a snapshot\n");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log() << "\n" << dir.path();
 
-    const Reply status = server.request({"status"});
+    const ws::Reply status = server.request({"status"});
     ASSERT_TRUE(status.fail.empty()) << status.fail;
     EXPECT_EQ(status.exit, 0);
     const std::string text = status.stdout_text;
@@ -638,7 +651,7 @@ TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     write_file(dir.path() + "/state/head", "not a snapshot\n");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
     // Unverified hypothesis for the sanitizer build only: the request child
@@ -647,7 +660,7 @@ TEST(StatusParity, HeadErrorIsTheStructuredFailureRecord) {
     // come up as a control server that takes this fixture's socket. The
     // release and testhooks builds pass this test; the sanitizer build fails
     // it after the text-form test has run (logs/asan-status3.log).
-    const Reply reply = server.request({"head"});
+    const ws::Reply reply = server.request({"head"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
     EXPECT_EQ(reply.stdout_text, "not a snapshot\n");
@@ -661,11 +674,11 @@ TEST(StatusParity, JsonHeadErrorForAnEmptyAndABadHead) {
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
     const std::string head = dir.path() + "/state/head";
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
     write_file(head, "   \n");
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0);
     auto facts = ws::json::parse(reply.stdout_text);
@@ -696,9 +709,9 @@ TEST(StatusParity, JsonDirsGroupCountsTheLeaseDirectory) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off", true);
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
@@ -743,10 +756,10 @@ TEST(StatusParity, JsonLastSweepPrefersTheLaterDeferredMarker) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
 
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
@@ -788,9 +801,9 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string config = make_fixture(dir, "off");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
-    Reply reply = server.request({"status", "-json"});
+    ws::Reply reply = server.request({"status", "-json"});
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
     ASSERT_TRUE(facts->field("quota") != nullptr) << reply.stdout_text;
@@ -824,16 +837,28 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
 // metadata.db, no snapshots directory), so backend_dirs is absent, records 0,
 // and the head is the fixture's text.
 TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
+    // This test asserts Go's required-quota refusal, so only its store root
+    // cannot live under TMPDIR: /dev/shm may have usrquota. Server sockets and
+    // all other disposable fixture files remain in the short TMPDIR tree.
     ws::test::TempDir dir;
+    ScratchFixture scratch_store;
     ASSERT_FALSE(dir.path().empty());
-    const std::string config = make_fixture(dir, "required");
+    ASSERT_FALSE(scratch_store.path().empty());
+    const std::string root = scratch_store.path();
+    const std::string config = make_fixture_at(dir.path(), "required", false, root);
+    const ws::QuotaReads reads = ws::QuotaReads::on_this_host();
+    const auto quota = reads.user_quota(root);
+    ASSERT_FALSE(quota.has_value())
+        << "StatusParity: scratch fixture root " << root
+        << " has a readable user quota; this test requires a filesystem where quotactl_fd fails, got limit="
+        << quota->first << " used=" << quota->second;
     write_file(dir.path() + "/state/head", "not a snapshot\n");
     // make_fixture's record is stored_alpha: the probe's second status read
     // (after the record was written) counts no backend dir but reads alpha.
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
     const auto began = std::chrono::steady_clock::now();
-    const Reply reply = server.request({"status", "-json"});
+    const ws::Reply reply = server.request({"status", "-json"});
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
     ASSERT_TRUE(reply.fail.empty()) << reply.fail << " after " << took.count() << " ms";
     EXPECT_EQ(reply.exit, 0);
@@ -841,11 +866,13 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
     // Go's values that this fixture fixes.
-    const std::string expected_error = "space check: read user quota of uid " + std::to_string(::getuid()) + " on " +
-                                       dir.path() + "/root (user_quota=required): ";
+    const std::string expected_error = "space check: read user quota of uid " + std::to_string(::getuid()) + " on " + root +
+                                       " (user_quota=required): ";
     ASSERT_TRUE(facts->field("space_error") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("space_error")->str().rfind(expected_error, 0), 0u) << reply.stdout_text;
-    EXPECT_EQ(facts->field("quota")->str(), "not enforced, / has no usrquota") << reply.stdout_text;
+    // quota_state resolves the scratch mount target, which is / on the Go
+    // probe host and /home here; required still uses the same quotactl_fd error.
+    EXPECT_EQ(facts->field("quota")->str(), ws::quota_state(root, reads)) << reply.stdout_text;
     EXPECT_EQ(facts->field("head")->str(), "not a snapshot") << reply.stdout_text;
     // make_fixture's metadata.db holds the alpha.3 snapshot the probe's store
     // has when status-project reads it (records 1, one committed), so the
@@ -894,6 +921,8 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     // shows as "...(N more bytes)".
     ASSERT_GT(std::string("config loader: ").size() + config.size(), 64u) << config;
     Server server(dir.path());
+    // A document the loader refuses does not stop the daemon: Go serves and
+    // refuses each request, with the loader's sentence as the reply's error.
     ASSERT_TRUE(server.start(config)) << server.log();
     write_file(config, config_doc(dir.path(), "sometimes"));
     EXPECT_EQ(round_trip_status(dir.path()), 1);
@@ -1001,9 +1030,9 @@ TEST(StatusParity, PsNamesABrokenStoredProject) {
                "{\"file\": \"version: 1\\nproject: beta\\npath: " + d +
                    "/elsewhere\\n\", \"epoch\": 1, \"down\": false}\n");
     write_file(d + "/projects/gamma.json", "{not json\n");
-    Server server(dir.path());
+    ws::Server server(dir.path());
     ASSERT_TRUE(server.start(config)) << server.log();
-    const Reply reply = server.request({"ps"});
+    const ws::Reply reply = server.request({"ps"});
     ASSERT_TRUE(reply.fail.empty()) << reply.fail;
     EXPECT_EQ(reply.exit, 0) << reply.stderr_text;
     const std::string &out = reply.stdout_text;

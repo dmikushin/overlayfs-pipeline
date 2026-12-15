@@ -21,5 +21,5 @@ audit: |
   {"time":"t10","level":"ERROR","msg":"client request refused: paused","error":"paused by operator","request":"222222222222","invocation":"refuse","op":"up"}
   {not json
   {"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"}
-  {"time":"2026-12-15T15:55:34.922168271+01:00","level":"WARN","msg":"full argv disclosed","component":"workspaced","op":"explain","request":"000000000014","invocation":"58a2ec1c24ce","pid":4055478,"event":"full_argv","subject":"111111111111"}
-  {"time":"2026-12-15T15:55:34.922304522+01:00","level":"ERROR","msg":"explain -full-argv: full command lines are in /home/marcusmae/scratch/wst/w7d/serv/f/audit-argv.jsonl, readable by the service only: open /home/marcusmae/scratch/wst/w7d/serv/f/audit-argv.jsonl: permission denied","component":"workspaced","op":"explain","request":"000000000014","invocation":"58a2ec1c24ce","pid":4055478,"exit":1}
+  {"time":"2026-12-15T17:32:43.941702092+01:00","level":"WARN","msg":"full argv disclosed","component":"workspaced","op":"explain","request":"000000000014","invocation":"f74b3803cb46","pid":373838,"event":"full_argv","subject":"111111111111"}
+  {"time":"2026-12-15T17:32:43.941804116+01:00","level":"ERROR","msg":"explain -full-argv: full command lines are in /home/marcusmae/scratch/wst/w7d/serv/f/audit-argv.jsonl, readable by the service only: open /home/marcusmae/scratch/wst/w7d/serv/f/audit-argv.jsonl: permission denied","component":"workspaced","op":"explain","request":"000000000014","invocation":"f74b3803cb46","pid":373838,"exit":1}

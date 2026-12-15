@@ -146,7 +146,7 @@ ChildRun request_child(const Fixture &f, const std::string &id, const std::vecto
                "  \"state\": \"" + f.root + "/state\",\n"
                "  \"view\": \"" + f.root + "/view\",\n"
                "  \"log_file\": \"" + f.dir + "/audit.jsonl\",\n" + previous +
-               "  \"log_max_bytes\": 3000,\n"
+               "  \"log_max_bytes\": 4096,\n"
                "  \"log_keep\": 4,\n"
                "  \"min_free_bytes\": 0,\n"
                "  \"max_backend_bytes\": 0,\n"
@@ -401,7 +401,7 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         {"logs-legacy-ref", "aaaaaaaaaaa4"},        {"explain-finished", "aaaaaaaaaaa5"},
         {"explain-refused", "aaaaaaaaaaa6"},         {"explain-unknown", "aaaaaaaaaaa7"},
         {"explain-malformed", "aaaaaaaaaaa8"},       {"explain-full-argv", "aaaaaaaaaaa9"},
-        {"explain-transcript", "aaaaaaaaaa10"},      {"explain-missing-command", "aaaaaaaaaa11"},
+        {"explain-full-unknown", "aaaaaaaaaa16"},     {"explain-transcript", "aaaaaaaaaa10"},      {"explain-missing-command", "aaaaaaaaaa11"},
         {"explain-missing-args", "aaaaaaaaaa12"},    {"explain-empty-argv-redaction", "aaaaaaaaaa13"},
         {"explain-full-unreadable", "aaaaaaaaaa14"}, {"explain-full-malformed", "aaaaaaaaaa15"},
     };
