@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <sys/stat.h>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -86,16 +87,22 @@ int main(int argc, char **argv) {
                 report(ws::Level::Error, error, code);
                 return code;
             }
-            // AuditSession::open fills state/.reserve, exactly the reserve
-            // resource serveOn needs before it begins accepting requests.
-            // Store maintenance must use this plugin's opened store; the C++
-            // maintenance runner is daemon-specific and opens its own store,
-            // so it cannot be started here without deadlocking boot.lock.
+            // AuditSession::open fills state/.reserve before serveOn accepts.
             serve_stopped = 0;
             ::signal(SIGPIPE, SIG_IGN);
             ::signal(SIGTERM, stop_serve);
             ::signal(SIGINT, stop_serve);
-            auto served = ws::serve_plugin(cfg->root, cfg->socket, cfg->path, [] { return serve_stopped != 0; });
+            std::unique_ptr<ws::commands::RecoveryRunner> maintenance;
+            auto served = ws::serve_plugin(
+                cfg->root, cfg->socket, cfg->path, [] { return serve_stopped != 0; },
+                [&](ws::SnapshotStore &store) {
+                    maintenance = std::make_unique<ws::commands::RecoveryRunner>(*cfg, audit->get(), true, &store);
+                    maintenance->start([] { return serve_stopped != 0; },
+                                       std::chrono::seconds(cfg->reap_interval_seconds));
+                });
+            if (maintenance) {
+                maintenance->stop();
+            }
             if (!served) {
                 report(ws::Level::Error, served.error(), 1);
                 return 1;

@@ -100,7 +100,8 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
                                               std::string_view config_path,
-                                              const std::function<bool()> &stop) {
+                                              const std::function<bool()> &stop,
+                                              const std::function<void(SnapshotStore &)> &start_maintenance) {
     auto listener = plugin_listen(socket);
     if (!listener) {
         return std::unexpected(listener.error());
@@ -127,6 +128,9 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         listener->socket.reset();
         (void)::unlink(socket.c_str());
         return std::unexpected(store.error().text);
+    }
+    if (start_maintenance) {
+        start_maintenance(*store);
     }
     if (testhook::snapserve_silent()) {
         std::vector<ovl::sys::UniqueFd> held;

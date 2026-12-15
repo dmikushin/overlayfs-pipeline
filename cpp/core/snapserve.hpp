@@ -33,6 +33,7 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
 /// its boot lock, then serve readiness requests until STOP returns true.
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
                                               std::string_view config_path,
-                                              const std::function<bool()> &stop);
+                                              const std::function<bool()> &stop,
+                                              const std::function<void(SnapshotStore &)> &start_maintenance = {});
 
 } // namespace ws

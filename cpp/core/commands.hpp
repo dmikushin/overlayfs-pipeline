@@ -29,6 +29,7 @@
 
 namespace ws {
 class AuditRecordSink;
+class SnapshotStore;
 }
 
 namespace ws::commands {
@@ -164,7 +165,7 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
 /// checkRuntimes' first operation, dropStaleLeases (storeloss.go): remove an
 /// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
 /// Go's auditLogger; the daemon log is written to stderr alongside it.
-void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit);
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, ws::SnapshotStore *store = nullptr);
 
 /// The pass the daemon runs: at the start attempt and every reap interval,
 /// until PANIC returns (the server's stop pipe). It runs one pass at once,
@@ -172,7 +173,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit);
 /// it starts the ticker. Join it before the AuditSession it writes to closes.
 class RecoveryRunner {
 public:
-    RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit);
+    RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit, ws::SnapshotStore *store = nullptr);
     ~RecoveryRunner();
     RecoveryRunner(const RecoveryRunner &) = delete;
     RecoveryRunner &operator=(const RecoveryRunner &) = delete;
@@ -186,6 +187,7 @@ private:
     EngineConfig cfg_;
     AuditRecordSink *audit_ = nullptr;
     bool needs_audit_ = false;
+    ws::SnapshotStore *store_ = nullptr;
     std::function<bool()> panic_;
     std::chrono::seconds interval_{0};
     std::mutex mu_;

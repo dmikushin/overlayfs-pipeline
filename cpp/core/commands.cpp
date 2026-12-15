@@ -4539,16 +4539,22 @@ RestoreState start_restore_series(const Layout &layout, std::string_view name, i
 
 } // namespace
 
-void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, SnapshotStore *open_store) {
     // dropStaleLeases is deliberately before every later checkRuntimes step.
-    // Unlike Go's helper return, the maintenance pass continues when no lease
-    // directory is present.
+    // serveOn supplies its already-open plugin store; daemon attempts open one
+    // only when no store is supplied.
     const std::string leases = join_path(cfg.state, "leases");
     auto entries = ovl::sys::stdfs::read_dir(leases);
     if (entries && !entries->empty()) {
-        auto store = SnapshotStore::open_shared(cfg.root);
-        if (!store) {
-            std::fputs(slog_text("stale lease check: dial", {{"error", store.error().text}}, "ERROR").c_str(), stderr);
+        auto owned_store = open_store == nullptr ? SnapshotStore::open_shared(cfg.root) :
+                                                   std::expected<SnapshotStore, SnapError>{std::unexpected(SnapError{})};
+        SnapshotStore *store = open_store;
+        if (store == nullptr && owned_store) {
+            store = &*owned_store;
+        }
+        if (store == nullptr) {
+            const std::string error = owned_store.error().text;
+            std::fputs(slog_text("stale lease check: dial", {{"error", error}}, "ERROR").c_str(), stderr);
         } else {
             std::set<std::string> keys;
             auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -4725,8 +4731,8 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
     pass.run();
 }
 
-RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit)
-    : cfg_(std::move(cfg)), audit_(audit), needs_audit_(needs_audit) {}
+RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit, SnapshotStore *store)
+    : cfg_(std::move(cfg)), audit_(audit), needs_audit_(needs_audit), store_(store) {}
 
 RecoveryRunner::~RecoveryRunner() { stop(); }
 
@@ -4735,7 +4741,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
     interval_ = interval;
     // Go's successful start attempt checks runtimes before serving; its
     // recovery pass starts later in startMaintenance.
-    run_check_runtimes(cfg_, audit_);
+    run_check_runtimes(cfg_, audit_, store_);
     // startMaintenance: recoveryPass(ctx, cfg) before the ticker, then one
     // per tick. The first pass is here, on the caller's thread, so nothing
     // that started after it (a request) can run before it.
@@ -4751,7 +4757,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
             const bool done = panic_ && panic_();
             // Go's maintenance ticker calls checkRuntimes first, then the
             // separately-started recoveryPass ticker. Both use reap_interval.
-            run_check_runtimes(cfg_, audit_);
+            run_check_runtimes(cfg_, audit_, store_);
             run_recovery_pass(cfg_, audit_, needs_audit_);
             lock.lock();
             if (done) {
