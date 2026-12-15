@@ -153,37 +153,38 @@ std::expected<BuildResolution, IoError> resolve_build(SnapshotStore &store, std:
     }
     BuildResolution out;
     out.parent = parent;
+    int depth = 0;
     if (!parent.empty()) {
         const std::string flat = "flat-" + std::string(parent);
         auto checkpoint = store.stat(flat);
         if (checkpoint) {
             if (checkpoint->kind != SnapKind::Committed || !checkpoint->parent.empty()) {
-                return std::unexpected(IoError{EINVAL, "invalid checkpoint \"" + flat + "\""});
+                return std::unexpected(IoError{0, "invalid checkpoint \"" + flat + "\""});
             }
             out.physical = flat;
-            return out;
-        }
-        if (!checkpoint.error().is_not_found()) {
+            depth = 1;
+        } else if (!checkpoint.error().is_not_found()) {
             return std::unexpected(IoError{checkpoint.error().errno_value, "inspect checkpoint \"" + flat +
                                                                          "\": " + checkpoint.error().text});
         }
     }
-    int depth = 0;
-    for (std::string key(parent); !key.empty(); ++depth) {
-        auto info = store.stat(key);
-        if (!info) {
-            return std::unexpected(IoError{info.error().errno_value, "inspect parent \"" + key + "\": " + info.error().text});
+    if (out.physical.empty()) {
+        for (std::string key(parent); !key.empty(); ++depth) {
+            auto info = store.stat(key);
+            if (!info) {
+                return std::unexpected(IoError{info.error().errno_value, "inspect parent \"" + key + "\": " + info.error().text});
+            }
+            if (info->kind != SnapKind::Committed) {
+                return std::unexpected(IoError{0, "parent \"" + key + "\" is not committed"});
+            }
+            key = info->parent;
         }
-        if (info->kind != SnapKind::Committed) {
-            return std::unexpected(IoError{EINVAL, "parent \"" + key + "\" is not committed"});
-        }
-        key = info->parent;
+        out.physical = parent;
     }
     if (depth >= checkpoint_depth) {
+        out.physical.clear();
         out.compact = true;
-        return out;
     }
-    out.physical = parent;
     return out;
 }
 

@@ -191,6 +191,11 @@ TEST(Publication, ResolveBuildMatchesGoParentRules) {
 
     ASSERT_TRUE(store.prepare("active-flat", ""));
     ASSERT_TRUE(store.commit("flat-child", "active-flat"));
+    auto flattened_at_one = ws::resolve_build(store, "next", "child", 1);
+    ASSERT_TRUE(flattened_at_one) << flattened_at_one.error().to_string();
+    EXPECT_EQ(flattened_at_one->physical, "");
+    EXPECT_EQ(flattened_at_one->parent, "child");
+    EXPECT_TRUE(flattened_at_one->compact);
     auto flattened = ws::resolve_build(store, "next", "child", 2);
     ASSERT_TRUE(flattened) << flattened.error().to_string();
     EXPECT_EQ(flattened->physical, "flat-child");
@@ -199,12 +204,16 @@ TEST(Publication, ResolveBuildMatchesGoParentRules) {
     ASSERT_TRUE(store.prepare("active-open", ""));
     auto not_committed = ws::resolve_build(store, "next", "active-open", 2);
     ASSERT_FALSE(not_committed);
+    EXPECT_EQ(not_committed.error().classification, ws::IoError::Classification::Default);
+    EXPECT_EQ(not_committed.error().errno_value, 0);
     EXPECT_EQ(not_committed.error().text, "parent \"active-open\" is not committed");
 
     ASSERT_TRUE(store.prepare("active-flat-root", "root"));
     ASSERT_TRUE(store.commit("flat-root", "active-flat-root"));
     auto bad_checkpoint = ws::resolve_build(store, "next", "root", 2);
     ASSERT_FALSE(bad_checkpoint);
+    EXPECT_EQ(bad_checkpoint.error().classification, ws::IoError::Classification::Default);
+    EXPECT_EQ(bad_checkpoint.error().errno_value, 0);
     EXPECT_EQ(bad_checkpoint.error().text, "invalid checkpoint \"flat-root\"");
 
     auto duplicate = ws::resolve_build(store, "root", "", 2);
