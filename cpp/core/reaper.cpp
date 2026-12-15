@@ -391,9 +391,11 @@ void SnapshotReaper::start() {
             if (stopping_) {
                 return;
             }
+            const bool kicked = kicked_;
             kicked_ = false;
             const auto now = std::chrono::steady_clock::now();
-            if (now >= next_tick) {
+            const bool ticked = now >= next_tick;
+            if (ticked) {
                 do {
                     next_tick += interval_;
                 } while (next_tick <= now);
@@ -401,6 +403,11 @@ void SnapshotReaper::start() {
             lock.unlock();
             run();
             lock.lock();
+            // Go's select receives only one ready case. If both ticker and kick
+            // were ready, the other remains ready and invokes a second pass.
+            if (kicked && ticked) {
+                kicked_ = true;
+            }
         }
     });
 }
