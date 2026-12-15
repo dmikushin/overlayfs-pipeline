@@ -36,7 +36,9 @@
 #include "core/control_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
+#include "core/journal.hpp"
 #include "core/json_go.hpp"
+#include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
@@ -2440,6 +2442,13 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     }
     cfg.log_max_bytes = static_cast<uint64_t>(json_int(parsed.field("log_max_bytes"), 0));
     cfg.log_keep = static_cast<uint64_t>(json_int(parsed.field("log_keep"), 0));
+    // The recovery pass's two timers (journal.go). A key the file does not
+    // name is Go's struct zero, which validate refuses (< 1) exactly as it
+    // refuses any other zero, so no default is invented here.
+    const int64_t reap = json_int(parsed.field("reap_interval_seconds"), 0);
+    cfg.reap_interval_seconds = reap < 0 ? 0 : static_cast<int>(reap);
+    const int64_t lock_timeout = json_int(parsed.field("lock_timeout_seconds"), 0);
+    cfg.lock_timeout_seconds = lock_timeout < 0 ? 0 : static_cast<int>(lock_timeout);
     const auto string_field = [&parsed](const char *name) {
         const json::Value *field = parsed.field(name);
         return field == nullptr || field->kind() == json::Value::Kind::String;
@@ -2890,6 +2899,82 @@ std::string config_refusal_text(const std::string &error) {
         return error + "\n";
     }
     return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+}
+
+// --- the recovery pass (journal.go recoveryPass) -----------------------------
+
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
+    Layout layout;
+    layout.root = cfg.root;
+    layout.state = cfg.state;
+    layout.projects = cfg.projects;
+    layout.control = cfg.socket;
+    ProjectConfig recovery = project_config_of(cfg);
+    recovery.lock_timeout = std::chrono::seconds{cfg.lock_timeout_seconds};
+    // Go always has the document: finish_ups' roll-forward loads each
+    // project's file with project_paths enforced, and finishReleases
+    // releases the snapshots of a project recorded down. A server started
+    // without a config that still runs the pass (a test terminal) gets no
+    // register at all, which leaves finish_ups' journals alone.
+    if (needs_audit) {
+        set_project_recovery_config(recovery);
+    }
+    // The constructor already registers finishPurges, finishReleases,
+    // sweepAtomicTemps, sweepIncoming and -- with AUDIT as its sink --
+    // finish_ups, on the layout it is given and in Go's order (journal.cpp).
+    RecoveryPass pass(layout, audit);
+    pass.set_hook("finishArchives", [](const Layout &l) { finish_archives(l); });
+    pass.set_hook("sweepQuarantines", [](const Layout &l) { sweep_quarantines(l.projects); });
+    if (!needs_audit) {
+        // No document: leave finish_ups' journals, as the constructor's
+        // finish_ups(null sink) would leave them after the unregistered
+        // restoreProject refused (commands.hpp).
+        pass.set_hook("finishUps", [](const Layout &) {});
+    }
+    // sweepMountPoints, sweepGitLocks and recoverFolders have no C++
+    // counterpart; they stay the constructor's no-ops (commands.hpp).
+    pass.run();
+}
+
+RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit)
+    : cfg_(std::move(cfg)), audit_(audit), needs_audit_(needs_audit) {}
+
+RecoveryRunner::~RecoveryRunner() { stop(); }
+
+void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds interval) {
+    panic_ = std::move(panic);
+    interval_ = interval;
+    // startMaintenance: recoveryPass(ctx, cfg) before the ticker, then one
+    // per tick. The first pass is here, on the caller's thread, so nothing
+    // that started after it (a request) can run before it.
+    run_recovery_pass(cfg_, audit_, needs_audit_);
+    thread_ = std::thread([this] {
+        std::unique_lock<std::mutex> lock(mu_);
+        while (!stop_) {
+            wake_.wait_for(lock, interval_, [this] { return stop_; });
+            if (stop_) {
+                break;
+            }
+            lock.unlock();
+            const bool done = panic_ && panic_();
+            run_recovery_pass(cfg_, audit_, needs_audit_);
+            lock.lock();
+            if (done) {
+                break;
+            }
+        }
+    });
+}
+
+void RecoveryRunner::stop() {
+    {
+        std::lock_guard lock(mu_);
+        stop_ = true;
+    }
+    wake_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
 }
 
 } // namespace ws::commands
