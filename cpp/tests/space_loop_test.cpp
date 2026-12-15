@@ -50,6 +50,22 @@ void write_text(const std::string &path, const std::string &text) {
     out << text;
 }
 
+// A fixture host's cgroup tree. SpaceLoopInputs carries both cgroup paths, so
+// this uses no mount or test-only production entry point.
+ws::EnginePaths cgroup_fixture(const std::string &dir, const std::string &own_cgroup,
+                               const std::string &controllers, const std::string &procs,
+                               const std::string &subtree = "+memory") {
+    const std::string leaf = dir + "/sys/fs/cgroup" + own_cgroup;
+    write_text(dir + "/proc/self/cgroup", "0::" + own_cgroup + "\n");
+    write_text(leaf + "/cgroup.controllers", controllers + "\n");
+    write_text(leaf + "/cgroup.procs", procs + "\n");
+    write_text(leaf + "/cgroup.subtree_control", subtree + "\n");
+    ws::EnginePaths paths;
+    paths.cgroup_root = dir + "/sys/fs/cgroup";
+    paths.proc_self_cgroup = dir + "/proc/self/cgroup";
+    return paths;
+}
+
 std::string folder_record(const std::string &id, const std::string &project, uint64_t cap) {
     return "{\"id\":\"" + id + "\",\"project\":\"" + project + "\",\"owner_uid\":1000,\"owner_gid\":1000,"
            "\"generation\":\"alpha.3.git-" + std::string(40, 'a') +
@@ -174,6 +190,30 @@ TEST(SpaceLoop, StartSaysWhyTheLeafIsNotCapped) {
               "memory controller is not delegated");
 }
 
+// setupJobCgroups' check on a fixture host through SpaceLoopInputs. Go's
+// self-pid is supplied by this process; extra fields retain cgroup.procs order.
+TEST(SpaceLoop, DelegationCheckUsesFixturePathsAndGoPidsSentence) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    const std::string own = "/user.slice/user@1000.service/w9h.scope";
+    const std::string self = std::to_string(::getpid());
+    const std::string host = dir.path() + "/host";
+    const auto check = [&](const std::string &controllers, const std::string &procs,
+                           const std::string &subtree = "+memory") {
+        f.inputs.cgroup_paths = cgroup_fixture(host, own, controllers, procs, subtree);
+        return ws::commands::cgroup_delegation_check(f.inputs);
+    };
+    const std::string prefix = "per-job cgroups unavailable under " + host + "/sys/fs/cgroup" + own + ": ";
+    const std::string suffix = "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
+    EXPECT_EQ(check("cpu io", self), prefix + "the memory controller is not delegated (cgroup.controllers: \"cpu io\")" + suffix);
+    EXPECT_EQ(check("memory", self + "\n4242\n"), prefix + "the cgroup also holds pids 4242" + suffix);
+    EXPECT_EQ(check("memory", "11758\n" + self + "\n541360\n"),
+              prefix + "the cgroup also holds pids 11758,541360" + suffix);
+    EXPECT_EQ(check("memory", self, "cpu"),
+              prefix + "enable +memory in cgroup.subtree_control: the line there is \"cpu\", and +memory is not set" + suffix);
+    EXPECT_EQ(check("memory", self), "");
+}
+
 TEST(SpaceLoop, OneIterationPublishesTheView) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
@@ -281,6 +321,14 @@ TEST(SpaceLoop, PublishedViewRoundTripsThroughStatus) {
 // status.go:111-114 on a view with no daemon_memory_max: the key Go leaves
 // out of the view (daemonMemMax's omitempty) copies no memory_limit_bytes and
 // no memory_current_bytes; the branch, as commands' status runs it.
+TEST(SpaceLoop, ParseSpaceViewDecodesNumbersAsGoFloat64) {
+    auto parsed = ws::parse_space_view("{\"zero\":0,\"psi\":0.53,\"whole\":1e3}\n");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->field("zero")->number_text(), "0");
+    EXPECT_EQ(parsed->field("psi")->number_text(), "0.53");
+    EXPECT_EQ(parsed->field("whole")->number_text(), "1000");
+}
+
 TEST(SpaceLoop, ViewWithoutACapCarriesNoMemoryLimitInStatus) {
     auto status_facts = [](const std::string &view) {
         std::vector<std::pair<std::string, ws::json::Value>> facts;

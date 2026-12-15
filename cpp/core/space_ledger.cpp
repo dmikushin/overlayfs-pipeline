@@ -6,7 +6,9 @@
 #include "core/space_ledger.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <climits>
+#include <cstdlib>
 
 #include "core/audit.hpp"
 
@@ -501,14 +503,25 @@ std::expected<json::Value, std::string> parse_space_view(std::string_view data) 
             } else {
                 return std::unexpected("space view: unexpected byte at " + std::to_string(i));
             }
-            auto parsed = parse_token(data.substr(i, end - i));
-            if (parsed) {
-                value = std::move(*parsed);
-            } else if (c == '-' || (c >= '0' && c <= '9')) {
-                // A fraction or an exponent: its digits as written.
-                value = json::Value::number(std::string(data.substr(i, end - i)));
+            const std::string_view token = data.substr(i, end - i);
+            if (c == '-' || (c >= '0' && c <= '9')) {
+                // json.Unmarshal into map[string]any decodes every JSON number
+                // as float64, including an integer token. json::parse is an
+                // integer tree, so parse and re-emit it as Go's float64 here.
+                const std::string number_text(token);
+                errno = 0;
+                char *number_end = nullptr;
+                const double number = std::strtod(number_text.c_str(), &number_end);
+                if (errno != 0 || number_end == nullptr || *number_end != '\0') {
+                    return std::unexpected("space view: invalid JSON number");
+                }
+                value = json::Value::number(json_float_text(number));
             } else {
-                return std::unexpected(parsed.error());
+                auto parsed = parse_token(token);
+                if (!parsed) {
+                    return std::unexpected(parsed.error());
+                }
+                value = std::move(*parsed);
             }
             i = end;
             object.emplace_back(key->str(), std::move(value));
