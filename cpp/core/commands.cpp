@@ -3729,13 +3729,31 @@ int request_main(int argc, char **argv) {
             return remove_usage_error(remove_flags.error);
         }
     }
+    // configFlag is registered on every Go command before that command's own
+    // flags. The daemon's supervisor therefore execs `<self> COMMAND -config
+    // FILE ARGV...`; consume that shared prefix before loading the request
+    // configuration, rather than requiring the server's inherited environment.
+    std::string config_path = sysx::get_env(kConfigEnv);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "-config" && i + 1 < args.size()) {
+            config_path = args[i + 1];
+            break;
+        }
+        if (args[i].starts_with("-config=")) {
+            config_path = args[i].substr(std::string_view("-config=").size());
+            break;
+        }
+        if (args[i].empty() || args[i][0] != '-') {
+            break;
+        }
+    }
+    if (command == "remove" && remove_flags.values.count("config") != 0) {
+        config_path = remove_flags.values.at("config");
+    }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = command == "remove" && remove_flags.values.count("config") != 0
-                                        ? remove_flags.values.at("config")
-                                        : sysx::get_env(kConfigEnv);
     auto cfg = load_config_or_refusal(config_path);
     if (!cfg) {
         // Go's config loader returns its original os.PathError through main's

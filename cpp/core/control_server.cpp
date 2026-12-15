@@ -655,12 +655,22 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
                         commands::domain_command(request.argv[0]);
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
-    const std::string config_path = options.config_path;
+    // daemon.go supplies cfg.path for a configured service. The protocol corpus
+    // deliberately exercises a framing-only server with the same inherited
+    // default that Go's sweep command reads; preserve it in the child's explicit
+    // `COMMAND -config FILE` argv rather than dropping the command or its path.
+    const std::string config_path = options.config_path.empty()
+                                        ? sysx::get_env("BUILD_SNAPSHOTTER_CONFIG")
+                                        : options.config_path;
     // daemon.go runRequest: this outer child is one request supervisor.  Its
     // inner PID-namespace init receives the previous request-child argv.
     argv.push_back(options.stub_path);
     argv.push_back("request-supervisor");
-    const int cleanup_timeout_seconds = options.cleanup_timeout_seconds;
+    // Go only accepts a positive cleanup_timeout_seconds in EngineConfig. The
+    // framing-only server has no EngineConfig; its hangup regression sets zero
+    // to request immediate cleanup, so it must still start the Go-shaped
+    // supervisor with its minimum valid SECONDS value.
+    const int cleanup_timeout_seconds = std::max(1, options.cleanup_timeout_seconds);
     argv.push_back(std::to_string(cleanup_timeout_seconds));
     argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
     argv.push_back(options.stub_path);

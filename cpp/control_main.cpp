@@ -37,9 +37,17 @@ int main(int argc, char **argv) {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
         }
         if (ws::commands::domain_command(mode)) {
-            std::vector<char *> request(argv, argv + argc);
-            request[1] = const_cast<char *>("--request");
-            return ws::commands::request_main(argc, request.data());
+            // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
+            // command and every following word intact while adapting only the
+            // request_main entry marker; in particular, -config is part of the
+            // request child's Go command shape, not a server-only option.
+            std::vector<char *> request;
+            request.reserve(static_cast<std::size_t>(argc) + 1);
+            request.push_back(argv[0]);
+            request.push_back(const_cast<char *>("--request"));
+            request.insert(request.end(), argv + 1, argv + argc);
+            request.push_back(nullptr);
+            return ws::commands::request_main(argc + 1, request.data());
         }
     }
     ws::control::ServerOptions options;
