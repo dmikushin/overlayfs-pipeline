@@ -1137,15 +1137,13 @@ int serve(const ServerOptions &options) {
     // recovery pass (daemon.go startAttempt / startMaintenance).
     std::optional<ws::commands::EngineConfig> serving_config;
     if (!options.config_path.empty()) {
-        // daemon.go start: a document the loader REFUSES (validate's sentence)
-        // does not stop the daemon; Go reads it again in every request and
-        // answers that request with the refusal. Measured the same way here: a
-        // C++ server told user_quota=required, then rewritten to sometimes,
-        // keeps serving and answers exit 1.
+        // daemon.go start loads and validates the serving document before it
+        // starts its maintenance or accepts a request. Any loader refusal,
+        // including reap_interval_seconds below one, is its stderr record and
+        // exit 1; it never starts a recovery ticker.
         auto cfg = commands::load_serving_config(options.config_path);
-        if (!cfg) {
-            // The file cannot be read at all, which stops Go's start too.
-            std::fputs(commands::config_refusal_text(cfg.error()).c_str(), stderr);
+        if (!cfg || !cfg->error.empty()) {
+            std::fputs(commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
             ::close(listen_fd);
             return 1;
         }

@@ -597,10 +597,9 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
 // pass runs. (measured, go-probe/probe_reap0.json: exit 1, stderr is ONE record
 // "config loader: <dir>/config.json: reap_interval_seconds must be at least 1"
 // component=workspaced exit=1, and no state/ directory is made.)
-// This server keeps serving (the corpus's refused-document
-// contract) and therefore runs NO pass either: a pass on a 0-second interval
-// is a wakeup storm, and Go has no ticker on that document.
-TEST(DaemonRecovery, ReapIntervalBelowOneRunsNoRecoveryPass) {
+// The C++ server follows that start boundary: it exits before it accepts a
+// request and therefore runs no pass. A 0-second ticker would otherwise spin.
+TEST(DaemonRecovery, ReapIntervalBelowOneRefusesStartAndRunsNoRecoveryPass) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const Fixture f = make_fixture(dir);
@@ -616,17 +615,15 @@ TEST(DaemonRecovery, ReapIntervalBelowOneRunsNoRecoveryPass) {
     ASSERT_GE(log.fd(), 0);
     const std::string ready = f.s("ready-zero");
     Started server;
-    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", zero, "--request-timeout-seconds", "20"},
-                             log, ready))
-        << "the server did not start: " << log.take();
+    EXPECT_FALSE(server.start({"--control", sock, "--ready", ready, "--config", zero, "--request-timeout-seconds", "20"},
+                              log, ready));
     // Go's sentence is on the server's stderr, as Go's own log carries it, and
     // the daemon's program names it (ops.go newLogger: component=workspaced).
     const std::string started = log.take();
     EXPECT_NE(started.find("component=workspaced level=ERROR "), std::string::npos) << started;
     EXPECT_NE(started.find("reap_interval_seconds must be at least 1"), std::string::npos) << started;
-    // A status request: the request child reads this document, refuses it with
-    // Go's validate sentence, and the server relays its exit.
-    EXPECT_EQ(request_exit(sock, f.root, {"status"}), 1);
+    EXPECT_FALSE(exists(ready));
+    EXPECT_EQ(request_exit(sock, f.root, {"status"}), -1);
     // No pass ran: every leftover the pass owns is still there.
     EXPECT_TRUE(exists(f.state() + "/.alpha.json-123"));
     EXPECT_TRUE(exists(f.state() + "/ups/alpha.json"));
