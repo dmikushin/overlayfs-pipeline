@@ -967,24 +967,6 @@ struct AuditSession::Impl {
     bool finished = false;
 };
 
-namespace {
-
-std::mutex g_block_mu;
-void (*g_block)() = nullptr;
-
-void call_block() {
-    void (*fn)() = nullptr;
-    {
-        std::lock_guard lock(g_block_mu);
-        fn = g_block;
-    }
-    if (fn != nullptr) {
-        fn();
-    }
-}
-
-} // namespace
-
 // The caller holds IMPL.mu. The returned count is what the caller adds to the
 // drop counter after releasing the mutex.
 int AuditSession::take_undrained(Impl &impl) {
@@ -1004,6 +986,20 @@ void AuditSession::count_drop(AuditDrops &drops, int n) {
     }
 }
 
+void audit_drop_warning(const LogConfig &config, int records, int argvs, std::string_view error) {
+    const auto bound = config.helper_bound;
+    std::string bound_text;
+    if (bound.count() % 1000 == 0) {
+        bound_text = std::to_string(bound.count() / 1000) + "s";
+    } else {
+        bound_text = std::to_string(bound.count()) + "ms";
+    }
+    std::fprintf(stderr,
+                 "time=%s level=WARN msg=\"audit record dropped\" component=workspaced op=%s records=%d argvs=%d error=\"%s\" bound=%s\n",
+                 audit_rfc3339_now().c_str(), config.state_dir.c_str(), records, argvs,
+                 std::string(error).c_str(), bound_text.c_str());
+}
+
 void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
     for (;;) {
         std::vector<Item> batch;
@@ -1020,7 +1016,6 @@ void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
             gen = impl->generation;
             impl->inflight = static_cast<int>(batch.size());
         }
-        call_block();
         {
             std::lock_guard lock(impl->mu);
             if (impl->drop_inflight) {
@@ -1049,11 +1044,6 @@ void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
         }
         impl->drained_cv.notify_all();
     }
-}
-
-void set_audit_append_block(void (*fn)()) {
-    std::lock_guard lock(g_block_mu);
-    g_block = fn;
 }
 
 AuditSession::AuditSession(LogConfig config, LogIdentity identity, std::shared_ptr<Impl> impl)
@@ -1288,6 +1278,7 @@ bool AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
             ::close(out[0]);
             const int dropped = static_cast<int>(records.size() + argvs.size()) - (lost > 0 ? 1 : 0);
             count_drop(impl.drops, dropped);
+            audit_drop_warning(impl.config, dropped, 0, "audit-append helper did not return within its bound");
             return false;
         }
         pollfd fd{out[0], POLLIN | POLLHUP, 0};
@@ -1300,6 +1291,7 @@ bool AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
     if (!parsed || !parsed->is_object() || (error != nullptr && error->kind() == json::Value::Kind::String) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         const int dropped = static_cast<int>(records.size() + argvs.size()) - (lost > 0 ? 1 : 0);
         count_drop(impl.drops, dropped);
+        audit_drop_warning(impl.config, dropped, 0, "audit-append helper failed");
         return false;
     }
     if (lost > 0) (void)impl.drops.update([lost](int n) { return n - lost; });

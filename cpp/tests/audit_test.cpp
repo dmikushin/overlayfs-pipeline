@@ -624,7 +624,9 @@ TEST(Audit, GoRecordedNormalAndHungFifoCases) {
     const auto start = std::chrono::steady_clock::now();
     (*session)->flush();
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    EXPECT_LT(elapsed, 1s);
+    // Go's recorder establishes that FIFO append waits one full fsTimeout.
+    EXPECT_GE(elapsed, cfg.helper_bound);
+    EXPECT_LT(elapsed, cfg.helper_bound * 3 / 2);
     auto drops = ws::AuditDrops::fill(cfg.state_dir, 1s);
     ASSERT_TRUE(drops) << drops.error().to_string();
     EXPECT_EQ(drops->count().first, 1);
