@@ -3765,21 +3765,6 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : kExitFailure;
 }
 
-int cmd_sweep(const std::vector<std::string> &argv) {
-    const std::string id = sysx::get_env(control::kRequestEnv);
-    const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
-    ws::ControlSweepRun run = ws::control_sweep_run(argv, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-    std::string err = run.stderr_text;
-    const std::string id_line = std::string(kProgramName) + ": request " + id + " (explain: " + std::string(kProgramName) +
-                                " explain " + id + ")\n";
-    if (!id.empty() && err.starts_with(id_line)) {
-        err.erase(0, id_line.size());
-    }
-    write_fd(STDOUT_FILENO, run.stdout_text);
-    write_fd(STDERR_FILENO, err);
-    return run.code;
-}
-
 std::string remove_usage() {
     return "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
            "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
@@ -3855,6 +3840,20 @@ int request_main(int argc, char **argv) {
     std::vector<std::string> args;
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
+    }
+    // main.go parses sweep's FlagSet, config, and setupLogging inside its
+    // sweep dispatch. Running it through the generic request setup would write
+    // the request banner before flag.ErrHelp, unknown flags, or a missing
+    // config; Go writes no banner for those pre-logging outcomes.
+    if (command == "sweep") {
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
+        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+        write_fd(STDOUT_FILENO, run.stdout_text);
+        write_fd(STDERR_FILENO, run.stderr_text);
+        return run.code;
     }
     // main.go parses remove's flags before loadConfig and setupLogging. Flag
     // refusals therefore have neither a request banner nor a request-id record;
@@ -3973,15 +3972,6 @@ int request_main(int argc, char **argv) {
         code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
-    } else if (command == "sweep") {
-        // The operator's sweep (W8A, control_sweep.hpp): its run writes the
-        // request's records itself, so main.go's deferred func logs nothing
-        // more (the record of a failed request is already the sweep's).
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        code = cmd_sweep(request);
-        g_recorded = true;
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
