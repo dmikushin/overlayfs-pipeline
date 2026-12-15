@@ -34,7 +34,7 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
 std::expected<std::string, std::string> read_config_bounded(const std::string &path);
 
 struct FormatReply {
-    int value = 0;
+    int64_t value = 0;
     std::string error;
     bool refusal = false;
 };

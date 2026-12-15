@@ -301,7 +301,7 @@ std::expected<FormatReply, std::string> read_format_bounded(const std::string &c
         return std::unexpected("fs-read format (" + state + "): decode the helper's value: invalid character");
     }
     FormatReply out;
-    out.value = static_cast<int>(value->field("value")->integer());
+    out.value = value->field("value")->integer();
     if (const auto *error = value->field("error"); error != nullptr && error->kind() == json::Value::Kind::String) {
         out.error = error->str();
     }
@@ -395,7 +395,7 @@ int main() {
                 char *end = nullptr;
                 errno = 0;
                 const long long parsed = std::strtoll(text.c_str(), &end, 10);
-                const bool numeric = end != text.c_str() && *end == '\0' && errno != ERANGE && parsed >= 1 && parsed <= INT_MAX;
+                const bool numeric = end != text.c_str() && *end == '\0' && errno != ERANGE && parsed >= 1;
                 if (!numeric || parsed != kStateFormatVersion) {
                     const std::string shown = numeric ? std::to_string(parsed) : json::Value::string(text).dump();
                     error = "state format " + shown + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +

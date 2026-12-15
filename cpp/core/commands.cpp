@@ -3960,7 +3960,7 @@ int request_main(int argc, char **argv) {
     // operator commands use their existing state-format reader below.
     if (command != "daemon" && command != "check-state") {
         std::optional<std::string> format_error;
-        int found = kStateFormatVersion;
+        int64_t found = kStateFormatVersion;
         bool refusal = false;
         if (bounded_config) {
             auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);

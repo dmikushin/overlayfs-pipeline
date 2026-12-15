@@ -103,7 +103,8 @@ TEST(FsRead, HelperRequestFailureCorpus) {
     std::ofstream(state + "/format_version", std::ios::binary) << "99999999999\n";
     const Reply huge_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
     ASSERT_EQ(huge_format.exit, 0) << huge_format.err;
-    EXPECT_NE(huge_format.out.find("state format \\\"99999999999\\\" is not supported"), std::string::npos);
+    EXPECT_NE(huge_format.out.find("{\"value\":99999999999,\"error\":\"state format 99999999999 is not supported by this release ("), std::string::npos);
+    EXPECT_NE(huge_format.out.find("reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 99999999999\",\"refusal\":true}\n"), std::string::npos);
 
     std::ofstream(state + "/format_version", std::ios::binary | std::ios::trunc) << "\xC2\xA0" "1\n";
     const Reply nbsp_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
