@@ -666,12 +666,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     // inner PID-namespace init receives the previous request-child argv.
     argv.push_back(options.stub_path);
     argv.push_back("request-supervisor");
-    // Go only accepts a positive cleanup_timeout_seconds in EngineConfig. The
-    // framing-only server has no EngineConfig; its hangup regression sets zero
-    // to request immediate cleanup, so it must still start the Go-shaped
-    // supervisor with its minimum valid SECONDS value.
-    const int cleanup_timeout_seconds = std::max(1, options.cleanup_timeout_seconds);
-    argv.push_back(std::to_string(cleanup_timeout_seconds));
+    argv.push_back(std::to_string(options.cleanup_timeout_seconds));
     argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
     argv.push_back(options.stub_path);
     if (domain || sweep) {
@@ -1349,6 +1344,12 @@ int serve(const ServerOptions &options) {
             (void)n;
             ::close(ready);
         }
+    }
+    // daemon.go's startMaintenance starts the ledger after serving begins.
+    // Its owner stays in serve() and joins its ticker at shutdown.
+    std::unique_ptr<SpaceLoopRunner> space_loop;
+    if (serving_config) {
+        space_loop = commands::start_space_loop(*serving_config);
     }
     // The daemon's audit log: opened once, before the first request is
     // handled, and closed after the last worker has returned (daemon.go

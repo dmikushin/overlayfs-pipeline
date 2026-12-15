@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -48,6 +49,34 @@ int main(int argc, char **argv) {
             request.insert(request.end(), argv + 1, argv + argc);
             request.push_back(nullptr);
             return ws::commands::request_main(argc + 1, request.data());
+        }
+        // main.go's dispatch of the operator commands. Each word after the
+        // command belongs to that command's flag set; journal-points and init
+        // are dispatched before any flag set (main.go:264, :286).
+        std::vector<std::string> args;
+        for (int i = 2; i < argc; ++i) {
+            args.emplace_back(argv[i]);
+        }
+        if (mode == "pause") {
+            return ws::commands::run_pause(args);
+        }
+        if (mode == "resume") {
+            return ws::commands::run_resume(args);
+        }
+        if (mode == "generation") {
+            return ws::commands::run_generation(args);
+        }
+        if (mode == "project") {
+            return ws::commands::run_project(args);
+        }
+        if (mode == "check-state") {
+            return ws::commands::run_check_state(args);
+        }
+        if (mode == "journal-points") {
+            return ws::commands::run_journal_points(args);
+        }
+        if (mode == "init") {
+            return ws::commands::run_init(args);
         }
     }
     ws::control::ServerOptions options;

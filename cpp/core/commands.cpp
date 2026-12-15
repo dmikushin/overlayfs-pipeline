@@ -12,18 +12,21 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <regex>
 #include <set>
@@ -32,12 +35,14 @@
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
+#include "core/lock.hpp"
 #include "core/json_go.hpp"
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
@@ -46,6 +51,7 @@
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
+#include "core/space_loop.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
@@ -74,6 +80,16 @@ constexpr int kExitTemporary = 75;
 // (usage_error, or main.go's audit.recorded state for a usage error: Go's
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
+volatile sig_atomic_t g_pin_child = -1;
+volatile sig_atomic_t g_pin_cancelled = 0;
+
+void pin_cancel(int) {
+    g_pin_cancelled = 1;
+    const sig_atomic_t child = g_pin_child;
+    if (child > 0) {
+        (void)::kill(static_cast<pid_t>(child), SIGTERM);
+    }
+}
 
 // logger.Error(err, "exit", code): main.go's deferred func, the record on the
 // client's stderr in slog's text format and in the audit log in slog's JSON
@@ -1568,24 +1584,22 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
     bool space_missing = false;
     const std::string space_body = read_file(join_path(cfg.state, "space.json"), &space_missing);
-    // The published view may contain float64 fields (PSI). The corpus replaces
-    // the whole "space" value, and this tree's JSON parser rejects fractions, so
-    // the object status prints keeps only the integer fields it also copies out.
+    // readStatusState (status.go:272-278): the daemon's view as its sampler
+    // last wrote it, printed whole as "space". A document that is not a JSON
+    // object leaves the key out, as Go's failed Unmarshal does; the view's
+    // float64 PSI keys need parse_space_view (json::parse holds integers).
     if (!space_missing && !space_body.empty()) {
-        auto parsed = json::parse(space_body);
-        if (parsed && parsed->is_object()) {
-            std::vector<std::pair<std::string, json::Value>> space_fields;
-            if (const json::Value *limit = parsed->field("daemon_memory_max")) {
-                space_fields.emplace_back("daemon_memory_max", *limit);
+        auto parsed = parse_space_view(space_body);
+        if (parsed) {
+            add(fields, "space", *parsed);
+            // status.go:111-114: memory_limit_bytes and memory_current_bytes
+            // are the view's daemon_memory_max and its current, present only
+            // when the view carries the cap.
+            if (const json::Value *limit = parsed->field("daemon_memory_max"); limit != nullptr) {
                 add(fields, "memory_limit_bytes", *limit);
-                if (const json::Value *current = parsed->field("daemon_memory_current")) {
-                    space_fields.emplace_back("daemon_memory_current", *current);
-                    add(fields, "memory_current_bytes", *current);
-                } else {
-                    add(fields, "memory_current_bytes", json::Value::null());
-                }
+                const json::Value *current = parsed->field("daemon_memory_current");
+                add(fields, "memory_current_bytes", current != nullptr ? *current : json::Value::null());
             }
-            add(fields, "space", sorted_object(std::move(space_fields)));
         }
     }
 
@@ -2031,6 +2045,26 @@ std::string text_value(std::string_view text) {
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
+void log_info(std::string_view message, std::string_view snapshot) {
+    const std::string when = now_rfc3339();
+    const int pid = sysx::get_pid();
+    std::string text = "time=" + text_value(when) + " level=INFO msg=" + text_value(message) +
+                       " component=" + std::string(kProgramName) + " op=" + text_value(g_op) +
+                       " request=" + text_value(g_request_id) + " invocation=" + text_value(g_invocation) +
+                       " pid=" + std::to_string(pid) + " snapshot=" + text_value(snapshot) + "\n";
+    write_fd(STDERR_FILENO, text);
+}
+
+void log_cancelled(int exit_code) {
+    const std::string when = now_rfc3339();
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=INFO msg=cancelled component=" +
+                              std::string(kProgramName) + " op=" + text_value(g_op) +
+                              " request=" + text_value(g_request_id) + " invocation=" + text_value(g_invocation) +
+                              " pid=" + std::to_string(pid) + " after=" + text_value(g_last_error) + " exit=" +
+                              std::to_string(exit_code) + "\n");
+}
+
 void log_error(int exit_code) {
     const std::string when = now_rfc3339();
     const int pid = sysx::get_pid();
@@ -3624,6 +3658,113 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // dropped here: the same child, one line. It is Go's line for the request,
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
+int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const FlagSet flags = parse_flags(args, {"config"}, {});
+    // request_main parsed pin's flags before setupLogging, as Go does.
+    // flag.Parse consumes the first -- before dispatch gives pin its positionals.
+    if (flags.positional.size() < 3 || flags.positional[1] != "--") {
+        g_last_error = "pin requires NAME -- command [args...]";
+        return kExitUsage;
+    }
+    const std::string &name = flags.positional[0];
+    static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
+    static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
+    if (!std::regex_match(name, snapshot_name) || std::regex_search(name, managed_name)) {
+        g_last_error = "snapshot name \"" + clip_client(name) +
+                       "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
+                       "prefix (build-, ckpt-, arch-, rest-)";
+        return kExitUsage;
+    }
+    struct sigaction action {};
+    struct sigaction old_term {};
+    struct sigaction old_int {};
+    action.sa_handler = pin_cancel;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (::sigaction(SIGTERM, &action, &old_term) < 0 || ::sigaction(SIGINT, &action, &old_int) < 0) {
+        g_last_error = "sigaction: " + std::string(std::strerror(errno));
+        return kExitFailure;
+    }
+    g_pin_cancelled = 0;
+    const auto restore_signals = [&] {
+        (void)::sigaction(SIGTERM, &old_term, nullptr);
+        (void)::sigaction(SIGINT, &old_int, nullptr);
+    };
+    const std::string lease_dir = join_path(cfg.state, "leases");
+    if (auto made = mkdir_all_0700(lease_dir); !made) {
+        restore_signals();
+        g_last_error = "mkdir " + lease_dir + ": " + made.error().to_string();
+        return kExitFailure;
+    }
+    const std::string lease = join_path(lease_dir, name + ".lease");
+    log_info("pinned", name);
+    auto held = lock_verified(lease, LockMode::Shared, std::chrono::seconds{cfg.lock_timeout_seconds}, "lease " + name);
+    if (g_pin_cancelled != 0) {
+        restore_signals();
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    if (!held) {
+        restore_signals();
+        g_last_error = held.error().to_string();
+        return held.error().errno_value == ETIMEDOUT ? 75 : kExitFailure;
+    }
+    std::vector<std::string> command(flags.positional.begin() + 2, flags.positional.end());
+    if (g_pin_cancelled != 0) {
+        restore_signals();
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
+    if (!child) {
+        restore_signals();
+        std::string reason = std::strerror(child.error());
+        std::transform(reason.begin(), reason.end(), reason.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        g_last_error = "fork/exec " + command[0] + ": " + reason;
+        return kExitFailure;
+    }
+    g_pin_child = static_cast<sig_atomic_t>(*child);
+    int status = 0;
+    bool killed_after_delay = false;
+    std::optional<std::chrono::steady_clock::time_point> cancel_at;
+    for (;;) {
+        const pid_t waited = ::waitpid(*child, &status, WNOHANG);
+        if (waited == *child || (waited < 0 && errno != EINTR)) {
+            break;
+        }
+        if (g_pin_cancelled != 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!cancel_at.has_value()) {
+                cancel_at = now;
+            } else if (now - *cancel_at >= std::chrono::seconds{cfg.cleanup_timeout_seconds}) {
+                (void)::kill(*child, SIGKILL);
+                killed_after_delay = true;
+            }
+        }
+        const timespec pause{0, 10'000'000};
+        (void)::nanosleep(&pause, nullptr);
+    }
+    g_pin_child = -1;
+    restore_signals();
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        if (g_pin_cancelled != 0) {
+            g_last_error = "exit status " + std::to_string(WEXITSTATUS(status));
+        }
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        const int signal = WTERMSIG(status);
+        const char *name = signal == SIGKILL ? "killed" : signal == SIGTERM ? "terminated" : ::strsignal(signal);
+        g_last_error = "signal: " + std::string(name);
+        return kExitFailure;
+    }
+    if (g_pin_cancelled != 0 || killed_after_delay) {
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : kExitFailure;
+}
+
 int cmd_sweep(const std::vector<std::string> &argv) {
     const std::string id = sysx::get_env(control::kRequestEnv);
     const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
@@ -3729,6 +3870,19 @@ int request_main(int argc, char **argv) {
             return remove_usage_error(remove_flags.error);
         }
     }
+    if (command == "pin") {
+        const FlagSet pin_flags = parse_flags(args, {"config"}, {});
+        if (pin_flags.help) {
+            write_fd(STDERR_FILENO, "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
+            return 0;
+        }
+        if (!pin_flags.error.empty()) {
+            write_fd(STDERR_FILENO, pin_flags.error + "\nUsage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n");
+            write_fd(STDERR_FILENO, "time=" + text_value(now_rfc3339()) + " level=ERROR msg=" + text_value(pin_flags.error) +
+                                      " component=" + std::string(kProgramName) + " exit=2\n");
+            return kExitUsage;
+        }
+    }
     // configFlag is registered on every Go command before that command's own
     // flags. The daemon's supervisor therefore execs `<self> COMMAND -config
     // FILE ARGV...`; consume that shared prefix before loading the request
@@ -3815,6 +3969,8 @@ int request_main(int argc, char **argv) {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
         code = cmd_logs(*cfg, args);
+    } else if (command == "pin") {
+        code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
     } else if (command == "sweep") {
@@ -3831,10 +3987,14 @@ int request_main(int argc, char **argv) {
     }
     // explain's usageError is returned to main.go's deferred logger and must
     // reach the client and audit sink; remove keeps its own usage record.
-    if (code == kExitUsage && command != "remove" && command != "explain") {
+    if (code == kExitUsage && command != "remove" && command != "explain" && command != "pin") {
         g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
+        if (g_pin_cancelled != 0) {
+            log_cancelled(code);
+            return code;
+        }
         // A command that failed without naming its error leaves main.go's
         // dispatch no error of its own, so the deferred func's record carries
         // the exit status (logger.Error(err, "exit", code)). A command that
@@ -3900,6 +4060,8 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     cfg.reap_interval_seconds = reap < 0 ? 0 : static_cast<int>(reap);
     const int64_t lock_timeout = json_int(parsed.field("lock_timeout_seconds"), 0);
     cfg.lock_timeout_seconds = lock_timeout < 0 ? 0 : static_cast<int>(lock_timeout);
+    const int64_t cleanup_timeout = json_int(parsed.field("cleanup_timeout_seconds"), 0);
+    cfg.cleanup_timeout_seconds = cleanup_timeout < 0 ? 0 : static_cast<int>(cleanup_timeout);
     const auto string_field = [&parsed](const char *name) {
         const json::Value *field = parsed.field(name);
         return field == nullptr || field->kind() == json::Value::Kind::String;
@@ -4027,6 +4189,225 @@ std::expected<EngineConfig, std::string> load_serving_config(const std::string &
     return load_config_or_refusal(path);
 }
 
+namespace {
+
+/// loadProjectsForPass(cfg, "engine paths") (project.go:496): every stored
+/// project that loads, in name order, for its file's path. Only a projects
+/// directory that cannot be listed fails the pass, and enginePaths ignores
+/// that failure (Go's `loaded, _, _ :=`), so an unreadable one has no files.
+std::vector<std::string> engine_project_paths(const EngineConfig &cfg) {
+    if (cfg.projects.empty()) {
+        return {};
+    }
+    std::vector<std::string> names;
+    if (auto listing = ovl::sys::stdfs::read_dir(cfg.projects)) {
+        for (const ovl::sys::stdfs::DirEntry &entry : *listing) {
+            if (entry.name.size() >= 5 && entry.name.ends_with(".json")) {
+                names.push_back(entry.name.substr(0, entry.name.size() - 5));
+            }
+        }
+    }
+    std::sort(names.begin(), names.end());
+    ProjectConfig projects_cfg;
+    projects_cfg.layout.projects = cfg.projects;
+    projects_cfg.project_paths = cfg.project_paths;
+    projects_cfg.config_path = cfg.path;
+    std::vector<std::string> paths;
+    for (const std::string &name : names) {
+        auto project = load_project(projects_cfg, name);
+        if (project && !project->file.path.empty()) {
+            paths.push_back(project->file.path);
+        }
+    }
+    return paths;
+}
+
+/// serviceCgroup (spaceloop.go:758): the daemon's delegated cgroup, "" when
+/// none (the sampler then reads selfCgroup, as Go's sampleSpace does). This
+/// daemon joins no cgroup of its own (setupJobCgroups is jobcgroup.go), so
+/// Go's package variable stays empty and the sample reads the cgroup the
+/// daemon was started in.
+std::string service_cgroup() { return {}; }
+
+/// Under what service Cgroups.service would be after setupJobCgroups
+/// (jobcgroup.go): OWN, or its parent when OWN is already the leaf.
+std::string service_cgroup_of(const std::string &own) {
+    // Go's filepath.Base(own) == "daemon". Test the complete suffix rather
+    // than retaining a view into a temporary substring.
+    if (!own.ends_with("/daemon")) {
+        return own;
+    }
+    return own.substr(0, own.size() - std::string_view("/daemon").size());
+}
+
+/// strings.Fields: the runs of Go's White_Space (space, tab, newline, the
+/// other Unicode spaces); the config documents in these tests use ASCII, and
+/// a cgroup.procs or cgroup.controllers line holds digits and spaces.
+std::vector<std::string> strings_fields(const std::string &text) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    const auto is_space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    while (at < text.size()) {
+        while (at < text.size() && is_space(text[at])) {
+            ++at;
+        }
+        const std::size_t start = at;
+        while (at < text.size() && !is_space(text[at])) {
+            ++at;
+        }
+        if (at > start) {
+            out.push_back(text.substr(start, at - start));
+        }
+    }
+    return out;
+}
+
+/// slices.Contains(strings.Fields(TEXT), WANT).
+bool has_fields_word(const std::string &text, std::string_view want) {
+    for (const std::string &word : strings_fields(text)) {
+        if (word == want) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+} // namespace
+
+/// cgroup_delegation_check_of, defined below its own description with the rest
+/// of setupJobCgroups' check.
+std::string cgroup_delegation_check_of(const EnginePaths &paths);
+
+/// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
+/// Config and the package variables before the ledger exists.
+SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
+    SpaceLoopInputs inputs;
+    inputs.engine_paths = engine_paths(cfg.root, cfg.state, cfg.projects, engine_project_paths(cfg));
+    inputs.root = cfg.root;
+    inputs.quota.user_quota = cfg.user_quota;
+    inputs.folder_state_dir = join_path(cfg.state, "folders");
+    inputs.service_cgroup = service_cgroup();
+    // setupJobCgroups' refusal, read under inputs.cgroup_paths (/sys/fs/cgroup
+    // unless the caller stands the host in a fixture), which is also the root
+    // a sampler measuring these inputs reads.
+    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
+    return inputs;
+}
+
+/// setupJobCgroups' check and cgroup.subtree_control write
+/// (jobcgroup.go:35-80). This process does not move itself to the daemon leaf,
+/// but otherwise preserves Go's branch order and failure frames.
+std::string cgroup_delegation_check_of(const EnginePaths &paths) {
+    const std::string own = self_cgroup(paths);
+    if (own.empty()) {
+        return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
+    }
+    const std::string service = service_cgroup_of(own);
+    const auto failing = [&](const std::string &why) {
+        return "per-job cgroups unavailable under " + service + ": " + why +
+               "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
+    };
+    const auto path_error = [](std::string_view operation, const std::string &path, int error) {
+        std::string text = std::strerror(error);
+        if (!text.empty() && text.front() >= 'A' && text.front() <= 'Z') {
+            text.front() = static_cast<char>(text.front() - 'A' + 'a');
+        }
+        return std::string(operation) + " " + path + ": " + text;
+    };
+    const auto read = [&](const std::string &path) -> std::expected<std::string, std::string> {
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            const char *operation = bytes.error() == EISDIR ? "read" : "open";
+            return std::unexpected(path_error(operation, path, bytes.error()));
+        }
+        return std::string(bytes->begin(), bytes->end());
+    };
+    const auto write = [&](const std::string &path, std::string_view bytes) -> std::expected<void, std::string> {
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            return std::unexpected(path_error("open", path, errno));
+        }
+        const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
+        const int error = errno;
+        ::close(fd);
+        if (wrote < 0) {
+            return std::unexpected(path_error("write", path, error));
+        }
+        return {};
+    };
+    const std::string controllers_path = join_path(service, "cgroup.controllers");
+    auto controllers = read(controllers_path);
+    if (!controllers) {
+        return failing(controllers.error());
+    }
+    if (!has_fields_word(*controllers, "memory")) {
+        return failing("the memory controller is not delegated (cgroup.controllers: " + go_quote(trim_space(*controllers)) + ")");
+    }
+    if (service == own) {
+        const std::string procs_path = join_path(own, "cgroup.procs");
+        auto procs = read(procs_path);
+        if (!procs) {
+            return failing(procs.error());
+        }
+        const std::string self = std::to_string(::getpid());
+        std::string others;
+        for (const std::string &pid : strings_fields(*procs)) {
+            if (pid != self) {
+                if (!others.empty()) {
+                    others.push_back(',');
+                }
+                others += pid;
+            }
+        }
+        if (!others.empty()) {
+            return failing("the cgroup also holds pids " + others);
+        }
+    }
+    const std::string subtree_path = join_path(service, "cgroup.subtree_control");
+    auto wrote = write(subtree_path, "+memory");
+    if (!wrote) {
+        return failing("enable +memory in cgroup.subtree_control: " + wrote.error());
+    }
+    return {};
+}
+
+std::string cgroup_delegation_check(const SpaceLoopInputs &inputs) {
+    return cgroup_delegation_check_of(inputs.cgroup_paths);
+}
+
+std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
+    // startSpaceLoop: the ledger's folders, one sample of the engine's
+    // filesystems and the host, and the view written to <state>/space.json,
+    // which status reads back. The daemon then starts the loop goroutine, which
+    // waits one interval before its first iteration: this call is
+    // startSpaceLoop's own sample and publish, not the first tick.
+    SpaceLoopInputs inputs = space_loop_inputs(cfg);
+    SpaceLoopState state = space_loop_start(inputs, Sampler::on_this_host());
+    auto once = space_loop_once(state, inputs, Sampler::on_this_host(), join_path(cfg.state, "space.json"));
+    if (!once) {
+        // publish logs its write failure and the daemon goes on (Go).
+        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+    }
+    return {};
+}
+
+std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg) {
+    SpaceLoopInputs inputs = space_loop_inputs(cfg);
+    const Sampler sampler = Sampler::on_this_host();
+    SpaceLoopState state = space_loop_start(inputs, sampler);
+    auto once = space_loop_once(state, inputs, sampler, join_path(cfg.state, "space.json"));
+    if (!once) {
+        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+    }
+    auto runner = std::make_unique<SpaceLoopRunner>(std::move(state), std::move(inputs), sampler,
+                                                     join_path(cfg.state, "space.json"));
+    runner->start();
+    return runner;
+}
+
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (auto made = mkdir_all_0700(cfg.state); !made) {
         return std::unexpected("commands: create state: " + made.error().to_string());
@@ -4069,15 +4450,7 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
     }
     store->close();
-    // status copies daemon_memory_max out of this file and prints the object as
-    // "space". The sampler's full view (space_view) also carries float64 PSI
-    // fields, which this tree's JSON parser refuses, so the object written here
-    // is the integer fields status reads. The corpus replaces the whole value.
-    const std::string space = "{\"daemon_memory_current\":0,\"daemon_memory_max\":0}\n";
-    if (auto wrote = atomic_write(join_path(cfg.state, "space.json"), space); !wrote) {
-        return std::unexpected("commands: write space.json: " + wrote.error().to_string());
-    }
-    return {};
+    return publish_space_loop(cfg);
 }
 
 std::string config_refusal_text(const std::string &error) {

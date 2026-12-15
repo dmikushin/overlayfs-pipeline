@@ -950,7 +950,7 @@ TEST(ControlCorpus, SupervisorCloneFailureReportsGoTextAndExit) {
 TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    auto server_holder = Server::start_in(dir, true, 0);
+    auto server_holder = Server::start_in(dir, true, 1);
     ASSERT_TRUE(server_holder) << "server did not start";
     const Server &server = *server_holder;
     const int fd = connect_sock(server.sock());
