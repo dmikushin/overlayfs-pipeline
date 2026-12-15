@@ -118,7 +118,7 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
         std::thread([client, &store] {
             char request[32] {};
             const ssize_t n = ::read(client, request, sizeof request);
-            if (n == 15 && std::string_view(request, static_cast<std::size_t>(n)) == "STAT readiness\n") {
+            if (n == 5 && std::string_view(request, static_cast<std::size_t>(n)) == "stat\n") {
                 auto stat = store.stat("readiness");
                 const char *reply = stat || stat.error().is_not_found() ? "notfound\n" : "err\n";
                 const ssize_t wrote = ::write(client, reply, std::strlen(reply));

@@ -25,7 +25,7 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 
 /// Answers the Go readiness protocol on LISTENER until stop() returns true.
 /// Each accepted connection is handled independently: only exact
-/// "STAT readiness\n" receives "notfound\n" or "err\n".
+/// "stat\n" receives "notfound\n" or "err\n".
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
                                                  const std::function<bool()> &stop);
 

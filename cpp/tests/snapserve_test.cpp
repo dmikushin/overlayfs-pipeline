@@ -93,8 +93,8 @@ TEST(Snapserve, ReadinessRepliesOnlyToExactProbe) {
         EXPECT_TRUE(served) << served.error();
     });
 
-    EXPECT_EQ(probe_exchange(path, "STAT readiness\n"), "notfound\n");
-    EXPECT_EQ(probe_exchange(path, "STAT bad\n"), "");
+    EXPECT_EQ(probe_exchange(path, "stat\n"), "notfound\n");
+    EXPECT_EQ(probe_exchange(path, "STAT readiness\n"), "");
     stop = true;
     server.join();
 }

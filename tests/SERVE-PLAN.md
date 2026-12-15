@@ -9,7 +9,7 @@ snapshot store; it is **not** a containerd gRPC/protobuf Snapshotter service.
 
 The wire protocol is plain UTF-8 line framing:
 
-- Client sends exactly `STAT readiness\n`.
+- Client sends exactly `stat\n`.
 - Once the store is open and the boot lock is shared, server calls
   `Snapshotter.Stat("readiness")`.
 - `notfound` is success and replies `notfound\n`; a successful Stat also
