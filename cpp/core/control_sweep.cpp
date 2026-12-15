@@ -17,6 +17,7 @@
 #include "core/control_sweep.hpp"
 
 #include "core/commands.hpp"
+#include "core/audit.hpp"
 #include "core/go_tables.inc"
 
 #include <fcntl.h>
@@ -506,19 +507,16 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         const int code = exit_code_of(fault);
         run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
                                      {{"exit", std::to_string(code)}});
-        const std::string log_file = cfg->log_file;
-        if (!log_file.empty()) {
-            const std::string request_id = request.empty() ? invocation : request;
-            const std::string line = "{\"time\":" + control::go_quote(slog_time()) +
-                                     ",\"level\":\"ERROR\",\"msg\":" + control::go_quote(fault.text) +
-                                     ",\"component\":\"workspaced\",\"op\":\"sweep\",\"request\":" +
-                                     control::go_quote(request_id) + ",\"invocation\":" + control::go_quote(invocation) +
-                                     ",\"pid\":" + std::to_string(static_cast<long>(::getpid())) +
-                                     ",\"exit\":" + std::to_string(code) + "}\n";
-            const int fd = ::open(log_file.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-            if (fd >= 0) {
-                (void)::write(fd, line.data(), line.size());
-                ::close(fd);
+        if (!cfg->log_file.empty()) {
+            LogConfig log_config;
+            log_config.log_file = cfg->log_file;
+            log_config.state_dir = cfg->state;
+            log_config.log_max_bytes = cfg->log_max_bytes;
+            log_config.log_keep = static_cast<int>(cfg->log_keep);
+            log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
+            if (auto audit = AuditSession::open(std::move(log_config), "sweep")) {
+                (*audit)->record(Level::Error, fault.text, {Attr::integer("exit", code)});
+                (*audit)->flush();
             }
         }
         run.code = code;

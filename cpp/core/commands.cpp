@@ -3543,7 +3543,7 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("explain", "explain takes one request id (12 hex digits), or one full commit id");
     }
     const std::string key = flags.positional[0];
-    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    const bool full = flags.bools.count("full-argv") != 0 && flags.bools.at("full-argv");
     std::map<std::string, std::vector<std::string>> full_args;
     if (full) {
         // explain.go records disclosure before attempting to read the protected
@@ -3826,7 +3826,7 @@ int request_main(int argc, char **argv) {
     // request, so even an argument or service-only-file refusal is recorded.
     if (command == "logs" || command == "explain") {
         const FlagSet disclosure = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
-        if (disclosure.values.count("full-argv") != 0 && disclosure.values.at("full-argv") == "true") {
+        if (disclosure.bools.count("full-argv") != 0 && disclosure.bools.at("full-argv")) {
             g_log_cfg = &*cfg;
         }
     }
@@ -3868,9 +3868,10 @@ int request_main(int argc, char **argv) {
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // explain's usageError is returned to main.go's deferred logger and must
-    // reach the client and audit sink; remove keeps its own usage record.
-    if (code == kExitUsage && command != "remove" && command != "explain") {
+    // remove writes its own usage error before this deferred error path. Every
+    // other command, including explain, returns its usage error to main.go's
+    // deferred logger.
+    if (code == kExitUsage && command == "remove") {
         g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
