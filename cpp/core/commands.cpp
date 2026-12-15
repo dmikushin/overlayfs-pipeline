@@ -3436,18 +3436,6 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
                        "prefix (build-, ckpt-, arch-, rest-)";
         return kExitUsage;
     }
-    const std::string lease_dir = join_path(cfg.state, "leases");
-    if (auto made = mkdir_all_0700(lease_dir); !made) {
-        g_last_error = "mkdir " + lease_dir + ": " + made.error().to_string();
-        return kExitFailure;
-    }
-    const std::string lease = join_path(lease_dir, name + ".lease");
-    auto held = lock_verified(lease, LockMode::Shared, std::chrono::seconds{cfg.lock_timeout_seconds}, "lease " + name);
-    if (!held) {
-        g_last_error = held.error().to_string();
-        return held.error().errno_value == ETIMEDOUT ? 75 : kExitFailure;
-    }
-    std::vector<std::string> command(flags.positional.begin() + 2, flags.positional.end());
     struct sigaction action {};
     struct sigaction old_term {};
     struct sigaction old_int {};
@@ -3459,11 +3447,38 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     g_pin_cancelled = 0;
-    log_info("pinned", name);
-    auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
-    if (!child) {
+    const auto restore_signals = [&] {
         (void)::sigaction(SIGTERM, &old_term, nullptr);
         (void)::sigaction(SIGINT, &old_int, nullptr);
+    };
+    const std::string lease_dir = join_path(cfg.state, "leases");
+    if (auto made = mkdir_all_0700(lease_dir); !made) {
+        restore_signals();
+        g_last_error = "mkdir " + lease_dir + ": " + made.error().to_string();
+        return kExitFailure;
+    }
+    const std::string lease = join_path(lease_dir, name + ".lease");
+    log_info("pinned", name);
+    auto held = lock_verified(lease, LockMode::Shared, std::chrono::seconds{cfg.lock_timeout_seconds}, "lease " + name);
+    if (g_pin_cancelled != 0) {
+        restore_signals();
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    if (!held) {
+        restore_signals();
+        g_last_error = held.error().to_string();
+        return held.error().errno_value == ETIMEDOUT ? 75 : kExitFailure;
+    }
+    std::vector<std::string> command(flags.positional.begin() + 2, flags.positional.end());
+    if (g_pin_cancelled != 0) {
+        restore_signals();
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
+    auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
+    if (!child) {
+        restore_signals();
         std::string reason = std::strerror(child.error());
         std::transform(reason.begin(), reason.end(), reason.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         g_last_error = "fork/exec " + command[0] + ": " + reason;
@@ -3491,8 +3506,7 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
         (void)::nanosleep(&pause, nullptr);
     }
     g_pin_child = -1;
-    (void)::sigaction(SIGTERM, &old_term, nullptr);
-    (void)::sigaction(SIGINT, &old_int, nullptr);
+    restore_signals();
     if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
         if (g_pin_cancelled != 0) {
             g_last_error = "exit status " + std::to_string(WEXITSTATUS(status));
@@ -3705,7 +3719,7 @@ int request_main(int argc, char **argv) {
         code = cmd_remove(*cfg, remove_flags);
     }
     if (code != 0 && !g_recorded) {
-        if (g_last_error == "context canceled") {
+        if (g_pin_cancelled != 0) {
             log_cancelled(code);
             return code;
         }

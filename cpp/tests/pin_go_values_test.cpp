@@ -143,9 +143,9 @@ TEST(Pin, HoldsLeaseUntilCommandExitsThenReleases) {
 
 TEST(Pin, KillsTermIgnoringChildAfterCleanupTimeout) {
     ws::test::TempDir dir;
-    const std::string cfg = config(dir), ready = dir("ready"), child_file = dir("child");
+    const std::string cfg = config(dir), ready = dir("ready"), child_file = dir("child"), out = dir("out"), err = dir("err");
     const pid_t pid = ::fork();
-    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap '' TERM; echo $$ > " + child_file + "; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    if (pid == 0) { const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); const std::string script = "trap '' TERM; echo $$ > " + child_file + "; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
     while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
     const pid_t child = static_cast<pid_t>(std::stoi(ws::test::read_file(child_file)));
     const auto cancelled = std::chrono::steady_clock::now();
@@ -157,6 +157,19 @@ TEST(Pin, KillsTermIgnoringChildAfterCleanupTimeout) {
     EXPECT_GE(elapsed, std::chrono::milliseconds{1000});
     EXPECT_LT(elapsed, std::chrono::milliseconds{1500});
     EXPECT_EQ(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), 1);
+    EXPECT_NE(fold(ws::test::read_file(dir("err"))).find("level=INFO msg=cancelled component=workspaced op=pin request=0123456789ab invocation=<value> pid=<value> after=\"signal: killed\" exit=1"), std::string::npos);
+}
+
+TEST(Pin, CancellationRecordsChildExitStatus) {
+    ws::test::TempDir dir;
+    const std::string cfg = config(dir), ready = dir("ready"), out = dir("out"), err = dir("err");
+    const pid_t pid = ::fork();
+    if (pid == 0) { const std::string script = "trap 'exit 3' TERM; touch " + ready + "; while :; do :; done"; const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
+    ASSERT_EQ(::kill(pid, SIGTERM), 0);
+    int status = 0; ::waitpid(pid, &status, 0);
+    EXPECT_EQ(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), 3);
+    EXPECT_NE(fold(ws::test::read_file(err)).find("level=INFO msg=cancelled component=workspaced op=pin request=0123456789ab invocation=<value> pid=<value> after=\"exit status 3\" exit=3"), std::string::npos);
 }
 
 TEST(Pin, ForwardsSigtermToChild) {
