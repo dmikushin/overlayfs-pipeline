@@ -1,0 +1,24 @@
+argv: explain -full-argv not-an-id
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 000000000015
+reply.exit: 2
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request 000000000015 (explain: workspaced explain 000000000015)
+  time=<time> level=ERROR msg="explain takes one request id (12 hex digits), or one full commit id" component=workspaced op=explain request=000000000015 invocation=<invocation> pid=<pid> exit=2
+audit: |
+  {"time":"t1","level":"INFO","msg":"picked by project","project":"alpha","request":"0123456789ab"}
+  {"time":"t2","level":"INFO","msg":"picked by argv","argv":["down","-project","alpha"],"request":"0123456789ab"}
+  {"time":"t3","level":"INFO","msg":"picked by snapshot","snapshot":"alpha.1.git-x","request":"0123456789ab"}
+  {"time":"t4","level":"INFO","msg":"not picked: taskfile","train":"alphabet","request":"0123456789ab"}
+  {"time":"t5","level":"ERROR","msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","project":"alpha","snapshot":"alpha.1.git-x","request":"0123456789ab"}
+  {"time":"t7","level":"INFO","msg":"client request started","request":"111111111111","peer_uid":"1000","peer_pid":"42","argv":{"command":"up","project":"alpha","args":2,"ref":"000000000002"},"invocation":"start","op":"up"}
+  {"time":"t8","level":"INFO","msg":"snapshot committed","request":"111111111111","snapshot":"alpha.2.git-finished","invocation":"publish","op":"up"}
+  {"time":"t9","level":"INFO","msg":"client request finished","request":"111111111111","exit":0,"invocation":"finish","op":"up"}
+  {"time":"t10","level":"ERROR","msg":"client request refused: paused","error":"paused by operator","request":"222222222222","invocation":"refuse","op":"up"}
+  {not json
+  {"time":"t6","level":"INFO","msg":"not picked: another project","project":"beta"}
+  {"time":"2026-12-15T15:55:34.994706753+01:00","level":"ERROR","msg":"explain takes one request id (12 hex digits), or one full commit id","component":"workspaced","op":"explain","request":"000000000015","invocation":"67d4d81f377c","pid":4055638,"exit":2}

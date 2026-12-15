@@ -1,0 +1,16 @@
+argv: explain 666666666666
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 000000000013
+reply.exit: 0
+reply.error: 
+stdout: |
+  request     666666666666
+  when        t13 .. t14
+  command     exec (1 arguments; -full-argv shows them)
+  outcome     unfinished (no terminal record: running, or its daemon stopped)
+  cause       the secret <arg> leaked
+  log         workspaced logs 666666666666 (2 audit records)
+stderr: |
+  workspaced: request 000000000013 (explain: workspaced explain 000000000013)
