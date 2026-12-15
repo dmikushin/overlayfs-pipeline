@@ -401,7 +401,7 @@ TEST(ExplainPort, MatchesTheGoDaemonOnTheSameFixture) {
         {"logs-legacy-ref", "aaaaaaaaaaa4"},        {"explain-finished", "aaaaaaaaaaa5"},
         {"explain-refused", "aaaaaaaaaaa6"},         {"explain-unknown", "aaaaaaaaaaa7"},
         {"explain-malformed", "aaaaaaaaaaa8"},       {"explain-full-argv", "aaaaaaaaaaa9"},
-        {"explain-transcript", "aaaaaaaaaa10"},      {"explain-missing-command", "aaaaaaaaaa11"},
+        {"explain-full-unknown", "aaaaaaaaaa16"},     {"explain-transcript", "aaaaaaaaaa10"},      {"explain-missing-command", "aaaaaaaaaa11"},
         {"explain-missing-args", "aaaaaaaaaa12"},    {"explain-empty-argv-redaction", "aaaaaaaaaa13"},
         {"explain-full-unreadable", "aaaaaaaaaa14"}, {"explain-full-malformed", "aaaaaaaaaa15"},
     };

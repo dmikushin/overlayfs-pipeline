@@ -39,11 +39,11 @@ namespace ws::test {
 /// swept hourly. So this class never falls back to it. Before, TempDir used
 /// temp_directory_path, which is $TMPDIR or /tmp, so a bare `ctest` wrote
 /// there and each failed run left its dir behind (122 of them, 2026-12-14).
-/// Now the temp dirs are $TMPDIR with the name of the build root and the
-/// branch in them, cpp/CMakeLists.txt gives every ctest test the one value
-/// <scratch>/t/<config>-<8 hex of the build root> and cpp/run-tests.sh creates
-/// and removes it, and a process without TMPDIR fails the test that asks for a
-/// TempDir instead of quietly using /tmp.
+/// Now cpp/CMakeLists.txt gives every ctest test the one short tmpfs root
+/// /dev/shm/ovp-t/<config>-<8 hex of the build root>: under parallel load, its
+/// daemon-recovery start took 20 ms there and 14 seconds on the scratch disk.
+/// cpp/run-tests.sh creates and removes it, and a process without TMPDIR fails
+/// the test that asks for a TempDir instead of quietly using /tmp.
 inline constexpr const char *kTempDirEnv = "TMPDIR";
 
 /// The directory of the running test, created under $TMPDIR; it is removed

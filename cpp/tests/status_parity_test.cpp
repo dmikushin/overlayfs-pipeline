@@ -32,6 +32,7 @@
 
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
+#include "core/quota.hpp"
 #include "server.hpp"
 #include "support.hpp"
 
@@ -46,6 +47,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -54,6 +56,7 @@
 
 namespace {
 
+namespace fs = std::filesystem;
 using ws::slurp;
 using ws::round_trip_status;
 
@@ -403,14 +406,16 @@ std::string quota_header(const std::string &config) {
 // document's quota, and REAP its reap_interval_seconds (Go's validate refuses
 // "0"). The fields are a list of names and values rather than one text, so a
 // test states the one value it refuses and nothing else moves.
-std::string config_doc(const std::string &d, const std::string &user_quota, const std::string &reap = "3600") {
+std::string config_doc(const std::string &d, const std::string &user_quota, const std::string &reap = "3600",
+                       const std::string &root = {}) {
+    const std::string store_root = root.empty() ? d + "/root" : root;
     struct Field {
         const char *go_name;
         std::string value;
     };
     const std::string q = "\"";
     const std::vector<Field> fields{
-        {"root", q + d + "/root" + q},
+        {"root", q + store_root + q},
         {"socket", q + d + "/s/plugin.sock" + q},
         {"control", q + d + "/s/control.sock" + q},
         {"state", q + d + "/state" + q},
@@ -447,11 +452,13 @@ std::string config_doc(const std::string &d, const std::string &user_quota, cons
 // project exist; the head file is left to the caller. LEASES is the probe's
 // state/leases, which the test that reads the dirs group makes and every other
 // test leaves absent, as a fresh store of the Go daemon does.
-std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota, bool leases = false) {
-    const std::string d = dir.path();
+std::string make_fixture_at(const std::string &d, const std::string &user_quota, bool leases = false,
+                            const std::string &root = {}) {
+    const std::string store_root = root.empty() ? d + "/root" : root;
     std::vector<std::pair<std::string, mode_t>> dirs{
-        {"root", 0700}, {"root/snapshots", 0700}, {"root/snapshots/1", 0700}, {"root/snapshots/1/fs", 0750},
-        {"s", 0700}, {"state", 0700}, {"view", 0755}, {"projects", 0750}, {"src", 0700}, {"src/alpha", 0700}};
+        {store_root, 0700}, {store_root + "/snapshots", 0700}, {store_root + "/snapshots/1", 0700},
+        {store_root + "/snapshots/1/fs", 0750}, {"s", 0700}, {"state", 0700}, {"view", 0755}, {"projects", 0750},
+        {"src", 0700}, {"src/alpha", 0700}};
     if (leases) {
         dirs.emplace_back("state/leases", 0700);
     }
@@ -459,13 +466,14 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
         // Every directory mode is probe6.py's, not the test's umask's: the
         // breakdown of the space a directory occupies is not what this test
         // reads, but the server's own store checks are.
-        ::mkdir((d + "/" + sub).c_str(), mode);
-        ::chmod((d + "/" + sub).c_str(), mode);
+        const std::string path = sub.starts_with('/') ? sub : d + "/" + sub;
+        ::mkdir(path.c_str(), mode);
+        ::chmod(path.c_str(), mode);
     }
     const std::string config = d + "/config.json";
-    write_file(config, config_doc(d, user_quota));
+    write_file(config, config_doc(d, user_quota, "3600", store_root));
     write_file(d + "/projects/alpha.json", stored_alpha(d));
-    write_file(d + "/root/metadata.db",
+    write_file(store_root + "/metadata.db",
                "{\"version\": 1, \"next\": 2, \"snaps\": [{\"id\": \"1\", \"name\": \"alpha.3.git-" +
                    std::string(40, 'a') +
                    "\", \"parent\": \"\", \"kind\": \"committed\", \"size\": 4096, \"inodes\": 2, \"created\": 1700000000, "
@@ -476,6 +484,46 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
     set_mtime(d + "/state/maintenance.deferred", 1700000200);
     return config;
 }
+
+std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_quota, bool leases = false) {
+    return make_fixture_at(dir.path(), user_quota, leases);
+}
+
+class ScratchFixture {
+public:
+    ScratchFixture() {
+        const char *scratch = ::getenv("OVERLAYFS_PIPELINE_SCRATCH");
+        EXPECT_NE(scratch, nullptr) << "StatusParity: OVERLAYFS_PIPELINE_SCRATCH must name the quota fixture filesystem";
+        if (scratch == nullptr || scratch[0] == '\0') {
+            return;
+        }
+        fs::path base(scratch);
+        std::error_code ec;
+        fs::create_directories(base, ec);
+        EXPECT_FALSE(ec) << "StatusParity: create scratch root " << base << ": " << ec.message();
+        if (ec) {
+            return;
+        }
+        std::string pattern = (base / "status-quota-XXXXXX").string();
+        char *made = ::mkdtemp(pattern.data());
+        EXPECT_NE(made, nullptr) << "StatusParity: mkdtemp " << pattern << ": " << std::strerror(errno);
+        if (made != nullptr) {
+            path_ = made;
+        }
+    }
+    ~ScratchFixture() {
+        if (!path_.empty()) {
+            std::error_code ec;
+            fs::remove_all(path_, ec);
+        }
+    }
+    ScratchFixture(const ScratchFixture &) = delete;
+    ScratchFixture &operator=(const ScratchFixture &) = delete;
+    const std::string &path() const { return path_; }
+
+private:
+    std::string path_;
+};
 
 // The pids whose parent is ROOT and which have not exited.
 std::vector<pid_t> children_of(pid_t root) {
@@ -789,9 +837,21 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
 // metadata.db, no snapshots directory), so backend_dirs is absent, records 0,
 // and the head is the fixture's text.
 TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
+    // This test asserts Go's required-quota refusal, so only its store root
+    // cannot live under TMPDIR: /dev/shm may have usrquota. Server sockets and
+    // all other disposable fixture files remain in the short TMPDIR tree.
     ws::test::TempDir dir;
+    ScratchFixture scratch_store;
     ASSERT_FALSE(dir.path().empty());
-    const std::string config = make_fixture(dir, "required");
+    ASSERT_FALSE(scratch_store.path().empty());
+    const std::string root = scratch_store.path();
+    const std::string config = make_fixture_at(dir.path(), "required", false, root);
+    const ws::QuotaReads reads = ws::QuotaReads::on_this_host();
+    const auto quota = reads.user_quota(root);
+    ASSERT_FALSE(quota.has_value())
+        << "StatusParity: scratch fixture root " << root
+        << " has a readable user quota; this test requires a filesystem where quotactl_fd fails, got limit="
+        << quota->first << " used=" << quota->second;
     write_file(dir.path() + "/state/head", "not a snapshot\n");
     // make_fixture's record is stored_alpha: the probe's second status read
     // (after the record was written) counts no backend dir but reads alpha.
@@ -806,11 +866,13 @@ TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
     auto facts = ws::json::parse(reply.stdout_text);
     ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
     // Go's values that this fixture fixes.
-    const std::string expected_error = "space check: read user quota of uid " + std::to_string(::getuid()) + " on " +
-                                       dir.path() + "/root (user_quota=required): ";
+    const std::string expected_error = "space check: read user quota of uid " + std::to_string(::getuid()) + " on " + root +
+                                       " (user_quota=required): ";
     ASSERT_TRUE(facts->field("space_error") != nullptr) << reply.stdout_text;
     EXPECT_EQ(facts->field("space_error")->str().rfind(expected_error, 0), 0u) << reply.stdout_text;
-    EXPECT_EQ(facts->field("quota")->str(), "not enforced, / has no usrquota") << reply.stdout_text;
+    // quota_state resolves the scratch mount target, which is / on the Go
+    // probe host and /home here; required still uses the same quotactl_fd error.
+    EXPECT_EQ(facts->field("quota")->str(), ws::quota_state(root, reads)) << reply.stdout_text;
     EXPECT_EQ(facts->field("head")->str(), "not a snapshot") << reply.stdout_text;
     // make_fixture's metadata.db holds the alpha.3 snapshot the probe's store
     // has when status-project reads it (records 1, one committed), so the

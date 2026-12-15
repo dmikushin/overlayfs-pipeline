@@ -312,6 +312,15 @@ ws::LogConfig corpus_config(const ScratchDir &dir) {
     return cfg;
 }
 
+TEST(Audit, JsonAttributesAreExplicitAndStringsStartingWithControlOneStayStrings) {
+    const ws::LogIdentity identity{"workspaced", "remove", "0123456789ab", "abcdef012345", 7, true};
+    const std::string record = ws::audit_json_record(
+        identity, ws::Level::Info, "snapshot removed", {ws::Attr::str("snapshot", "\x01{\"x\":1}"),
+                                                           ws::Attr::json("group", "{\"x\":1}")});
+    EXPECT_NE(record.find("\"snapshot\":\"\\u0001{\\\"x\\\":1}\""), std::string::npos) << record;
+    EXPECT_NE(record.find("\"group\":{\"x\":1}"), std::string::npos) << record;
+}
+
 TEST(Audit, Rfc3339NanoMatchesGoAppendFormat) {
     // Measured with time.Format(time.RFC3339Nano) on go1.27.1, fixed zones.
     EXPECT_EQ(ws::format_rfc3339_nano(2023, 11, 14, 23, 13, 20, 123456789, 3600),
