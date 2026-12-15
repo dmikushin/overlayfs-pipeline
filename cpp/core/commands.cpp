@@ -496,9 +496,9 @@ json::Value u64_or_int(uint64_t value) {
     return json::Value::number(std::to_string(value));
 }
 
-// projectNames lists the stored project records by name. project.go
-// filepath.Glob(projects/*.json) does not sort; this port does, so status's
-// broken list and ps's rows keep one order for one set of files.
+// projectNames lists the stored project records by name, in the order
+// project.go's filepath.Glob(projects/*.json) gives them: Glob sorts each
+// directory's names (path/filepath readDir, slices.Sort), so both do.
 std::vector<std::string> project_names(const EngineConfig &cfg, std::string &error);
 
 /// The project-file and project-record reader is ws::parse_project_file /
@@ -1776,7 +1776,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
 // filepath.Dir: everything before the last slash, cleaned to "/" at the root;
 // "." for a path with no slash (log_file is absolute in a valid config).
-std::string dir_of(const std::string &path) {
+[[maybe_unused]] std::string dir_of(const std::string &path) {
     const auto slash = path.rfind('/');
     if (slash == std::string::npos) {
         return ".";
@@ -1842,8 +1842,6 @@ std::string config_loader_record(const EngineConfig &cfg, std::string_view sente
     return slog_text(sentence, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
 }
 
-} // namespace
-
 // The Go error's text of a command that failed: the deferred func's record
 // message (fail_with).
 int fail_with(const std::string &message) {
@@ -1853,7 +1851,7 @@ int fail_with(const std::string &message) {
 
 // explain.go's Record.str: a string as it is, an integer in decimal, a list or
 // object as fmt's %v, an absent or null field as "".
-std::string record_str(const json::Value &record, std::string_view key) {
+[[maybe_unused]] std::string record_str(const json::Value &record, std::string_view key) {
     const json::Value *field = record.field(key);
     if (field == nullptr || field->kind() == json::Value::Kind::Null) {
         return {};
@@ -1870,11 +1868,9 @@ std::string record_str(const json::Value &record, std::string_view key) {
 
 // The line logsOfRequest prints for one record: the record as the audit log
 // holds it, re-encoded by Go's json.Marshal of the decoded map (keys sorted,
-// Go's escapes). Nothing in it is rewritten for display, since the corpus
-// records no request whose line holds a command list of an earlier release;
-// a record reader that must redact one is explain's (-full-argv), which is not
-// ported.
-std::string record_text(const json::Value &record) {
+// Go's escapes). logs now re-encodes through the record reader (redact_record),
+// which also redacts; this encoder is kept for the corpus reader's helpers.
+[[maybe_unused]] std::string record_text(const json::Value &record) {
     auto quote = [](std::string_view s) { return slog_json_string(s); };
     std::function<std::string(const json::Value &)> value = [&](const json::Value &v) -> std::string {
         switch (v.kind()) {
@@ -1975,7 +1971,7 @@ constexpr std::string_view kUsageTemplate =
     "space, lock timeout); a failing build command keeps its own status.\n";
 
 // usageText (main.go:170-171): the template with the program's name twice.
-std::string usage_text() {
+[[maybe_unused]] std::string usage_text() {
     std::string out;
     const std::string name(kProgramName);
     std::size_t start = 0;
@@ -1991,7 +1987,7 @@ std::string usage_text() {
     }
 }
 
-namespace {
+
 
 // ---------------------------------------------------------------------------
 // The request's log (main.go's deferred logger.Error and flushClient).
@@ -2072,18 +2068,583 @@ bool request_id_ok(std::string_view id) {
     return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
-// fullArgv (argv.go): ref -> the full command line, from the live argv file and
-// its log_keep rotations. A file the caller cannot read is the error Go names
-// (it reads the file the service wrote, 0600); a ref's list is kept as it is.
+// One record as readAudit yields it: the line, and its top-level fields in the
+// order encoding/json re-encodes them.
+using RecordFields = std::vector<std::pair<std::string, json::Value>>;
+
+/// argvLimit bounds each argument shown by -full-argv.
+constexpr std::size_t kArgvLimit = 200;
+
+const json::Value *field_of(const RecordFields &fields, std::string_view key) {
+    for (const auto &[k, v] : fields) {
+        if (k == key) {
+            return &v;
+        }
+    }
+    return nullptr;
+}
+
+/// The flags of one command line as main.go's flag package parses them.
+struct FlagSet {
+    std::map<std::string, std::string> values;
+    std::vector<std::string> positional;
+    std::string error;
+    bool help = false;
+};
+
+/// parse_flags parses ARGV as Go's flag package does for a flag set that
+/// defines only DEFINED (those in BOOLS take no value): -NAME VALUE,
+/// -NAME=VALUE, --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is
+/// ErrHelp; a flag the set does not define and a flag given twice are errors
+/// (the set is the command's, so both are its usage errors).
+FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
+                    const std::vector<std::string> &bools);
+
+/// usageError for one command (main.go:560-561, ops.go:35): the message Go
+/// returned, which main.go's deferred func records.
+int command_usage_error(std::string_view command, std::string_view message);
+
+/// logger_warn: a WARN record through auditLogger, in the audit log only,
+/// after the process's own attributes. logs -full-argv is a read-only command:
+/// its disclosure must not enter its client stderr or transcript.
+void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// config (daemon.go:105, main.go:475-476): showConfig -project P, the stored
+/// project file of P ("project P does not exist on this service" when there is
+/// no record), or every stored project's file.
+int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args);
+
+/// logs (daemon.go:106, main.go:477-484): logs ID (logsOfRequest), logs
+/// -project P (logs_project), logs (the log's last 200 records).
+int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args);
+
+// ---------------------------------------------------------------------------
+// The read side of the audit log (explain.go readAudit and logsOfRequest, with
+// argv.go's helpers), the stored project file (git_source.go showConfig over
+// project.go loadProject), and config and logs run as main.go runs them
+// (main.go:303-355 flags, 421-424 positional, 475-484 dispatch).
+
+// One record as readAudit yields it: the line, and its top-level fields in the
+// order encoding/json re-encodes them.
+
+/// A decoded number's text, or nullptr when it is not a form encoding/json
+/// accepts (exponent and fraction of the plain decimal grammar only). A
+/// fraction is rounded to the nearest double and written back in the shortest
+/// form that reads as the same double, which is encoding/json's text for a
+/// float64 map value (map[string]any).
+std::optional<std::string> number_text(std::string_view digits) {
+    const std::size_t start = digits.empty() ? 0 : (digits[0] == '-' ? 1 : 0);
+    std::size_t int_end = start;
+    while (int_end < digits.size() && std::isdigit(static_cast<unsigned char>(digits[int_end]))) {
+        ++int_end;
+    }
+    if (int_end == start) {
+        return std::nullopt;
+    }
+    bool fractional = false;
+    std::size_t at = int_end;
+    if (at < digits.size() && digits[at] == '.') {
+        fractional = true;
+        ++at;
+        const std::size_t begin = at;
+        while (at < digits.size() && std::isdigit(static_cast<unsigned char>(digits[at]))) {
+            ++at;
+        }
+        if (at == begin) {
+            return std::nullopt;
+        }
+    }
+    if (at < digits.size() && (digits[at] == 'e' || digits[at] == 'E')) {
+        fractional = true;
+        ++at;
+        if (at < digits.size() && (digits[at] == '+' || digits[at] == '-')) {
+            ++at;
+        }
+        const std::size_t begin = at;
+        while (at < digits.size() && std::isdigit(static_cast<unsigned char>(digits[at]))) {
+            ++at;
+        }
+        if (at == begin) {
+            return std::nullopt;
+        }
+    }
+    if (at != digits.size()) {
+        return std::nullopt;
+    }
+    if (!fractional) {
+        return std::string(digits);
+    }
+    const std::string text(digits);
+    const double value = std::strtod(text.c_str(), nullptr);
+    return json_float_text(value);
+}
+
+/// json.Unmarshal of one JSON value into a map[string]any as this reader
+/// needs it: the object's keys unsorted are not kept (encoding/json sorts a
+/// map when it writes it back, so the record's own order is not the record's
+/// text), every scalar as its Go type. False: encoding/json refuses the text
+/// (a duplicate key, a number outside its grammar), so a record line it
+/// refuses is dropped.
+bool parse_go_value(std::string_view text, json::Value &out);
+
+bool parse_go_object(std::string_view text, RecordFields &fields) {
+    std::size_t i = 0;
+    const auto skip = [&text, &i] {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r')) {
+            ++i;
+        }
+    };
+    skip();
+    if (i >= text.size() || text[i] != '{') {
+        return false;
+    }
+    ++i;
+    skip();
+    std::set<std::string> seen;
+    if (i < text.size() && text[i] == '}') {
+        ++i;
+    } else {
+        while (true) {
+            skip();
+            if (i >= text.size() || text[i] != '"') {
+                return false;
+            }
+            const std::size_t key_begin = i;
+            // The key's decoded text: Go's map key is the decoded string.
+            bool escaped = false;
+            for (++i; i < text.size() && text[i] != '"'; ++i) {
+                if (escaped) {
+                    escaped = false;
+                } else if (text[i] == '\\') {
+                    escaped = true;
+                }
+            }
+            if (i >= text.size()) {
+                return false;
+            }
+            ++i;
+            auto key_value = json::parse(std::string(text.substr(key_begin, i - key_begin)));
+            if (!key_value || key_value->kind() != json::Value::Kind::String) {
+                return false;
+            }
+            const std::string key = key_value->str();
+            if (!seen.insert(key).second) {
+                return false; // encoding/json: "duplicate key ..."
+            }
+            skip();
+            if (i >= text.size() || text[i] != ':') {
+                return false;
+            }
+            ++i;
+            // The value's span: up to the matching close, one JSON value.
+            skip();
+            const std::size_t value_begin = i;
+            int depth = 0;
+            bool in_string = false;
+            bool escape = false;
+            while (i < text.size()) {
+                const char c = text[i];
+                if (in_string) {
+                    if (escape) {
+                        escape = false;
+                    } else if (c == '\\') {
+                        escape = true;
+                    } else if (c == '"') {
+                        in_string = false;
+                    }
+                    ++i;
+                    continue;
+                }
+                if (c == '"') {
+                    in_string = true;
+                } else if (c == '{' || c == '[') {
+                    ++depth;
+                } else if (c == '}' || c == ']') {
+                    if (depth == 0) {
+                        break;
+                    }
+                    --depth;
+                } else if (c == ',' && depth == 0) {
+                    break;
+                }
+                ++i;
+            }
+            json::Value value;
+            if (!parse_go_value(text.substr(value_begin, i - value_begin), value)) {
+                return false;
+            }
+            fields.emplace_back(key, std::move(value));
+            skip();
+            if (i < text.size() && text[i] == ',') {
+                ++i;
+                continue;
+            }
+            if (i < text.size() && text[i] == '}') {
+                ++i;
+                break;
+            }
+            return false;
+        }
+    }
+    skip();
+    return i == text.size();
+}
+
+bool parse_go_value(std::string_view text, json::Value &out) {
+    std::size_t i = 0;
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r')) {
+        ++i;
+    }
+    text.remove_prefix(i);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\n' || text.back() == '\r')) {
+        text.remove_suffix(1);
+    }
+    if (text.empty()) {
+        return false;
+    }
+    if (text[0] == '{') {
+        RecordFields fields;
+        if (!parse_go_object(text, fields)) {
+            return false;
+        }
+        std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        out = json::Value::object(std::move(fields));
+        return true;
+    }
+    if (text[0] == '-' || std::isdigit(static_cast<unsigned char>(text[0]))) {
+        auto number = number_text(text);
+        if (!number) {
+            return false;
+        }
+        if (number->find_first_of(".eE") != std::string::npos || !std::all_of(number->begin(), number->end(), [](char c) {
+                return (c >= '0' && c <= '9') || c == '-';
+            })) {
+            out = json::Value::number(*number);
+            return true;
+        }
+        const bool negative = number->front() == '-';
+        uint64_t magnitude = 0;
+        bool fits = true;
+        for (std::size_t k = negative ? 1 : 0; k < number->size() && fits; ++k) {
+            if (magnitude > (UINT64_MAX - static_cast<uint64_t>(number->at(k) - '0')) / 10) {
+                fits = false;
+                break;
+            }
+            magnitude = magnitude * 10 + static_cast<uint64_t>(number->at(k) - '0');
+        }
+        if (!fits) {
+            return false; // encoding/json: "number ... out of range"
+        }
+        if (!negative) {
+            out = magnitude <= static_cast<uint64_t>(INT64_MAX) ? json::Value::integer(static_cast<int64_t>(magnitude))
+                                                                : json::Value::number(*number);
+            return true;
+        }
+        out = magnitude <= static_cast<uint64_t>(INT64_MAX) + 1 ? json::Value::integer(static_cast<int64_t>(0 - magnitude))
+                                                                : json::Value::number(*number);
+        return true;
+    }
+    // A value of another form (a list, a string, true/false/null/inf/nan): the
+    // compact parser reads it. A float inside it is a number of its text; a
+    // list is rebuilt element by element so every element takes this reader's
+    // float text.
+    if (text[0] == '[') {
+        std::size_t at = 1;
+        std::vector<json::Value> items;
+        const auto skip_ws = [&text, &at] {
+            while (at < text.size() && (text[at] == ' ' || text[at] == '\t' || text[at] == '\n' || text[at] == '\r')) {
+                ++at;
+            }
+        };
+        skip_ws();
+        if (at < text.size() && text[at] == ']') {
+            ++at;
+        } else {
+            while (at < text.size()) {
+                skip_ws();
+                const std::size_t begin = at;
+                int depth = 0;
+                bool in_string = false;
+                bool escape = false;
+                while (at < text.size()) {
+                    const char c = text[at];
+                    if (in_string) {
+                        if (escape) {
+                            escape = false;
+                        } else if (c == '\\') {
+                            escape = true;
+                        } else if (c == '"') {
+                            in_string = false;
+                        }
+                        ++at;
+                        continue;
+                    }
+                    if (c == '"') {
+                        in_string = true;
+                    } else if (c == '{' || c == '[') {
+                        ++depth;
+                    } else if (c == '}' || c == ']') {
+                        if (depth == 0) {
+                            break;
+                        }
+                        --depth;
+                    } else if (c == ',' && depth == 0) {
+                        break;
+                    }
+                    ++at;
+                }
+                json::Value item;
+                if (!parse_go_value(text.substr(begin, at - begin), item)) {
+                    return false;
+                }
+                items.push_back(std::move(item));
+                skip_ws();
+                if (at < text.size() && text[at] == ',') {
+                    ++at;
+                    continue;
+                }
+                if (at < text.size() && text[at] == ']') {
+                    ++at;
+                    break;
+                }
+                return false;
+            }
+        }
+        out = json::Value::array(std::move(items));
+        return true;
+    }
+    auto parsed = json::parse(std::string(text));
+    if (!parsed) {
+        return false;
+    }
+    out = std::move(*parsed);
+    return true;
+}
+
+/// fmt.Sprint of the Go value a decoded JSON value is: a string as it is, a
+/// number by its text, true/false, null as "<nil>", a list "[a b c]", an
+/// object "map[k:v ...]" in key order.
+std::string go_sprint(const json::Value &value) {
+    switch (value.kind()) {
+    case json::Value::Kind::Null:
+        return "<nil>";
+    case json::Value::Kind::Bool:
+        return value.boolean() ? "true" : "false";
+    case json::Value::Kind::Int:
+        return value.number_text();
+    case json::Value::Kind::String:
+        return value.str();
+    case json::Value::Kind::Array: {
+        std::string out = "[";
+        for (std::size_t i = 0; i < value.array().size(); ++i) {
+            if (i != 0) {
+                out.push_back(' ');
+            }
+            out += go_sprint(value.array()[i]);
+        }
+        return out + "]";
+    }
+    case json::Value::Kind::Object: {
+        std::string out = "map[";
+        std::vector<std::pair<std::string, json::Value>> fields = value.object();
+        std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            if (i != 0) {
+                out.push_back(' ');
+            }
+            out += fields[i].first + ":" + go_sprint(fields[i].second);
+        }
+        return out + "]";
+    }
+    }
+    return {};
+}
+
+/// mentions (explain.go): any string of the record (argv elements included)
+/// contains NEEDLE; a list or object is searched in turn.
+bool value_mentions(const json::Value &value, std::string_view needle) {
+    switch (value.kind()) {
+    case json::Value::Kind::String:
+        return value.str().find(needle) != std::string::npos;
+    case json::Value::Kind::Array:
+        for (const json::Value &item : value.array()) {
+            if (value_mentions(item, needle)) {
+                return true;
+            }
+        }
+        return false;
+    case json::Value::Kind::Object:
+        for (const auto &[key, child] : value.object()) {
+            if (value_mentions(child, needle)) {
+                return true;
+            }
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+/// Record.str (explain.go): a string as it is, an integer in decimal, a list
+/// or object as fmt's %v, an absent or null field as "".
+std::string field_str(const RecordFields &fields, std::string_view key) {
+    const json::Value *field = field_of(fields, key);
+    if (field == nullptr || field->kind() == json::Value::Kind::Null) {
+        return {};
+    }
+    if (field->kind() == json::Value::Kind::String || field->kind() == json::Value::Kind::Int) {
+        return go_sprint(*field);
+    }
+    return {};
+}
+
+/// json.Unmarshal of one line into map[string]any, re-marshalled the way Go
+/// writes that map (keys sorted, encoding/json's escaping). A line
+/// encoding/json refuses is dropped by the caller, as readAudit drops one
+/// json.Unmarshal refuses.
+[[maybe_unused]] std::optional<std::string> unmarshal_record_line(std::string_view line) {
+    RecordFields fields;
+    if (!parse_go_object(line, fields)) {
+        return std::nullopt;
+    }
+    std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    return json::Value::object(std::move(fields)).dump();
+}
+
+/// The top-level fields of a record line, or nothing when encoding/json
+/// would refuse it (a duplicate key, a number it cannot hold).
+std::optional<RecordFields> record_fields(std::string_view line) {
+    RecordFields fields;
+    if (!parse_go_object(line, fields)) {
+        return std::nullopt;
+    }
+    std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    return fields;
+}
+
+/// readAudit (explain.go): FN for every record, the rotations of the previous
+/// log first, then log_file's, each oldest rotation first. A file of the
+/// previous log that cannot be opened (other than missing) is named in NOTES
+/// and skipped: the current log alone still answers.
+std::expected<std::vector<std::string>, std::string> read_audit(
+    const EngineConfig &cfg, const std::function<void(const RecordFields &)> &fn) {
+    std::vector<std::string> notes;
+    if (cfg.log_file.empty()) {
+        return std::unexpected("the config has no log_file");
+    }
+    std::map<std::string, bool> legacy;
+    std::vector<std::string> bases{cfg.log_file};
+    if (!cfg.previous_log_file.empty() && cfg.previous_log_file != cfg.log_file) {
+        bases = {cfg.previous_log_file, cfg.log_file};
+    }
+    std::vector<std::string> paths;
+    for (const std::string &base : bases) {
+        for (int64_t i = static_cast<int64_t>(cfg.log_keep); i >= 1; --i) {
+            paths.push_back(base + "." + std::to_string(i));
+            legacy[paths.back()] = base != cfg.log_file;
+        }
+        paths.push_back(base);
+        legacy[base] = base != cfg.log_file;
+    }
+    for (const std::string &path : paths) {
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            if (bytes.error() == ENOENT) {
+                continue;
+            }
+            if (legacy[path]) {
+                std::string why = std::strerror(bytes.error());
+                if (!why.empty()) {
+                    why[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(why[0])));
+                }
+                notes.push_back("previous audit log " + path + " skipped: open " + path + ": " + why);
+                continue;
+            }
+            return std::unexpected("open " + path + ": " + ovl::sys::stdfs::io_error_text(bytes.error()));
+        }
+        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        std::size_t begin = 0;
+        while (begin < data.size()) {
+            const auto nl = data.find('\n', begin);
+            const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            begin = nl == std::string::npos ? data.size() : nl + 1;
+            auto fields = record_fields(line);
+            if (!fields) {
+                continue;
+            }
+            fn(*fields);
+        }
+    }
+    return notes;
+}
+
+/// The names some request schema declares boolean (argv.go schemaBool).
+bool schema_bool(std::string_view name) {
+    for (std::string_view flag : {"purge", "json", "usage", "full-argv"}) {
+        if (flag == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The names some request schema takes a value for (argv.go schemaValue).
+bool schema_value(std::string_view name) {
+    for (std::string_view flag : {"project", "file-fd", "objects-fd", "modules-fd", "tip", "kind", "tar-fd",
+                                  "tar-bytes", "tar-sha256", "op", "id", "base", "pid", "label"}) {
+        if (flag == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// parseFlags (argv.go): the leading flags of a request's arguments into
+/// name -> value; a boolean flag's entry is empty.
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+    std::map<std::string, std::string> out;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--" || arg.empty() || arg[0] != '-' || arg == "-") {
+            break;
+        }
+        std::string name = arg;
+        while (!name.empty() && name[0] == '-') {
+            name.erase(0, 1);
+        }
+        const auto eq = name.find('=');
+        if (eq != std::string::npos) {
+            out[name.substr(0, eq)] = name.substr(eq + 1);
+            continue;
+        }
+        if (!schema_bool(name) && i + 1 < args.size() &&
+            (schema_value(name) || args[i + 1].empty() || args[i + 1][0] != '-')) {
+            out[name] = args[i + 1];
+            ++i;
+            continue;
+        }
+        out[name] = "";
+    }
+    return out;
+}
+
+/// flagValue (argv.go): the value of -NAME in a command's arguments.
+std::string flag_value(const std::vector<std::string> &args, std::string_view name) {
+    const auto flags = parse_request_flags(args);
+    const auto it = flags.find(std::string(name));
+    return it == flags.end() ? std::string() : it->second;
+}
+
+/// fullArgv (argv.go): ref -> the full command line, from the live argv file
+/// and its log_keep rotations, oldest first.
 std::expected<std::map<std::string, std::vector<std::string>>, std::string> full_argv(const EngineConfig &cfg) {
     std::map<std::string, std::vector<std::string>> out;
     const std::string base = argv_file_path(cfg.log_file);
-    std::vector<std::string> paths;
-    for (int32_t i = static_cast<int32_t>(cfg.log_keep); i >= 1; --i) {
-        paths.push_back(base + "." + std::to_string(i));
-    }
-    paths.push_back(base);
-    for (const std::string &path : paths) {
+    // log_keep rotations and the live file - or only the live file when the
+    // config leaves log_keep at 0 (Go's loop there starts at 0).
+    const int64_t last = std::max<int64_t>(static_cast<int64_t>(cfg.log_keep), 0);
+    for (int64_t i = last; i >= 0; --i) {
+        const std::string path = i > 0 ? base + "." + std::to_string(i) : base;
         auto bytes = ovl::sys::stdfs::read(path);
         if (!bytes) {
             if (bytes.error() == ENOENT) {
@@ -2097,11 +2658,7 @@ std::expected<std::map<std::string, std::vector<std::string>>, std::string> full
         while (begin <= data.size()) {
             const auto nl = data.find('\n', begin);
             const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
-            if (nl == std::string::npos) {
-                begin = data.size() + 1;
-            } else {
-                begin = nl + 1;
-            }
+            begin = nl == std::string::npos ? data.size() + 1 : nl + 1;
             auto parsed = json::parse(line);
             if (!parsed || !parsed->is_object()) {
                 continue;
@@ -2114,7 +2671,7 @@ std::expected<std::map<std::string, std::vector<std::string>>, std::string> full
             std::vector<std::string> words;
             if (argv != nullptr && argv->kind() == json::Value::Kind::Array) {
                 for (const json::Value &word : argv->array()) {
-                    words.push_back(word.kind() == json::Value::Kind::String ? word.str() : std::string());
+                    words.push_back(go_sprint(word));
                 }
             }
             out[ref->str()] = std::move(words);
@@ -2123,178 +2680,699 @@ std::expected<std::map<std::string, std::vector<std::string>>, std::string> full
     return out;
 }
 
-// The dispatcher's refusal (main.go:560-561, usageError): the message, the
-// whole usage text, then the record the deferred func writes (main.go:128
-// does not exempt a usage error). The record's message is Error(): the message
-// line and then the usage, which slog's text handler writes as one quoted
-// value spanning both lines, next to component= and exit=2. The corpus records
-// no wrong invocation of these commands against Go; both parts are Go's own
-// code paths.
-int usage_error(std::string_view message) {
-    const std::string usage = usage_text();
-    write_fd(STDERR_FILENO, std::string(message) + "\n" + usage);
-    g_last_error = std::string(message) + "\n" + usage;
-    log_error(kExitUsage);
-    g_recorded = true;
-    return kExitUsage;
+/// recordArgv's words (argv.go): the full list when it is known (an old record
+/// holds it inline, a new one by ref in FULL), else nothing.
+std::optional<std::vector<std::string>> record_argv(const RecordFields &fields, std::string_view key,
+                                                    const std::map<std::string, std::vector<std::string>> *full) {
+    const json::Value *field = field_of(fields, key);
+    if (field == nullptr) {
+        return std::nullopt;
+    }
+    if (field->kind() == json::Value::Kind::Array) {
+        std::vector<std::string> words;
+        for (const json::Value &word : field->array()) {
+            words.push_back(go_sprint(word));
+        }
+        return words;
+    }
+    if (field->kind() == json::Value::Kind::Object) {
+        const json::Value *ref = field->field("ref");
+        if (full == nullptr || ref == nullptr || ref->kind() != json::Value::Kind::String) {
+            return std::nullopt;
+        }
+        const auto it = full->find(ref->str());
+        if (it == full->end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+    return std::nullopt;
 }
 
-// config (daemon.go:105, main.go:475-476): showConfig with an empty project
-// name, which is projectNames() then the stored project file of each. The
-// corpus fixture's projects directory is empty, so the listing has no entry
-// and nothing is printed. A named project (config PROJECT) and a non-empty
-// listing both need readTranscript's sibling, the stored file's writer, which
-// this slice does not port: the project is refused, and a stored project that
-// is listed is broken as status lists it, so a wrong body cannot pass as the
-// file's bytes.
-int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    std::vector<std::string> positional;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        const std::string &arg = args[i];
-        if (arg == "-project") {
-            if (i + 1 >= args.size()) {
-                return usage_error("flag needs an argument: -project");
+/// utf8.DecodeRuneInString's acceptance: WIDTH and RUNE of the sequence at
+/// TEXT[0] when it is well formed (RUNE_ERROR with width 1 otherwise).
+std::pair<uint32_t, std::size_t> decode_rune(std::string_view text) {
+    const unsigned char c = static_cast<unsigned char>(text[0]);
+    if (c < 0x80) {
+        return {c, 1};
+    }
+    std::size_t width = 0;
+    uint32_t rune = 0;
+    if (c >= 0xC2 && c <= 0xDF) {
+        width = 2;
+        rune = c & 0x1F;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+        width = 3;
+        rune = c & 0x0F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        width = 4;
+        rune = c & 0x07;
+    } else {
+        return {0xFFFD, 1};
+    }
+    if (text.size() < width) {
+        return {0xFFFD, 1};
+    }
+    for (std::size_t k = 1; k < width; ++k) {
+        const unsigned char next = static_cast<unsigned char>(text[k]);
+        if ((next & 0xC0) != 0x80) {
+            return {0xFFFD, 1};
+        }
+        rune = rune << 6 | (next & 0x3F);
+    }
+    if ((width == 3 && rune < 0x800) || (width == 4 && (rune < 0x10000 || rune > 0x10FFFF)) ||
+        (rune >= 0xD800 && rune <= 0xDFFF)) {
+        return {0xFFFD, 1};
+    }
+    return {rune, width};
+}
+
+/// strings.ToValidUTF8(S, "\uFFFD"): every maximal run of invalid bytes
+/// becomes one replacement character.
+std::string to_valid_utf8(std::string_view text) {
+    std::string out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        auto [rune, width] = decode_rune(text.substr(i));
+        if (width == 1 && rune == 0xFFFD && static_cast<unsigned char>(text[i]) >= 0x80) {
+            out += "\xEF\xBF\xBD";
+            // The rest of the maximal run that is invalid from here.
+            std::size_t keep = i;
+            while (i < text.size()) {
+                auto [next_rune, next_width] = decode_rune(text.substr(i));
+                if (!(next_width == 1 && next_rune == 0xFFFD)) {
+                    break;
+                }
+                (void)keep;
+                ++i;
             }
-            positional.push_back(args[++i]);
             continue;
         }
-        if (arg.starts_with("-project=")) {
-            positional.push_back(arg.substr(std::string("-project=").size()));
-            continue;
-        }
-        if (arg.starts_with("-") && arg != "-") {
-            return usage_error("flag provided but not defined: " + arg);
-        }
-        positional.push_back(arg);
+        out.append(text.substr(i, width));
+        i += width;
     }
-    std::string list_error;
-    const std::vector<std::string> names = project_names(cfg, list_error);
-    if (!list_error.empty()) {
-        return fail_with(list_error);
-    }
-    if (!positional.empty()) {
-        const std::string &name = positional[0];
-        if (positional.size() > 1) {
-            return usage_error("config takes at most one project name");
-        }
-        if (!ws::project_name_ok(name)) {
-            return usage_error("project name " + control::go_quote(ws::clip_client(name)) +
-                               " must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)");
-        }
-        return fail_with("config: the stored project file of " + name +
-                         " is not shown by this slice (the project file writer is not ported)");
-    }
-    int broken = 0;
-    for (const std::string &name : names) {
-        ++broken;
-        write_fd(STDERR_FILENO, "# " + name + ": broken: config: the stored project file of " + name +
-                                    " is not shown by this slice\n");
-    }
-    return broken == 0 ? 0 : kExitFailure;
+    return out;
 }
 
-// logs ID (daemon.go:106, main.go:477-479): logsOfRequest without -full-argv,
-// the audit records of one request and then its transcript.
-int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    constexpr std::string_view usage =
-        "logs takes -project P (its last 200 records) or one request id (all its records and its transcript)";
-    const bool full = has_flag(args, "-full-argv");
+/// cutUTF8 (argv.go): the longest prefix of S of at most N bytes that ends on
+/// a rune boundary; invalid sequences become U+FFFD first.
+std::string cut_utf8(std::string text, std::size_t n) {
+    text = to_valid_utf8(text);
+    if (text.size() <= n) {
+        return text;
+    }
+    std::size_t at = n;
+    while (at > 0 && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) {
+        --at;
+    }
+    return text.substr(0, at);
+}
+
+/// truncateArg (explain.go): an argument over argvLimit bytes cut on a rune
+/// boundary, naming the bytes left; otherwise valid UTF-8 with every invalid
+/// run replaced.
+std::string truncate_arg(std::string_view arg) {
+    if (arg.size() > kArgvLimit) {
+        const std::string kept = cut_utf8(std::string(arg), kArgvLimit);
+        return kept + "...(" + std::to_string(arg.size() - kept.size()) + " more bytes)";
+    }
+    return to_valid_utf8(arg);
+}
+
+/// command (explain.go): the command, its project and the count of further
+/// arguments; full shows every argument, each cut at argvLimit.
+std::string command_line(const std::vector<std::string> &argv, bool full) {
+    if (argv.empty()) {
+        return {};
+    }
     if (full) {
-        // fullArgv reads the service-only file; this port's requests write no
-        // file there, so the command stops where Go's stops when it cannot read
-        // one (logs -full-argv: ...). The corpus records no such call.
+        std::string out;
+        for (const std::string &a : argv) {
+            if (!out.empty()) {
+                out.push_back(' ');
+            }
+            out += truncate_arg(a);
+        }
+        return out;
+    }
+    std::string out = argv[0];
+    const std::vector<std::string> rest(argv.begin() + 1, argv.end());
+    const std::string project = flag_value(rest, "project");
+    if (!project.empty()) {
+        out += " -project " + project;
+    }
+    return out + " (" + std::to_string(argv.size() - 1) + " arguments; -full-argv shows them)";
+}
+
+/// Whether a daemon request may carry COMMAND at all (daemon.go's
+/// requestSchemas): dedentArgv hides nothing of a command the daemon admits.
+bool request_known(std::string_view command) {
+    for (std::string_view name : {"project", "up", "down", "ps", "config", "logs", "explain", "status", "list", "head",
+                                  "sweep", "folder"}) {
+        if (name == command) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// mentionsProject (git_source.go): the record names the project, directly or
+/// by one of its snapshot names.
+bool mentions_project(const RecordFields &fields, const std::string &name) {
+    for (std::string_view key : {"project", "train"}) {
+        if (const json::Value *value = field_of(fields, key); value != nullptr && value->kind() == json::Value::Kind::String && value->str() == name) {
+            return true;
+        }
+    }
+    // The audit log holds a command line as {command, project, args, ref}; an
+    // old record holds the list.
+    if (const json::Value *argv = field_of(fields, "argv"); argv != nullptr) {
+        if (argv->kind() == json::Value::Kind::Object) {
+            const json::Value *project = argv->field("project");
+            if (project != nullptr && project->kind() == json::Value::Kind::String && project->str() == name) {
+                return true;
+            }
+        }
+        if (argv->kind() == json::Value::Kind::Array) {
+            const std::vector<json::Value> &words = argv->array();
+            for (std::size_t i = 0; i + 1 < words.size(); ++i) {
+                if (words[i].kind() == json::Value::Kind::String && words[i].str() == "-project" &&
+                    words[i + 1].kind() == json::Value::Kind::String && words[i + 1].str() == name) {
+                    return true;
+                }
+            }
+        }
+    }
+    for (std::string_view key : {"snapshot", "build", "parent", "layer"}) {
+        if (const json::Value *value = field_of(fields, key); value != nullptr && value->kind() == json::Value::Kind::String) {
+            const std::string &text = value->str();
+            if (text.starts_with(name + ".") || text.starts_with("flat-" + name + ".")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// oidPattern: a full commit id.
+bool oid_pattern(std::string_view text) {
+    if (text.size() != 40 && text.size() != 64) {
+        return false;
+    }
+    return std::all_of(text.begin(), text.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+/// dedentArgv (argv.go): the arguments an argv of a command today's daemon
+/// does not admit carried after its flags, longest first.
+std::vector<std::pair<std::string, std::string>> dedent_argv(const std::vector<std::string> &words) {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    if (words.empty()) {
+        return pairs;
+    }
+    if (request_known(words[0])) {
+        return pairs;
+    }
+    std::size_t i = 1;
+    while (i < words.size() && !words[i].empty() && words[i][0] == '-') {
+        std::string trimmed = words[i];
+        while (!trimmed.empty() && trimmed[0] == '-') {
+            trimmed.erase(0, 1);
+        }
+        if (words[i].find('=') == std::string::npos && schema_value(trimmed)) {
+            ++i;
+        }
+        ++i;
+    }
+    const std::vector<std::string> rest(words.begin() + 1, words.end());
+    const std::string project = flag_value(rest, "project");
+    for (std::size_t k = i; k < words.size(); ++k) {
+        const std::string &a = words[k];
+        if (a.size() >= 4 && (a.empty() || a[0] != '-') && !oid_pattern(a) && a != project) {
+            pairs.emplace_back(a, "<arg>");
+        }
+    }
+    // Go sorts its flat alternating []string, not logical pairs. Preserve that
+    // order before passing adjacent entries to strings.NewReplacer.
+    std::vector<std::string> flat;
+    for (const auto &[from, to] : pairs) {
+        flat.push_back(from);
+        flat.push_back(to);
+    }
+    std::stable_sort(flat.begin(), flat.end(),
+                     [](const std::string &x, const std::string &y) { return x.size() > y.size(); });
+    pairs.clear();
+    for (std::size_t at = 0; at + 1 < flat.size(); at += 2) {
+        pairs.emplace_back(std::move(flat[at]), std::move(flat[at + 1]));
+    }
+    return pairs;
+}
+
+/// The free-text fields of a record redactFreeText rewrites (argv.go).
+bool free_text_field(std::string_view key) {
+    for (std::string_view name : {"msg", "error", "line", "verify_last_line", "after", "reason", "cause"}) {
+        if (key == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A text with every secret replaced (strings.NewReplacer: one pass, in the
+/// replacer's order).
+std::string replace_secrets(std::string text, const std::vector<std::pair<std::string, std::string>> &secrets) {
+    if (secrets.empty()) {
+        return text;
+    }
+    // strings.Replacer scans once: at each position the first pair (longest
+    // first) that matches is replaced and the scan continues after it.
+    std::string out;
+    std::size_t at = 0;
+    while (at < text.size()) {
+        bool replaced = false;
+        for (const auto &[from, to] : secrets) {
+            if (!from.empty() && text.compare(at, from.size(), from) == 0) {
+                out += to;
+                at += from.size();
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            out.push_back(text[at]);
+            ++at;
+        }
+    }
+    return out;
+}
+
+/// redactValue (argv.go): every secret in the free-text fields of VALUE.
+void redact_value(json::Value &value, const std::vector<std::pair<std::string, std::string>> &secrets) {
+    if (secrets.empty()) {
+        return;
+    }
+    if (value.kind() == json::Value::Kind::String) {
+        value = json::Value::string(replace_secrets(value.str(), secrets));
+        return;
+    }
+    if (value.kind() == json::Value::Kind::Array) {
+        std::vector<json::Value> items = value.array();
+        for (json::Value &item : items) {
+            redact_value(item, secrets);
+        }
+        value = json::Value::array(std::move(items));
+        return;
+    }
+    if (value.kind() == json::Value::Kind::Object) {
+        std::vector<std::pair<std::string, json::Value>> fields = value.object();
+        for (auto &[key, child] : fields) {
+            if (free_text_field(key)) {
+                redact_value(child, secrets);
+            }
+        }
+        value = json::Value::object(std::move(fields));
+    }
+}
+
+/// redactRecord (explain.go): the line logs shows of a record. Without full an
+/// old release's inline list is summarized (argv as the command line, args as
+/// its count) and the redacted object stays as it is; with full a list known
+/// through FULL is shown whole, each argument cut at argvLimit.
+std::string redact_record(const RecordFields &fields, bool full,
+                          const std::map<std::string, std::vector<std::string>> *full_args) {
+    RecordFields out = fields;
+    for (auto &[key, value] : out) {
+        // An old release's inline list: a current record's is the redacted
+        // object, which is shown as the log holds it.
+        if ((key != "argv" && key != "args") || value.kind() != json::Value::Kind::Array) {
+            continue;
+        }
+        auto words = record_argv(fields, key, full_args);
+        if (!words) {
+            continue;
+        }
+        if (full) {
+            std::vector<std::string> cut;
+            for (const std::string &w : *words) {
+                cut.push_back(truncate_arg(w));
+            }
+            value = json::Value::strings(cut);
+        } else if (key == "argv") {
+            value = json::Value::string(command_line(*words, false));
+        } else {
+            value = json::Value::string("(" + std::to_string(words->size()) + " arguments; -full-argv shows them)");
+        }
+    }
+    return json::Value::object(std::move(out)).dump();
+}
+
+/// engineLogLine (argv.go): a line of the engine's own text log (slog text).
+bool engine_log_line(std::string_view line) {
+    if (!line.starts_with("time=")) {
+        return false;
+    }
+    return line.find(" component=workspaced ") != std::string_view::npos ||
+           line.find(" component=workspace ") != std::string_view::npos;
+}
+
+/// logsOfRequest (explain.go): every audit record of request ID (command
+/// lines redacted unless FULL), then its transcript.
+int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
+    std::map<std::string, std::vector<std::string>> full_args;
+    if (full) {
         auto filled = full_argv(cfg);
         if (!filled) {
             return fail_with("logs -full-argv: " + filled.error());
         }
+        full_args = std::move(*filled);
+        // Who saw which command lines is itself on record (explain.go
+        // logsOfRequest). auditLogger, unlike the request's client logger,
+        // writes this disclosure to JSONL only.
+        logger_warn("full argv disclosed", {{"event", "full_argv"}, {"subject", id}});
     }
-    // daemon.go's schema (logs): -full-argv is a bool flag, -project takes a
-    // value (this port answers only requests), and at most one positional,
-    // which is a request id. -project is refused before any output.
-    std::vector<std::string> positional;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        const std::string &arg = args[i];
-        if (arg == "-full-argv") {
-            continue;
+    std::vector<RecordFields> records;
+    auto read = read_audit(cfg, [&](const RecordFields &fields) {
+        if (field_str(fields, "request") == id) {
+            records.push_back(fields);
         }
-        if (arg == "-project") {
-            return usage_error("unknown flag -project for logs: only the records of one request id are shown");
+    });
+    if (!read) {
+        return fail_with("logs: " + read.error());
+    }
+    for (const std::string &note : *read) {
+        write_fd(STDOUT_FILENO, "# note: " + note + "\n");
+    }
+    // Go resolves argv from audit-argv.jsonl for redaction even without
+    // -full-argv; that file changes display only when FULL is true.
+    std::map<std::string, std::vector<std::string>> redact_args = full_args;
+    if (!full) {
+        auto resolved = full_argv(cfg);
+        if (resolved) {
+            redact_args = std::move(*resolved);
         }
-        if (arg.starts_with("-project=")) {
-            return usage_error("unknown flag -project for logs: only the records of one request id are shown");
+    }
+    std::vector<std::string> argv;
+    for (const RecordFields &fields : records) {
+        if (auto words = record_argv(fields, "argv", &redact_args)) {
+            argv = *words;
+            break;
         }
-        if (arg.starts_with("-") && arg != "-") {
-            return usage_error("unknown flag " + arg + " for logs");
-        }
-        positional.push_back(arg);
     }
-    if (positional.size() != 1 || !request_id_ok(positional[0])) {
-        return usage_error(usage);
-    }
-    const std::string &id = positional[0];
-    if (cfg.log_file.empty()) {
-        return fail_with("the config has no log_file");
-    }
-    // readAudit (explain.go): the rotations oldest first, then the live file.
-    // A rotation the caller cannot open (other than missing) is skipped; the
-    // live file that cannot be opened is the command's error.
-    std::vector<std::string> paths;
-    for (int32_t i = static_cast<int32_t>(cfg.log_keep); i >= 1; --i) {
-        paths.push_back(cfg.log_file + "." + std::to_string(i));
-    }
-    paths.push_back(cfg.log_file);
-    std::vector<std::string> records;
-    for (const std::string &path : paths) {
-        auto bytes = ovl::sys::stdfs::read(path);
-        if (!bytes) {
-            if (bytes.error() == ENOENT) {
-                continue;
+    // hideSecrets: one redactor for the request, built from its argv; an
+    // exec request from an earlier release keeps its secrets hidden in the
+    // records' free text and in the transcript.
+    std::vector<std::pair<std::string, std::string>> secrets;
+    if (!full) {
+        secrets = dedent_argv(argv);
+        for (RecordFields &fields : records) {
+            for (auto &[key, value] : fields) {
+                if (free_text_field(key)) {
+                    redact_value(value, secrets);
+                }
             }
-            return fail_with("logs: open " + path + ": " + ovl::sys::stdfs::io_error_text(bytes.error()));
         }
-        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+    }
+    std::string first;
+    for (const RecordFields &fields : records) {
+        if (const json::Value *obj = field_of(fields, "argv"); obj != nullptr && obj->kind() == json::Value::Kind::Object) {
+            if (const json::Value *command = obj->field("command"); command != nullptr && first.empty()) {
+                first = go_sprint(*command);
+            }
+        }
+        write_fd(STDOUT_FILENO, redact_record(fields, full, &full_args) + "\n");
+    }
+    if (first.empty() && !argv.empty()) {
+        first = argv[0];
+    }
+    const std::size_t found = records.size();
+    if (first == "exec") {
+        write_fd(STDOUT_FILENO, "# the command's output went to the client and is not retained\n");
+    }
+    const std::string path = join_path(join_path(parent_dir_of(cfg.log_file), "requests"), id + ".log");
+    int transcript_failed = 0;
+    auto file = ovl::sys::stdfs::read(path);
+    if (file) {
+        write_fd(STDOUT_FILENO, "# transcript " + path + "\n");
+        const std::string data(reinterpret_cast<const char *>(file->data()), file->size());
         std::size_t begin = 0;
         while (begin < data.size()) {
             const auto nl = data.find('\n', begin);
-            const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+            std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
             begin = nl == std::string::npos ? data.size() : nl + 1;
-            auto parsed = json::parse(line);
-            if (parsed && parsed->is_object() && record_str(*parsed, "request") == id) {
-                records.emplace_back(record_text(*parsed));
+            // The engine's own log lines keep their fields; other lines (a
+            // tool's output) are free text.
+            if (!engine_log_line(line)) {
+                line = replace_secrets(std::move(line), secrets);
             }
+            write_fd(STDOUT_FILENO, line + "\n");
         }
+    } else {
+        transcript_failed = file.error();
     }
-    for (const std::string &line : records) {
-        write_fd(STDOUT_FILENO, line + "\n");
-    }
-    // What Go prints next is the transcript: '# transcript <path>' and the
-    // file's lines (explain.go logsOfRequest, the requests/<id>.log directory
-    // beside the audit log), which Go reads back through readTranscript to
-    // recompute the terminal a client saw. This port's request child writes no
-    // transcript, and printing a file as its lines would replace that reader
-    // with an identity, so the line is only named. The reader belongs to the
-    // slice that ports a command whose child writes a transcript.
-    const std::string transcript = join_path(join_path(dir_of(cfg.log_file), "requests"), id + ".log");
-    if (ovl::sys::stdfs::path_exists(transcript)) {
-        write_fd(STDOUT_FILENO, "# transcript " + transcript + " (not shown: the transcript reader is not ported)\n");
-    }
-    if (records.empty()) {
-        // Go's PathError from os.Open on the transcript: "open <path>: <errno>",
-        // the errno text lowercased as strerror gives it
-        // ("no such file or directory").
-        std::string why = std::strerror(ENOENT);
+    if (found == 0 && transcript_failed != 0) {
+        // Go's PathError: "open <path>: <strerror>", the syscall's own text
+        // (glibc's leading capital folded to Go's lower case).
+        std::string why = std::strerror(transcript_failed);
         if (!why.empty()) {
             why[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(why[0])));
         }
-        return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file +
-                         " and no transcript (open " + transcript + ": " + why + ")");
+        return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file + " and no transcript (open " +
+                         path + ": " + why + ")");
     }
     return 0;
 }
 
-} // namespace
+/// logs (git_source.go): the audit log's records about one project (all of
+/// them without one), the last 200, read from log_file alone.
+int logs_project(const EngineConfig &cfg, const std::string &name) {
+    if (cfg.log_file.empty()) {
+        return fail_with("logs: the config has no log_file");
+    }
+    auto bytes = ovl::sys::stdfs::read(cfg.log_file);
+    if (!bytes) {
+        return fail_with("open " + cfg.log_file + ": " + ovl::sys::stdfs::io_error_text(bytes.error()));
+    }
+    const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+    std::vector<std::string> lines;
+    std::size_t begin = 0;
+    while (begin < data.size()) {
+        const auto nl = data.find('\n', begin);
+        const std::string line = data.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+        begin = nl == std::string::npos ? data.size() : nl + 1;
+        auto fields = record_fields(line);
+        if (!fields) {
+            continue; // an incomplete record (a writer killed mid-line): never shown, never fatal
+        }
+        if (!name.empty() && !mentions_project(*fields, name)) {
+            continue;
+        }
+        lines.push_back(line);
+    }
+    if (lines.size() > 200) {
+        lines.erase(lines.begin(), lines.end() - 200);
+    }
+    for (const std::string &line : lines) {
+        write_fd(STDOUT_FILENO, line + "\n");
+    }
+    return 0;
+}
 
-namespace {
+/// showConfig (git_source.go): the stored project file(s). For one project a
+/// file that does not load is its error; for all of them it is named on
+/// stderr and the others are printed.
+int show_config(const EngineConfig &cfg, const std::string &name) {
+    std::vector<std::string> names{name};
+    if (name.empty()) {
+        std::string list_error;
+        names = project_names(cfg, list_error);
+        if (!list_error.empty()) {
+            return fail_with(list_error);
+        }
+    }
+    const ws::ProjectConfig pcfg = project_config_of(cfg);
+    for (const std::string &n : names) {
+        auto loaded = ws::load_project(pcfg, n);
+        if (!loaded) {
+            if (name.empty() && loaded.error().errno_value != ENOENT) {
+                write_fd(STDERR_FILENO, "# " + n + ": broken: " + one_line(project_load_error_text(loaded.error())) + "\n");
+                continue;
+            }
+            g_last_error = project_load_error_text(loaded.error());
+            return kExitFailure;
+        }
+        if (names.size() > 1) {
+            write_fd(STDOUT_FILENO, "# " + n + "\n");
+        }
+        write_fd(STDOUT_FILENO, loaded->file_text);
+    }
+    return 0;
+}
+
+/// usageError for one command (main.go:560-561, ops.go:35): the message alone,
+/// which main.go's deferred func records. Measured on the daemon: a bad
+/// positional answers with the message only, no usage text.
+int command_usage_error(std::string_view command, std::string_view message) {
+    (void)command;
+    g_last_error = std::string(message);
+    return kExitUsage;
+}
+
+/// parse_flags parses ARGV as Go's flag package does for a flag set DEFINING
+/// only DEFINED (those in BOOLS take no value): -NAME VALUE, -NAME=VALUE,
+/// --NAME, --NAME=VALUE; "--" ends the flags; -h/-help is ErrHelp; a flag the
+/// set does not define and a flag given twice are errors, as the set is the
+/// command's and has no other.
+FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
+                    const std::vector<std::string> &bools) {
+    FlagSet out;
+    const auto is_defined = [&defined](const std::string &n) {
+        return std::find(defined.begin(), defined.end(), n) != defined.end();
+    };
+    std::set<std::string> seen;
+    std::size_t i = 0;
+    for (; i < argv.size(); ++i) {
+        const std::string &arg = argv[i];
+        if (arg == "--") {
+            ++i;
+            break;
+        }
+        if (arg.size() < 2 || arg[0] != '-') {
+            break;
+        }
+        std::string name = arg.substr(1);
+        bool dashed = false;
+        if (!name.empty() && name[0] == '-') {
+            dashed = true;
+            name.erase(0, 1);
+            if (name.empty()) {
+                break; // "--" alone was handled above; a lone "--x" is a flag
+            }
+            if (!is_defined(name) && name.find('=') == std::string::npos) {
+                break;
+            }
+        }
+        std::string value;
+        bool has_value = false;
+        const auto eq = name.find('=');
+        if (eq != std::string::npos) {
+            value = name.substr(eq + 1);
+            name = name.substr(0, eq);
+            has_value = true;
+        }
+        if (!is_defined(name)) {
+            if (!dashed && !has_value && (name == "h" || name == "help")) {
+                out.help = true;
+                return out;
+            }
+            out.error = "flag provided but not defined: -" + name;
+            return out;
+        }
+        if (seen.count(name) != 0) {
+            out.error = "flag redefined: " + name;
+            return out;
+        }
+        seen.insert(name);
+        const bool is_bool = std::find(bools.begin(), bools.end(), name) != bools.end();
+        if (!has_value) {
+            if (is_bool) {
+                value = "true";
+            } else {
+                if (i + 1 >= argv.size()) {
+                    out.error = "flag needs an argument: -" + name;
+                    return out;
+                }
+                value = argv[++i];
+            }
+        }
+        out.values[name] = value;
+    }
+    for (; i < argv.size(); ++i) {
+        out.positional.push_back(argv[i]);
+    }
+    return out;
+}
+
+/// logger_warn: a WARN record through auditLogger after the request's own
+/// attributes (component, op, request, invocation, pid). auditLogger is not
+/// the client logger, so this writes JSONL only.
+void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
+    const std::string when = now_rfc3339();
+    const std::vector<std::pair<std::string, std::string>> base = {
+        {"component", std::string(kProgramName)},
+        {"op", g_op},
+        {"request", g_request_id},
+        {"invocation", g_invocation},
+        {"pid", std::to_string(sysx::get_pid())},
+    };
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
+        return;
+    }
+    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"WARN\",\"msg\":" + slog_json_string(message);
+    for (const auto &item : base) {
+        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
+    }
+    for (const auto &item : attrs) {
+        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
+    }
+    line += "}\n";
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (!fd) {
+        return;
+    }
+    (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
+
+// config (daemon.go:105, main.go:475-476): showConfig -project P, the stored
+// project file of P (project.go loadProject: "does not exist on this service"
+// when there is no record), or every stored project's file in name order,
+// each named on stderr when it does not load.
+int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const FlagSet flags = parse_flags(args, {"config", "project"}, {});
+    if (flags.help) {
+        return 0;
+    }
+    if (!flags.error.empty()) {
+        return command_usage_error("config", flags.error);
+    }
+    if (!flags.positional.empty()) {
+        return command_usage_error("config", "config takes no positional arguments");
+    }
+    return show_config(cfg, flags.values.count("project") != 0 ? flags.values.at("project") : std::string());
+}
+
+// logs (daemon.go:106, main.go:477-484): logs ID, the audit records of one
+// request and its transcript (logsOfRequest); logs -project P, the log's last
+// 200 records about P (git_source.go logs); logs, all of the last 200.
+int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const FlagSet flags = parse_flags(args, {"config", "full-argv", "project"}, {"full-argv"});
+    if (flags.help) {
+        return 0;
+    }
+    const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    // main.go gives a read-only logs request no audit logger, except that
+    // -full-argv must audit both its disclosure and a possible failure.
+    if (full) {
+        g_log_cfg = const_cast<EngineConfig *>(&cfg);
+    }
+    const std::string project = flags.values.count("project") != 0 ? flags.values.at("project") : std::string();
+    // main.go:477-479: the request's id route takes the one positional id
+    // with or without -full-argv; everything else is the project form.
+    if (flags.error.empty() && project.empty() && flags.positional.size() == 1 &&
+        request_id_ok(flags.positional[0])) {
+        return logs_of_request(cfg, flags.positional[0], full);
+    }
+    if (!flags.error.empty()) {
+        return command_usage_error("logs", flags.error);
+    }
+    if (!flags.positional.empty()) {
+        return command_usage_error(
+            "logs", "logs takes -project P (its last 200 records) or one request id (all its records and its transcript)");
+    }
+    return logs_project(cfg, project);
+}
+
 
 // The operator's `sweep` as a request child runs it (control_sweep.hpp): the
 // command line with the daemon's `-config FILE` already in it, its names and
@@ -2319,6 +3397,7 @@ int cmd_sweep(const std::vector<std::string> &argv) {
     write_fd(STDERR_FILENO, err);
     return run.code;
 }
+
 
 } // namespace
 
@@ -2348,7 +3427,15 @@ int request_main(int argc, char **argv) {
         write_fd(STDERR_FILENO, cfg->error_record.empty() ? cfg->error + "\n" : cfg->error_record);
         return kExitFailure;
     }
-    g_log_cfg = &*cfg;
+    // main.go keeps setupLogging on its discard logger for every read-only
+    // command. logs -full-argv enables its audit sink in cmd_logs because
+    // revealing argv is itself an audited disclosure.
+    g_log_cfg = nullptr;
+    const bool read_only = command == "status" || command == "ps" || command == "list" ||
+                           command == "head" || command == "config" || command == "logs";
+    if (!read_only) {
+        g_log_cfg = &*cfg;
+    }
     g_request_id = sysx::get_env(control::kRequestEnv);
     g_invocation = control::new_request_id();
     g_op = command;
@@ -2409,7 +3496,6 @@ bool domain_command(std::string_view name) {
 // the document is complete enough to run a command. The flow below is one
 // sequence: load_config raises the whole floor on top of it, and
 // load_config_or_refusal returns it with the loader's own refusal inside.
-namespace {
 struct Filled {
     EngineConfig cfg;
     /// Every field a request needs (the paths, the thresholds) was present and
@@ -2427,6 +3513,7 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     cfg.view = json_string(parsed.field("view"));
     cfg.projects = json_string(parsed.field("projects"));
     cfg.log_file = json_string(parsed.field("log_file"));
+    cfg.previous_log_file = json_string(parsed.field("previous_log_file"));
     cfg.user_quota = json_string(parsed.field("user_quota"));
     const int64_t min_free = json_int(parsed.field("min_free_bytes"), 0);
     const int64_t max_backend = json_int(parsed.field("max_backend_bytes"), 0);
@@ -2458,7 +3545,7 @@ Filled fill_config(const json::Value &parsed, std::string path) {
         return field == nullptr || field->kind() == json::Value::Kind::Int;
     };
     bool complete = true;
-    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "user_quota"}) {
+    for (const char *name : {"root", "socket", "state", "view", "projects", "log_file", "previous_log_file", "user_quota"}) {
         complete = complete && string_field(name);
     }
     for (const char *name : {"min_free_bytes", "max_backend_bytes", "log_max_bytes", "log_keep"}) {
@@ -2473,7 +3560,6 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     return Filled{std::move(cfg), complete};
 }
 
-} // namespace
 
 std::expected<EngineConfig, std::string> load_config(std::string path) {
     bool missing = false;

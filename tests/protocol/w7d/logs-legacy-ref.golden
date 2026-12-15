@@ -1,0 +1,13 @@
+argv: logs 0123456789ab
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 00000000000a
+reply.exit: 0
+reply.error: 
+stdout: |
+  {"argv":{"args":0,"command":"exec","ref":"000000000001"},"msg":"client request started","op":"daemon","request":"0123456789ab","time":"t-old"}
+  {"argv":{"args":0,"command":"exec","ref":"000000000001"},"level":"INFO","msg":"ran echo \u003carg\u003e now","request":"0123456789ab","time":"t1"}
+  # the command's output went to the client and is not retained
+stderr: |
+  workspaced: request 00000000000a (explain: workspaced explain 00000000000a)

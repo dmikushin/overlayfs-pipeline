@@ -332,6 +332,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_RESTORE_CHILD=\"$<TARGET_FILE:wscore_restore_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
+    "WS_W7D_FIXTURE_ROOT=\"/home/marcusmae/scratch/wst/w7d/serv\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_ENGINE_TESTDATA=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata\""
     "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""

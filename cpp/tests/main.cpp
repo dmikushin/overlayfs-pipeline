@@ -113,7 +113,10 @@ int helper_main(int argc, char **argv) {
         const int every = std::stoi(argv[4]);
         const auto wait = std::chrono::milliseconds(std::stoll(argv[5]));
         for (int i = 0; i < count; ++i) {
-            if (!ws::count_admission(argv[2], every, wait)) {
+            auto admitted = ws::count_admission(argv[2], every, wait);
+            if (!admitted) {
+                std::fprintf(stderr, "admission %d/%d refused: %s\n", i + 1, count,
+                             admitted.error().to_string().c_str());
                 return 1;
             }
         }
