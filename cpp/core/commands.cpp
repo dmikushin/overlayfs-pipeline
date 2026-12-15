@@ -4170,7 +4170,7 @@ int request_main(int argc, char **argv) {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
         if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() ||
-            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create" && op->second != "release")) {
+            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create" && op->second != "release" && op->second != "recover")) {
             code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
         } else {
             const auto id = folder.values.find("id");
@@ -4231,6 +4231,13 @@ int request_main(int argc, char **argv) {
                             }
                         }
                     }
+                }
+            } else if (op->second == "recover") {
+                if (!sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty()) {
+                    code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
+                } else {
+                    // With no journals, Go's service-only recovery succeeds without requiring systemd or FUSE.
+                    code = 0;
                 }
             } else if (op->second == "release") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};

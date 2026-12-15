@@ -65,7 +65,8 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
         const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent || ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) ::_exit(127);
         ::clearenv(); ::setenv("PATH", "/usr/bin:/bin", 1);
-        if (std::find(command.begin(), command.end(), "foreign") != command.end()) {
+        if (std::find(command.begin(), command.end(), "foreign") != command.end() ||
+            std::find(command.begin(), command.end(), "peer") != command.end()) {
             ::setenv("BUILD_SNAPSHOTTER_PEER_PID", std::to_string(parent).c_str(), 1);
             ::setenv("BUILD_SNAPSHOTTER_PEER_UID", std::to_string(::geteuid() + 2).c_str(), 1);
         }
@@ -92,11 +93,14 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
         {"create-exists", {"-op", "create", "-project", "p", "-id", "leased"}},
         {"release-missing", {"-op", "release", "-id", "missing"}},
         {"release-wrong-owner", {"-op", "release", "-id", "foreign"}},
+        {"recover-empty", {"-op", "recover"}},
+        {"recover-peer-refused", {"-op", "recover", "-id", "peer"}},
     };
     const std::string create_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-create-refusals.golden");
     const std::string release_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-release-refusals.golden");
+    const std::string recover_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-recover-refusals.golden");
     for (const auto &[name, command] : cases) {
-        const std::string &want = name.starts_with("release-") ? release_want : create_want;
+        const std::string &want = name.starts_with("release-") ? release_want : name.starts_with("recover-") ? recover_want : create_want;
         ws::test::TempDir dir;
         const Result run = folder_refusal(dir, command);
         const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
@@ -106,7 +110,7 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
             EXPECT_NE(run.out.find("leased leased by pid " + std::to_string(::getpid())), std::string::npos)
                 << name << " Go golden:\n" << want << "C++ result:\n" << actual;
         } else {
-            EXPECT_EQ(actual.find("exit=2\n"), 0u) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+            EXPECT_EQ(actual.find(name == "recover-empty" ? "exit=0\n" : "exit=2\n"), 0u) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
             EXPECT_TRUE(run.out.empty()) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
         }
         const std::string marker = name == "lease-no-pid" ? "folder lease missing needs -pid" :
@@ -115,9 +119,12 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
                                    name == "create-bad-id" ? "folder id \\\"Bad_Name\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" :
                                    name == "create-exists" ? "folder leased exists" :
                                    name == "release-wrong-owner" ? "folder foreign belongs to uid " + std::to_string(::geteuid() + 1) + ", not to the caller (uid " + std::to_string(::geteuid() + 2) + ")" :
+                                   name == "recover-peer-refused" ? "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick" :
                                    "folder missing does not exist";
         EXPECT_NE(want.find("[" + name + "]"), std::string::npos) << name;
-        EXPECT_NE(fold(run.err).find(marker), std::string::npos) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+        if (name != "recover-empty") {
+            EXPECT_NE(fold(run.err).find(marker), std::string::npos) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
+        }
     }
 }
 
