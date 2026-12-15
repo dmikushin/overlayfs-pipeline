@@ -358,6 +358,16 @@ TEST(GcSweep, FolderViewRecordIsARootAndUnmanagedTransientsKeepThemselves) {
     auto swept = run_sweep(s.config(), {"root"});
     ASSERT_TRUE(swept) << (swept ? "" : swept.error().to_string());
     EXPECT_EQ(swept->removed, 1) << "the dead build's transient";
+    ASSERT_EQ(swept->logs.size(), 4u);
+    EXPECT_EQ(swept->logs[0].level, "WARN");
+    EXPECT_EQ(swept->logs[0].msg, "unmanaged non-committed snapshot kept");
+    ASSERT_EQ(swept->logs[0].attrs.size(), 2u);
+    EXPECT_EQ(swept->logs[0].attrs[0].key, "snapshot");
+    EXPECT_EQ(swept->logs[0].attrs[0].text, "stray-active");
+    EXPECT_EQ(swept->logs[0].attrs[0].kind, ws::GcSweepAttr::Kind::String);
+    EXPECT_EQ(swept->logs[0].attrs[1].key, "kind");
+    EXPECT_EQ(swept->logs[0].attrs[1].text, "Active");
+    EXPECT_EQ(swept->logs[0].attrs[1].kind, ws::GcSweepAttr::Kind::String);
     auto after = open_store(s.root);
     EXPECT_EQ(names_of(after), (std::vector<std::string>{"root", "stray-active", "view-1"}));
 }
