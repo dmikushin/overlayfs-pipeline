@@ -139,11 +139,8 @@ struct JobCgroups {
 JobCgroups setup_job_cgroups();
 std::expected<void, std::string> limit_daemon_leaf(const std::string &service, uint64_t limit);
 
-/// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the
-/// store and its quota, the folder records' directory, the delegated service,
-/// setupJobCgroups' refusal (read under inputs.cgroup_paths, the cgroup root a
-/// caller may stand in for /sys/fs/cgroup) and the document's
-/// service_memory_max_bytes.
+/// startSpaceLoop's inputs (spaceloop.go:1039-1079): engine paths, store
+/// quota, folder records, and the daemon setup result supplied by daemon start.
 ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgroups);
 
 /// startSpaceLoop (spaceloop.go:1039): publish once, then run the ticker until

@@ -4158,14 +4158,16 @@ JobCgroups setup_job_cgroups() {
         return std::string(bytes->begin(), bytes->end());
     };
     const auto write = [&](const std::string &path, std::string_view bytes) -> std::expected<void, std::string> {
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        // cgroup pseudo-files already exist. This preserves Go's PathError
+        // operation and avoids manufacturing a regular file in a bad tree.
+        const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC);
         if (fd < 0) {
             return std::unexpected(path_error("open", path, errno));
         }
         const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
         const int error = errno;
         ::close(fd);
-        if (wrote < 0) {
+        if (wrote != static_cast<ssize_t>(bytes.size())) {
             return std::unexpected(path_error("write", path, error));
         }
         return {};
@@ -4200,9 +4202,8 @@ JobCgroups setup_job_cgroups() {
     }
     if (service == own) {
         const std::string leaf = join_path(service, "daemon");
-        std::error_code mkdir_error;
-        if (!std::filesystem::create_directory(leaf, mkdir_error) && mkdir_error) {
-            return failing("mkdir " + leaf + ": " + go_errno_text(mkdir_error.value()));
+        if (::mkdir(leaf.c_str(), 0755) != 0 && errno != EEXIST) {
+            return failing(path_error("mkdir", leaf, errno));
         }
         auto moved = write(join_path(leaf, "cgroup.procs"), std::to_string(::getpid()));
         if (!moved) {
@@ -4231,32 +4232,16 @@ std::expected<void, std::string> limit_daemon_leaf(const std::string &service, u
     for (const auto &[name, value] : std::array<std::pair<std::string, std::string>, 2>{{
              {"memory.max", std::to_string(limit)}, {"memory.swap.max", "0"}}}) {
         const std::string path = join_path(leaf, name);
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC);
         if (fd < 0) {
-            return std::unexpected(path + ": " + go_errno_text(errno));
+            return std::unexpected(path + ": open " + path + ": " + go_errno_text(errno));
         }
         const ssize_t written = ::write(fd, value.data(), value.size());
         const int error = errno;
         ::close(fd);
         if (written != static_cast<ssize_t>(value.size())) {
-            return std::unexpected(path + ": " + go_errno_text(error));
+            return std::unexpected(path + ": write " + path + ": " + go_errno_text(error));
         }
-    }
-    return {};
-}
-
-std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg, const JobCgroups &cgroups) {
-    // startSpaceLoop: the ledger's folders, one sample of the engine's
-    // filesystems and the host, and the view written to <state>/space.json,
-    // which status reads back. The daemon then starts the loop goroutine, which
-    // waits one interval before its first iteration: this call is
-    // startSpaceLoop's own sample and publish, not the first tick.
-    SpaceLoopInputs inputs = space_loop_inputs(cfg, cgroups);
-    SpaceLoopState state = space_loop_start(inputs, Sampler::on_this_host());
-    auto once = space_loop_once(state, inputs, Sampler::on_this_host(), join_path(cfg.state, "space.json"));
-    if (!once) {
-        // publish logs its write failure and the daemon goes on (Go).
-        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
     }
     return {};
 }

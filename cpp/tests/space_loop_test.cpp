@@ -433,10 +433,9 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
 // startSpaceLoop on the same fixture (probe/w9g, a copy of internal/engine in
 // ~/scratch/wst/w9g/probe, never the repository).
 //
-// Nothing here is an entry point of the port made for this test: the fixture
-// host stands in the paths a caller sets -- SpaceLoopInputs::cgroup_paths for
-// setupJobCgroups' check, and the sampler's EnginePaths (what the daemon
-// leaves at Go's literals). The C++ side runs in a private mount namespace
+// Nothing here is an entry point of the port made for this test: the sampler's
+// EnginePaths selects the fixture host values after the daemon supplied its
+// actual cgroup setup result. The C++ side runs in a private mount namespace
 // where W9G_DATA is mounted at /etc/overlayfs-pipeline-w9g and the fixture's
 // cgroup root at /sys/fs/cgroup -- the same host Go's run sees through
 // W9G_ROOT -- and W9G_REAL_PROC is the real /proc, which Go reads for

@@ -62,9 +62,6 @@ struct SpaceLoopInputs {
     std::string delegation_error;
     /// <state>/folders: startSpaceLoop books every record there that loads.
     std::string folder_state_dir;
-    /// The cgroup tree setupJobCgroups reads. Go names /sys/fs/cgroup; a
-    /// fixture can stand its cgroup tree here.
-    EnginePaths cgroup_paths;
 };
 
 /// What one iteration did with the ledger.

@@ -1341,11 +1341,6 @@ int serve(const ServerOptions &options) {
         return 1;
     }
 
-    // daemon.go:304-310 runs before any child can exist. The setup result is
-    // retained for the initial space view after the config supplies the limit.
-    supervisor::killable_by_oom();
-    const commands::JobCgroups cgroups = commands::setup_job_cgroups();
-
     // Go's daemon loads the document before it creates its control listener.
     // Any loader refusal is one stderr slog record and exit 1, so no socket is
     // ever bound for a configuration validate rejects. A document rewritten
@@ -1359,6 +1354,11 @@ int serve(const ServerOptions &options) {
         }
         serving_config = std::move(*cfg);
     }
+
+    // daemon.go calls setupJobCgroups only after the Config is available; a
+    // configuration refusal therefore never moves the process.
+    supervisor::killable_by_oom();
+    const commands::JobCgroups cgroups = commands::setup_job_cgroups();
     if (serving_config) {
         if (cgroups.error.empty()) {
             if (auto capped = commands::limit_daemon_leaf(cgroups.service, serving_config->service_memory_max_bytes); !capped) {

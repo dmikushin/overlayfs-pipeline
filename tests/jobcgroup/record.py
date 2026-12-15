@@ -87,7 +87,10 @@ def main():
                 sys.stderr.write(built.stderr); sys.stderr.write(built.stdout); return built.returncode
             scope = ["systemd-run", "--user", "--scope", "--quiet", f"--unit=jobcgroup-record-{uuid.uuid4().hex[:12]}"]
             if a.delegate: scope += ["-p", "Delegate=yes"]
-            r = run(scope + [str(binary), "-test.run=^TestJobCgroupRecorder$", "-test.count=1"], env)
+            # engine TestMain otherwise re-execs the test binary into its own
+            # MemoryMax=8G scope, escaping the scope this recorder created.
+            r = run(scope + [str(binary), "-test.run=^TestJobCgroupRecorder$", "-test.count=1"],
+                    env | {"BS_TEST_MEMORY_CAPPED": "1"})
     else:
         if not a.cpp_test: p.error("--cpp-test is required for C++")
         scope = ["systemd-run", "--user", "--scope", "--quiet", f"--unit=jobcgroup-record-{uuid.uuid4().hex[:12]}"]

@@ -81,6 +81,16 @@ TEST(JobCgroup, HostDeltaMatchesGoGolden) {
         const std::string cpp_name = std::string(name) == "go" ? "cpp" : "cpp-deleg";
         const ws::json::Value cpp = parse_record(host + cpp_name + ".json");
         EXPECT_EQ(masked_delta(cpp), masked_delta(go)) << name;
+        const ws::json::Value *go_error = go.field("error");
+        const ws::json::Value *cpp_error = cpp.field("error");
+        ASSERT_NE(go_error, nullptr) << name;
+        ASSERT_NE(cpp_error, nullptr) << name;
+        EXPECT_EQ(cpp_error->dump(), go_error->dump()) << name;
+        const ws::json::Value *go_files = go.field("files");
+        const ws::json::Value *cpp_files = cpp.field("files");
+        ASSERT_NE(go_files, nullptr) << name;
+        ASSERT_NE(cpp_files, nullptr) << name;
+        EXPECT_EQ(cpp_files->dump(), go_files->dump()) << name;
     }
 }
 
