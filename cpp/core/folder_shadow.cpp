@@ -7,6 +7,8 @@
 
 #include "core/folder_shadow.hpp"
 
+#include "core/folder_gitstate.hpp"
+#include "core/audit.hpp"
 #include "core/child_env.hpp"
 #include "core/sysx.hpp"
 #include "core/folder_overlay.hpp"
@@ -1212,6 +1214,57 @@ std::uint64_t shadow_cap_of(const FolderRecord &folder) {
 
 const std::vector<ShadowGitCall> &last_shadow_git_calls() { return g_trace; }
 
+std::string folder_shadow_job_json(const ShadowJobReport &report) {
+    if (!report.waiting.empty()) {
+        return json::Value::object({{"waiting", json::Value::string(report.waiting)}}).dump() + "\n";
+    }
+    const ShadowReport &shadow = report.shadow;
+    std::vector<std::pair<std::string, json::Value>> fields;
+    fields.emplace_back("mode", json::Value::string(shadow.mode));
+    fields.emplace_back("head", json::Value::string(shadow.head));
+    fields.emplace_back("head_tree", json::Value::string(shadow.head_tree));
+    fields.emplace_back("index_tree", json::Value::string(shadow.index_tree));
+    fields.emplace_back("w_tree", json::Value::string(shadow.w_tree));
+    fields.emplace_back("clean", json::Value::boolean(shadow.clean));
+    fields.emplace_back("ignored_work", json::Value::strings(shadow.ignored_work));
+    fields.emplace_back("ignored_work_not_stored", json::Value::strings(shadow.ignored_work_not_stored));
+    fields.emplace_back("ignored_build", json::Value::integer(shadow.ignored_build));
+    std::vector<std::pair<std::string, json::Value>> modes;
+    for (const auto &[path, mode] : shadow.modes) {
+        modes.emplace_back(path, json::Value::string(mode));
+    }
+    std::sort(modes.begin(), modes.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    fields.emplace_back("modes", json::Value::object(std::move(modes)));
+    if (!shadow.commit.empty()) {
+        fields.emplace_back("commit", json::Value::string(shadow.commit));
+    }
+    fields.emplace_back("unchanged", json::Value::boolean(shadow.unchanged));
+    if (!shadow.taken.empty()) {
+        fields.emplace_back("taken", json::Value::string(shadow.taken));
+    }
+    if (!report.waiting.empty()) {
+        fields.emplace_back("waiting", json::Value::string(report.waiting));
+    }
+    fields.emplace_back("seconds", json::Value::number(json_float_text(shadow.seconds)));
+    if (!report.git_work.empty()) {
+        fields.emplace_back("git_work", json::Value::strings(report.git_work));
+    }
+    if (!report.gitstate.empty()) {
+        fields.emplace_back("gitstate", json::Value::string(report.gitstate));
+    }
+    if (report.refused) {
+        fields.emplace_back("refused", json::Value::object({
+            {"bytes", json::Value::number(std::to_string(report.refusal.bytes))},
+            {"cap", json::Value::number(std::to_string(report.refusal.cap))},
+            {"after", json::Value::number(std::to_string(report.refusal.after))},
+        }));
+    }
+    fields.emplace_back("shadow_bytes", json::Value::number(std::to_string(report.shadow_bytes)));
+    fields.emplace_back("shadow_cap", json::Value::number(std::to_string(report.shadow_cap)));
+    std::sort(fields.begin(), fields.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    return json::Value::object(std::move(fields)).dump() + "\n";
+}
+
 std::expected<ShadowReport, IoError> run_shadow(const ShadowRun &run) {
     {
         std::lock_guard<std::mutex> lock(g_trace_mu);
@@ -1302,22 +1355,20 @@ std::expected<ShadowJobReport, IoError> folder_shadow_job(const ShadowRun &run, 
         job.waiting = rep->waiting;
         return job;
     }
-    if (git_state) {
-        auto gs = git_state(run.folder, run.fuse_bin);
-        if (!gs) {
-            return std::unexpected(err_text("folder " + run.folder.id + ": git state: " + gs.error().to_string()));
-        }
-        if (!gs->waiting.empty()) {
-            auto reset = reset_refs(run.folder, repo, before);
-            if (!reset) {
-                return std::unexpected(reset.error());
-            }
-            job.waiting = gs->waiting;
-            return job;
-        }
-        job.git_work = gs->work;
-        job.gitstate = gs->commit;
+    auto gs = git_state ? git_state(run.folder, run.fuse_bin) : folder_git_state(run.folder, run.fuse_bin);
+    if (!gs) {
+        return std::unexpected(err_text("folder " + run.folder.id + ": git state: " + gs.error().to_string()));
     }
+    if (!gs->waiting.empty()) {
+        auto reset = reset_refs(run.folder, repo, before);
+        if (!reset) {
+            return std::unexpected(reset.error());
+        }
+        job.waiting = gs->waiting;
+        return job;
+    }
+    job.git_work = gs->work;
+    job.gitstate = gs->commit;
     if (!rep->head.empty()) {
         auto head_ref = shadow_git(repo, {"update-ref", std::string(kShadowHeadRef) + run.folder.id, rep->head});
         if (!head_ref) {

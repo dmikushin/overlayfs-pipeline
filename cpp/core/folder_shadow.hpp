@@ -124,10 +124,15 @@ const std::vector<ShadowGitCall> &last_shadow_git_calls();
 /// A waiting folder writes no shadow ref.
 std::expected<ShadowReport, IoError> run_shadow(const ShadowRun &run);
 
-/// folderShadowJob. git_state null skips the git-state commit (the caller owns
-/// folderGitState). The cap, the head ref, the rollback and the collection
-/// are this function.
+/// folderShadowJob. With no test callback, it runs folder_git_state after the
+/// tree shadow as Go's folderShadowJob does. A callback exists only for unit
+/// tests of the job's rollback and cap handling. The cap, head ref, rollback
+/// and collection are this function.
 std::expected<ShadowJobReport, IoError> folder_shadow_job(const ShadowRun &run, const GitStateFn &git_state = {});
+
+/// The exact JSON report folderShadowJob writes: field order and omission
+/// follow Go's report map and encoding/json result.
+std::string folder_shadow_job_json(const ShadowJobReport &report);
 
 /// The commit, the record (message JSON, "taken" kept) and the commit's own
 /// tree of refs/overlayfs-pipeline/shadow/<id>, or an error naming why it

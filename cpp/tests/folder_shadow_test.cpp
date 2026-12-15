@@ -439,6 +439,30 @@ TEST(FolderShadow, MatchesRecordedGolden) {
 
 // Go's upperFiles keeps a fifo (folder_rechain_go.go:346-357). W4G's
 // upper_files must do the same; a private copy used to drop it.
+TEST(FolderShadow, JobReportJsonMatchesGoMapOrderingAndOmitEmpty) {
+    ws::ShadowJobReport report;
+    report.shadow.mode = "shadow";
+    report.shadow.head = "head";
+    report.shadow.head_tree = "head-tree";
+    report.shadow.index_tree = "index-tree";
+    report.shadow.w_tree = "work-tree";
+    report.shadow.clean = true;
+    report.shadow.ignored_work = {"ignored"};
+    report.shadow.ignored_work_not_stored = {"outside"};
+    report.shadow.ignored_build = 3;
+    report.shadow.modes = {{"b", "0644"}, {"a", "0755"}};
+    report.shadow.unchanged = false;
+    report.shadow.seconds = 1.5;
+    report.git_work = {"stash"};
+    report.gitstate = "gitstate";
+    report.shadow_bytes = 42;
+    report.shadow_cap = 64;
+    EXPECT_EQ(ws::folder_shadow_job_json(report),
+              "{\"clean\":true,\"git_work\":[\"stash\"],\"gitstate\":\"gitstate\",\"head\":\"head\",\"head_tree\":\"head-tree\",\"ignored_build\":3,\"ignored_work\":[\"ignored\"],\"ignored_work_not_stored\":[\"outside\"],\"index_tree\":\"index-tree\",\"mode\":\"shadow\",\"modes\":{\"a\":\"0755\",\"b\":\"0644\"},\"seconds\":1.5,\"shadow_bytes\":42,\"shadow_cap\":64,\"unchanged\":false,\"w_tree\":\"work-tree\"}\n");
+    report.waiting = "objects missing";
+    EXPECT_EQ(ws::folder_shadow_job_json(report), "{\"waiting\":\"objects missing\"}\n");
+}
+
 TEST(FolderShadow, UpperFilesKeepsAFifo) {
     ws::test::TempDir dir;
     const std::string upper = dir.path() + "/upper";
