@@ -58,6 +58,9 @@ Result invoke(const std::vector<std::string> &words, const char *cwd = nullptr) 
     ::close(out[1]);
     ::close(err[1]);
     Result result{-1, {}, {}};
+    for (int fd : {out[0], err[0]}) {
+        ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    }
     pollfd fds[] = {{out[0], POLLIN | POLLHUP, 0}, {err[0], POLLIN | POLLHUP, 0}};
     int open = 2;
     char buffer[4096];
@@ -69,13 +72,18 @@ Result invoke(const std::vector<std::string> &words, const char *cwd = nullptr) 
             if (fd.fd < 0 || (fd.revents & (POLLIN | POLLHUP)) == 0) {
                 continue;
             }
-            const ssize_t n = ::read(fd.fd, buffer, sizeof(buffer));
-            if (n > 0) {
-                (fd.fd == out[0] ? result.out : result.err).append(buffer, static_cast<std::size_t>(n));
-            } else if (n == 0 || errno != EINTR) {
-                ::close(fd.fd);
-                fd.fd = -1;
-                --open;
+            for (;;) {
+                const ssize_t n = ::read(fd.fd, buffer, sizeof(buffer));
+                if (n > 0) {
+                    (fd.fd == out[0] ? result.out : result.err).append(buffer, static_cast<std::size_t>(n));
+                    continue;
+                }
+                if (n == 0) {
+                    ::close(fd.fd);
+                    fd.fd = -1;
+                    --open;
+                }
+                break;
             }
         }
     }
