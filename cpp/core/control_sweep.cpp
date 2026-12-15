@@ -501,7 +501,15 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
             std::vector<Attr> attrs;
             attrs.reserve(record.attrs.size());
             for (const auto &[key, value] : record.attrs) {
-                attrs.push_back(Attr::str(key, value));
+                if (key == "apply") {
+                    attrs.push_back(Attr::boolean(key, value == "true"));
+                } else if (key == "kept" || key == "eligible" || key == "removed" || key == "failed" ||
+                           key == "left" || key == "leases_removed" || key == "count" ||
+                           key == "sweep_timeout_seconds") {
+                    attrs.push_back(Attr::integer(key, std::stoll(value)));
+                } else {
+                    attrs.push_back(Attr::str(key, value));
+                }
             }
             audit->record(level, record.msg, std::move(attrs));
         }
