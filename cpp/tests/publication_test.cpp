@@ -67,7 +67,7 @@ TEST(Publication, BuildExecGateMatchesGoRefusalsAndHandoff) {
     const std::string log = dir("gate.log");
     ws::test::Exec usage(WS_CONTROL, {"build-exec-gate"}, {}, ws::test::ExecEnv::Inherit, log);
     EXPECT_EQ(usage.wait(), 2);
-    EXPECT_EQ(ws::test::read_file(log), "build-exec-gate -- COMMAND [ARG...]\n");
+    EXPECT_NE(ws::test::read_file(log).find("level=ERROR msg=\"build-exec-gate -- COMMAND [ARG...]\" component=workspaced exit=2\n"), std::string::npos);
 
     int gate[2];
     ASSERT_EQ(::pipe2(gate, O_CLOEXEC), 0);
@@ -75,7 +75,9 @@ TEST(Publication, BuildExecGateMatchesGoRefusalsAndHandoff) {
     ASSERT_NE(closed, -1);
     if (closed == 0) {
         ::close(gate[1]);
-        if (::dup2(gate[0], 3) < 0) ::_exit(127);
+        const int error = ::open(log.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+        if (error < 0 || ::dup2(error, STDERR_FILENO) < 0 || ::dup2(gate[0], 3) < 0) ::_exit(127);
+        ::close(error);
         ::close(gate[0]);
         const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", "/bin/true", nullptr};
         ::execv(WS_CONTROL, const_cast<char **>(argv));
@@ -93,7 +95,9 @@ TEST(Publication, BuildExecGateMatchesGoRefusalsAndHandoff) {
     ASSERT_NE(opened, -1);
     if (opened == 0) {
         ::close(gate[1]);
-        if (::dup2(gate[0], 3) < 0) ::_exit(127);
+        const int error = ::open(log.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+        if (error < 0 || ::dup2(error, STDERR_FILENO) < 0 || ::dup2(gate[0], 3) < 0) ::_exit(127);
+        ::close(error);
         ::close(gate[0]);
         const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", "/bin/true", nullptr};
         ::execv(WS_CONTROL, const_cast<char **>(argv));
@@ -105,6 +109,44 @@ TEST(Publication, BuildExecGateMatchesGoRefusalsAndHandoff) {
     ASSERT_EQ(::waitpid(opened, &status, 0), opened);
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    const std::string denied = dir("g");
+    const std::string no_shebang = dir("noshebang");
+    ::unlink(denied.c_str());
+    const int denied_fd = ::open(denied.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0600);
+    ASSERT_GE(denied_fd, 0);
+    ASSERT_EQ(::close(denied_fd), 0);
+    const int script = ::open(no_shebang.c_str(), O_CREAT | O_WRONLY, 0700);
+    ASSERT_GE(script, 0);
+    ASSERT_EQ(::write(script, "no interpreter\n", 15), 15);
+    ASSERT_EQ(::close(script), 0);
+    const auto run_failure = [&](const char *command) {
+        ASSERT_EQ(::pipe2(gate, O_CLOEXEC), 0);
+        const pid_t child = ::fork();
+        ASSERT_NE(child, -1);
+        if (child == 0) {
+            ::close(gate[1]);
+            const int error = ::open(log.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+            if (error < 0 || ::dup2(error, STDERR_FILENO) < 0 || ::dup2(gate[0], 3) < 0 || ::chdir(dir.path().c_str()) != 0) ::_exit(127);
+            ::close(error);
+            const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", command, nullptr};
+            ::execv(WS_CONTROL, const_cast<char **>(argv));
+            ::_exit(127);
+        }
+        ::close(gate[0]);
+        ASSERT_EQ(::write(gate[1], "x", 1), 1);
+        ::close(gate[1]);
+        ASSERT_EQ(::waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 1);
+    };
+    run_failure("does-not-exist");
+    run_failure("./g");
+    run_failure("./noshebang");
+    const std::string records = ws::test::read_file(log);
+    EXPECT_NE(records.find("msg=\"exec: \\\"does-not-exist\\\": executable file not found in $PATH\" component=workspaced exit=1"), std::string::npos);
+    EXPECT_NE(records.find("msg=\"exec: \\\"./g\\\": permission denied\" component=workspaced exit=1"), std::string::npos) << records;
+    EXPECT_NE(records.find("msg=\"exec format error\" component=workspaced exit=1"), std::string::npos);
 }
 
 TEST(Publication, CheckSnapshotNameMatchesGoProbe) {
