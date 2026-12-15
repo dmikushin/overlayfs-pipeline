@@ -61,6 +61,7 @@ struct EngineConfig {
     /// refuses (a document the loader refuses does not run the pass).
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
+    int cleanup_timeout_seconds = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;
@@ -84,18 +85,30 @@ bool domain_command(std::string_view name);
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
 
-/// load_config without the raised floor, for a caller that must not lose the
-/// document: a file that does not parse, and a document validate refuses,
-/// become EngineConfig::error with the other fields still read; only a file
-/// that cannot be read is an error.
-std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path);
-
 /// What the Go daemon writes before it serves: daemon.json, the reserve pool
 /// (fillReserve: counter and four spares), an empty snapshot store, the lease
 /// directory, and a space view so status can copy daemon_memory_max out.
 /// The sampler loop is not this slice; the view is the ledger's published
 /// document with a zero sample, which is enough for the keys status copies.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
+
+/// The operator and client commands this slice added to main.go's dispatch:
+/// pause, resume, generation, project, check-state and journal-points. Each
+/// takes the words after the command name as the Go flag set takes them (the
+/// flag package's messages and `--` on stderr), and returns the process exit
+/// code. All but journal-points read the config named by -config or
+/// $BUILD_SNAPSHOTTER_CONFIG.
+int run_pause(const std::vector<std::string> &args);
+int run_resume(const std::vector<std::string> &args);
+int run_generation(const std::vector<std::string> &args);
+int run_project(const std::vector<std::string> &args);
+int run_check_state(const std::vector<std::string> &args);
+int run_journal_points(const std::vector<std::string> &args);
+
+/// `init`: the flag set of config.go initPipeline with every Config default,
+/// the private directories it makes, and one JSON object written atomically.
+/// Returns the process exit code.
+int run_init(const std::vector<std::string> &args);
 
 /// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the
 /// store and its quota, the folder records' directory, the delegated service,

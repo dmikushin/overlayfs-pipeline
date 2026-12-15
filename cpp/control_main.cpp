@@ -6,10 +6,12 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/quota.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -31,6 +33,38 @@ int main(int argc, char **argv) {
         }
         if (mode == "--request") {
             return ws::commands::request_main(argc, argv);
+        }
+        // main.go's dispatch of the operator and client commands this slice
+        // adds. Each word after the command is the flag set's (flags start at
+        // argv[2]; a word that is not a flag ends the flags). journal-points
+        // and init are read before any flag set (main.go:264, :286).
+        std::vector<std::string> args;
+        for (int i = 2; i < argc; ++i) {
+            args.emplace_back(argv[i]);
+        }
+        if (mode == "check-quota-mount") {
+            return ws::check_quota_mount_main(args);
+        }
+        if (mode == "pause") {
+            return ws::commands::run_pause(args);
+        }
+        if (mode == "resume") {
+            return ws::commands::run_resume(args);
+        }
+        if (mode == "generation") {
+            return ws::commands::run_generation(args);
+        }
+        if (mode == "project") {
+            return ws::commands::run_project(args);
+        }
+        if (mode == "check-state") {
+            return ws::commands::run_check_state(args);
+        }
+        if (mode == "journal-points") {
+            return ws::commands::run_journal_points(args);
+        }
+        if (mode == "init") {
+            return ws::commands::run_init(args);
         }
     }
     ws::control::ServerOptions options;

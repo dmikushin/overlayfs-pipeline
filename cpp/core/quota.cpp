@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/stdfs.hpp"
@@ -126,7 +127,15 @@ std::expected<std::string, int> open_read(std::string_view path) {
 } // namespace
 
 std::string go_error_text(std::string_view what, int errno_value) {
-    return std::string(what) + ": " + ovl::sys::stdfs::io_error_text(errno_value);
+    std::string text = ovl::sys::stdfs::io_error_text(errno_value);
+    const std::string suffix = " (os error " + std::to_string(errno_value) + ")";
+    if (text.ends_with(suffix)) {
+        text.erase(text.size() - suffix.size());
+    }
+    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
+        text[0] = static_cast<char>(text[0] - 'A' + 'a');
+    }
+    return std::string(what) + ": " + text;
 }
 
 std::expected<bool, std::string> quota_in_mountinfo(std::string_view data, std::string_view id) {
@@ -283,6 +292,113 @@ std::string quota_state(std::string_view root, const QuotaReads &reads) {
                " (the unit applies it with setquota at start)";
     }
     return format_float_f(static_cast<double>(limit) / static_cast<double>(uint64_t{1} << 30)) + " GiB";
+}
+
+namespace {
+
+std::string bare_errno(int error) {
+    std::string text = ovl::sys::stdfs::io_error_text(error);
+    const std::string suffix = " (os error " + std::to_string(error) + ")";
+    if (text.ends_with(suffix)) {
+        text.erase(text.size() - suffix.size());
+    }
+    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
+        text[0] = static_cast<char>(text[0] - 'A' + 'a');
+    }
+    return text;
+}
+
+std::expected<std::string, std::string> fstab_with_quota(std::string_view path) {
+    auto stx = ovl::sys::statx(AT_FDCWD, path, 0, STATX_MNT_ID);
+    if (!stx) {
+        return std::unexpected(bare_errno(stx.error().err));
+    }
+    const std::expected<std::string, int> data = open_read("/proc/self/mountinfo");
+    if (!data) {
+        return std::unexpected(go_error_text("open /proc/self/mountinfo", data.error()));
+    }
+    const std::string id = format_u64(stx->stx_mnt_id);
+    for (const std::string_view line : split_lines(*data)) {
+        const std::vector<std::string_view> f = fields(line);
+        if (f.size() < 10 || f[0] != id) {
+            continue;
+        }
+        std::size_t sep = f.size();
+        for (std::size_t i = 6; i < f.size(); ++i) {
+            if (f[i] == "-") {
+                sep = i;
+                break;
+            }
+        }
+        if (sep == f.size() || sep + 3 >= f.size()) {
+            return std::unexpected("malformed mountinfo line \"" + std::string(line) + "\"");
+        }
+        const std::string mount_options = std::string(f[5]) + "," + std::string(f[sep + 3]);
+        std::vector<std::string_view> options;
+        for (const std::string_view opt : split_commas(mount_options)) {
+            if (opt != "" && opt != "rw" && std::find(options.begin(), options.end(), opt) == options.end()) {
+                options.push_back(opt);
+            }
+        }
+        options.push_back("usrquota");
+        std::string joined;
+        for (std::size_t i = 0; i < options.size(); ++i) {
+            if (i != 0) {
+                joined.push_back(',');
+            }
+            joined += options[i];
+        }
+        return std::string(f[sep + 2]) + " " + std::string(f[4]) + " " + std::string(f[sep + 1]) + " " + joined +
+               " 0 0";
+    }
+    return std::unexpected("mount id " + id + " not found in /proc/self/mountinfo");
+}
+
+} // namespace
+
+int check_quota_mount_main(const std::vector<std::string> &args) {
+    if (args.size() != 1) {
+        std::fputs(slog_text_line("check-quota-mount PATH",
+                                  {{"component", "workspaced"}, {"exit", "2"}})
+                       .c_str(),
+                   stderr);
+        return 2;
+    }
+    const std::string &path = args[0];
+    const auto enabled = mount_has_quota(path, "/proc/self/mountinfo", QuotaReads{});
+    if (!enabled) {
+        std::string reason = enabled.error();
+        const std::string statx_prefix = "statx " + path + ": ";
+        if (reason.starts_with(statx_prefix)) {
+            reason.erase(0, statx_prefix.size());
+        }
+        std::fputs(slog_text_line("check-quota-mount: read the mount options of " + path + ": " + reason,
+                                  {{"component", "workspaced"}, {"exit", "1"}})
+                       .c_str(),
+                   stderr);
+        return 1;
+    }
+    if (*enabled) {
+        return 0;
+    }
+    const auto line = fstab_with_quota(path);
+    if (!line) {
+        std::fputs(slog_text_line("check-quota-mount: " + path +
+                                      " is not mounted with usrquota, and its fstab line cannot be derived: " + line.error(),
+                                  {{"component", "workspaced"}, {"exit", "1"}})
+                       .c_str(),
+                   stderr);
+        return 1;
+    }
+    const std::vector<std::string_view> f = fields(*line);
+    const std::string remedy = f.size() > 2 && f[2] == "tmpfs"
+                                    ? "tmpfs cannot enable usrquota by a remount (the kernel refuses), so it must be among the options " + path +
+                                          " is mounted with: put this line in /etc/fstab (or the option in its mount unit's Options=); it takes effect at its next mount, for /dev/shm the next boot (systemd itself mounts /dev/shm with usrquota when the kernel supports tmpfs quotas)"
+                                    : "add this line to /etc/fstab and remount " + path + " (mount -o remount " + path + ")";
+    std::fprintf(stderr,
+                 "check-quota-mount: %s is not mounted with usrquota, so the service's quota cannot be applied (setquota fails) and every build would be refused with 75; %s:\n%s\n",
+                 path.c_str(), remedy.c_str(), line->c_str());
+    return 1;
 }
 
 QuotaReads QuotaReads::on_this_host() {
