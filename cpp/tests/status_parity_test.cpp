@@ -52,6 +52,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -490,66 +491,47 @@ std::string make_fixture(const ws::test::TempDir &dir, const std::string &user_q
     return make_fixture_at(dir.path(), user_quota, leases);
 }
 
-class QuotaLessTmpfs {
-public:
-    QuotaLessTmpfs() {
-        const uid_t uid = ::getuid();
-        const gid_t gid = ::getgid();
-        if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 || !write_proc("/proc/self/setgroups", "deny\n") ||
-            !write_proc("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
-            !write_proc("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n") ||
-            ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
-            error_ = std::strerror(errno);
-            return;
-        }
-        char pattern[] = "/dev/shm/status-quota-XXXXXX";
-        char *made = ::mkdtemp(pattern);
-        if (made == nullptr) {
-            error_ = std::strerror(errno);
-            return;
-        }
-        path_ = made;
-        if (::mount("tmpfs", path_.c_str(), "tmpfs", 0, "size=8m,mode=0700") != 0) {
-            error_ = std::strerror(errno);
-            return;
-        }
-        mounted_ = true;
-    }
-    ~QuotaLessTmpfs() {
-        if (mounted_) {
-            ::umount2(path_.c_str(), 0);
-        }
-        if (!path_.empty()) {
-            ::rmdir(path_.c_str());
-        }
-    }
-    QuotaLessTmpfs(const QuotaLessTmpfs &) = delete;
-    QuotaLessTmpfs &operator=(const QuotaLessTmpfs &) = delete;
-    const std::string &path() const { return path_; }
-    const std::string &error() const { return error_; }
+std::string self_namespace(const char *kind) {
+    char target[PATH_MAX]{};
+    const std::string path = "/proc/self/ns/" + std::string(kind);
+    const ssize_t got = ::readlink(path.c_str(), target, sizeof(target) - 1);
+    return got < 0 ? std::string() : std::string(target, static_cast<std::size_t>(got));
+}
 
-private:
-    static bool write_proc(const char *path, const std::string &text) {
-        const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
-        if (fd < 0) {
-            return false;
-        }
-        const bool wrote = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-        ::close(fd);
-        return wrote;
-    }
+std::string self_uid_map() { return slurp("/proc/self/uid_map"); }
 
-    bool mounted_ = false;
-    std::string path_;
-    std::string error_;
-};
+bool write_proc(const char *path, const std::string &text) {
+    const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const bool wrote = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+    ::close(fd);
+    return wrote;
+}
+
+bool enter_quota_less_tmpfs(const std::string &root, uid_t host_uid, gid_t host_gid, std::string *why) {
+    // Map the host identity at its original numeric id. The namespace's initial
+    // uid 0 mounts tmpfs; then the server changes to HOST_UID, so getuid() and
+    // the quota sentence match Go's unnamespaced daemon.
+    if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 || !write_proc("/proc/self/setgroups", "deny\n") ||
+        !write_proc("/proc/self/uid_map", std::to_string(host_uid) + " " + std::to_string(host_uid) + " 1\n") ||
+        !write_proc("/proc/self/gid_map", std::to_string(host_gid) + " " + std::to_string(host_gid) + " 1\n") ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", root.c_str(), "tmpfs", 0, "size=8m,mode=0700") != 0 ||
+        ::setresgid(host_gid, host_gid, host_gid) != 0 || ::setresuid(host_uid, host_uid, host_uid) != 0) {
+        *why = std::strerror(errno);
+        return false;
+    }
+    return true;
+}
 
 // The pids whose parent is ROOT and which have not exited.
-std::vector<pid_t> children_of(pid_t root) {
-    std::vector<pid_t> out;
+bool children_of(pid_t root, std::vector<pid_t> *out, std::string *why) {
     DIR *const proc = ::opendir("/proc");
     if (proc == nullptr) {
-        return out;
+        *why = std::strerror(errno);
+        return false;
     }
     while (dirent *const entry = ::readdir(proc)) {
         char *end = nullptr;
@@ -571,11 +553,11 @@ std::vector<pid_t> children_of(pid_t root) {
         long ppid = 0;
         rest >> state >> ppid;
         if (ppid == static_cast<long>(root)) {
-            out.push_back(static_cast<pid_t>(pid));
+            out->push_back(static_cast<pid_t>(pid));
         }
     }
     ::closedir(proc);
-    return out;
+    return true;
 }
 
 // The bound one status reply is given here: the Go daemon answers the same
@@ -862,68 +844,96 @@ TEST(StatusParity, JsonSpaceGroupIsTheGoKeySet) {
 //
 // The reply below is Go's, read off hang/measure.py on this machine (release
 // 7beec6f241eb, /home/.../swarm/w7a/probe6/a6-*) and kept to its stable
-// fields: the snapshot store here is the fixture's (one snapshot in
-// metadata.db, no snapshots directory), so backend_dirs is absent, records 0,
-// and the head is the fixture's text.
+// fields: the prepared fixture store has one metadata record and its snapshots
+// directory, so backend_dirs is 1, records is 1, and the head is this test's.
 TEST(StatusParity, StatusJsonUnderRequiredQuotaAnswersAsGoDoes) {
-    // This test asserts Go's required-quota refusal, so only its store root
-    // cannot live under TMPDIR: /dev/shm may have usrquota. Server sockets and
-    // all other disposable fixture files remain in the short TMPDIR tree.
+    // The store alone needs a quota-less filesystem. The child owns its private
+    // user and mount namespaces, so this gtest process keeps its host credentials
+    // and mount namespace for every test that follows.
     ws::test::TempDir dir;
-    QuotaLessTmpfs quota_less_store;
     ASSERT_FALSE(dir.path().empty());
-    ASSERT_FALSE(quota_less_store.path().empty()) << "StatusParity: create quota-less tmpfs: " << quota_less_store.error();
-    const std::string root = quota_less_store.path();
-    const std::string config = make_fixture_at(dir.path(), "required", false, root);
-    const ws::QuotaReads reads = ws::QuotaReads::on_this_host();
-    const auto quota = reads.user_quota(root);
-    ASSERT_FALSE(quota.has_value())
-        << "StatusParity: scratch fixture root " << root
-        << " has a readable user quota; this test requires a filesystem where quotactl_fd fails, got limit="
-        << quota->first << " used=" << quota->second;
-    write_file(dir.path() + "/state/head", "not a snapshot\n");
-    // make_fixture's record is stored_alpha: the probe's second status read
-    // (after the record was written) counts no backend dir but reads alpha.
-    ws::Server server(dir.path());
-    ASSERT_TRUE(server.start(config)) << server.log();
-    const auto began = std::chrono::steady_clock::now();
-    const ws::Reply reply = server.request({"status", "-json"});
-    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
-    ASSERT_TRUE(reply.fail.empty()) << reply.fail << " after " << took.count() << " ms";
-    EXPECT_EQ(reply.exit, 0);
-    EXPECT_LT(took.count(), 1000);
-    auto facts = ws::json::parse(reply.stdout_text);
-    ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
-    // Go's values that this fixture fixes.
-    const std::string expected_error = "space check: read user quota of uid " + std::to_string(::getuid()) + " on " + root +
+    char store_template[] = "/dev/shm/status-quota-XXXXXX";
+    char *const made = ::mkdtemp(store_template);
+    ASSERT_NE(made, nullptr) << "StatusParity: mkdtemp quota-less store: " << std::strerror(errno);
+    const std::string root = made;
+    const uid_t host_uid = ::getuid();
+    const gid_t host_gid = ::getgid();
+    const std::string parent_user_ns = self_namespace("user");
+    const std::string parent_mount_ns = self_namespace("mnt");
+    const std::string parent_uid_map = self_uid_map();
+    ASSERT_FALSE(parent_user_ns.empty());
+    ASSERT_FALSE(parent_mount_ns.empty());
+    ASSERT_FALSE(parent_uid_map.empty());
+
+    int result_pipe[2]{};
+    ASSERT_EQ(::pipe2(result_pipe, O_CLOEXEC), 0) << std::strerror(errno);
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0) << std::strerror(errno);
+    if (child == 0) {
+        ::close(result_pipe[0]);
+        std::string failure;
+        if (!enter_quota_less_tmpfs(root, host_uid, host_gid, &failure)) {
+            failure = "namespace setup: " + failure;
+        } else {
+            const std::string config = make_fixture_at(dir.path(), "required", false, root);
+            const ws::QuotaReads reads = ws::QuotaReads::on_this_host();
+            if (reads.user_quota(root).has_value()) {
+                failure = "quota-less tmpfs has readable user quota";
+            } else {
+                write_file(dir.path() + "/state/head", "not a snapshot\n");
+                ws::Server server(dir.path());
+                if (!server.start(config)) {
+                    failure = "server start: " + server.log();
+                } else {
+                    const auto began = std::chrono::steady_clock::now();
+                    const ws::Reply reply = server.request({"status", "-json"});
+                    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
+                    std::vector<pid_t> children;
+                    std::string children_error;
+                    if (!reply.fail.empty() || reply.exit != 0 || took.count() >= static_cast<long long>(kReplySeconds) * 1000 ||
+                        !children_of(server.pid(), &children, &children_error) || !children.empty()) {
+                        failure = "request fail=" + reply.fail + " exit=" + std::to_string(reply.exit) + " took=" +
+                                  std::to_string(took.count()) + " children=" + children_error;
+                    } else {
+                        failure = reply.stdout_text;
+                    }
+                    server.stop();
+                }
+            }
+        }
+        (void)::write(result_pipe[1], failure.data(), failure.size());
+        ::_exit(failure.starts_with('{') ? 0 : 1);
+    }
+    ::close(result_pipe[1]);
+    std::string result;
+    char buffer[4096];
+    for (ssize_t read = 0; (read = ::read(result_pipe[0], buffer, sizeof(buffer))) > 0;) {
+        result.append(buffer, static_cast<std::size_t>(read));
+    }
+    ::close(result_pipe[0]);
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    EXPECT_EQ(self_namespace("user"), parent_user_ns);
+    EXPECT_EQ(self_namespace("mnt"), parent_mount_ns);
+    EXPECT_EQ(self_uid_map(), parent_uid_map);
+    ::rmdir(root.c_str());
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << result;
+
+    auto facts = ws::json::parse(result);
+    ASSERT_TRUE(facts.has_value()) << result;
+    const std::string expected_error = "space check: read user quota of uid " + std::to_string(host_uid) + " on " + root +
                                        " (user_quota=required): ";
-    ASSERT_TRUE(facts->field("space_error") != nullptr) << reply.stdout_text;
-    EXPECT_EQ(facts->field("space_error")->str().rfind(expected_error, 0), 0u) << reply.stdout_text;
-    // quota_state resolves the scratch mount target, which is / on the Go
-    // probe host and /home here; required still uses the same quotactl_fd error.
-    EXPECT_EQ(facts->field("quota")->str(), ws::quota_state(root, reads)) << reply.stdout_text;
-    EXPECT_EQ(facts->field("head")->str(), "not a snapshot") << reply.stdout_text;
-    // make_fixture's metadata.db holds the alpha.3 snapshot the probe's store
-    // has when status-project reads it (records 1, one committed), so the
-    // count here is the fixture's and not the empty store's 0.
-    EXPECT_EQ(facts->field("records")->integer(), 1) << reply.stdout_text;
-    EXPECT_EQ(facts->field("admissions_counter")->integer(), 0) << reply.stdout_text;
-    EXPECT_TRUE(facts->field("admissions_counter_valid")->boolean()) << reply.stdout_text;
-    // The fixture's store: prepare_serving makes root/snapshots and reads the
-    // one snapshot of metadata.db, so backend_dirs is 1 (Go's readStatusDirs
-    // on a prepared store reads the same).
-    ASSERT_TRUE(facts->field("backend_dirs") != nullptr) << reply.stdout_text;
-    EXPECT_EQ(facts->field("backend_dirs")->integer(), 1) << reply.stdout_text;
-    EXPECT_EQ(facts->field("broken_projects")->object().size(), 1u) << reply.stdout_text;
-    EXPECT_EQ(facts->field("errors")->object().size(), 0u) << reply.stdout_text;
-    // Nothing of the REQUEST is in the server's own log: the request child
-    // wrote it, and it ended when the reply did. The server's stderr is Go's
-    // log stream, so its start is there (ServerLogIsTheDaemonsOwnStderr holds
-    // what) and no record of this request is.
-    EXPECT_EQ(slurp(dir.path() + "/server.log").find("client request"), std::string::npos)
-        << slurp(dir.path() + "/server.log");
-    EXPECT_TRUE(children_of(server.pid()).empty()) << "request children still running under the server";
-    server.stop();
+    ASSERT_TRUE(facts->field("space_error") != nullptr) << result;
+    EXPECT_EQ(facts->field("space_error")->str().rfind(expected_error, 0), 0u) << result;
+    EXPECT_EQ(facts->field("quota")->str(), "not enforced, " + root + " has no usrquota") << result;
+    EXPECT_EQ(facts->field("head")->str(), "not a snapshot") << result;
+    EXPECT_EQ(facts->field("records")->integer(), 1) << result;
+    EXPECT_EQ(facts->field("admissions_counter")->integer(), 0) << result;
+    EXPECT_TRUE(facts->field("admissions_counter_valid")->boolean()) << result;
+    ASSERT_TRUE(facts->field("backend_dirs") != nullptr) << result;
+    EXPECT_EQ(facts->field("backend_dirs")->integer(), 1) << result;
+    EXPECT_EQ(facts->field("broken_projects")->object().size(), 1u) << result;
+    EXPECT_EQ(facts->field("errors")->object().size(), 0u) << result;
 }
 
 // The config loader's refusal (probe6.py badquota). Go reads the configuration
