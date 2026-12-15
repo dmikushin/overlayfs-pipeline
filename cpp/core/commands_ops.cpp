@@ -740,39 +740,10 @@ using commands_detail::check_state_format;
 
 // ---- pause / resume --------------------------------------------------------------
 
-int run_pause_resume(bool pause, const std::vector<std::string> &args) {
-    FlagSet flags;
-    flags.name = pause ? "pause" : "resume";
-    std::string config_flag_value;
-    config_flag(flags, config_flag_value);
-    std::string reason;
-    if (pause) {
-        flags.string_flag("reason", "why builds are paused (required)", &reason);
-    }
+int run_pause_resume(bool pause, const EngineConfig &cfg, Session &session, const std::vector<std::string> &positional,
+                     const std::string &reason) {
     const std::string op = pause ? "pause" : "resume";
-    if (auto code = flags.parse(args); code) {
-        // The flag package's messages are out; main.go:134 logs the parse
-        // error through the logger setupLogging has not built yet
-        // (main.go:350 runs before main.go:386), so the record carries
-        // component and exit only: measured with `project -x`, one record,
-        // component=workspaced exit=2, no op.
-        if (*code != 0) {
-            early_failure(flags.failure_text, *code);
-        }
-        return *code;
-    }
-    Session session(op);
-    EngineConfig cfg;
-    if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        early_failure(error, kExitFailure);
-        return kExitFailure;
-    }
-    if (const auto format_error = check_state_format(cfg); format_error) {
-        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
-        session.failure(*format_error, code);
-        return code;
-    }
-    if (!flags.positional.empty()) {
+    if (!positional.empty()) {
         session.failure(op + " takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
@@ -803,9 +774,6 @@ int run_pause_resume(bool pause, const std::vector<std::string> &args) {
 }
 
 } // namespace
-
-int run_pause(const std::vector<std::string> &args) { return run_pause_resume(true, args); }
-int run_resume(const std::vector<std::string> &args) { return run_pause_resume(false, args); }
 
 int run_check_state(const std::vector<std::string> &args) {
     FlagSet flags;
@@ -855,48 +823,9 @@ int run_check_state(const std::vector<std::string> &args) {
     return 0;
 }
 
-int run_project(const std::vector<std::string> &args) {
-    const std::string config_env(kConfigEnv);
-    bool config_supplied = std::getenv(config_env.c_str()) != nullptr && std::getenv(config_env.c_str())[0] != '\0';
-    for (const std::string &arg : args) {
-        if (arg == "--") {
-            break;
-        }
-        const std::size_t first = arg.find_first_not_of('-');
-        const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
-        config_supplied = config_supplied || (first != std::string::npos && first > 0 &&
-                                              (bare == "config" || bare.starts_with("config=")));
-    }
-    if (!config_supplied) {
-        early_failure("project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
-                      "(workspaced project -config FILE) to run it here as the service user",
-                      kExitUsage);
-        return kExitUsage;
-    }
-    FlagSet flags;
-    flags.name = "project";
-    std::string config_flag_value;
-    config_flag(flags, config_flag_value);
-    std::string project_flag;
-    flags.string_flag("project", "project name", &project_flag);
-    if (auto code = flags.parse(args); code) {
-        if (*code != 0) {
-            early_failure(flags.failure_text, *code);
-        }
-        return *code;
-    }
-    Session session("project");
-    EngineConfig cfg;
-    if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        early_failure(error, kExitFailure);
-        return kExitFailure;
-    }
-    if (const auto format_error = check_state_format(cfg); format_error) {
-        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
-        session.failure(*format_error, code);
-        return code;
-    }
-    if (!flags.positional.empty()) {
+int run_project(const EngineConfig &cfg, Session &session, const std::vector<std::string> &positional,
+                const std::string &project_flag) {
+    if (!positional.empty()) {
         session.failure("project takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
@@ -930,31 +859,9 @@ int run_project(const std::vector<std::string> &args) {
     return 0;
 }
 
-int run_generation(const std::vector<std::string> &args) {
-    FlagSet flags;
-    flags.name = "generation";
-    std::string config_flag_value;
-    config_flag(flags, config_flag_value);
-    std::string project_flag;
-    flags.string_flag("project", "project name", &project_flag);
-    if (auto code = flags.parse(args); code) {
-        if (*code != 0) {
-            early_failure(flags.failure_text, *code);
-        }
-        return *code;
-    }
-    Session session("generation");
-    EngineConfig cfg;
-    if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        early_failure(error, kExitFailure);
-        return kExitFailure;
-    }
-    if (const auto format_error = check_state_format(cfg); format_error) {
-        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
-        session.failure(*format_error, code);
-        return code;
-    }
-    if (!flags.positional.empty()) {
+int run_generation(const EngineConfig &cfg, Session &session, const std::vector<std::string> &positional,
+                   const std::string &project_flag) {
+    if (!positional.empty()) {
         session.failure("generation takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
@@ -1591,5 +1498,63 @@ int run_journal_points_in(const std::vector<std::string> &args) {
 
 int run_init(const std::vector<std::string> &args) { return init_detail::run_init(args); }
 int run_journal_points(const std::vector<std::string> &args) { return init_detail::run_journal_points_in(args); }
+
+std::optional<int> dispatch_operator_command(std::string_view command, const std::vector<std::string> &args) {
+    if (command == "init") return run_init(args);
+    if (command == "journal-points") return run_journal_points(args);
+    if (command == "check-state") return run_check_state(args);
+    if (command != "pause" && command != "resume" && command != "project" && command != "generation") {
+        return std::nullopt;
+    }
+
+    if (command == "project") {
+        const std::string config_env(kConfigEnv);
+        bool config_supplied = std::getenv(config_env.c_str()) != nullptr && std::getenv(config_env.c_str())[0] != '\0';
+        for (const std::string &arg : args) {
+            if (arg == "--") break;
+            const std::size_t first = arg.find_first_not_of('-');
+            const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
+            config_supplied = config_supplied || (first != std::string::npos && first > 0 &&
+                                                  (bare == "config" || bare.starts_with("config=")));
+        }
+        if (!config_supplied) {
+            early_failure("project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
+                          "(workspaced project -config FILE) to run it here as the service user",
+                          kExitUsage);
+            return kExitUsage;
+        }
+    }
+
+    FlagSet flags;
+    flags.name = std::string(command);
+    std::string config_flag_value;
+    config_flag(flags, config_flag_value);
+    std::string project_flag;
+    std::string reason;
+    if (command == "pause") {
+        flags.string_flag("reason", "why builds are paused (required)", &reason);
+    } else if (command == "project" || command == "generation") {
+        flags.string_flag("project", "project name", &project_flag);
+    }
+    if (const auto code = flags.parse(args); code) {
+        if (*code != 0) early_failure(flags.failure_text, *code);
+        return *code;
+    }
+    EngineConfig cfg;
+    if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
+        early_failure(error, kExitFailure);
+        return kExitFailure;
+    }
+    Session session{std::string(command)};
+    if (const auto format_error = check_state_format(cfg); format_error) {
+        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
+        session.failure(*format_error, code);
+        return code;
+    }
+    if (command == "pause") return run_pause_resume(true, cfg, session, flags.positional, reason);
+    if (command == "resume") return run_pause_resume(false, cfg, session, flags.positional, reason);
+    if (command == "project") return run_project(cfg, session, flags.positional, project_flag);
+    return run_generation(cfg, session, flags.positional, project_flag);
+}
 
 } // namespace ws::commands

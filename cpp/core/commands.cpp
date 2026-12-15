@@ -3831,26 +3831,11 @@ int dispatch_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    const auto operator_body = [&]() -> std::optional<int> {
-        if (command == "pause") return run_pause(args);
-        if (command == "resume") return run_resume(args);
-        if (command == "generation") return run_generation(args);
-        if (command == "project") return run_project(args);
-        if (command == "check-state") return run_check_state(args);
-        if (command == "journal-points") return run_journal_points(args);
-        if (command == "init") return run_init(args);
-        return std::nullopt;
-    };
-    // These commands do not share main.go's config/gate tail. init owns its
-    // migration, journal-points has no FlagSet, and check-state deliberately
-    // reports acceptance rather than calling checkStateFormat.
-    if (command == "init" || command == "journal-points" || command == "check-state") {
-        return *operator_body();
-    }
-    // Operator bodies retain their complete Go FlagSets while their bodies are
-    // migrated into this dispatcher. Routing them here ensures both direct and
-    // request-child entry paths use the same parse-before-config behavior.
-    if (const std::optional<int> code = operator_body()) {
+    // Operator parsing, configuration loading, logging and the single shared
+    // state-format gate are centralised in dispatch_operator_command. init owns
+    // its migration; journal-points has no FlagSet; check-state deliberately
+    // reports acceptance rather than using the shared gate.
+    if (const std::optional<int> code = dispatch_operator_command(command, args)) {
         return *code;
     }
     // sweep owns its flags and config loading before setupLogging. Its flag and
@@ -3982,8 +3967,6 @@ int dispatch_main(int argc, char **argv) {
         code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
-    } else if (command == "project") {
-        return run_project(args);
     } else if (command == "folder") {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
