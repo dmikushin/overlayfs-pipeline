@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <regex>
 #include <set>
 #include <string>
 #include <utility>
@@ -36,6 +38,7 @@
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
+#include "core/lock.hpp"
 #include "core/json_go.hpp"
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
@@ -71,6 +74,14 @@ constexpr int kExitFailure = 1;
 // (usage_error, or main.go's audit.recorded state for a usage error: Go's
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
+volatile sig_atomic_t g_pin_child = -1;
+
+void pin_term(int) {
+    const sig_atomic_t child = g_pin_child;
+    if (child > 0) {
+        (void)::kill(static_cast<pid_t>(child), SIGTERM);
+    }
+}
 
 // logger.Error(err, "exit", code): main.go's deferred func, the record on the
 // client's stderr in slog's text format and in the audit log in slog's JSON
@@ -2305,6 +2316,58 @@ namespace {
 // dropped here: the same child, one line. It is Go's line for the request,
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
+int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    if (args.size() < 3 || args[1] != "--") {
+        write_fd(STDERR_FILENO, "pin requires NAME -- command [args...]\n");
+        return kExitUsage;
+    }
+    const std::string &name = args[0];
+    static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
+    static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
+    if (!std::regex_match(name, snapshot_name) || std::regex_search(name, managed_name)) {
+        write_fd(STDERR_FILENO, "snapshot name \"" + name +
+                                  "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
+                                  "prefix (build-, ckpt-, arch-, rest-)\n");
+        return kExitUsage;
+    }
+    const std::string lease_dir = join_path(cfg.state, "leases");
+    if (auto made = mkdir_all_0700(lease_dir); !made) {
+        write_fd(STDERR_FILENO, "mkdir " + lease_dir + ": " + made.error().to_string() + "\n");
+        return kExitFailure;
+    }
+    const std::string lease = join_path(lease_dir, name + ".lease");
+    auto held = lock_verified(lease, LockMode::Shared, std::chrono::seconds{cfg.lock_timeout_seconds}, "lease " + name);
+    if (!held) {
+        write_fd(STDERR_FILENO, held.error().to_string() + "\n");
+        return held.error().errno_value == ETIMEDOUT ? 75 : kExitFailure;
+    }
+    std::vector<std::string> command(args.begin() + 2, args.end());
+    auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
+    if (!child) {
+        write_fd(STDERR_FILENO, command[0] + ": " + std::strerror(child.error()) + "\n");
+        return kExitFailure;
+    }
+    struct sigaction action {};
+    struct sigaction previous {};
+    action.sa_handler = pin_term;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (::sigaction(SIGTERM, &action, &previous) < 0) {
+        write_fd(STDERR_FILENO, "sigaction SIGTERM: " + std::string(std::strerror(errno)) + "\n");
+        return kExitFailure;
+    }
+    g_pin_child = static_cast<sig_atomic_t>(*child);
+    int status = 0;
+    while (::waitpid(*child, &status, 0) < 0 && errno == EINTR) {
+    }
+    g_pin_child = -1;
+    (void)::sigaction(SIGTERM, &previous, nullptr);
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : kExitFailure;
+}
+
 int cmd_sweep(const std::vector<std::string> &argv) {
     const std::string id = sysx::get_env(control::kRequestEnv);
     const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
@@ -2373,6 +2436,8 @@ int request_main(int argc, char **argv) {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
         code = cmd_logs(*cfg, args);
+    } else if (command == "pin") {
+        code = cmd_pin(*cfg, args);
     } else if (command == "sweep") {
         // The operator's sweep (W8A, control_sweep.hpp): its run writes the
         // request's records itself, so main.go's deferred func logs nothing
@@ -2402,7 +2467,7 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "sweep";
+           name == "logs" || name == "pin" || name == "sweep";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
