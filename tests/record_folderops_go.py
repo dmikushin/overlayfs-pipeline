@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Record Go folder request-child refusals on a socket-free fixture."""
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+
+
+def clean(text: str) -> str:
+    return re.sub(r"time=[^ ]+", "time=<time>", text)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", type=pathlib.Path, required=True)
+    parser.add_argument("--golden", type=pathlib.Path, required=True)
+    args = parser.parse_args()
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    out = args.out.resolve()
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    state = out / "state"
+    state.mkdir()
+    (state / "format_version").write_text("1\n")
+    config = out / "config.json"
+    config.write_text(json.dumps({"root": str(out / "root"), "state": str(state), "view": str(out / "view"), "projects": str(out / "projects"), "socket": str(out / "socket"), "control": str(out / "control.sock"), "log_file": str(out / "audit.jsonl"), "log_max_bytes": 4096, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "max_clients": 1, "user_quota": "off"}) + "\n")
+    binary = out / "workspaced"
+    env = os.environ | {"GO111MODULE": "on"}
+    subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=env, check=True)
+    result = subprocess.run([str(binary), "folder", "-config", str(config), "-op", "status", "-id", "missing"], cwd=repo, env=env, text=True, capture_output=True)
+    args.golden.write_text(f"exit={result.returncode}\nstdout={result.stdout!r}\nstderr={clean(result.stderr)!r}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
