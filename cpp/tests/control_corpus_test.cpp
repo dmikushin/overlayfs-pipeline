@@ -768,13 +768,9 @@ TEST(ControlCorpus, UpDownCommands) {
             want += child_stderr(line.substr(2) + "\n", dir.path(), wire.request);
             pos = nl == std::string::npos ? golden.size() : nl + 1;
         }
-        if (std::string_view(name) == "up") {
-            EXPECT_TRUE(wire.stderr_text.empty()) << name << " stderr " << wire.stderr_text;
-        } else {
-            EXPECT_EQ(child_stderr(wire.stderr_text, dir.path(), wire.request), want)
-                << name << " stderr " << wire.stderr_text << "\nnorm "
-                << child_stderr(wire.stderr_text, dir.path(), wire.request);
-        }
+        EXPECT_EQ(child_stderr(wire.stderr_text, dir.path(), wire.request), want)
+            << name << " stderr " << wire.stderr_text << "\nnorm "
+            << child_stderr(wire.stderr_text, dir.path(), wire.request);
         const std::string exit_marker = "reply.exit: ";
         const auto exit_at = golden.find(exit_marker);
         ASSERT_NE(exit_at, std::string::npos) << name;
@@ -1365,7 +1361,7 @@ TEST(ControlCorpus, SecondServerRefusesAndFirstKeepsTheSocket) {
             ::dup2(logfd, STDOUT_FILENO);
             ::dup2(logfd, STDERR_FILENO);
         }
-        const char *argv[] = {WS_CONTROL, "--control", server.sock().c_str(), nullptr};
+        const char *argv[] = {WS_CONTROL, "--control", server.sock().c_str(), "--config", server.config().c_str(), nullptr};
         ::execv(WS_CONTROL, const_cast<char **>(argv));
         ::_exit(127);
     }

@@ -709,14 +709,16 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     argv.push_back(std::to_string(options.cleanup_timeout_seconds));
     argv.push_back(std::to_string(static_cast<int>(fds.size()) - 3));
     argv.push_back(options.stub_path);
-    if (domain || sweep) {
+    if (options.stub_hold) {
+        argv.push_back("--request-stub-hold");
+    } else if (domain || sweep) {
         argv.push_back(request.argv.front());
         argv.push_back("-config");
         argv.push_back(config_path);
     } else {
-        argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+        argv.push_back("--request-stub");
     }
-    if (domain || sweep) {
+    if (!options.stub_hold && (domain || sweep)) {
         argv.insert(argv.end(), request.argv.begin() + 1, request.argv.end());
     } else {
         argv.insert(argv.end(), request.argv.begin(), request.argv.end());
