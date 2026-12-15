@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// The control-socket server against tests/protocol/*.golden. Refusal cases are
-// compared after the same normalization as protocol_corpus_test.go. status, ps,
-// list, head, config and logs are compared byte-for-byte after that
-// normalization, against the fixture protocol_corpus_test.go's
-// startCorpusDaemon builds. sweep runs this slice's domain and is checked
-// against its golden separately; the other six domain cases stay framing-only
-// and are named below (framed, not claimed).
+// The control-socket server against tests/protocol/*.golden, compared after
+// the same normalization as protocol_corpus_test.go against the configured
+// fixture protocol_corpus_test.go's startCorpusDaemon builds.
 
 #include "core/control_protocol.hpp"
 #include "core/control_server.hpp"
@@ -122,16 +118,6 @@ std::vector<std::string> go_case_names() {
     return names;
 }
 
-// The domain cases this slice runs end to end and whose stdout and stderr the
-// goldens hold: config and logs (request_main). status, ps, list and head are
-// main's W7A domain and the corpus frames them through the stub below, as
-// main's own corpus does; sweep is checked in its own section. Go's status
-// golden carries a lease_files field this tree's status does not answer with
-// yet, so claiming it here would fold a later slice's gap into this one.
-bool golden_domain(const std::string &name) {
-    return name == "config" || name == "logs";
-}
-
 bool is_hex(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
@@ -199,6 +185,57 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
             }
         }
         s = replace_bounded(s, request, "<request-id>");
+        static const std::set<std::string> volatile_keys{
+            "time", "pid", "daemon_pid", "peer_pid", "child", "seconds", "boot_id", "invocation", "daemon_started",
+            "daemon_uptime_seconds", "started", "used_bytes", "used_inodes", "free_bytes", "free_inodes", "release",
+            "daemon_release", "fs_avail_bytes", "memory_current_bytes", "memory_limit_bytes", "space", "space_breakdown", "quota"};
+        std::function<ws::json::Value(const ws::json::Value &)> normalize_json = [&](const ws::json::Value &value) {
+            if (value.is_object()) {
+                std::vector<std::pair<std::string, ws::json::Value>> fields;
+                for (const auto &[key, child] : value.object()) {
+                    fields.emplace_back(key, volatile_keys.contains(key) ? ws::json::Value::string("<" + key + ">")
+                                                                          : normalize_json(child));
+                }
+                return ws::json::Value::object(std::move(fields));
+            }
+            if (value.is_array()) {
+                std::vector<ws::json::Value> values;
+                for (const auto &child : value.array()) {
+                    values.push_back(normalize_json(child));
+                }
+                return ws::json::Value::array(std::move(values));
+            }
+            return value;
+        };
+        std::string normalized;
+        std::size_t json_begin = 0;
+        while (json_begin <= s.size()) {
+            const std::size_t end = s.find('\n', json_begin);
+            std::string line = s.substr(json_begin, end == std::string::npos ? std::string::npos : end - json_begin);
+            const std::size_t first = line.find_first_not_of(" \t");
+            if (first != std::string::npos) {
+                const std::string trimmed = line.substr(first);
+                if (trimmed.front() == '{' || trimmed.front() == '[') {
+                    if (const auto parsed = ws::json::parse(trimmed)) {
+                        line.replace(first, trimmed.size(), normalize_json(*parsed).dump());
+                    }
+                }
+            }
+            normalized += line;
+            if (end == std::string::npos) {
+                break;
+            }
+            normalized += '\n';
+            json_begin = end + 1;
+        }
+        s = std::move(normalized);
+        for (const auto &[escaped, literal] : std::vector<std::pair<std::string, std::string>>{
+                 {"\\u003c", "<"}, {"\\u003e", ">"}, {"\\u0026", "&"}}) {
+            for (std::size_t at = 0; (at = s.find(escaped, at)) != std::string::npos;) {
+                s.replace(at, escaped.size(), literal);
+                at += literal.size();
+            }
+        }
         if (s.find("max_clients_per_uid") != std::string::npos) {
             const std::string uid = "uid " + std::to_string(::getuid());
             for (std::size_t at = 0; (at = s.find(uid, at)) != std::string::npos;) {
@@ -258,12 +295,8 @@ std::string corpus_text(const Case &c, int exit_code, const std::string &error, 
 }
 
 
-/// What a test server carries beyond its socket and the corpus config it
-/// writes: whether it was started with --config (control_server.hpp
-/// config_path, the switch that runs a command in the request child) and the
-/// --state-dir its audit log is opened with.
+/// Extra server settings beyond the real corpus config every daemon receives.
 struct ServerSetup {
-    bool command_children = false;
     std::string state_dir;
 };
 
@@ -339,14 +372,12 @@ public:
             if (hold_) {
                 argv.push_back("--stub-hold");
             }
-            if (setup_.command_children) {
-                // --config turns on the commands the request child runs
-                // (control_server.hpp config_path): status/ps/list/head and
-                // up/down. The child program is this server itself without the
-                // stub flag, as workspaced re-execs itself for a request.
-                argv.push_back("--config");
-                argv.push_back(config_.c_str());
-            }
+            // Go's startCorpusDaemon initializes a private config then runs
+            // `workspaced daemon -config`; corpus servers do the same. The
+            // child program is this server itself without the stub flag, as
+            // workspaced re-execs itself for a request.
+            argv.push_back("--config");
+            argv.push_back(config_.c_str());
             if (!setup_.state_dir.empty()) {
                 argv.push_back("--state-dir");
                 argv.push_back(setup_.state_dir.c_str());
@@ -747,7 +778,6 @@ TEST(ControlCorpus, UpDownCommands) {
     // own directories the file's path is checked against.
     std::filesystem::create_directories(dir("src/alpha"));
     ServerSetup setup;
-    setup.command_children = true;
     setup.state_dir = dir("server-state");
     auto server_holder = std::make_unique<Server>(dir.path(), false, 1, 1, setup);
     ASSERT_TRUE(server_holder->start()) << "server did not start: " << ws::test::read_file(dir("server.log"));
@@ -1149,74 +1179,6 @@ TEST(ControlProtocol, RefusesLiveSocketWithoutBinding) {
     EXPECT_EQ(WEXITSTATUS(status), 2);
 }
 
-// The command child of one request, run the way the daemon starts it
-// (request_main): WS_CONTROL --request <argv...>, with the corpus config in
-// $BUILD_SNAPSHOTTER_CONFIG and a request id in $BUILD_SNAPSHOTTER_REQUEST,
-// its stdout and stderr captured, its exit code. config and logs answer with
-// no daemon state, so the child runs directly here rather than through a
-// served socket; the Go goldens in tests/protocol are the answers of this same
-// child under Go's daemon.
-Wire request_child(const std::string &config, const std::string &request_id, const Case &c) {
-    Wire wire;
-    wire.request = request_id;
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
-        wire.fail = "pipe";
-        return wire;
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        wire.fail = "fork";
-        return wire;
-    }
-    if (pid == 0) {
-        ::dup2(out_pipe[1], STDOUT_FILENO);
-        ::dup2(err_pipe[1], STDERR_FILENO);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
-        ::setenv(std::string(ws::control::kRequestEnv).c_str(), request_id.c_str(), 1);
-        ::unsetenv(std::string(ws::control::kRequestQuietEnv).c_str());
-        std::vector<char *> argv;
-        argv.push_back(const_cast<char *>(WS_CONTROL));
-        argv.push_back(const_cast<char *>("--request"));
-        for (const std::string &arg : c.argv) {
-            argv.push_back(const_cast<char *>(arg.c_str()));
-        }
-        argv.push_back(nullptr);
-        ::execv(WS_CONTROL, argv.data());
-        ::_exit(127);
-    }
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
-    auto drain = [](int fd) {
-        std::string text;
-        char buf[4096];
-        for (;;) {
-            const ssize_t n = ::read(fd, buf, sizeof buf);
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n <= 0) {
-                break;
-            }
-            text.append(buf, static_cast<std::size_t>(n));
-        }
-        return text;
-    };
-    wire.stdout_text = drain(out_pipe[0]);
-    wire.stderr_text = drain(err_pipe[0]);
-    ::close(out_pipe[0]);
-    ::close(err_pipe[0]);
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    wire.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return wire;
-}
-
 TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
@@ -1228,25 +1190,8 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
     EXPECT_EQ(st.st_mode & 0777, 0660u);
 
     int passed_refusals = 0;
-    int framed = 0;
     int domain_golden = 0;
     for (const Case &c : corpus_cases()) {
-        if (golden_domain(c.name)) {
-            // config and logs run end to end in the request child, against the
-            // recording, after the same normalization. The child is the one the
-            // daemon would start for a domain request (request_main); they read
-            // no daemon state, so one child answers the whole case.
-            const std::string request_id = "0000000000ab";
-            const Wire wire = request_child(server.config(), request_id, c);
-            const std::string got =
-                corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
-            const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
-            EXPECT_EQ(got, want) << c.name;
-            if (got == want) {
-                ++domain_golden;
-            }
-            continue;
-        }
         const Wire wire = round_trip(server, c);
         ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\nreply=" << wire.raw
                                          << "\nstderr=" << wire.stderr_text << "\nserver=" << server.log();
@@ -1260,59 +1205,16 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
             }
             continue;
         }
-        if (c.name == "sweep") {
-            continue; // its domain is checked byte for byte below
-        }
-        EXPECT_EQ(wire.request.size(), 12u) << wire.request;
-        for (char ch : wire.request) {
-            EXPECT_TRUE(is_hex(ch));
-        }
-        EXPECT_EQ(wire.exit_code, 0) << c.name << " raw " << wire.raw;
-        EXPECT_TRUE(wire.error.empty()) << c.name;
-        auto report = ws::json::parse(wire.stdout_text);
-        ASSERT_TRUE(report.has_value()) << c.name << " stdout " << wire.stdout_text;
-        EXPECT_EQ(report->field("uid")->str(), std::to_string(::getuid()));
-        EXPECT_EQ(report->field("pid")->str(), std::to_string(::getpid()));
-        EXPECT_EQ(report->field("daemon")->str(), std::to_string(server.pid()));
-        EXPECT_EQ(report->field("request")->str(), wire.request);
-        EXPECT_EQ(report->field("quiet")->boolean(), c.quiet);
-        EXPECT_EQ(report->field("extras")->integer(), static_cast<int64_t>(c.extra.size()));
-        std::vector<std::string> argv;
-        for (const ws::json::Value &item : report->field("argv")->array()) {
-            argv.push_back(item.str());
-        }
-        EXPECT_EQ(argv, c.argv);
-        EXPECT_TRUE(wire.stderr_text.empty()) << c.name << " " << wire.stderr_text;
-        ++framed;
-    }
-    EXPECT_EQ(passed_refusals, 17);
-    // config and logs claim their goldens through the request child; status,
-    // ps, list, head, project, explain, up, down, folder and quiet are framed
-    // through the stub, as main's corpus frames them.
-    EXPECT_EQ(domain_golden, 2);
-    EXPECT_EQ(framed, 10);
-    EXPECT_EQ(framed + domain_golden, 12);
-
-    // `sweep` runs this slice's domain (control_sweep.hpp), byte for byte
-    // against the Go daemon's recording: the reply, the counters on stdout
-    // and the request child's own stderr after the same normalization.
-    int swept = 0;
-    for (const Case &c : corpus_cases()) {
-        if (c.name.rfind("sweep", 0) != 0) {
-            continue;
-        }
-        const Wire wire = round_trip(server, c);
-        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\nreply=" << wire.raw
-                                         << "\nstderr=" << wire.stderr_text << "\nserver=" << server.log();
         const std::string got =
             corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
         const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
         EXPECT_EQ(got, want) << c.name << "\nraw " << wire.raw;
         if (got == want) {
-            ++swept;
+            ++domain_golden;
         }
     }
-    EXPECT_EQ(swept, 1) << "the sweep cases the corpus records";
+    EXPECT_EQ(passed_refusals, 17);
+    EXPECT_EQ(domain_golden, 13) << "the Go corpus records every allowed request from its configured daemon";
 
     Case missing = {"missing-fds", {"status"}, {}, false, "", false};
     const Wire missing_wire = round_trip(server, missing);
