@@ -45,21 +45,34 @@ bool needs_pack(const std::vector<std::string> &args) {
     return !args.empty() && (args[0] == "explain" || args[0] == "sync");
 }
 
-int temp_pack() {
+int temp_pack(int &open_error) {
     const std::string dir = sysx::get_env("TMPDIR").empty() ? "/tmp" : sysx::get_env("TMPDIR");
     const int fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        open_error = errno;
+        return -1;
+    }
     return fd;
 }
 
-int empty_pack() {
+std::string temp_dir() {
+    const std::string configured = sysx::get_env("TMPDIR");
+    return configured.empty() ? "/tmp" : configured;
+}
+
+int empty_pack(std::string &error) {
     // Go's sha1.Sum of the fixed 12-byte empty pack header.
     static constexpr std::array<unsigned char, 32> bytes = {
         'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 0,
         0x02, 0x9d, 0x08, 0x82, 0x3b, 0x4d, 0x7f, 0x75, 0x4b, 0x33, 0x4e, 0x70, 0xa2, 0xb8, 0x5b, 0x64, 0x74, 0xb3, 0x42, 0xc9};
-    const int fd = temp_pack();
-    if (fd < 0 || ::write(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) || ::lseek(fd, 0, SEEK_SET) < 0) {
-        if (fd >= 0) ::close(fd);
+    int open_error = 0;
+    const int fd = temp_pack(open_error);
+    if (fd < 0) {
+        error = "agent: an unnamed temporary file in " + temp_dir() + " (O_TMPFILE): " + std::strerror(open_error);
+        return -1;
+    }
+    if (::write(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) || ::lseek(fd, 0, SEEK_SET) < 0) {
+        ::close(fd);
         return -1;
     }
     return fd;
@@ -119,7 +132,8 @@ std::vector<std::string> staged_blobs() {
     return have;
 }
 
-int pack_delivery(const std::string &gitdir, const std::vector<std::string> &args, std::vector<std::string> &tips) {
+int pack_delivery(const std::string &gitdir, const std::vector<std::string> &args, std::vector<std::string> &tips,
+                  std::string &error) {
     auto refs = git_in_dir("", {"rev-list", "--no-walk", "--all", "--reflog"});
     if (refs) { std::string word; for (char c : *refs + " ") if (c == ' ' || c == '\n' || c == '\t') { if (!word.empty()) { tips.push_back(word); word.clear(); } } else word += c; }
     if (tips.size() > 1) {
@@ -149,7 +163,12 @@ int pack_delivery(const std::string &gitdir, const std::vector<std::string> &arg
         std::fputs(packed.err.c_str(), stderr);
         return -packed.code;
     }
-    const int fd = temp_pack(); if (fd < 0) return -1;
+    int open_error = 0;
+    const int fd = temp_pack(open_error);
+    if (fd < 0) {
+        error = "client: spool objects in " + temp_dir() + " (TMPDIR): open an unnamed file (O_TMPFILE): " + std::strerror(open_error);
+        return -1;
+    }
     if (::write(fd, packed.out.data(), packed.out.size()) != static_cast<ssize_t>(packed.out.size()) || ::lseek(fd, 0, SEEK_SET) < 0) { ::close(fd); return -1; }
     return fd;
 }
@@ -208,10 +227,11 @@ int main(int argc, char **argv) {
     ::setenv("BUILD_SNAPSHOTTER_CONTROL", (socket.empty() ? std::string(kDefaultSocket) : socket).c_str(), 1);
     int pack = -1;
     if (needs_pack(args)) {
-        if (in_repo) pack = pack_delivery(*gitdir, args, call.tips); else pack = empty_pack();
+        std::string pack_error;
+        if (in_repo) pack = pack_delivery(*gitdir, args, call.tips, pack_error); else pack = empty_pack(pack_error);
         if (pack < 0) {
             const int code = -pack > 1 ? -pack : 1;
-            return fail("client: prepare objects: exit status " + std::to_string(code), code);
+            return fail(pack_error.empty() ? "client: prepare objects: exit status " + std::to_string(code) : pack_error, code);
         }
         call.extra_fds.push_back(pack);
     }

@@ -36,13 +36,14 @@ func TestAgentChannelTranscript(t *testing.T) {
     root := os.Getenv("AGENT_CHANNEL_ROOT")
     if client == "" || root == "" { t.Fatal("AGENT_CHANNEL_CLIENT and AGENT_CHANNEL_ROOT are required") }
     if err := os.MkdirAll(root, 0700); err != nil { t.Fatal(err) }
-    cases := []struct { name string; args []string; mode string; env bool }{
-        {"status", []string{"status"}, "reply", true},
-        {"sync-outside-repo", []string{"sync"}, "reply", true},
-        {"unset-agent-env", []string{"status"}, "none", false},
-        {"socket-missing", []string{"status"}, "none", true},
-        {"close-after-accept", []string{"status"}, "close", true},
-        {"malformed-reply", []string{"status"}, "malformed", true},
+    cases := []struct { name string; args []string; mode string; env bool; tmpdir string }{
+        {"status", []string{"status"}, "reply", true, ""},
+        {"sync-outside-repo", []string{"sync"}, "reply", true, ""},
+        {"sync-outside-repo-tmpfile-refusal", []string{"sync"}, "none", true, "/nonexistent"},
+        {"unset-agent-env", []string{"status"}, "none", false, ""},
+        {"socket-missing", []string{"status"}, "none", true, ""},
+        {"close-after-accept", []string{"status"}, "close", true, ""},
+        {"malformed-reply", []string{"status"}, "malformed", true, ""},
     }
     var got []agentChannelCase
     for _, tc := range cases {
@@ -58,6 +59,7 @@ func TestAgentChannelTranscript(t *testing.T) {
         cmd.Dir = dir
         cmd.Env = append(os.Environ(), "BUILD_SNAPSHOTTER_CONTROL=/never-used")
         if tc.env { cmd.Env = append(cmd.Env, "BUILD_SNAPSHOTTER_AGENT="+socket) }
+        if tc.tmpdir != "" { cmd.Env = append(cmd.Env, "TMPDIR="+tc.tmpdir) }
         var stdout, stderr bytes.Buffer
         cmd.Stdout, cmd.Stderr = &stdout, &stderr
         err := cmd.Run()
