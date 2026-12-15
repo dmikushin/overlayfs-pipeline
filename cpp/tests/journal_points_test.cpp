@@ -104,6 +104,62 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
     EXPECT_EQ(store, "none-in-release");
 #endif
 
+    // Subsequence of journalPoints(), in that function's order.
+    // storeKillPoint rows carry STORE_KILL_AT; killPoint rows carry KILL_AT.
+    const std::string want =
+        "store-boot\tboot-reset\t" + store + "\tstore_loss.cpp:ws::reset_boot\n"
+        "store-boot\tboot-id\t" + store + "\tstore_loss.cpp:ws::reset_boot\n"
+        "store-adoption\tadopt-marked\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-adoption\tadopted-id\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\trecord\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\treset\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\tquota\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\tid\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "daemon-purge\tstoreid-pending\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
+        "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
+        "daemon-purge\tpurge-journaled\t" + env + "\tproject.cpp:ws::project_down\n"
+        "daemon-purge\tpurge-removing\t" + env + "\tproject.cpp:ws::run_purge\n"
+        "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-project\tup-journaled\t" + env + "\tproject.cpp:ws::project_up\n"
+        "daemon-project\tup-canonical\t" + env + "\tproject.cpp:ws::project_up\n"
+        "daemon-project\tup-state-saved\t" + env + "\tproject.cpp:ws::project_up\n"
+        "daemon-project\tcanonical-staged\t" + env + "\tgit_source.cpp:ws::create_git_source_repository\n"
+        "daemon-project\tdown-state-saved\t" + env + "\tproject.cpp:ws::project_down\n"
+        "daemon-project\tdown-released-one\t" + env + "\tproject.cpp:ws::release_project_snapshots\n"
+        "daemon-up-existing\tup-seeded\t" + env + "\tproject.cpp:ws::project_up\n"
+        "daemon-store\tsweep-removed\t" + env + "\tgc_sweep.cpp:ws::gc_sweep\n"
+        "daemon-store\tprune-lease-removed\t" + env + "\tgc_sweep.cpp:ws::prune_leases\n"
+        "daemon-store\tremove-snapshot-removed\t" + env + "\tgc_sweep.cpp:ws::gc_safe_remove\n"
+        "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-pins\tmodules-ref-created\t" + env + "\tmodules.cpp:ws::receive_modules\n"
+        "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"
+        "folder-rechain\tfolder-journaled\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
+        "folder-rechain\tfolder-view\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
+        "folder-rechain\tfolder-stopped\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
+        "folder-rechain\tfolder-planned\t" + env + "\tfolder_rechain.cpp:ws::run_rechain folder_restore.cpp:ws::run_restore\n"
+        "folder-rechain\tfolder-applying\t" + env + "\tfolder_rechain.cpp:rechain_apply folder_restore.cpp:apply_restore\n"
+        "folder-rechain\tfolder-written\t" + env + "\tfolder_rechain.cpp:rechain_apply folder_restore.cpp:apply_restore\n"
+        "folder-rechain\tfolder-applied\t" + env + "\tfolder_rechain.cpp:rechain_apply folder_restore.cpp:apply_restore\n"
+        "folder-rechain\tfolder-recorded\t" + env + "\tfolder_rechain.cpp:finish_rechain\n"
+        "folder-rechain\tfolder-old-view-removed\t" + env + "\tfolder_rechain.cpp:finish_rechain\n"
+        "folder-create\tfolder-create-journaled\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-create\tfolder-create-view\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-create\tfolder-create-repo\t" + env + "\tfolder_repo.cpp:ws::build_folder_repo\n"
+        "folder-create\tfolder-create-prepared\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-create\tfolder-create-mounted\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-remove\tfolder-remove-journaled\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-store-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-job-store\t" + env + "\tfolder_lifecycle.cpp:ws::folder_remove_job\n"
+        "folder-remove\tfolder-remove-record-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-restore\tfolder-restore-journaled\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "folder-restore\tfolder-restore-view\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "folder-restore\tfolder-restore-recorded\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "overlay-up\toverlay-record\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-tar\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-seeded\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-version\t" + env + "\toverlay_base.cpp:ws::overlay_up\n";
+    EXPECT_EQ(tsv, want);
+
     struct Exported {
         std::string point;
         std::string env;
@@ -128,7 +184,8 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         for (const std::string &field : fields) {
             EXPECT_FALSE(field.empty()) << line;
         }
-        EXPECT_TRUE(fields[2] == store || fields[2] == env);
+        const bool store_family = fields[0].rfind("store-", 0) == 0;
+        EXPECT_EQ(fields[2], store_family ? store : env);
         points.push_back(fields[1]);
         exported.push_back(Exported{fields[1], fields[2]});
     }
