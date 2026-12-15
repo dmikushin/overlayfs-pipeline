@@ -75,6 +75,12 @@ void killable_by_oom() {
     ::close(fd);
 }
 
+void close_extra_fds(int extra) {
+    for (int fd = 3; fd < 3 + extra; ++fd) {
+        ::close(fd);
+    }
+}
+
 std::string look_path(const char *name) {
     if (std::strchr(name, '/') != nullptr) return name;
     const char *path = std::getenv("PATH");
@@ -133,6 +139,9 @@ std::string look_path(const char *name) {
         std::fprintf(stderr, "request-supervisor: start %s: fork: %s\n", command[0], errno_text(errno).c_str());
         _exit(1);
     }
+    // os.StartProcess duplicates the files into the command, then Go closes its
+    // own ExtraFiles. The command alone now owns these client descriptors.
+    close_extra_fds(extra);
     int command_status = 1;
     bool command_done = false;
     bool terminating = false;
@@ -209,6 +218,10 @@ std::string look_path(const char *name) {
         _exit(1);
     }
     ::close(ready[1]);
+    // exec.Command has duplicated ExtraFiles into the inner process.  Closing
+    // this outer copy lets a client observe EOF as soon as the command closes
+    // the descriptor, rather than when the namespace init exits.
+    close_extra_fds(extra);
     int status = 0;
     bool forwarded = false;
     for (;;) {
