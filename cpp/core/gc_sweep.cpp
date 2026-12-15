@@ -454,7 +454,9 @@ std::string gc_stamp_bytes(int pid) { return std::to_string(pid) + "\n"; }
 
 int gc_stamp_pid() { return static_cast<int>(::getpid()); }
 
-std::vector<std::string> gc_sweep_kill_points() { return {"sweep-removed", "prune-lease-removed"}; }
+std::vector<std::string> gc_sweep_kill_points() {
+    return {"sweep-removed", "prune-lease-removed", "remove-snapshot-removed"};
+}
 
 namespace {
 
@@ -728,13 +730,22 @@ std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, 
     if (!removed) {
         return std::unexpected(IoError{0, "remove snapshot " + control::go_quote(name) + ": " + snap_text(removed.error())});
     }
+    WS_KILL_POINT("remove-snapshot-removed");
     if (lease.fd.is_valid()) {
         (void)::unlink(path.c_str());
+    }
+    return GcRemoveResult{std::string(name), info.parent, true};
+}
+
+std::expected<void, IoError> gc_cleanup_backend(const GcSweepConfig &cfg) {
+    auto store = SnapshotStore::open_meta(cfg.root);
+    if (!store) {
+        return std::unexpected(IoError{0, "open the snapshot store " + cfg.root + ": " + snap_text(store.error())});
     }
     if (auto cleaned = cleanup_backend(*store); !cleaned) {
         return std::unexpected(IoError{0, std::move(cleaned.error())});
     }
-    return GcRemoveResult{std::string(name), info.parent, true};
+    return {};
 }
 
 std::expected<GcSweepResult, IoError>

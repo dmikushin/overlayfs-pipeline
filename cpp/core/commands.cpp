@@ -3399,46 +3399,58 @@ int cmd_sweep(const std::vector<std::string> &argv) {
     return run.code;
 }
 
-int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    auto remove_usage_error = [](std::string_view message) {
-        const std::string usage = "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
-                                  "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
-        write_fd(STDERR_FILENO, std::string(message) + "\n" + usage);
-        const std::string when = now_rfc3339();
-        write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
-                                 " component=" + std::string(kProgramName) + " exit=2\n");
-        return kExitUsage;
-    };
-    bool apply = false;
+int remove_usage_error(std::string_view message) {
+    const std::string usage = "Usage of remove:\n  -apply\n    \tperform removals; without it only the plan is printed\n"
+                              "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    write_fd(STDERR_FILENO, std::string(message) + "\n" + usage);
+    const std::string when = now_rfc3339();
+    write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=ERROR msg=" + text_value(message) +
+                             " component=" + std::string(kProgramName) + " exit=2\n");
+    return kExitUsage;
+}
+
+std::optional<std::string> parse_remove_args(const std::vector<std::string> &args, bool *apply,
+                                             std::string *snapshot) {
+    *apply = false;
     std::vector<std::string> positional;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
         if (arg == "-apply") {
-            apply = true;
+            *apply = true;
         } else if (arg == "-config") {
             if (++i == args.size()) {
-                return remove_usage_error("flag needs an argument: -config");
+                return "flag needs an argument: -config";
             }
         } else if (arg.starts_with("-")) {
-            return remove_usage_error("flag provided but not defined: " + arg);
+            return "flag provided but not defined: " + arg;
         } else {
             positional.push_back(arg);
         }
     }
     if (positional.size() != 1) {
-        return remove_usage_error("remove requires exactly one snapshot name");
+        return "remove requires exactly one snapshot name";
+    }
+    *snapshot = std::move(positional[0]);
+    return std::nullopt;
+}
+
+int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    bool apply = false;
+    std::string snapshot;
+    if (const auto error = parse_remove_args(args, &apply, &snapshot); error.has_value()) {
+        return remove_usage_error(*error);
     }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
     remove_cfg.state = cfg.state;
     remove_cfg.projects = cfg.projects;
-    auto removed = gc_safe_remove(remove_cfg, positional[0], apply,
+    auto removed = gc_safe_remove(remove_cfg, snapshot, apply,
                                   std::chrono::milliseconds(static_cast<long long>(cfg.lock_timeout_seconds) * 1000));
     if (!removed) {
         return fail_with(removed.error().to_string());
     }
     if (!apply) {
-        write_fd(STDOUT_FILENO, "would remove " + positional[0] + " (committed leaf, unprotected); rerun with -apply\n");
+        write_fd(STDOUT_FILENO, "would remove " + snapshot + " (committed leaf, unprotected); rerun with -apply\n");
         return 0;
     }
     const std::string when = now_rfc3339();
@@ -3463,7 +3475,10 @@ int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
             (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
         }
     }
-    write_fd(STDOUT_FILENO, "removed " + positional[0] + "\n");
+    write_fd(STDOUT_FILENO, "removed " + snapshot + "\n");
+    if (auto cleaned = gc_cleanup_backend(remove_cfg); !cleaned) {
+        return fail_with(cleaned.error().to_string());
+    }
     return 0;
 }
 
@@ -3481,6 +3496,15 @@ int request_main(int argc, char **argv) {
     std::vector<std::string> args;
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
+    }
+    // main.go parses remove's flags before loadConfig and setupLogging. A usage
+    // refusal therefore has neither a request banner nor a request-id record.
+    if (command == "remove") {
+        bool apply = false;
+        std::string snapshot;
+        if (const auto error = parse_remove_args(args, &apply, &snapshot); error.has_value()) {
+            return remove_usage_error(*error);
+        }
     }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request

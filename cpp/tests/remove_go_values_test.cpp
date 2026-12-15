@@ -70,7 +70,7 @@ std::string fold(std::string text, const std::string &dir) {
     return text;
 }
 
-Result request(const std::vector<std::string> &args, const std::string &config, const ws::test::TempDir &dir, bool bad_flags) {
+Result request(const std::vector<std::string> &args, const std::string &config, const ws::test::TempDir &dir) {
     const std::string out_path = dir("stdout");
     const std::string err_path = dir("stderr");
     const int out = ::open(out_path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
@@ -94,9 +94,7 @@ Result request(const std::vector<std::string> &args, const std::string &config, 
         ::dup2(err, STDERR_FILENO);
         ::clearenv();
         ::setenv("PATH", "/usr/bin:/bin", 1);
-        if (!bad_flags) {
-            ::setenv("BUILD_SNAPSHOTTER_REQUEST", kRequest, 1);
-        }
+        ::setenv("BUILD_SNAPSHOTTER_REQUEST", kRequest, 1);
         ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
         std::vector<char *> argv{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("remove")};
         for (const std::string &arg : args) {
@@ -163,7 +161,7 @@ void run_case(const char *name, const std::vector<std::string> &args, bool held)
         ASSERT_GE((holder = ::open(lease.c_str(), O_CREAT | O_RDWR, 0600)), 0);
         ASSERT_EQ(::flock(holder, LOCK_SH | LOCK_NB), 0);
     }
-    Result got = request(args, config, dir, std::string(name) == "bad-flags");
+    Result got = request(args, config, dir);
     if (holder >= 0) {
         ::close(holder);
     }

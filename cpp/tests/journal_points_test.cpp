@@ -129,6 +129,7 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-up-existing\tup-seeded\t" + env + "\tproject.cpp:ws::project_up\n"
         "daemon-store\tsweep-removed\t" + env + "\tgc_sweep.cpp:ws::gc_sweep\n"
         "daemon-store\tprune-lease-removed\t" + env + "\tgc_sweep.cpp:ws::prune_leases\n"
+        "daemon-store\tremove-snapshot-removed\t" + env + "\tgc_sweep.cpp:ws::gc_safe_remove\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-pins\tmodules-ref-created\t" + env + "\tmodules.cpp:ws::receive_modules\n"
         "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"
