@@ -2023,6 +2023,10 @@ std::string g_invocation;
 std::string g_op;
 EngineConfig *g_log_cfg = nullptr;
 
+// Keep request text-log timestamps on the same local RFC3339Nano clock as
+// setupLogging; the JSON audit writer uses audit_rfc3339_now directly.
+std::string now_rfc3339() { return audit_rfc3339_now(); }
+
 // slog's TextHandler value: bare when every byte is 0x21..0x7E and none is '=',
 // otherwise the JSON-quoted form (NEEDS_QUOTE in log/slog/handler.go). An empty
 // value is quoted.
