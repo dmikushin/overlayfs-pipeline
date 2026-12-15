@@ -29,10 +29,11 @@ std::string config(const ws::test::TempDir &dir) {
     std::ofstream f(path);
     f << "{\"root\":\"" << dir("root") << "\",\"socket\":\"" << dir("plugin.sock")
       << "\",\"state\":\"" << dir("state") << "\",\"view\":\"" << dir("view")
-      << "\",\"projects\":\"" << dir("projects") << "\",\"log_file\":\"\",\"user_quota\":\"off\""
+      << "\",\"projects\":\"" << dir("projects") << "\",\"control\":\"" << dir("control.sock")
+      << "\",\"log_file\":\"\",\"user_quota\":\"off\""
       << ",\"min_free_bytes\":0,\"max_backend_bytes\":0,\"project_paths\":[\"" << dir.path()
       << "\"],\"log_max_bytes\":16777216,\"log_keep\":4,\"checkpoint_depth\":2,\"maintenance_every\":1"
-      << ",\"maintenance_min_interval_seconds\":3600,\"lock_timeout_seconds\":0,\"publication_wait_seconds\":5"
+      << ",\"maintenance_min_interval_seconds\":3600,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":5"
       << ",\"max_clients\":8,\"sweep_timeout_seconds\":5,\"reap_interval_seconds\":3600"
       << ",\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":1}\n";
     return path;
@@ -82,6 +83,26 @@ TEST(Pin, GoRecordedRefusalsAndChildStatus) {
     EXPECT_NE(fold(failed.err).find("msg=\"exit status 7\""), std::string::npos);
 }
 
+TEST(Pin, MatchesGoSignalAndExecFailures) {
+    ws::test::TempDir dir;
+    const std::string cfg = config(dir);
+    const PinResult killed = pin(cfg, {"pin", "alpha", "--", "/bin/sh", "-c", "kill -KILL $$"});
+    SCOPED_TRACE(fold(killed.err));
+    EXPECT_EQ(killed.code, 1);
+    EXPECT_NE(fold(killed.err).find("msg=\"signal: killed\""), std::string::npos);
+    const PinResult missing = pin(cfg, {"pin", "alpha", "--", "/no/such/binary"});
+    SCOPED_TRACE(fold(missing.err));
+    EXPECT_EQ(missing.code, 1);
+    EXPECT_NE(fold(missing.err).find("msg=\"fork/exec /no/such/binary: no such file or directory\""), std::string::npos);
+    const PinResult doubledash = pin(cfg, {"pin", "--", "--", "/bin/true"});
+    EXPECT_EQ(doubledash.code, 2);
+    EXPECT_NE(fold(doubledash.err).find("msg=\"pin requires NAME -- command [args...]\""), std::string::npos);
+    const std::string long_name(202, 'x');
+    const PinResult clipped = pin(cfg, {"pin", long_name, "--", "/bin/true"});
+    EXPECT_EQ(clipped.code, 2);
+    EXPECT_NE(fold(clipped.err).find("...(138 more bytes)"), std::string::npos);
+}
+
 TEST(Pin, HoldsLeaseUntilCommandExitsThenReleases) {
     ws::test::TempDir dir;
     const std::string cfg = config(dir), ready = dir("ready"), go = dir("go");
@@ -97,13 +118,28 @@ TEST(Pin, HoldsLeaseUntilCommandExitsThenReleases) {
     const int after = ::open(lease.c_str(), O_RDWR); ASSERT_GE(after, 0); EXPECT_EQ(::flock(after, LOCK_EX | LOCK_NB), 0); ::close(after);
 }
 
+TEST(Pin, KillsTermIgnoringChildAfterCleanupTimeout) {
+    ws::test::TempDir dir;
+    const std::string cfg = config(dir), ready = dir("ready");
+    const pid_t pid = ::fork();
+    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap '' TERM; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
+    ::usleep(20'000);
+    ASSERT_EQ(::kill(pid, SIGTERM), 0); int status = 0; ::waitpid(pid, &status, 0);
+    EXPECT_EQ(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), 1);
+}
+
 TEST(Pin, ForwardsSigtermToChild) {
     ws::test::TempDir dir;
     const std::string cfg = config(dir), ready = dir("ready"), got = dir("got");
     const pid_t pid = ::fork();
-    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap 'touch " + got + "; exit 0' TERM; touch " + ready + "; while :; do sleep 1; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    if (pid == 0) { ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap 'touch " + got + "; exit 0' TERM; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
     while (::access(ready.c_str(), F_OK) != 0) { ::usleep(1000); }
+    // cmd_pin installs its parent signal handlers after spawning; wait until
+    // that setup cannot race the test's signal delivery.
+    ::usleep(20'000);
     ASSERT_EQ(::kill(pid, SIGTERM), 0); int status = 0; ::waitpid(pid, &status, 0);
+    EXPECT_EQ(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), 1);
     EXPECT_EQ(::access(got.c_str(), F_OK), 0);
 }
 

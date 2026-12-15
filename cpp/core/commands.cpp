@@ -19,12 +19,14 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <regex>
 #include <set>
@@ -75,8 +77,10 @@ constexpr int kExitFailure = 1;
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
 volatile sig_atomic_t g_pin_child = -1;
+volatile sig_atomic_t g_pin_cancelled = 0;
 
-void pin_term(int) {
+void pin_cancel(int) {
+    g_pin_cancelled = 1;
     const sig_atomic_t child = g_pin_child;
     if (child > 0) {
         (void)::kill(static_cast<pid_t>(child), SIGTERM);
@@ -2049,6 +2053,16 @@ void log_info(std::string_view message, std::string_view snapshot) {
     write_fd(STDERR_FILENO, text);
 }
 
+void log_cancelled(int exit_code) {
+    const std::string when = now_rfc3339();
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO, "time=" + text_value(when) + " level=INFO msg=cancelled component=" +
+                              std::string(kProgramName) + " op=" + text_value(g_op) +
+                              " request=" + text_value(g_request_id) + " invocation=" + text_value(g_invocation) +
+                              " pid=" + std::to_string(pid) + " after=\"context canceled\" exit=" +
+                              std::to_string(exit_code) + "\n");
+}
+
 void log_error(int exit_code) {
     const std::string when = now_rfc3339();
     const int pid = sysx::get_pid();
@@ -3405,7 +3419,8 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
 int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
-    if (args.size() < 3 || args[1] != "--") {
+    // flag.Parse consumes the first -- before dispatch gives pin its positionals.
+    if (args.size() < 3 || args[0] == "--" || args[1] != "--") {
         g_last_error = "pin requires NAME -- command [args...]";
         return kExitUsage;
     }
@@ -3413,7 +3428,7 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
     static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
     if (!std::regex_match(name, snapshot_name) || std::regex_search(name, managed_name)) {
-        g_last_error = "snapshot name \"" + name +
+        g_last_error = "snapshot name \"" + clip_client(name) +
                        "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
                        "prefix (build-, ckpt-, arch-, rest-)";
         return kExitUsage;
@@ -3433,28 +3448,60 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     log_info("pinned", name);
     auto child = sysx::spawn_inherited_session(command[0], {command.begin() + 1, command.end()});
     if (!child) {
-        write_fd(STDERR_FILENO, command[0] + ": " + std::strerror(child.error()) + "\n");
+        std::string reason = std::strerror(child.error());
+        std::transform(reason.begin(), reason.end(), reason.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        g_last_error = "fork/exec " + command[0] + ": " + reason;
         return kExitFailure;
     }
     struct sigaction action {};
-    struct sigaction previous {};
-    action.sa_handler = pin_term;
+    struct sigaction old_term {};
+    struct sigaction old_int {};
+    action.sa_handler = pin_cancel;
     ::sigemptyset(&action.sa_mask);
     action.sa_flags = 0;
-    if (::sigaction(SIGTERM, &action, &previous) < 0) {
-        write_fd(STDERR_FILENO, "sigaction SIGTERM: " + std::string(std::strerror(errno)) + "\n");
+    if (::sigaction(SIGTERM, &action, &old_term) < 0 || ::sigaction(SIGINT, &action, &old_int) < 0) {
+        g_last_error = "sigaction: " + std::string(std::strerror(errno));
         return kExitFailure;
     }
+    g_pin_cancelled = 0;
     g_pin_child = static_cast<sig_atomic_t>(*child);
     int status = 0;
-    while (::waitpid(*child, &status, 0) < 0 && errno == EINTR) {
+    bool killed_after_delay = false;
+    std::time_t cancel_at = 0;
+    for (;;) {
+        const pid_t waited = ::waitpid(*child, &status, WNOHANG);
+        if (waited == *child || (waited < 0 && errno != EINTR)) {
+            break;
+        }
+        if (g_pin_cancelled != 0) {
+            const std::time_t now = ::time(nullptr);
+            if (cancel_at == 0) {
+                cancel_at = now;
+            } else if (now - cancel_at >= cfg.cleanup_timeout_seconds) {
+                (void)::kill(*child, SIGKILL);
+                killed_after_delay = true;
+                g_pin_cancelled = 0;
+            }
+        }
+        const timespec pause{0, 10'000'000};
+        (void)::nanosleep(&pause, nullptr);
     }
     g_pin_child = -1;
-    (void)::sigaction(SIGTERM, &previous, nullptr);
+    (void)::sigaction(SIGTERM, &old_term, nullptr);
+    (void)::sigaction(SIGINT, &old_int, nullptr);
+    if (g_pin_cancelled != 0 || killed_after_delay) {
+        g_last_error = "context canceled";
+        return kExitFailure;
+    }
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
     }
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : kExitFailure;
+    if (WIFSIGNALED(status)) {
+        const int signal = WTERMSIG(status);
+        const char *name = signal == SIGKILL ? "killed" : signal == SIGTERM ? "terminated" : ::strsignal(signal);
+        g_last_error = "signal: " + std::string(name);
+    }
+    return kExitFailure;
 }
 
 int cmd_sweep(const std::vector<std::string> &argv) {
@@ -3547,6 +3594,10 @@ int request_main(int argc, char **argv) {
         g_recorded = true;
     }
     if (code != 0 && !g_recorded) {
+        if (g_last_error == "context canceled") {
+            log_cancelled(code);
+            return code;
+        }
         // A command that failed without naming its error leaves main.go's
         // dispatch no error of its own, so the deferred func's record carries
         // the exit status (logger.Error(err, "exit", code)). A command that
@@ -3565,7 +3616,7 @@ bool domain_command(std::string_view name) {
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "pin" || name == "sweep";
+           name == "logs" || name == "sweep";
 }
 
 // fill_config reads the fields of PARSED into a config at PATH and says whether
@@ -3612,6 +3663,8 @@ Filled fill_config(const json::Value &parsed, std::string path) {
     cfg.reap_interval_seconds = reap < 0 ? 0 : static_cast<int>(reap);
     const int64_t lock_timeout = json_int(parsed.field("lock_timeout_seconds"), 0);
     cfg.lock_timeout_seconds = lock_timeout < 0 ? 0 : static_cast<int>(lock_timeout);
+    const int64_t cleanup_timeout = json_int(parsed.field("cleanup_timeout_seconds"), 0);
+    cfg.cleanup_timeout_seconds = cleanup_timeout < 0 ? 0 : static_cast<int>(cleanup_timeout);
     const auto string_field = [&parsed](const char *name) {
         const json::Value *field = parsed.field(name);
         return field == nullptr || field->kind() == json::Value::Kind::String;
