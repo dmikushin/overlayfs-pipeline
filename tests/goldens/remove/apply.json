@@ -1,0 +1,10 @@
+{
+  "exit": 0,
+  "state": {
+    "audit": "{\"time\":\"2026-12-15T11:41:54.035924305+01:00\",\"level\":\"INFO\",\"msg\":\"serving\",\"component\":\"workspaced\",\"op\":\"serve\",\"request\":\"e2f06abb1384\",\"invocation\":\"e2f06abb1384\",\"pid\":2189188,\"root\":\"<fixture>/root\",\"socket\":\"<fixture>/run/plugin.sock\",\"pid\":2189188}\n{\"time\":\"2026-12-15T11:41:54.090926305+01:00\",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"workspaced\",\"op\":\"remove\",\"request\":\"0123456789ab\",\"invocation\":\"5955b707d231\",\"pid\":2189226,\"snapshot\":\"free\",\"parent\":\"\"}\n",
+    "lease_exists": false,
+    "snapshots": []
+  },
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\ntime=<time> level=INFO msg=\"snapshot removed\" component=workspaced op=remove request=0123456789ab invocation=<invocation> pid=<pid> snapshot=free parent=\"\"\n",
+  "stdout": "removed free\n"
+}

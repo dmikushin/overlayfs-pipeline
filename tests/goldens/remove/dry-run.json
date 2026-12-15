@@ -1,0 +1,12 @@
+{
+  "exit": 0,
+  "state": {
+    "audit": "{\"time\":\"2026-12-15T11:41:53.999079429+01:00\",\"level\":\"INFO\",\"msg\":\"serving\",\"component\":\"workspaced\",\"op\":\"serve\",\"request\":\"0dfce1ba0acd\",\"invocation\":\"0dfce1ba0acd\",\"pid\":2189108,\"root\":\"<fixture>/root\",\"socket\":\"<fixture>/run/plugin.sock\",\"pid\":2189108}\n",
+    "lease_exists": false,
+    "snapshots": [
+      "free"
+    ]
+  },
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\n",
+  "stdout": "would remove free (committed leaf, unprotected); rerun with -apply\n"
+}
