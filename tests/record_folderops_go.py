@@ -35,7 +35,9 @@ def main() -> int:
     (projects / "p.json").write_text(json.dumps({"file": "version: 1\nproject: p\npath: /source/p\n", "epoch": 1, "down": False, "kind": "overlay"}) + "\n")
     folder_dir = state / "folders"
     folder_dir.mkdir()
-    (folder_dir / "leased.json").write_text(json.dumps({"id": "leased", "project": "p", "owner_uid": os.geteuid(), "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}) + "\n")
+    record = {"project": "p", "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}
+    (folder_dir / "leased.json").write_text(json.dumps(record | {"id": "leased", "owner_uid": os.geteuid()}) + "\n")
+    (folder_dir / "foreign.json").write_text(json.dumps(record | {"id": "foreign", "owner_uid": os.geteuid() + 1}) + "\n")
     cases = {
         "status-missing": ["-op", "status", "-id", "missing"],
         "lease-no-pid": ["-op", "lease", "-id", "missing"],
@@ -44,10 +46,13 @@ def main() -> int:
         "unlease-missing": ["-op", "unlease", "-id", "missing"],
         "create-bad-id": ["-op", "create", "-project", "p", "-id", "Bad_Name"],
         "create-exists": ["-op", "create", "-project", "p", "-id", "leased"],
+        "release-missing": ["-op", "release", "-id", "missing"],
+        "release-wrong-owner": ["-op", "release", "-id", "foreign"],
     }
     lines = []
     for name, command in cases.items():
-        result = subprocess.run([str(binary), "folder", "-config", str(config), *command], cwd=repo, env=env, text=True, capture_output=True)
+        case_env = env | ({"BUILD_SNAPSHOTTER_PEER_PID": str(os.getpid()), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid() + 2)} if name == "release-wrong-owner" else {})
+        result = subprocess.run([str(binary), "folder", "-config", str(config), *command], cwd=repo, env=case_env, text=True, capture_output=True)
         lines.append(f"[{name}]\nexit={result.returncode}\nstdout={result.stdout!r}\nstderr={clean(result.stderr)!r}\n")
     args.golden.write_text("\n".join(lines))
     return 0

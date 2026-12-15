@@ -46,11 +46,12 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
              << "\",\"log_file\":\"" << dir("audit.jsonl")
              << "\",\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\"}\n";
     }
-    if (std::find(command.begin(), command.end(), "leased") != command.end()) {
+    if (std::find(command.begin(), command.end(), "leased") != command.end() ||
+        std::find(command.begin(), command.end(), "foreign") != command.end()) {
         ws::FolderRecord record;
-        record.id = "leased";
+        record.id = std::find(command.begin(), command.end(), "foreign") != command.end() ? "foreign" : "leased";
         record.project = "p";
-        record.owner_uid = ::geteuid();
+        record.owner_uid = record.id == "foreign" ? ::geteuid() + 1 : ::geteuid();
         record.owner_gid = ::getegid();
         record.kind = "overlay";
         const auto saved = ws::save_folder(ws::Layout{dir("root"), state, dir("projects"), dir("control.sock")}, record);
@@ -64,6 +65,10 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
         const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent || ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) ::_exit(127);
         ::clearenv(); ::setenv("PATH", "/usr/bin:/bin", 1);
+        if (std::find(command.begin(), command.end(), "foreign") != command.end()) {
+            ::setenv("BUILD_SNAPSHOTTER_PEER_PID", std::to_string(parent).c_str(), 1);
+            ::setenv("BUILD_SNAPSHOTTER_PEER_UID", std::to_string(::geteuid() + 2).c_str(), 1);
+        }
         // Copy tests/record_folderops_go.py: it directly invokes folder.
         std::vector<std::string> arguments{WS_CONTROL, "folder", "-config", config};
         arguments.insert(arguments.end(), command.begin(), command.end());
@@ -85,9 +90,13 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
         {"unlease-missing", {"-op", "unlease", "-id", "missing"}},
         {"create-bad-id", {"-op", "create", "-project", "p", "-id", "Bad_Name"}},
         {"create-exists", {"-op", "create", "-project", "p", "-id", "leased"}},
+        {"release-missing", {"-op", "release", "-id", "missing"}},
+        {"release-wrong-owner", {"-op", "release", "-id", "foreign"}},
     };
-    const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-create-refusals.golden");
+    const std::string create_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-create-refusals.golden");
+    const std::string release_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-release-refusals.golden");
     for (const auto &[name, command] : cases) {
+        const std::string &want = name.starts_with("release-") ? release_want : create_want;
         ws::test::TempDir dir;
         const Result run = folder_refusal(dir, command);
         const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
@@ -105,6 +114,7 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
                                    name == "lease-missing-holder" ? "folder lease leased refused: holder pid 999999999 does not exist" :
                                    name == "create-bad-id" ? "folder id \\\"Bad_Name\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" :
                                    name == "create-exists" ? "folder leased exists" :
+                                   name == "release-wrong-owner" ? "folder foreign belongs to uid " + std::to_string(::geteuid() + 1) + ", not to the caller (uid " + std::to_string(::geteuid() + 2) + ")" :
                                    "folder missing does not exist";
         EXPECT_NE(want.find("[" + name + "]"), std::string::npos) << name;
         EXPECT_NE(fold(run.err).find(marker), std::string::npos) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
