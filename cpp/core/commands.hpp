@@ -161,10 +161,10 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
 /// one step moves nothing else. Every other step runs exactly as Go's does.
 void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit);
 
-/// The pass the daemon runs at the start attempt and every reap interval. It
-/// runs one pass at once, before start() returns, as Go's startMaintenance
-/// calls recoveryPass before it starts the ticker. Join it before the
-/// AuditSession it writes to closes.
+/// The pass the daemon runs: at the start attempt and every reap interval,
+/// until PANIC returns (the server's stop pipe). It runs one pass at once,
+/// before start() returns, as Go's startMaintenance calls recoveryPass before
+/// it starts the ticker. Join it before the AuditSession it writes to closes.
 class RecoveryRunner {
 public:
     RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit);
@@ -172,7 +172,7 @@ public:
     RecoveryRunner(const RecoveryRunner &) = delete;
     RecoveryRunner &operator=(const RecoveryRunner &) = delete;
 
-    void start(std::chrono::seconds interval);
+    void start(std::function<bool()> panic, std::chrono::seconds interval);
     /// The first pass has ended and the thread is joined; a second call is a
     /// no-op. A stop (SIGTERM) does not wait out a pass in progress.
     void stop();
@@ -181,6 +181,7 @@ private:
     EngineConfig cfg_;
     AuditRecordSink *audit_ = nullptr;
     bool needs_audit_ = false;
+    std::function<bool()> panic_;
     std::chrono::seconds interval_{0};
     std::mutex mu_;
     std::condition_variable wake_;

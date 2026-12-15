@@ -1603,7 +1603,7 @@ int serve(const ServerOptions &options) {
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
-                    recovery->start(period);
+                    recovery->start([] { return false; }, period);
                     space_loop = commands::start_space_loop(*serving_config);
                     start_gate.open();
                     if (!options.ready_path.empty()) {
