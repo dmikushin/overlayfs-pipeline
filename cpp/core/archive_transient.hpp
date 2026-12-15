@@ -33,6 +33,7 @@ public:
 
     const std::string &id() const { return id_; }
     const std::string &mountpoint() const { return mountpoint_; }
+    int lease_fd() const { return lease_.as_raw_fd(); }
     void track(std::string key);
     void forget(std::string_view key);
     void close();

@@ -11,7 +11,7 @@ namespace ws {
 // Go main.go execute/mounted: run ARGV in a new user, mount and PID namespace
 // after mounting SNAPSHOT at TARGET. The parent returns the command's status.
 int run_mount_worker(const std::string &target, const std::vector<SnapMount> &snapshot,
-                     const std::vector<std::string> &argv);
+                     const std::vector<std::string> &argv, int lease_fd = -1);
 
 /// `mount-worker PATH MOUNTS ISOLATE COMMAND [ARGS...]`, Go mounted's internal
 /// command surface. ISOLATE is decoded only as JSON null: archive and restore

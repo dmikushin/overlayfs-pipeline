@@ -67,7 +67,8 @@ std::expected<void, IoError> restore_snapshot(const Layout &layout, SnapshotStor
     }
     transient->track(transient->id() + "-root");
     const int status = run_mount_worker(transient->mountpoint(), *mounts,
-                                        {"tar", "--numeric-owner", "--xattrs", "--acls", "-xpf", std::string(input)});
+                                        {"tar", "--numeric-owner", "--xattrs", "--acls", "-xpf", std::string(input)},
+                                        transient->lease_fd());
     if (status != 0) {
         return std::unexpected(error(status, "restore " + quote(name) + ": tar: exit status " + std::to_string(status)));
     }

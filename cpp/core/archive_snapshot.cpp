@@ -22,12 +22,36 @@ namespace {
 
 IoError error(int number, std::string text) { return IoError{number, std::move(text)}; }
 
+std::expected<std::vector<SnapMount>, IoError> fork_mounts(std::vector<SnapMount> mounts) {
+    for (SnapMount &mount : mounts) {
+        if (mount.type != "overlay") continue;
+        std::vector<std::string> options;
+        bool lower = false;
+        for (const std::string &option : mount.options) {
+            if (option.starts_with("lowerdir=") || option.starts_with("upperdir=") || option.starts_with("workdir=")) {
+                options.push_back(option);
+                lower = lower || option.starts_with("lowerdir=");
+            }
+        }
+        if (!lower) {
+            return std::unexpected(error(EINVAL, "verification folder: an overlay mount without lowerdir"));
+        }
+        options.push_back("verify_cost");
+        mount.type = "fuse-overlayfs-fork";
+        mount.source = WS_FUSE_BIN;
+        mount.options = std::move(options);
+    }
+    return mounts;
+}
+
 class ArchiveCleanup {
 public:
     ArchiveCleanup(const Layout &layout, std::string id, std::string partial)
         : layout_(layout), id_(std::move(id)), partial_(std::move(partial)) {}
     ~ArchiveCleanup() {
-        (void)::unlink(partial_.c_str());
+        if (::unlink(partial_.c_str()) != 0 && errno != ENOENT) {
+            return;
+        }
         (void)remove_archive_journal(layout_, id_);
     }
 
@@ -112,14 +136,19 @@ std::expected<ArchiveResult, IoError> archive_snapshot(const Layout &layout, Sna
                                      "archive \"" + std::string(name) + "\": view: " + mounts.error().text));
     }
     transient->track(transient->id() + "-view");
+    auto forked = fork_mounts(std::move(*mounts));
+    if (!forked) {
+        return std::unexpected(forked.error());
+    }
     const std::string partial = std::string(output) + ".partial-" + transient->id();
     if (auto journal = write_archive_journal(layout, transient->id(), partial); !journal) {
         return std::unexpected(error(journal.error().errno_value,
                                      "archive \"" + std::string(name) + "\": journal: " + journal.error().text));
     }
     ArchiveCleanup cleanup(layout, transient->id(), partial);
-    const int status = run_mount_worker(transient->mountpoint(), *mounts,
-                                        {"tar", "--numeric-owner", "--xattrs", "--acls", "-cf", partial, "."});
+    const int status = run_mount_worker(transient->mountpoint(), *forked,
+                                        {"tar", "--numeric-owner", "--xattrs", "--acls", "-cf", partial, "."},
+                                        transient->lease_fd());
     if (status != 0) {
         return std::unexpected(error(status, "archive \"" + std::string(name) + "\": tar: exit status " +
                                                     std::to_string(status)));

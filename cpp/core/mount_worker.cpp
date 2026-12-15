@@ -19,6 +19,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -35,6 +36,19 @@ bool write_all(int fd, std::string_view bytes) {
         bytes.remove_prefix(static_cast<std::size_t>(n));
     }
     return true;
+}
+
+void close_on_exec_above2() {
+    DIR *fds = ::opendir("/proc/self/fd");
+    if (fds == nullptr) return;
+    const int directory_fd = ::dirfd(fds);
+    while (dirent *entry = ::readdir(fds)) {
+        char *end = nullptr;
+        const long parsed = std::strtol(entry->d_name, &end, 10);
+        if (*entry->d_name == '\0' || *end != '\0' || parsed <= 2 || parsed == directory_fd) continue;
+        (void)::fcntl(static_cast<int>(parsed), F_SETFD, FD_CLOEXEC);
+    }
+    ::closedir(fds);
 }
 
 [[noreturn]] void exec_command(const std::vector<std::string> &argv, const std::string &cwd) {
@@ -122,7 +136,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
 } // namespace
 
 int run_mount_worker(const std::string &target, const std::vector<SnapMount> &snapshot,
-                     const std::vector<std::string> &argv) {
+                     const std::vector<std::string> &argv, int lease_fd) {
     if (argv.empty()) return 1;
     char self[4096];
     const ssize_t self_n = ::readlink("/proc/self/exe", self, sizeof self - 1);
@@ -152,6 +166,10 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
         ::close(ready[0]);
         (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
         (void)::setsid();
+        if (lease_fd >= 0 && ::dup2(lease_fd, 3) != 3) {
+            ::_exit(127);
+        }
+        close_on_exec_above2();
         std::vector<std::string> words{"mount-worker", target, mounts, "null"};
         words.insert(words.end(), argv.begin(), argv.end());
         std::vector<char *> exec_argv;
