@@ -5,6 +5,7 @@ import array
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -66,6 +67,15 @@ def wait_socket(path, daemon):
     raise RuntimeError("Go daemon did not bind control socket")
 
 
+def normalize(value):
+    if isinstance(value, dict):
+        return {k: normalize(v) for k, v in value.items() if k != "request"}
+    if isinstance(value, str):
+        return re.sub(r"[0-9a-f]{12}(?:\\+dirty)?", "<release>",
+                      re.sub(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z", "<time>", value))
+    return value
+
+
 def record_case(name, setup, repair=None):
     root = WORK / name
     shutil.rmtree(root, ignore_errors=True)
@@ -124,6 +134,7 @@ try:
                    env=os.environ | {"GO111MODULE": "on"}, check=True)
     args.out.mkdir(parents=True, exist_ok=True)
     for name, setup, repair in (("state-format", future, None), ("start-gate", broken_store, repair_store)):
-        (args.out / f"{name}.json").write_text(json.dumps(record_case(name, setup, repair), indent=2, sort_keys=True) + "\n")
+        (args.out / f"{name}.json").write_text(json.dumps(normalize(record_case(name, setup, repair)), indent=2, sort_keys=True) + "\n")
 finally:
-    shutil.rmtree(WORK, ignore_errors=True)
+    if sys.exc_info()[0] is None:
+        shutil.rmtree(WORK, ignore_errors=True)
