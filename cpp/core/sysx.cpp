@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/sysx.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -431,11 +432,13 @@ std::expected<ovl::sys::Spawned, int> spawn_scrubbed_session(const std::vector<s
         // still execs; the fork's daemonize redirects 0, 1 and 2 itself.
         ::syscall(SYS_close_range, 3, ~0U, 0);
         if (::chdir("/") != 0) {
-            std::fprintf(stderr, "folder_fuse: chdir / failed (%s)\n", std::strerror(errno));
+            const std::string error = ws::go_errno_text(errno);
+            std::fprintf(stderr, "folder_fuse: chdir / failed (%s)\n", error.c_str());
             ::_exit(127);
         }
         ::execve(program.c_str(), args.data(), envp.data());
-        std::fprintf(stderr, "folder_fuse: execve %s failed (%s)\n", program.c_str(), std::strerror(errno));
+        const std::string error = ws::go_errno_text(errno);
+        std::fprintf(stderr, "folder_fuse: execve %s failed (%s)\n", program.c_str(), error.c_str());
         ::_exit(127);
     }
 

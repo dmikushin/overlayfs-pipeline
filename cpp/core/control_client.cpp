@@ -6,7 +6,9 @@
 
 #include "core/control_client.hpp"
 
+#include "core/control_config.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 
 #include <poll.h>
@@ -20,15 +22,6 @@
 
 namespace ws::control {
 namespace {
-
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
-}
 
 const char *program_name(Program program) {
     return program == Program::Workspace ? "workspace" : "workspaced";
@@ -86,7 +79,7 @@ int connect_unix(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         error = "client: connect to the pipeline daemon at " + path + " (set $" + std::string(kControlEnv) +
-                ", or pass -config to run locally): socket: " + errno_text(errno);
+                ", or pass -config to run locally): socket: " + go_errno_text(errno);
         return -1;
     }
     sockaddr_un addr {};
@@ -94,7 +87,7 @@ int connect_unix(const std::string &path, std::string &error) {
     std::memcpy(addr.sun_path, path.data(), path.size());
     if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
         error = "client: connect to the pipeline daemon at " + path + " (set $" + std::string(kControlEnv) +
-                ", or pass -config to run locally): connect: " + errno_text(errno);
+                ", or pass -config to run locally): dial unix " + path + ": connect: " + go_errno_text(errno);
         ::close(fd);
         return -1;
     }
@@ -125,7 +118,7 @@ bool send_line(int fd, const std::string &bytes, const std::vector<int> &rights,
             // reading; the answer is still read below.
             return true;
         }
-        error = errno_text(errno);
+        error = go_errno_text(errno);
         return false;
     }
     if (static_cast<std::size_t>(n) != bytes.size()) {
@@ -140,39 +133,54 @@ std::string parse_failure(std::string_view raw, const std::string &why) {
 }
 
 bool parse_reply(std::string_view raw, Reply &reply, std::string &error) {
-    std::string_view line = raw;
-    if (!line.empty() && line.back() == '\n') {
-        line.remove_suffix(1);
-    }
-    auto parsed = json::parse(line);
-    if (!parsed) {
-        error = parse_failure(raw, parsed.error());
+    std::vector<std::pair<std::string, JsonMember>> fields;
+    std::string decode_error;
+    if (!go_json_members(raw, "engine.controlReply", fields, decode_error)) {
+        error = parse_failure(raw, decode_error);
         return false;
     }
-    if (!parsed->is_object()) {
-        error = parse_failure(raw, "reply is not a JSON object");
-        return false;
+    for (const auto &[key, value] : fields) {
+        if (key == "exit") {
+            if (value.kind != "number" || !go_json_int64_takes(value.text)) {
+                const std::string what = value.kind == "number" ? "number " + value.text : value.kind;
+                error = parse_failure(raw, go_json_field_type_error(what, "controlReply", "exit", "int"));
+                return false;
+            }
+            reply.exit_code = static_cast<int>(go_json_int64(value.text));
+        } else if (key == "error") {
+            if (value.kind == "null") continue;
+            if (value.kind != "string") {
+                error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "error", "string"));
+                return false;
+            }
+            reply.error = value.text;
+        } else if (key == "request") {
+            if (value.kind == "null") continue;
+            if (value.kind != "string") {
+                error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "request", "string"));
+                return false;
+            }
+            reply.request = value.text;
+        }
     }
-    if (const json::Value *exit_code = parsed->field("exit")) {
-        if (exit_code->kind() != json::Value::Kind::Int) {
-            error = parse_failure(raw, "exit is not an integer");
+    for (const auto &[key, value] : fields) {
+        if (key != "folder_head" || value.kind == "null") continue;
+        if (value.kind != "array") {
+            error = parse_failure(raw, go_json_field_type_error(value.kind, "controlReply", "folder_head", "[]string"));
             return false;
         }
-        reply.exit_code = static_cast<int>(exit_code->integer());
-    }
-    if (const json::Value *err = parsed->field("error"); err != nullptr && !err->is_null()) {
-        if (err->kind() != json::Value::Kind::String) {
-            error = parse_failure(raw, "error is not a string");
-            return false;
+        for (std::size_t i = 0; i < value.items.size(); ++i) {
+            const JsonMember &item = value.items[i];
+            if (item.kind == "null") {
+                reply.folder_head.emplace_back();
+            } else if (item.kind == "string") {
+                reply.folder_head.push_back(item.text);
+            } else {
+                error = parse_failure(raw, "json: cannot unmarshal " + item.kind + " into controlReply.folder_head." +
+                                               std::to_string(i) + " of type string");
+                return false;
+            }
         }
-        reply.error = err->str();
-    }
-    if (const json::Value *request = parsed->field("request"); request != nullptr && !request->is_null()) {
-        if (request->kind() != json::Value::Kind::String) {
-            error = parse_failure(raw, "request is not a string");
-            return false;
-        }
-        reply.request = request->str();
     }
     return true;
 }
@@ -213,7 +221,7 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
             if (errno == EINTR) {
                 continue;
             }
-            return "client: the daemon at " + path + " closed the connection without an exit status: " + errno_text(errno);
+            return "client: the daemon at " + path + " closed the connection without an exit status: " + go_errno_text(errno);
         }
         if (pr == 0) {
             timed_out = true;
@@ -226,7 +234,8 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
             if (errno == EINTR) {
                 continue;
             }
-            return "client: the daemon at " + path + " closed the connection without an exit status: " + errno_text(errno);
+            return "client: the daemon at " + path + " closed the connection without an exit status: read unix @->" +
+                   path + ": read: " + go_errno_text(errno);
         }
         if (n == 0) {
             return "client: the daemon at " + path + " closed the connection without an exit status: EOF";

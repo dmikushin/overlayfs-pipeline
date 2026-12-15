@@ -57,3 +57,37 @@ TEST(Slog, TextHandlerCorpusMatchesRecordedGoLines) {
     }
     EXPECT_EQ(checked, 61U);
 }
+
+// These suffixes were recorded with Go 1.27 log/slog TextHandler after dropping
+// only its volatile time= field. They cover every maintenance-record attribute
+// family that commands.cpp routes through slog_text_line.
+TEST(Slog, MaintenanceFamiliesMatchRecordedGoLines) {
+    struct Case {
+        std::string message;
+        std::vector<std::pair<std::string, std::string>> attrs;
+        std::string_view level;
+        std::string_view recorded;
+    };
+    const std::vector<Case> cases{
+        {"durability: core.fsync was missing and is now set", {{"component", "workspaced"}, {"repo", "/r"}, {"core.fsync", "committed"}}, "WARN",
+         "level=WARN msg=\"durability: core.fsync was missing and is now set\" component=workspaced repo=/r core.fsync=committed\n"},
+        {"adoption check failed; retried next period", {{"component", "workspaced"}, {"error", "adoption check of p: no runtime"}}, "ERROR",
+         "level=ERROR msg=\"adoption check failed; retried next period\" component=workspaced error=\"adoption check of p: no runtime\"\n"},
+        {"stale lease check: records", {{"component", "workspaced"}, {"error", "walk failed"}}, "ERROR",
+         "level=ERROR msg=\"stale lease check: records\" component=workspaced error=\"walk failed\"\n"},
+        {"runtime state not shown: status and worktree ls read a stale one",
+         {{"component", "workspaced"}, {"project", "p"}, {"state", "down (runtime missing)"}, {"path", "/s/p.runtime"}, {"error", "write failed"}}, "ERROR",
+         "level=ERROR msg=\"runtime state not shown: status and worktree ls read a stale one\" component=workspaced project=p state=\"down (runtime missing)\" path=/s/p.runtime error=\"write failed\"\n"},
+        {"runtime check failed; retried next period", {{"component", "workspaced"}, {"project", "p"}, {"error", "runtime failed"}}, "ERROR",
+         "level=ERROR msg=\"runtime check failed; retried next period\" component=workspaced project=p error=\"runtime failed\"\n"},
+        {"restoring the project's runtime (restart policy)", {{"component", "workspaced"}, {"project", "p"}, {"missing", "container"}, {"attempt", "2"}}, "WARN",
+         "level=WARN msg=\"restoring the project's runtime (restart policy)\" component=workspaced project=p missing=container attempt=2\n"},
+    };
+    for (const Case &test : cases) {
+        const std::string line = ws::slog_text_line(test.message, test.attrs, test.level);
+        ASSERT_TRUE(line.starts_with("time=")) << line;
+        const std::size_t level = line.find(" level=");
+        ASSERT_NE(level, std::string::npos) << line;
+        EXPECT_EQ(line.substr(level + 1), test.recorded) << test.message;
+    }
+}

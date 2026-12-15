@@ -52,22 +52,6 @@ void write_text(const std::string &path, const std::string &text) {
     out << text;
 }
 
-// A fixture host's cgroup tree. SpaceLoopInputs carries both cgroup paths, so
-// this uses no mount or test-only production entry point.
-ws::EnginePaths cgroup_fixture(const std::string &dir, const std::string &own_cgroup,
-                               const std::string &controllers, const std::string &procs,
-                               const std::string &subtree = "+memory") {
-    const std::string leaf = dir + "/sys/fs/cgroup" + own_cgroup;
-    write_text(dir + "/proc/self/cgroup", "0::" + own_cgroup + "\n");
-    write_text(leaf + "/cgroup.controllers", controllers + "\n");
-    write_text(leaf + "/cgroup.procs", procs + "\n");
-    write_text(leaf + "/cgroup.subtree_control", subtree + "\n");
-    ws::EnginePaths paths;
-    paths.cgroup_root = dir + "/sys/fs/cgroup";
-    paths.proc_self_cgroup = dir + "/proc/self/cgroup";
-    return paths;
-}
-
 std::string folder_record(const std::string &id, const std::string &project, uint64_t cap) {
     return "{\"id\":\"" + id + "\",\"project\":\"" + project + "\",\"owner_uid\":1000,\"owner_gid\":1000,"
            "\"generation\":\"alpha.3.git-" + std::string(40, 'a') +
@@ -190,74 +174,6 @@ TEST(SpaceLoop, StartSaysWhyTheLeafIsNotCapped) {
     EXPECT_EQ(state.delegation,
               "cgroup delegation missing: the unit needs Delegate=yes: per-job cgroups unavailable under /svc: the "
               "memory controller is not delegated");
-}
-
-// setupJobCgroups' check on a fixture host through SpaceLoopInputs. Go's
-// self-pid is supplied by this process; extra fields retain cgroup.procs order.
-TEST(SpaceLoop, DelegationCheckUsesFixturePathsAndGoPidsSentence) {
-    ws::test::TempDir dir;
-    Fixture f = make_fixture(dir);
-    const std::string own = "/user.slice/user@1000.service/w9h.scope";
-    const std::string self = std::to_string(::getpid());
-    const std::string host = dir.path() + "/host";
-    const auto check = [&](const std::string &controllers, const std::string &procs) {
-        f.inputs.cgroup_paths = cgroup_fixture(host, own, controllers, procs);
-        return ws::commands::cgroup_delegation_check(f.inputs);
-    };
-    const std::string prefix = "per-job cgroups unavailable under " + host + "/sys/fs/cgroup" + own + ": ";
-    const std::string suffix = "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
-    EXPECT_EQ(check("cpu io", self), prefix + "the memory controller is not delegated (cgroup.controllers: \"cpu io\")" + suffix);
-    EXPECT_EQ(check("memory", self + "\n4242\n"), prefix + "the cgroup also holds pids 4242" + suffix);
-    EXPECT_EQ(check("memory", "11758\n" + self + "\n541360\n"),
-              prefix + "the cgroup also holds pids 11758,541360" + suffix);
-    EXPECT_EQ(check("memory", self), "");
-    EXPECT_EQ(read_text(host + "/sys/fs/cgroup" + own + "/cgroup.subtree_control"), "+memory");
-}
-
-// Every setupJobCgroups failure which can be stood up without moving this test
-// process matches Go's fmt.Errorf text. The fixture supplies its own cgroup
-// files, so it does not depend on host delegation.
-TEST(SpaceLoop, DelegationCheckFailureBranchesUseGoText) {
-    ws::test::TempDir dir;
-    Fixture f = make_fixture(dir);
-    const std::string host = dir.path() + "/host";
-    const std::string own = "/user.slice/user@1000.service/w9h.scope";
-    const std::string base = host + "/sys/fs/cgroup" + own;
-    const std::string prefix = "per-job cgroups unavailable under " + base + ": ";
-    const std::string suffix = "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
-    const std::string self = std::to_string(::getpid());
-    const auto check = [&] { return ws::commands::cgroup_delegation_check(f.inputs); };
-
-    f.inputs.cgroup_paths.cgroup_root = host + "/sys/fs/cgroup";
-    f.inputs.cgroup_paths.proc_self_cgroup = host + "/proc/self/cgroup";
-    write_text(host + "/proc/self/cgroup", "");
-    EXPECT_EQ(check(), "the daemon's cgroup v2 is unknown (/proc/self/cgroup)");
-
-    cgroup_fixture(host, own, "memory", self);
-    ::unlink((base + "/cgroup.controllers").c_str());
-    EXPECT_EQ(check(), prefix + "open " + base + "/cgroup.controllers: no such file or directory" + suffix);
-
-    cgroup_fixture(host, own, "memory", self);
-    ::unlink((base + "/cgroup.procs").c_str());
-    EXPECT_EQ(check(), prefix + "open " + base + "/cgroup.procs: no such file or directory" + suffix);
-
-    cgroup_fixture(host, own, "memory", self);
-    ::unlink((base + "/cgroup.controllers").c_str());
-    std::filesystem::create_directory(base + "/cgroup.controllers");
-    EXPECT_EQ(check(), prefix + "read " + base + "/cgroup.controllers: is a directory" + suffix);
-
-    std::filesystem::remove_all(base + "/cgroup.controllers");
-    cgroup_fixture(host, own, "memory", self);
-    ::unlink((base + "/cgroup.subtree_control").c_str());
-    std::filesystem::create_directory(base + "/cgroup.subtree_control");
-    EXPECT_EQ(check(), prefix + "enable +memory in cgroup.subtree_control: open " +
-                           base + "/cgroup.subtree_control: is a directory" + suffix);
-
-    std::filesystem::remove_all(base + "/cgroup.subtree_control");
-    cgroup_fixture(host, own, "memory", self);
-    ASSERT_EQ(::chmod((base + "/cgroup.subtree_control").c_str(), 0444), 0);
-    EXPECT_EQ(check(), prefix + "enable +memory in cgroup.subtree_control: open " +
-                           base + "/cgroup.subtree_control: permission denied" + suffix);
 }
 
 TEST(SpaceLoop, OneIterationPublishesTheView) {
@@ -517,10 +433,9 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
 // startSpaceLoop on the same fixture (probe/w9g, a copy of internal/engine in
 // ~/scratch/wst/w9g/probe, never the repository).
 //
-// Nothing here is an entry point of the port made for this test: the fixture
-// host stands in the paths a caller sets -- SpaceLoopInputs::cgroup_paths for
-// setupJobCgroups' check, and the sampler's EnginePaths (what the daemon
-// leaves at Go's literals). The C++ side runs in a private mount namespace
+// Nothing here is an entry point of the port made for this test: the sampler's
+// EnginePaths selects the fixture host values after the daemon supplied its
+// actual cgroup setup result. The C++ side runs in a private mount namespace
 // where W9G_DATA is mounted at /etc/overlayfs-pipeline-w9g and the fixture's
 // cgroup root at /sys/fs/cgroup -- the same host Go's run sees through
 // W9G_ROOT -- and W9G_REAL_PROC is the real /proc, which Go reads for
@@ -541,19 +456,13 @@ TEST(SpaceLoopProbe, OneIterationOnTheFixturesHost) {
         ::getenv("W9G_REAL_PROC") != nullptr ? ::getenv("W9G_REAL_PROC") : data + "/proc";
     ASSERT_FALSE(dir.empty());
     ASSERT_FALSE(out.empty());
-    // The fixture's own document, read the way the daemon reads it, and
-    // startSpaceLoop's inputs: the engine paths (the loaded project's path is
-    // the mount-point spelling), the quota, the folder records' directory,
-    // and setupJobCgroups' refusal from SpaceLoopInputs::cgroup_paths.
+    // The fixture's document and Go-recorded cgroup result. setupJobCgroups
+    // itself is intentionally not redirected to a fixture: both ports operate
+    // on the real transient scope in tests/jobcgroup.
     auto cfg = ws::commands::load_serving_config(dir + "/config.json");
     ASSERT_TRUE(cfg.has_value()) << (cfg ? "" : cfg.error());
-    ws::SpaceLoopInputs inputs = ws::commands::space_loop_inputs(*cfg);
-    inputs.cgroup_paths.cgroup_root = "/sys/fs/cgroup";
-    inputs.cgroup_paths.proc_self_cgroup = data + "/proc/self/cgroup";
-    const std::string own = ws::self_cgroup(inputs.cgroup_paths);
-    ASSERT_EQ(own, "/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope/daemon");
-    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
-    inputs.service_cgroup = "/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope";
+    ws::SpaceLoopInputs inputs = ws::commands::space_loop_inputs(
+        *cfg, {"/sys/fs/cgroup/user.slice/user@1000.service/w9g.scope", {}});
     // The sampler's reads of the fixture host: its /proc files, and its cgroup
     // tree for the daemon's own memory.max/current.
     ws::Sampler sampler = ws::Sampler::on_this_host();
