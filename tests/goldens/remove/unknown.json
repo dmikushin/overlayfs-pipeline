@@ -1,0 +1,12 @@
+{
+  "exit": 1,
+  "state": {
+    "audit": "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"remove: snapshot \\\"missing\\\" does not exist\",\"component\":\"workspaced\",\"op\":\"remove\",\"request\":\"0123456789ab\",\"invocation\":\"<invocation>\",\"pid\":\"<pid>\",\"exit\":1}\n",
+    "lease_exists": false,
+    "snapshots": [
+      "free"
+    ]
+  },
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\ntime=<time> level=ERROR msg=\"remove: snapshot \\\"missing\\\" does not exist\" component=workspaced op=remove request=0123456789ab invocation=<invocation> pid=<pid> exit=1\n",
+  "stdout": ""
+}
