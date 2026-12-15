@@ -14,6 +14,7 @@
 #include "support.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -811,12 +812,38 @@ TEST(RequestUpDown, BusyUpLockIsRefusedWithExitSevenFive) {
     // A project path under the pipeline's own directory is refused by the
     // project file's checks (pipelineDirs); its sentence never varies with a
     // run, so the expectation is fixed.
-    const std::string journal = dir.path() + "/state/ups/alpha.json";
-    std::filesystem::create_directories(dir.path() + "/state/ups");
-    const int holder = ::open(journal.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    const std::string lock = dir.path() + "/state/locks/project-alpha.up.lock";
+    std::filesystem::create_directories(dir.path() + "/state/locks");
+    const int holder = ::open(lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     ASSERT_GE(holder, 0);
-    ASSERT_EQ(lockf(holder, F_TLOCK, 0), 0) << std::strerror(errno);
-    // The child in a process of its own: the command writes stdout and stderr
+    int ready[2] = {-1, -1};
+    int release[2] = {-1, -1};
+    ASSERT_EQ(::pipe2(ready, O_CLOEXEC), 0);
+    ASSERT_EQ(::pipe2(release, O_CLOEXEC), 0);
+    const pid_t lock_holder = ::fork();
+    ASSERT_GE(lock_holder, 0);
+    if (lock_holder == 0) {
+        ::close(ready[0]);
+        ::close(release[1]);
+        ::close(holder);
+        const int child_holder = ::open(lock.c_str(), O_RDWR | O_CLOEXEC);
+        if (child_holder < 0 || flock(child_holder, LOCK_EX | LOCK_NB) != 0) {
+            ::_exit(1);
+        }
+        const char held = '1';
+        (void)::write(ready[1], &held, 1);
+        char release_signal = 0;
+        (void)::read(release[0], &release_signal, 1);
+        ::_exit(0);
+    }
+    ::close(ready[1]);
+    ::close(release[0]);
+    char held = 0;
+    ASSERT_EQ(::read(ready[0], &held, 1), 1);
+    ASSERT_EQ(held, '1');
+    ::close(ready[0]);
+    ::close(holder);
+    // The command in a process of its own: the command writes stdout and stderr
     // as the process's own, which this test process does not own.
     auto run = [&](const std::string &stderr_path) {
         std::fflush(nullptr);
@@ -840,13 +867,17 @@ TEST(RequestUpDown, BusyUpLockIsRefusedWithExitSevenFive) {
     // an up leaves its journal, and that is another up, exit 75.
     EXPECT_EQ(run(busy), 75);
     const std::string busy_text = read_file(busy);
-    EXPECT_NE(busy_text.find("msg=\"project alpha: another up is running (journal " + journal +
-                             "): resource temporarily unavailable\""),
+    EXPECT_NE(busy_text.find("msg=\"project alpha: another up, down or restore is running (resource temporarily unavailable); retry when it is done\""),
               std::string::npos)
         << busy_text;
     EXPECT_NE(busy_text.find("exit=75\n"), std::string::npos) << busy_text;
-    lockf(holder, F_ULOCK, 0);
-    ::close(holder);
+    const char release_signal = '1';
+    ASSERT_EQ(::write(release[1], &release_signal, 1), 1);
+    ::close(release[1]);
+    int holder_status = 0;
+    ASSERT_EQ(::waitpid(lock_holder, &holder_status, 0), lock_holder);
+    ASSERT_TRUE(WIFEXITED(holder_status));
+    EXPECT_EQ(WEXITSTATUS(holder_status), 0);
 }
 
 // The streams a client sends are bounded as Go bounds them: readClientFile
@@ -916,33 +947,27 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
         ::close(out_pipe[1]);
         ::close(err_pipe[1]);
         std::thread sender;
-            if (burst > 0) {
+        if (burst > 0) {
             // The pipe here is not O_CLOEXEC: the descriptor reaches the
             // command, or the command sees EOF before the burst begins.
             const int last = burst_fds.empty() ? fds.back() : burst_fds.back();
-            sender = std::thread([&answer, last, burst] {
+            const int writer = ::dup(last);
+            EXPECT_GE(writer, 0);
+            sender = std::thread([&answer, writer, burst] {
                 const std::string chunk(1 << 20, '\0');
                 std::int64_t sent = 0;
                 // The burst's descriptor is this thread's own copy: the
                 // test's main thread closes its copy once the caller has
                 // forked, and a copy shared with it would close too.
-                std::fflush(nullptr);
-                const int mine = ::dup(last);
-                std::fprintf(stderr, "t: thread start fd %d mine %d\n", last, mine);
-                std::fflush(nullptr);
                 while (sent < burst) {
-                    const ssize_t n = ::write(mine, chunk.data(), chunk.size());
-                    if (sent == 0) {
-                        std::fprintf(stderr, "t: first write %zd %s\n", n, n < 0 ? std::strerror(errno) : ""); std::fflush(nullptr); raise(SIGSTOP);
-                        std::fflush(nullptr);
-                    }
+                    const ssize_t n = ::write(writer, chunk.data(), chunk.size());
                     if (n <= 0) {
                         break;
                     }
                     sent += n;
                 }
                 answer.sent = sent;
-                ::close(mine);
+                ::close(writer);
             });
         }
         char buf[4096];
@@ -1026,9 +1051,7 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
         const std::int64_t total = (16LL << 30) + 1;
         const int file_end = file.command_end();
         const Answer got = run({"up", "-file-fd", "3", "-objects-fd", "4"}, {file_end, objects.command_end()}, total,
-                               {objects.read_end});
-        std::fprintf(stderr, "t: sent %lld code %d\n", static_cast<long long>(got.sent), got.code);
-        std::fflush(nullptr);
+                               {objects.write_end});
         ::close(file.read_end);
         ::close(objects.read_end);
         ::close(objects.write_end);

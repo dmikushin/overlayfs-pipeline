@@ -751,6 +751,7 @@ ProjectConfig project_config_of(const EngineConfig &cfg) {
     out.socket = cfg.socket;
     out.log_file = cfg.log_file;
     out.config_path = cfg.path;
+    out.lock_timeout = std::chrono::seconds{cfg.lock_timeout_seconds};
     return out;
 }
 
