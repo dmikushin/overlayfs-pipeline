@@ -705,6 +705,11 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const Fixture f = make_fixture(dir, true);
+    // The Go recorder's fixture has an empty state. Remove this file's broad
+    // recovery fixture so this test isolates runStart's failing store root and
+    // its next reap attempt rather than waiting on unrelated recovery journals.
+    std::filesystem::remove_all(f.state());
+    ASSERT_TRUE(::mkdir(f.state().c_str(), 0700) == 0) << std::strerror(errno);
     std::filesystem::remove_all(f.s("root"));
     put(f.s("root"), "not a directory\n");
     std::string doc = ws::test::read_file(f.config);
@@ -730,7 +735,7 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     EXPECT_NE(before.error.find("workspaced daemon: starting since "), std::string::npos) << before.error;
     EXPECT_NE(before.error.find("; retry when it is done"), std::string::npos) << before.error;
     ::unlink(f.s("root").c_str());
-    mkdirs(f.s("root"));
+    ASSERT_TRUE(::mkdir(f.s("root").c_str(), 0700) == 0) << std::strerror(errno);
     SocketReply after;
     for (int i = 0; i < 400; ++i) {
         after = request_reply(sock, f.root, {"status"});
