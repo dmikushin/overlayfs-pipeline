@@ -9,16 +9,21 @@
 // and are named below (framed, not claimed).
 
 #include "core/control_protocol.hpp"
+#include "core/control_server.hpp"
 #include "core/json_go.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sys/file.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1239,7 +1244,8 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
             continue;
         }
         const Wire wire = round_trip(server, c);
-        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\n" << server.log();
+        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\nreply=" << wire.raw
+                                         << "\nstderr=" << wire.stderr_text << "\nserver=" << server.log();
         if (!c.domain) {
             const std::string got =
                 corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
@@ -1292,7 +1298,8 @@ TEST(ControlCorpus, RefusalsMatchGoldensAndAllowedRequestsAreFramed) {
             continue;
         }
         const Wire wire = round_trip(server, c);
-        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\n" << server.log();
+        ASSERT_TRUE(wire.fail.empty()) << c.name << " " << wire.fail << "\nreply=" << wire.raw
+                                         << "\nstderr=" << wire.stderr_text << "\nserver=" << server.log();
         const std::string got =
             corpus_text(c, wire.exit_code, wire.error, wire.request, wire.stdout_text, wire.stderr_text, dir.path());
         const std::string want = read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");
@@ -1372,10 +1379,71 @@ TEST(ControlCorpus, DribbledRequestIsCutAtTheAbsoluteDeadline) {
     EXPECT_EQ(parsed->field("request")->str().size(), 12u);
 }
 
+TEST(ControlServer, SupervisorReportUsesOneBoundedReadFormat) {
+    struct Case { std::string report; bool valid; int code; };
+    for (const Case &c : std::vector<Case>{
+             {"0\n", true, 0}, {"42", true, 42}, {"  -7\t", true, -7},
+             {"", false, 0}, {"x\n", false, 0}, {"1 x", false, 0}, {"1\nleftover", false, 0},
+             {"999999999999999999999", false, 0},
+         }) {
+        int code = -1;
+        EXPECT_EQ(ws::control::parse_supervisor_report(c.report, code), c.valid) << c.report;
+        if (c.valid) { EXPECT_EQ(code, c.code) << c.report; }
+    }
+}
+
+TEST(ControlCorpus, SupervisorCloneFailureReportsGoTextAndExit) {
+    int err_pipe[2] = {-1, -1};
+    ASSERT_EQ(::pipe2(err_pipe, O_CLOEXEC), 0) << std::strerror(errno);
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0) << std::strerror(errno);
+    if (pid == 0) {
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        const sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        const sock_fprog program = {static_cast<unsigned short>(std::size(filter)), const_cast<sock_filter *>(filter)};
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) {
+            ::_exit(127);
+        }
+        const char *argv[] = {WS_CONTROL, "request-supervisor", "1", "0", "/bin/true", nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    ::close(err_pipe[1]);
+    std::string stderr_text;
+    char buf[256];
+    for (;;) {
+        const ssize_t n = ::read(err_pipe[0], buf, sizeof buf);
+        if (n > 0) {
+            stderr_text.append(buf, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(err_pipe[0]);
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+    ASSERT_TRUE(stderr_text.starts_with("time=")) << stderr_text;
+    const std::size_t message = stderr_text.find(" level=ERROR msg=");
+    ASSERT_NE(message, std::string::npos) << stderr_text;
+    EXPECT_EQ(stderr_text.substr(message),
+              " level=ERROR msg=\"request-supervisor: start the request's namespace: fork/exec "
+              + std::string(WS_CONTROL) + ": operation not permitted\" component=workspaced exit=1\n");
+}
+
 TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    auto server_holder = Server::start_in(dir, true, 0);
+    auto server_holder = Server::start_in(dir, true, 1);
     ASSERT_TRUE(server_holder) << "server did not start";
     const Server &server = *server_holder;
     const int fd = connect_sock(server.sock());
@@ -1408,7 +1476,8 @@ TEST(ControlCorpus, HangupKillsTheChildWithSignalStatus) {
         err_text = read_file(err_path);
         ::usleep(5000);
     }
-    ASSERT_NE(err_text.find("ready"), std::string::npos) << server.log();
+    ASSERT_NE(err_text.find("ready"), std::string::npos)
+        << "request-stderr=" << err_text << "\nserver=" << server.log();
     ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
     const std::string reply = read_line(fd);
     ::close(fd);

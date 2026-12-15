@@ -1000,24 +1000,28 @@ AuditSession::~AuditSession() {
     }
 }
 
-std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(LogConfig config,
-                                                                        std::string_view op) {
+std::expected<std::unique_ptr<AuditSession>, IoError> AuditSession::open(
+    LogConfig config, std::string_view op, std::optional<LogIdentity> supplied_identity) {
     auto drops = AuditDrops::fill(config.state_dir, config.lock_timeout);
     if (!drops) {
         return std::unexpected(drops.error());
     }
     LogIdentity identity;
-    identity.component = std::string(kProgramName);
-    identity.op = std::string(op);
-    identity.invocation = new_id12();
-    identity.pid = sysx::get_pid();
-    const std::string request = sysx::get_env(kRequestEnv);
-    if (op == "daemon") {
-        identity.has_request = false;
-    } else if (!request.empty()) {
-        identity.request = request;
+    if (supplied_identity) {
+        identity = std::move(*supplied_identity);
     } else {
-        identity.request = identity.invocation;
+        identity.component = std::string(kProgramName);
+        identity.op = std::string(op);
+        identity.invocation = new_id12();
+        identity.pid = sysx::get_pid();
+        const std::string request = sysx::get_env(kRequestEnv);
+        if (op == "daemon") {
+            identity.has_request = false;
+        } else if (!request.empty()) {
+            identity.request = request;
+        } else {
+            identity.request = identity.invocation;
+        }
     }
     auto impl = std::make_shared<Impl>();
     impl->config = config;
