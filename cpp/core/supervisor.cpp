@@ -62,6 +62,19 @@ int report_fd(int extra) {
     return static_cast<int>(fd);
 }
 
+void killable_by_oom() {
+    const int fd = ::open("/proc/self/oom_score_adj", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    char text[32]{};
+    const ssize_t n = ::read(fd, text, sizeof(text) - 1);
+    if (n > 0 && std::strtol(text, nullptr, 10) < 0) {
+        if (::pwrite(fd, "0", 1, 0) != 1) {
+            std::fprintf(stderr, "request-supervisor: oom_score_adj stays negative: %s\n", errno_text(errno).c_str());
+        }
+    }
+    ::close(fd);
+}
+
 std::string look_path(const char *name) {
     if (std::strchr(name, '/') != nullptr) return name;
     const char *path = std::getenv("PATH");
@@ -211,6 +224,7 @@ std::string look_path(const char *name) {
 } // namespace
 
 int supervise_request(int argc, char **argv) {
+    if (std::getenv(kInitEnv) == nullptr) killable_by_oom();
     if (argc < 4) { std::fprintf(stderr, "request-supervisor SECONDS EXTRA COMMAND...\n"); return 2; }
     char *end1 = nullptr; char *end2 = nullptr;
     errno = 0;
