@@ -23,7 +23,6 @@
 
 #include <fcntl.h>
 #include <poll.h>
-#include <sys/epoll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -692,13 +691,10 @@ TEST(Handover, GoDaemonHandsToCpp) {
     // file holds its stdin, stdout and stderr, so the daemon never holds
     // ctest's output pipe.
     //
-    // The log line is Go's, not this test's earlier assumption: a Go daemon
-    // whose start succeeded never logs "daemon listening", the refuseAll line
-    // (daemon.go:591), but "serving" (daemon.go:797), and one whose first start
-    // failed logs "daemon listening (refusing: start failed; ...)" (daemon.go:818).
-    // The test used to look for "daemon listening" alone, so it saw it only when
-    // the start happened to fail first, and under load it sometimes saw it
-    // before either line.
+    // A started Go daemon logs both "serving" from cmd/workspaced/main.go:851
+    // and "daemon listening" from internal/engine/daemon.go:797. The test
+    // waits for the latter because the handover goroutine requires its plugin
+    // server to have started successfully.
     const std::string err_path = dir.path() + "/daemon.err";
     ::unsetenv("NOTIFY_SOCKET");
     const pid_t go_pid = spawn_server(entry, {"daemon", "-config", cfg}, err_path, started);
@@ -946,9 +942,41 @@ TEST(Handover, BadReleaseKeepsServing) {
     // with this request failing; the one below succeeded).
     EXPECT_TRUE(one_request(sock, count));
     EXPECT_EQ(count.refused.load(), 0);
-    // Stopped and reaped before the check looks: the failed handover keeps the
-    // predecessor, and the case ends it itself.
-    EXPECT_EQ(server.stop(), true) << "the predecessor was not running: " << pid;
+
+    // The failed handover's thread has returned, so Go's handover goroutine
+    // accepts a later SIGUSR2. Repair the selected release and prove that the
+    // next signal writes a successful record, starts its successor, and ends
+    // this predecessor.
+    write_file(release + "/SHA256SUMS", ws::handover::sha256_hex(slurp(binary)) + "  workspaced\n");
+    ASSERT_EQ(::unlink((sock + ".handover").c_str()), 0) << std::strerror(errno);
+    ASSERT_EQ(::kill(pid, SIGUSR2), 0);
+    ASSERT_TRUE(wait_file(sock + ".handover", 5000)) << slurp(dir("server.log"));
+    const std::string repaired_record = slurp(sock + ".handover");
+    auto repaired = ws::json::parse(repaired_record);
+    ASSERT_TRUE(repaired) << repaired.error() << " body=" << repaired_record;
+    ASSERT_TRUE(repaired->is_object());
+    ASSERT_EQ(repaired->field("outcome")->str(), "handed over") << repaired_record;
+    const ws::json::Value *new_pid = repaired->field("new_pid");
+    ASSERT_TRUE(new_pid != nullptr && new_pid->kind() == ws::json::Value::Kind::Int) << repaired_record;
+    const pid_t successor = static_cast<pid_t>(new_pid->integer());
+    ASSERT_TRUE(started.add(successor)) << "the repaired handover successor is not running: " << successor;
+    Stopped new_server(successor);
+    bool predecessor_exited = false;
+    for (int i = 0; i < 500; ++i) {
+        int status = 0;
+        if (::waitpid(pid, &status, WNOHANG) == pid) {
+            server.pid = -1;
+            predecessor_exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            break;
+        }
+        ::poll(nullptr, 0, 10);
+    }
+    ASSERT_TRUE(predecessor_exited) << "predecessor did not exit after repaired handover\n" << slurp(dir("server.log"));
+    ClientCount successor_count;
+    EXPECT_TRUE(one_request(sock, successor_count)) << "successor did not serve after repaired handover";
+    EXPECT_EQ(successor_count.refused.load(), 0);
+    EXPECT_EQ(new_server.stop(), true) << "the repaired handover successor was not running: " << successor;
+    EXPECT_EQ(server.stop(), false) << "the predecessor was running after successful handover: " << pid;
     EXPECT_NO_LEAK(started);
 }
 

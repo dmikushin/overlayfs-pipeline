@@ -1011,6 +1011,11 @@ int serve(const ServeOptions &options) {
     // The single handover thread; joined on every exit path below, never
     // detached, so a failure path cannot leave it using this frame.
     std::optional<std::thread> handover;
+    // The handover thread sets this after it has written its record and made
+    // every state change. A failed Go handover returns its goroutine to the
+    // signal loop, so the next SIGUSR2 retries; join and clear the completed
+    // C++ thread at that same point before starting its replacement.
+    std::atomic<bool> handover_done {false};
     std::atomic<bool> stopping {false};
     auto drain = [&] {
         std::unique_lock lock(live_mu);
@@ -1049,11 +1054,15 @@ int serve(const ServeOptions &options) {
                 // drains (daemon.go:447, 515-525).
                 break;
             }
-            // A handover thread remains joinable until serve() drains and joins
-            // it. Do not emplace another thread over that object: std::thread's
-            // destructor terminates for a joinable thread. Go likewise has one
-            // handover goroutine reading its request channel at a time.
-            if (handover.has_value()) {
+            // A joinable std::thread cannot be overwritten. Its completed
+            // failed handover is unlike Go's permanent goroutine, so reap it
+            // here and let this signal retry; one still running consumes this
+            // signal, as Go's single handover goroutine does.
+            if (handover && handover_done.load(std::memory_order_acquire)) {
+                handover->join();
+                handover.reset();
+            }
+            if (handover) {
                 continue;
             }
             StartRequest request;
@@ -1075,6 +1084,7 @@ int serve(const ServeOptions &options) {
             // deadline expires (4 cut). The thread reads options.argv and the
             // request's numbers, all fixed here, and one handover runs at a
             // time, as Go's single reader of handoverRequests does.
+            handover_done.store(false, std::memory_order_relaxed);
             handover.emplace([&, request] {
                 auto started = start_successor(request);
                 Record rec;
@@ -1092,6 +1102,7 @@ int serve(const ServeOptions &options) {
                     }
                     const std::string pid_body = std::to_string(sysx::get_pid()) + "\n";
                     (void)atomic_write(options.socket_path + ".pid", pid_body);
+                    handover_done.store(true, std::memory_order_release);
                     return;
                 }
                 rec.new_pid = started->pid;
@@ -1111,6 +1122,7 @@ int serve(const ServeOptions &options) {
                 // drains and joins, as Go's loop does.
                 stopping.store(true);
                 wake_loop();
+                handover_done.store(true, std::memory_order_release);
             });
             continue;
         }
