@@ -58,6 +58,8 @@
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/project.hpp"
+#include "core/overlay_base.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
@@ -496,6 +498,55 @@ TEST(DaemonRecovery, StoreRecoveryLeavesWhatGoLeaves) {
 // fresh, held, and snapshot-backed lease remain. Go logs the drop to both its
 // audit logger and daemon logger. This direct test isolates the ticker step;
 // RecoveryRunner wires it on each later reap tick.
+TEST(CheckRuntimes, AdoptionLossMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string root = dir("root");
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    const std::string landing = dir("landing");
+    std::filesystem::create_directories(root);
+    std::filesystem::create_directories(state);
+    std::filesystem::create_directories(projects);
+    ASSERT_EQ(::mkdir(landing.c_str(), 0700), 0);
+
+    ws::commands::EngineConfig cfg;
+    cfg.root = root;
+    cfg.state = state;
+    cfg.projects = projects;
+    cfg.socket = dir("run/plugin.sock");
+    cfg.project_paths = {dir.path()};
+    ws::ProjectConfig project_cfg;
+    project_cfg.layout = {root, state, projects, cfg.socket};
+    project_cfg.project_paths = cfg.project_paths;
+    ws::ProjectRecord project;
+    project.name = "lost";
+    project.file_text = "version: 1\nproject: lost\npath: " + landing + "\n";
+    project.epoch = 4;
+    project.kind = "overlay";
+    ASSERT_TRUE(ws::save_project_state(project_cfg, project));
+    ws::OverlayConfig overlay;
+    overlay.layout = project_cfg.layout;
+    ws::OverlayVersions versions;
+    versions.versions_null = false;
+    versions.versions.push_back({4, "lost.4.dir-1", "", 0});
+    ASSERT_TRUE(ws::save_overlay_versions(overlay, project.name, versions));
+    put(state + "/store-adopt-pending", "2026-12-15T15:00:00Z adoption-1\n");
+    put(root + "/.store-id", "cccccccccccccccccccccccccccccccc\n");
+
+    ws::commands::run_check_runtimes(cfg, nullptr);
+
+    auto losses = ws::read_losses(project_cfg.layout);
+    ASSERT_TRUE(losses) << losses.error().to_string();
+    ASSERT_EQ(losses->size(), 1u);
+    EXPECT_EQ(losses->front().time, "2026-12-15T15:00:00Z");
+    EXPECT_EQ(losses->front().cause, ws::kLossAdopted);
+    EXPECT_EQ(losses->front().store_id, "cccccccccccccccccccccccccccccccc");
+    EXPECT_EQ(losses->front().projects, std::vector<std::string>{"lost"});
+    EXPECT_EQ(losses->front().adoption, "adoption-1");
+    EXPECT_FALSE(exists(state + "/store-adopt-pending"));
+}
+
 TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());

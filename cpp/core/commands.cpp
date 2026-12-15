@@ -3732,12 +3732,73 @@ std::string config_refusal_text(const std::string &error) {
 
 // --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --
 
+void check_adoption(const EngineConfig &cfg) {
+    Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
+    const std::string mark = read_trim(adopt_pending_path(layout));
+    const std::size_t split = mark.find(' ');
+    const std::string when = mark.substr(0, split);
+    const std::string adoption = split == std::string::npos ? "" : mark.substr(split + 1);
+    if (when.empty()) {
+        return;
+    }
+
+    ProjectConfig project_cfg = project_config_of(cfg);
+    std::vector<std::string> lacking;
+    for (const std::string &name : projects_up(layout)) {
+        auto project = load_project(project_cfg, name);
+        if (!project) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load\" project=%s pass=adoption-check error=%s\n",
+                         name.c_str(), project.error().to_string().c_str());
+            continue;
+        }
+        if (project->file.path.empty()) {
+            continue;
+        }
+        auto missing = missing_runtime(project_cfg, *project);
+        if (!missing) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=\"adoption check of %s: %s\"\n",
+                         name.c_str(), missing.error().to_string().c_str());
+            return;
+        }
+        if (missing->generation_missing) {
+            lacking.push_back(name);
+        }
+    }
+    if (!lacking.empty()) {
+        auto losses = read_losses(layout);
+        if (!losses) {
+            std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=%s\n",
+                         losses.error().to_string().c_str());
+            return;
+        }
+        if (losses->empty() || losses->back().cause != kLossAdopted || losses->back().adoption != adoption) {
+            LossRecord loss;
+            loss.time = when;
+            loss.cause = std::string(kLossAdopted);
+            loss.store_id = read_trim(store_id_path(layout));
+            loss.projects = std::move(lacking);
+            loss.adoption = adoption;
+            if (auto appended = append_loss(layout, loss); !appended) {
+                std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=%s\n",
+                             appended.error().to_string().c_str());
+                return;
+            }
+        }
+    }
+    if (::unlink(adopt_pending_path(layout).c_str()) != 0 && errno != ENOENT) {
+        std::fprintf(stderr, "component=workspaced level=ERROR msg=\"adoption check failed; retried next period\" error=%s\n",
+                     ovl::sys::stdfs::io_error_text(errno).c_str());
+    }
+}
+
 void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     // dropStaleLeases is deliberately before every later checkRuntimes step.
-    // Go returns silently if state/leases cannot be listed or is empty.
+    // Unlike Go's helper return, the maintenance pass continues when no lease
+    // directory is present.
     const std::string leases = join_path(cfg.state, "leases");
     auto entries = ovl::sys::stdfs::read_dir(leases);
     if (!entries || entries->empty()) {
+        check_adoption(cfg);
         return;
     }
 
@@ -3745,6 +3806,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     if (!store) {
         std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: dial\" error=%s\n",
                      store.error().text.c_str());
+        check_adoption(cfg);
         return;
     }
     std::set<std::string> keys;
@@ -3755,6 +3817,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
     if (!walked) {
         std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stale lease check: records\" error=%s\n",
                      walked.error().text.c_str());
+        check_adoption(cfg);
         return;
     }
 
@@ -3788,6 +3851,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
         }
         ::close(fd);
     }
+    check_adoption(cfg);
 }
 
 void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
