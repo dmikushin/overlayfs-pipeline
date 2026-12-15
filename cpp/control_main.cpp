@@ -34,6 +34,9 @@ int main(int argc, char **argv) {
         if (mode == "--request") {
             return ws::commands::request_main(argc, argv);
         }
+        if (mode == "audit-append") {
+            return ws::audit_append_main();
+        }
         // main.go's dispatch of the operator and client commands this slice
         // adds. Each word after the command is the flag set's (flags start at
         // argv[2]; a word that is not a flag ends the flags). journal-points

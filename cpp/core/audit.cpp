@@ -6,6 +6,7 @@
 #include "core/audit.hpp"
 
 #include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <charconv>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/sysx.hpp"
@@ -530,6 +532,19 @@ std::string encode_attr(const Attr &attr) {
     return "null";
 }
 
+void write_all_fd(int fd, std::string_view text) {
+    while (!text.empty()) {
+        const ssize_t n = ::write(fd, text.data(), text.size());
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return;
+        }
+        text.remove_prefix(static_cast<std::size_t>(n));
+    }
+}
+
 std::string drop_note(int lost, std::string_view component, int pid) {
     // dropNote's %q of an RFC3339Nano stamp is the same bytes as a JSON string:
     // the stamp has no quote, backslash or control character.
@@ -571,6 +586,81 @@ constexpr int kKeptLines = 64;
 } // namespace
 
 std::string audit_rfc3339_now() { return local_audit_rfc3339_now(); }
+
+int audit_append_main() {
+    std::string input;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        input.append(buf, static_cast<std::size_t>(n));
+    }
+    const auto request = json::parse(input);
+    if (!request || !request->is_object()) {
+        write_all_fd(STDERR_FILENO, "audit-append: read the request on stdin: invalid character\n");
+        return 2;
+    }
+    const json::Value *config_path = request->field("config_path");
+    const json::Value *config = request->field("config");
+    if (config_path == nullptr || config_path->kind() != json::Value::Kind::String || config == nullptr) {
+        write_all_fd(STDERR_FILENO, "audit-append: parse the config on stdin: invalid character\n");
+        return 2;
+    }
+    const json::Value *log_file = config->field("log_file");
+    const json::Value *log_max = config->field("log_max_bytes");
+    const json::Value *log_keep = config->field("log_keep");
+    const json::Value *lock_timeout = config->field("lock_timeout_seconds");
+    if (log_file == nullptr || log_file->kind() != json::Value::Kind::String || log_max == nullptr ||
+        log_max->kind() != json::Value::Kind::Int || log_keep == nullptr ||
+        log_keep->kind() != json::Value::Kind::Int || lock_timeout == nullptr ||
+        lock_timeout->kind() != json::Value::Kind::Int) {
+        write_all_fd(STDERR_FILENO, "audit-append: parse the config on stdin: invalid character\n");
+        return 2;
+    }
+    const auto records = request->field("records");
+    const auto argvs = request->field("argv");
+    std::string error;
+    auto append = [&](const json::Value *lines, std::string_view path, uint32_t mode, bool lock) {
+        if (lines == nullptr || !lines->is_array() || lines->array().empty() || !error.empty()) {
+            return;
+        }
+        auto file = open_rotating_path(path, log_max->integer(), static_cast<int>(log_keep->integer()), mode,
+                                       std::chrono::seconds(lock_timeout->integer()));
+        if (!file) {
+            error = "open the audit log " + std::string(path) + ": " + file.error().to_string();
+            return;
+        }
+        if (lock) {
+            auto held = lock_within(file->as_raw_fd(), LockMode::Exclusive,
+                                    std::chrono::seconds(lock_timeout->integer()), "audit log", path);
+            if (!held) {
+                error = "lock the audit log " + std::string(path) + ": " + held.error().to_string();
+                return;
+            }
+        }
+        for (const json::Value &line : lines->array()) {
+            if (line.kind() != json::Value::Kind::String) {
+                continue;
+            }
+            if (auto wrote = ovl::sys::stdfs::write_all(file->as_raw_fd(), line.str()); !wrote && error.empty()) {
+                error = "append to " + std::string(path) + ": " + std::strerror(wrote.error());
+            }
+        }
+    };
+    append(records, log_file->str(), kAuditLogMode, true);
+    append(argvs, argv_file_path(log_file->str()), kArgvFileMode, false);
+    std::string reply = "{}\n";
+    if (!error.empty()) {
+        reply = "{\"error\":" + json::Value::string(error).dump() + "}\n";
+    }
+    write_all_fd(STDOUT_FILENO, reply);
+    return error.empty() ? 0 : 1;
+}
 
 // One line of the argv file (argv.go argvSink.write): the full words, the
 // key they were redacted under, the ref, the request and the time. NO_WORDS

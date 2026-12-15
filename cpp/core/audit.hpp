@@ -186,9 +186,10 @@ struct LogConfig {
     std::chrono::milliseconds append_bound{7000};
 };
 
-/// Test seam: the append thread calls FN after taking a batch and before
-/// writing. Null in production. A test blocks here to make flush time out.
-void set_audit_append_block(void (*fn)());
+/// `audit-append`: one JSON request on stdin, one JSON reply on stdout.
+/// It is the bounded audit writer's isolated helper, matching Go's
+/// workspaced audit-append dispatch.
+int audit_append_main();
 
 /// Encode one slog JSONHandler record. The field order is time, level, msg,
 /// setupLogging's identity fields, then ATTRS. Callers use this one encoder for
