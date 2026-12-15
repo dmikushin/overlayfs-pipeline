@@ -1069,6 +1069,10 @@ std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cf
             return std::unexpected(created.error());
         }
         WS_KILL_POINT("up-canonical");
+        if (cfg.info) {
+            cfg.info("project created", {Attr::str("project", spec.project), Attr::str("tip", std::string(tip)),
+                                         Attr::integer("owner", owner)});
+        }
     } else if (!objects.empty()) {
         auto moved = fast_forward_git_source(source, objects, modules, tip);
         if (!moved) {
@@ -1104,6 +1108,10 @@ std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cf
         out.published = *published;
         out.line = "project " + spec.project + " is up to date (epoch " + std::to_string(epoch) + ", published " +
                    *published + ")\n";
+        if (cfg.info) {
+            cfg.info("project up", {Attr::str("project", spec.project), Attr::integer("epoch", epoch),
+                                    Attr::boolean("seeded", false), Attr::boolean("unchanged", true)});
+        }
         return out;
     }
     if (!spec.path.empty() && !cfg.seed) {
@@ -1127,6 +1135,10 @@ std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cf
             probe.epoch = epoch;
             probe.owner = owner;
             probe.kind = std::string(kGitKind);
+            if (cfg.info) {
+                cfg.info("materializing project source",
+                         {Attr::str("project", spec.project), Attr::integer("epoch", epoch), Attr::str("tip", current)});
+            }
             if (auto seeded_now = cfg.seed(probe, epoch, current); !seeded_now) {
                 return std::unexpected(seeded_now.error());
             }
@@ -1182,6 +1194,10 @@ std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cf
             out.line = "project " + spec.project + " is up (epoch " + std::to_string(epoch) + ", published " + *now +
                        ", seeded " + (seeded ? "true" : "false") + ")\n";
         }
+        if (cfg.info) {
+            cfg.info("project up", {Attr::str("project", spec.project), Attr::integer("epoch", epoch),
+                                    Attr::boolean("seeded", seeded), Attr::boolean("unchanged", unchanged)});
+        }
         return out;
     }
 }
@@ -1225,6 +1241,9 @@ std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, st
     if (!purge) {
         ProjectOutcome out;
         out.line = "project " + std::string(name) + " is down: nothing deleted; up brings it back\n";
+        if (cfg.info) {
+            cfg.info("project down", {Attr::str("project", std::string(name)), Attr::boolean("purge", false)});
+        }
         return out;
     }
     const std::vector<std::string> folders = project_folders(cfg.layout, name);
@@ -1278,6 +1297,10 @@ std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, st
     out.released = *released;
     out.line = "project " + std::string(name) + " is purged: " + std::to_string(*released) +
                " snapshots released, canonical repository deleted\n";
+    if (cfg.info) {
+        cfg.info("project down", {Attr::str("project", std::string(name)), Attr::boolean("purge", true),
+                                  Attr::integer("released", *released)});
+    }
     return out;
 }
 

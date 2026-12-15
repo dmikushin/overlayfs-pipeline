@@ -756,9 +756,14 @@ TEST(ControlCorpus, UpDownCommands) {
         ASSERT_TRUE(found != nullptr) << name << " is not a corpus case";
         const Wire wire = round_trip(server, *found);
         ASSERT_TRUE(wire.fail.empty()) << name << " " << wire.fail << "\n" << server.log();
-        // daemon.go:1336-1337: a command that ran reports through stderr, and
-        // its own status is relayed as the exit.
-        EXPECT_TRUE(wire.error.empty()) << name << " " << wire.error;
+        // daemon.go:1228-1239 reads an up's project stream in the daemon. Its
+        // stream-bound refusal is a reply error and starts no child; down runs
+        // in the child and relays its exit through an empty reply error.
+        if (std::string_view(name) == "up") {
+            EXPECT_EQ(wire.error, "up: project file larger than 65536 bytes") << name;
+        } else {
+            EXPECT_TRUE(wire.error.empty()) << name << " " << wire.error;
+        }
         EXPECT_TRUE(wire.stdout_text.empty()) << name << " " << wire.stdout_text;
         const std::string golden = read_file(std::string(WS_PROTOCOL) + "/" + name + ".golden");
         const std::string marker = "stderr: |\n";
@@ -774,9 +779,13 @@ TEST(ControlCorpus, UpDownCommands) {
             want += child_stderr(line.substr(2) + "\n", dir.path(), wire.request);
             pos = nl == std::string::npos ? golden.size() : nl + 1;
         }
-        EXPECT_EQ(child_stderr(wire.stderr_text, dir.path(), wire.request), want)
-            << name << " stderr " << wire.stderr_text << "\nnorm "
-            << child_stderr(wire.stderr_text, dir.path(), wire.request);
+        if (std::string_view(name) == "up") {
+            EXPECT_TRUE(wire.stderr_text.empty()) << name << " stderr " << wire.stderr_text;
+        } else {
+            EXPECT_EQ(child_stderr(wire.stderr_text, dir.path(), wire.request), want)
+                << name << " stderr " << wire.stderr_text << "\nnorm "
+                << child_stderr(wire.stderr_text, dir.path(), wire.request);
+        }
         const std::string exit_marker = "reply.exit: ";
         const auto exit_at = golden.find(exit_marker);
         ASSERT_NE(exit_at, std::string::npos) << name;

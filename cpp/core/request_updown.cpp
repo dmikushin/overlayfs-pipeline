@@ -27,7 +27,9 @@
 #include "core/request_updown.hpp"
 
 #include <fcntl.h>
+#include <linux/memfd.h>
 #include <poll.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -823,8 +825,9 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
     if (failure) {
         return failure;
     }
-    auto result =
-        project_up(project_config_of(cfg), file, objects, modules_fd >= 0 ? &modules : nullptr, set.str("tip"));
+    ProjectConfig project = project_config_of(cfg);
+    project.info = [&log](std::string_view msg, std::vector<Attr> attrs) { log.record(Level::Info, msg, attrs); };
+    auto result = project_up(project, file, objects, modules_fd >= 0 ? &modules : nullptr, set.str("tip"));
     if (!result) {
         return std::make_pair(kind_of(result.error()), result.error().to_string());
     }
@@ -840,6 +843,7 @@ std::optional<std::pair<Kind, std::string>> command_down(const FlagSet &set, con
         return std::make_pair(Kind::Usage, std::string("down requires -project P"));
     }
     ProjectConfig project = project_config_of(cfg);
+    project.info = [&log](std::string_view msg, std::vector<Attr> attrs) { log.record(Level::Info, msg, attrs); };
     // The deferred finish_ups and finish_purges of this process roll a
     // project forward with the config it serves (main.go's defer).
     set_project_recovery_config(project);
@@ -875,6 +879,38 @@ std::expected<void, SpoolFailure> spool_bounded(int fd, std::string_view what, s
     }
     return std::unexpected(SpoolFailure{SpoolFailureKind::Other,
                                         "receive " + std::string(what) + ": unknown error"});
+}
+
+UpPrecheck precheck_up(const commands::EngineConfig &cfg, const std::vector<std::string> &argv, std::vector<int> &fds) {
+    if (argv.empty() || argv.front() != "up" || fds.size() <= 3) {
+        return {};
+    }
+    const auto idle = std::chrono::milliseconds(1000 * std::max<int64_t>(cfg.request_timeout_seconds, 1));
+    std::string file;
+    const ReadIdleResult read = read_idle(fds[3], idle, control::kMaxRequest, &file);
+    if (read.kind == ReadIdle::TooLarge) {
+        return {kExitUsage, "up: project file larger than " + std::to_string(control::kMaxRequest) + " bytes"};
+    }
+    if (read.kind == ReadIdle::Idle) {
+        return {kExitTempfail, "up: the client sent no project file bytes for " + go_duration(idle) +
+                                  " (request_timeout_seconds); cut off"};
+    }
+    if (read.kind == ReadIdle::Io) {
+        return {kExitFailure, "up: read the project file: " + IoError{read.errno_value}.to_string()};
+    }
+    const int copied = static_cast<int>(::syscall(SYS_memfd_create, "project-file", MFD_CLOEXEC));
+    if (copied < 0) {
+        return {kExitFailure, "up: read the project file: " + IoError{errno}.to_string()};
+    }
+    const ssize_t written = ::write(copied, file.data(), file.size());
+    if (written != static_cast<ssize_t>(file.size()) || ::lseek(copied, 0, SEEK_SET) < 0) {
+        const int err = errno;
+        ::close(copied);
+        return {kExitFailure, "up: read the project file: " + IoError{err}.to_string()};
+    }
+    ::close(fds[3]);
+    fds[3] = copied;
+    return {};
 }
 
 bool handles(std::string_view command) { return command == "up" || command == "down"; }

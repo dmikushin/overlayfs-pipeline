@@ -48,6 +48,17 @@ std::expected<void, SpoolFailure> spool_bounded(int fd, std::string_view what,
                                                 std::chrono::milliseconds idle, int64_t limit,
                                                 std::string &bytes);
 
+/// daemon.go strictMountOwners: pre-read an up's project descriptor, enforce
+/// its stream limits in the daemon, replace it with identical seekable bytes,
+/// and return only stream-level refusals. Project-file parse failures remain
+/// the child's responsibility.
+struct UpPrecheck {
+    int exit = 0;
+    std::string error;
+};
+UpPrecheck precheck_up(const commands::EngineConfig &cfg, const std::vector<std::string> &argv,
+                       std::vector<int> &fds);
+
 /// `up` (git and overlay) and `down` (incl. -purge). ARGV is the request's
 /// words with the command first; CFG is the loaded engine config, whose path
 /// is the file it was read from (main.go loads it before dispatch).

@@ -858,6 +858,20 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         reply_refused(kExitUsage, why, {});
         return;
     }
+    // daemon.go:1228-1249: the daemon owns an up's first project-file read,
+    // so oversize, idle and I/O refusals are reply errors and the child has no
+    // client stderr. It replaces fd 3 with a seekable identical copy; YAML
+    // errors deliberately remain for the child to report.
+    if (!options.config_path.empty()) {
+        auto config = commands::load_config_or_refusal(options.config_path);
+        if (config && config->error.empty()) {
+            const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
+            if (!precheck.error.empty()) {
+                reply_refused(precheck.exit, precheck.error, {});
+                return;
+            }
+        }
+    }
     // The document this daemon was given does not load (Go's config loader
     // refuses it in every request). The request still runs, as it does in Go:
     // the child reads the document, finds it refused, writes the loader's
