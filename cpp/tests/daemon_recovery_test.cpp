@@ -1002,6 +1002,17 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
         ADD_FAILURE() << phase << " did not remove " << name << "\n" << log.take();
         return false;
     };
+    auto wait_golden = [&] {
+        for (int i = 0; i < 600; ++i) {
+            const std::string records = ws::test::read_file(f.s("reaper.err"));
+            if (normalize_reaper_records(records) == reaper_golden()) {
+                return true;
+            }
+            ::usleep(5000);
+        }
+        ADD_FAILURE() << "reaper did not finish Go's three fixture passes\n" << log.take();
+        return false;
+    };
     ASSERT_TRUE(wait_absent(at_start, "start kick"));
 
     auto add = [&](const std::string &name) {
@@ -1022,7 +1033,8 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
     const std::string after_interval = "arch-cccccccccccccccccccccccccccccccc";
     add(after_interval);
     ASSERT_TRUE(wait_absent(after_interval, "later interval"));
-    const std::string records = log.take();
+    ASSERT_TRUE(wait_golden());
+    const std::string records = ws::test::read_file(f.s("reaper.err"));
     EXPECT_EQ(normalize_reaper_records(records), reaper_golden()) << records;
 }
 
