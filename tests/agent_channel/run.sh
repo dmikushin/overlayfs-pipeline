@@ -29,13 +29,17 @@ run_one() {
     local label=$1
     local client=$2
     local root="$out/$label"
-    mkdir -p "$root"
+    local ext="$root/ext"
+    local transcript="$root/transcript"
+    mkdir -p "$ext" "$transcript"
     (
         cd "$work"
-        AGENT_CHANNEL_CLIENT="$client" AGENT_CHANNEL_ROOT="$root" GO111MODULE=on \
+        AGENT_CHANNEL_CLIENT="$client" AGENT_CHANNEL_ROOT="$ext" GO111MODULE=on \
             go test ./internal/engine -run '^TestAgentChannelExt$' -count=1
+        AGENT_CHANNEL_CLIENT="$client" AGENT_CHANNEL_ROOT="$transcript" GO111MODULE=on \
+            go test ./internal/engine -run '^TestAgentChannelTranscript$' -count=1
     )
-    mv "$root/result.json" "$out/$label.json"
+    { printf '{"ext":'; cat "$ext/result.json"; printf ',"transcript":'; cat "$transcript/result.json"; printf '}\n'; } > "$out/$label.json"
 }
 run_one go "$out/workspaced-go"
 run_one cpp "$cpp"

@@ -86,10 +86,16 @@ func agentChannelServer(t *testing.T, socket, mode string) (chan agentChannelRun
         conn, err := ln.AcceptUnix()
         if err != nil { result <- agentChannelRun{}; return }
         defer conn.Close()
+        // Consume the full SCM_RIGHTS request before closing. Closing with the
+        // client's queued request unread makes Linux report a reset to one
+        // client and EOF to the other, which is a peer artifact, not behavior
+        // of either production client.
+        req, files, err := readRequest(conn)
+        for _, f := range files { defer f.Close() }
         if mode == "close" { result <- agentChannelRun{}; return }
         if mode == "reset" {
-            raw, err := conn.SyscallConn()
-            if err != nil { t.Errorf("SyscallConn: %v", err); result <- agentChannelRun{}; return }
+            raw, socketErr := conn.SyscallConn()
+            if socketErr != nil { t.Errorf("SyscallConn: %v", socketErr); result <- agentChannelRun{}; return }
             controlErr := raw.Control(func(fd uintptr) {
                 _ = syscall.SetsockoptLinger(int(fd), syscall.SOL_SOCKET, syscall.SO_LINGER, &syscall.Linger{Onoff: 1, Linger: 0})
             })
@@ -98,8 +104,6 @@ func agentChannelServer(t *testing.T, socket, mode string) (chan agentChannelRun
             return
         }
         // readRequest is the production server-side framing implementation.
-        req, files, err := readRequest(conn)
-        for _, f := range files { defer f.Close() }
         raw, _ := json.Marshal(req)
         frame := agentChannelRun{Frame: string(raw), FDs: len(files)}
         if err != nil { frame.Frame = "read-error: " + err.Error() }
