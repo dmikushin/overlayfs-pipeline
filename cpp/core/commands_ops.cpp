@@ -868,6 +868,17 @@ int run_check_state(const std::vector<std::string> &args) {
 }
 
 int run_project(const std::vector<std::string> &args) {
+    bool config_supplied = std::getenv(kConfigEnv) != nullptr && std::getenv(kConfigEnv)[0] != '\0';
+    for (const std::string &arg : args) {
+        config_supplied = config_supplied || arg == "-config" || arg == "--config" || arg.starts_with("-config=") ||
+                          arg.starts_with("--config=");
+    }
+    if (!config_supplied) {
+        early_failure("project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
+                      "(workspaced project -config FILE) to run it here as the service user",
+                      kExitUsage);
+        return kExitUsage;
+    }
     FlagSet flags;
     flags.name = "project";
     std::string config_flag_value;
@@ -1362,8 +1373,9 @@ int run_init(const std::vector<std::string> &args) {
     flags.string_flag("user-quota", "auto, required or off", &cfg.user_quota);
     flags.string_flag("control", "the daemon's control socket for clients", &cfg.control);
     if (auto code = flags.parse(args); code) {
-        // initPipeline calls FlagSet.Parse directly: its parse refusal exits
-        // before main's deferred logger records an error.
+        if (*code != 0) {
+            early_failure(flags.failure_text, *code);
+        }
         return *code;
     }
     // The flag values land in cfg through the spec's parsed int/uint values.
