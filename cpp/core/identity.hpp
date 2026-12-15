@@ -65,16 +65,12 @@ std::string daemon_record_body(const DaemonRecord &record);
 /// identity.go:158 call it.
 std::expected<void, IoError> write_format_version(const Layout &layout, int version);
 
-/// readStateFormat (identity.go:83-97): <state>/format_version, trimmed, as a
-/// positive decimal. No record is format 1; an unreadable, non-numeric or
-/// non-positive record is unsupportedFormat's sentence (the trimmed record in
-/// Go's %q), and any other read failure is the read's own.
-std::expected<int, IoError> read_state_format(const Layout &layout);
-
-/// checkStateFormat (identity.go:102-110): the gate every command but the
-/// daemon and check-state passes. A format this release does not read is the
-/// refusal unsupportedFormat states (exit 75).
-std::expected<int, IoError> check_state_format(const Layout &layout);
+/// readStateFormat / migrateState (identity.go:83-160), at the daemon start.
+/// A missing record means format 1 and migrate_state records it. This release
+/// has no older migration steps, so a recorded format above 1 is refused
+/// without changing the state.
+std::expected<int, std::string> read_state_format(const Layout &layout);
+std::expected<void, std::string> migrate_state(const Layout &layout);
 
 /// journalFormat (identity.go:169-186): rotate to "<path>.1" when the journal
 /// is at least max_bytes (Go's os.Stat: a stat failure skips the rotation),

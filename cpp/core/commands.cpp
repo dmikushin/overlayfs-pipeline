@@ -1350,7 +1350,11 @@ void log_failure(std::string_view command, std::string_view message, int code) {
 std::string flag_usage(std::string_view command);
 int command_usage_error(std::string_view command, std::string_view message);
 
-int cmd_head(const EngineConfig &cfg) {
+int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("head", flags.error.empty() ? "head takes no positional arguments" : flags.error);
+    }
     auto head = read_head(cfg);
     if (!head) {
         log_failure("head", head.error(), kExitFailure);
@@ -1401,7 +1405,11 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
-int cmd_ps(const EngineConfig &cfg) {
+int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("ps", flags.error.empty() ? "ps takes no positional arguments" : flags.error);
+    }
     std::string list_error;
     const std::vector<std::string> names = project_names(cfg, list_error);
     if (!list_error.empty()) {
@@ -3323,6 +3331,12 @@ std::string flag_usage(std::string_view command) {
         return "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n";
     }
+    if (command == "head") {
+        return "Usage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
+    if (command == "ps") {
+        return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     return {};
 }
 
@@ -3806,6 +3820,19 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
+    // sweep owns its flags and config loading before setupLogging. Its flag and
+    // missing-config refusals therefore carry neither a request banner nor the
+    // generic request child's exit-1 config record.
+    if (command == "sweep") {
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
+        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+        write_fd(STDOUT_FILENO, run.stdout_text);
+        write_fd(STDERR_FILENO, run.stderr_text);
+        return run.code;
+    }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
     RequestFlagSet early_flags;
@@ -3833,6 +3860,9 @@ int request_main(int argc, char **argv) {
     } else if (command == "explain") {
         early_flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
         early_usage = flag_usage("explain");
+    } else if (command == "head" || command == "ps") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = flag_usage(command);
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -3857,8 +3887,7 @@ int request_main(int argc, char **argv) {
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = early_flags.values.count("config") != 0 &&
-                                            !early_flags.values.at("config").empty()
+    const std::string config_path = early_flags.values.count("config") != 0
                                         ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
     auto cfg = load_config(config_path);
@@ -3907,11 +3936,11 @@ int request_main(int argc, char **argv) {
     if (command == "status") {
         code = cmd_status(*cfg, args);
     } else if (command == "ps") {
-        code = cmd_ps(*cfg);
+        code = cmd_ps(*cfg, args);
     } else if (command == "list") {
         code = cmd_list(*cfg, args);
     } else if (command == "head") {
-        code = cmd_head(*cfg);
+        code = cmd_head(*cfg, args);
     } else if (command == "config") {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
@@ -3937,9 +3966,8 @@ int request_main(int argc, char **argv) {
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // Flag-parser refusals returned before setupLogging. Command argument
-    // refusals reach main.go's deferred logger; pin has its own audited usage
-    // error path through the same deferred record.
+    // Flag-parser refusals returned before setupLogging; command argument
+    // refusals reach main.go's deferred logger through log_error below.
     if (code != 0 && !g_recorded) {
         if (g_pin_cancelled != 0) {
             log_cancelled(code);
@@ -3988,6 +4016,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.control = source.control;
     cfg.line_max_bytes = source.line_max_bytes;
     cfg.request_timeout_seconds = source.request_timeout_seconds;
+    cfg.max_clients = static_cast<int>(source.max_clients);
     return cfg;
 }
 
@@ -4225,19 +4254,10 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg) {
     return runner;
 }
 
-std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
+std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) {
     if (auto made = mkdir_all_0700(cfg.state); !made) {
         return std::unexpected("commands: create state: " + made.error().to_string());
     }
-    // No mkdir of <state>/leases: Go's start does not make it. Measured on
-    // this tree's Go daemon (workspaced -tags testhooks, fresh store at
-    // ~/scratch/wst/w7a7/leaseprobe/probe.py): after the start and a status,
-    // <state> holds .reserve boot-id daemon.json format_version space.json
-    // store-id and no leases, and the status omits lease_files. A lease
-    // directory that is there when the C++ daemon starts is counted as
-    // before (tests/protocol/status.golden records lease_files=0 from the Go
-    // daemon on an inited store); Go makes the directory in acquireLease
-    // (ops.go:301) and in init, never in the daemon's start.
     Layout layout;
     layout.root = cfg.root;
     layout.state = cfg.state;
@@ -4250,23 +4270,19 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (auto wrote = write_daemon_record(layout, record); !wrote) {
         return std::unexpected("commands: write daemon.json: " + wrote.error().to_string());
     }
-    auto drops = AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
-    if (!drops) {
-        return std::unexpected("commands: fill reserve counter: " + drops.error().to_string());
-    }
-    if (cfg.error.empty()) {
-        // Go's start does not build the reserve for a document its loader
-        // refuses: the refusal is validate's, found before the pool is filled.
-        // Filling it here put four 64 KiB spares into a state directory whose
-        // document names no root, and every later daemon on that directory
-        // walked them again (13.8 s in one measured start, hang/trace4.txt).
-        fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
-    }
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+    return {};
+}
+
+std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
     }
     store->close();
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
     return publish_space_loop(cfg);
 }
 

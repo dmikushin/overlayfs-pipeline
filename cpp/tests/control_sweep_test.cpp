@@ -45,8 +45,9 @@ struct ChildRun {
 };
 
 // The control binary's request child with ENV added to this process's
-// environment: the server execs `<self> --request-stub <argv...>` after
-// scrub_env, and the testhooks build keeps every variable.
+// environment. It uses Go's supervisor command shape, `<self> COMMAND -config
+// FILE ARGV...`, so this checks control_main's adapter keeps COMMAND before
+// request_main parses the command flags.
 ChildRun request_child(const std::vector<std::string> &argv, const std::vector<std::pair<std::string, std::string>> &env) {
     ChildRun run;
     ws::test::TempDir dir;
@@ -68,7 +69,6 @@ ChildRun request_child(const std::vector<std::string> &argv, const std::vector<s
         }
         std::vector<char *> argv_p;
         argv_p.push_back(const_cast<char *>(WS_CONTROL));
-        argv_p.push_back(const_cast<char *>("--request-stub"));
         for (const std::string &a : argv) {
             argv_p.push_back(const_cast<char *>(a.c_str()));
         }

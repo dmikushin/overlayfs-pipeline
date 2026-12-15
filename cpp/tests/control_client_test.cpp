@@ -855,7 +855,8 @@ TEST(ControlClient, CorpusAgainstCppServer) {
     for (const Case &c : corpus_cases()) {
         const Observed obs = client_case(dir.path(), c);
         ASSERT_TRUE(obs.fail.empty()) << c.name << " " << obs.fail;
-        ASSERT_TRUE(obs.outcome.replied) << c.name << " " << obs.outcome.error;
+        ASSERT_TRUE(obs.outcome.replied) << c.name << " " << obs.outcome.error << "\nstdout=" << obs.stdout_text
+                                         << "\nstderr=" << obs.stderr_text;
         if (!c.domain) {
             const std::string got = golden_of(c, obs, dir.path());
             const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/" + c.name + ".golden");

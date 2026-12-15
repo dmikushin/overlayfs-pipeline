@@ -54,6 +54,7 @@
 #include "core/atomic_write.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
@@ -85,6 +86,38 @@
 namespace {
 
 constexpr time_t kPast = 120;
+
+std::string normalize_startgate(std::string text) {
+    const std::string prefix = "workspaced daemon: not serving since ";
+    if (text.starts_with(prefix)) {
+        const std::size_t end = text.find(": store recovery:", prefix.size());
+        if (end != std::string::npos) {
+            text.replace(prefix.size(), end - prefix.size(), "<time>");
+        }
+    }
+    return text;
+}
+
+ws::json::Value startgate_oracle(const char *name) {
+    const std::string path = std::string(WS_PROTOCOL) + "/startgate/" + name + ".json";
+    const auto parsed = ws::json::parse(ws::test::read_file(path));
+    EXPECT_TRUE(parsed) << path;
+    return parsed ? *parsed : ws::json::Value::null();
+}
+
+std::string oracle_string(const ws::json::Value &value, std::string_view key) {
+    const ws::json::Value *field = value.field(key);
+    EXPECT_NE(field, nullptr) << key;
+    EXPECT_TRUE(field != nullptr && field->kind() == ws::json::Value::Kind::String) << key;
+    return field != nullptr && field->kind() == ws::json::Value::Kind::String ? field->str() : std::string();
+}
+
+int oracle_int(const ws::json::Value &value, std::string_view key) {
+    const ws::json::Value *field = value.field(key);
+    EXPECT_NE(field, nullptr) << key;
+    EXPECT_TRUE(field != nullptr && field->kind() == ws::json::Value::Kind::Int) << key;
+    return field != nullptr && field->kind() == ws::json::Value::Kind::Int ? static_cast<int>(field->integer()) : -1;
+}
 
 // One whole stderr of the daemon, emptied after each phase so one phase's
 // records are read alone. Open before the fork, so the daemon's fd is this
@@ -140,7 +173,7 @@ public:
 
     // ARGV names the server's flags; the process is done once READY exists and
     // the socket answers a connect.
-    bool start(const std::vector<std::string> &flags, Log &log, const std::string &ready) {
+    bool start(const std::vector<std::string> &flags, Log &log, const std::string &ready, bool wait_ready = true) {
         const pid_t parent = ::getpid();
         const pid_t pid = ::fork();
         if (pid < 0) {
@@ -164,6 +197,9 @@ public:
             ::_exit(127);
         }
         pid_ = pid;
+        if (!wait_ready) {
+            return true;
+        }
         for (int i = 0; i < 2000; ++i) {
             if (::access(ready.c_str(), R_OK) == 0) {
                 return true;
@@ -196,6 +232,7 @@ public:
     }
 
     pid_t pid() const { return pid_; }
+    void forget() { pid_ = -1; }
 
 private:
     pid_t pid_ = -1;
@@ -204,6 +241,80 @@ private:
 // One request over the control socket with the three descriptors on files: the
 // reply's exit, or -1 when the reply is not a JSON object with one. ARGV is
 // the request's command line.
+struct SocketReply {
+    int exit = -1;
+    std::string error;
+};
+
+SocketReply request_reply(const std::string &socket, const std::string &dir, const std::vector<std::string> &request_argv) {
+    SocketReply reply;
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (socket.size() >= sizeof addr.sun_path) {
+        return reply;
+    }
+    std::memcpy(addr.sun_path, socket.data(), socket.size());
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return reply;
+    }
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return reply;
+    }
+    std::string line = "{\"argv\":[";
+    for (std::size_t i = 0; i < request_argv.size(); ++i) {
+        if (i != 0) {
+            line.push_back(',');
+        }
+        line += "\"" + request_argv[i] + "\"";
+    }
+    line += "]}\n";
+    std::vector<int> rights;
+    for (const char *name : {"stdin", "stdout", "stderr"}) {
+        rights.push_back(::open((dir + "/reply-" + name).c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600));
+    }
+    iovec iov {};
+    iov.iov_base = const_cast<char *>(line.data());
+    iov.iov_len = line.size();
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    std::vector<char> control(CMSG_SPACE(rights.size() * sizeof(int)));
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(rights.size() * sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), rights.data(), rights.size() * sizeof(int));
+    if (::sendmsg(fd, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(line.size())) {
+        char bytes[4096] {};
+        const ssize_t n = ::read(fd, bytes, sizeof bytes);
+        if (n <= 0) {
+            ::close(fd);
+            for (int file : rights) {
+                ::close(file);
+            }
+            return reply;
+        }
+        auto parsed = ws::json::parse(std::string_view(bytes, static_cast<std::size_t>(n)));
+        if (parsed && parsed->is_object()) {
+            if (const auto *code = parsed->field("exit"); code != nullptr) {
+                reply.exit = static_cast<int>(code->integer());
+            }
+            if (const auto *error = parsed->field("error"); error != nullptr && error->kind() == ws::json::Value::Kind::String) {
+                reply.error = error->str();
+            }
+        }
+    }
+    ::close(fd);
+    for (int file : rights) {
+        ::close(file);
+    }
+    return reply;
+}
+
 int request_exit(const std::string &socket, const std::string &dir, const std::vector<std::string> &request_argv) {
     sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
@@ -247,7 +358,7 @@ int request_exit(const std::string &socket, const std::string &dir, const std::v
     cmsg->cmsg_len = CMSG_LEN(rights.size() * sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), rights.data(), rights.size() * sizeof(int));
     int exit_code = -1;
-    if (::sendmsg(fd, &msg, 0) == static_cast<ssize_t>(line.size())) {
+    if (::sendmsg(fd, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(line.size())) {
         timeval tv {};
         tv.tv_sec = 20;
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -545,6 +656,21 @@ TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
 // id (make_fixture's before_start): recoverStore records this boot and keeps
 // the old lease and mount point it cannot know are dead ("no boot id
 // recorded", storeloss.go:238), as it does at Go's first start.
+TEST(DaemonRecovery, EverySuccessfulStartAttemptRefillsTheReserve) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    auto cfg = ws::commands::load_serving_config(f.config);
+    ASSERT_TRUE(cfg) << cfg.error();
+    ASSERT_TRUE(ws::commands::prepare_daemon_record(*cfg)) << "initial reserve failed";
+    const std::string spare = f.state() + "/.reserve/spare-0";
+    ASSERT_TRUE(exists(spare));
+    ASSERT_TRUE(::unlink(spare.c_str()) == 0) << std::strerror(errno);
+    ASSERT_FALSE(exists(spare));
+    ASSERT_TRUE(ws::commands::prepare_serving(*cfg)) << "retry start reserve refill failed";
+    EXPECT_TRUE(exists(spare));
+}
+
 TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
@@ -592,6 +718,200 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     const pid_t was = server.pid();
     server.stop();
     EXPECT_NE(::kill(was, 0), 0) << "the server outlived its stop";
+}
+
+// Go oracle: tests/protocol/record_startgate.py recorded the socket reply of a
+// daemon built from this tree. A future state owns the socket but never starts
+// recovery, so every request receives 75 with identity.go's exact sentence.
+TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    put(f.state() + "/format_version", "2\n");
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    const std::string ready = f.s("ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
+                             log, ready, false));
+    SocketReply reply;
+    for (int i = 0; i < 200; ++i) {
+        reply = request_reply(sock, f.root, {"status"});
+        if (reply.exit != -1) {
+            break;
+        }
+        ::usleep(5000);
+    }
+    const ws::json::Value oracle = startgate_oracle("state-format");
+    const ws::json::Value *before = oracle.field("before");
+    ASSERT_NE(before, nullptr);
+    const ws::json::Value *expected_reply = before->field("reply");
+    ASSERT_NE(expected_reply, nullptr);
+    EXPECT_EQ(reply.exit, oracle_int(*expected_reply, "exit"));
+    const std::string expected_error = oracle_string(*expected_reply, "error");
+    const std::string release = ws::release_id(WS_RELEASE_COMMIT);
+    const std::size_t release_at = expected_error.find("<release>");
+    ASSERT_NE(release_at, std::string::npos);
+    EXPECT_EQ(reply.error, expected_error.substr(0, release_at) + release + expected_error.substr(release_at + 9));
+    EXPECT_FALSE(exists(ready));
+    EXPECT_FALSE(exists(f.state() + "/daemon.json"));
+}
+
+// Go oracle: tests/protocol/record_startgate.py makes root a file, records the
+// initial 75 "starting since" reply, replaces it with a directory, then records
+// an exit-0 request. The C++ server must keep its listener while retrying.
+// Go's refuseAll starts one capped goroutine per accepted peer. The first
+// connection receives its reply but stays idle; a second must still receive its
+// own refusal rather than waiting for the first one's request timeout.
+TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    std::string doc = ws::test::read_file(f.config);
+    doc = replace_value(doc, "max_clients", "2");
+    ASSERT_FALSE(doc.empty());
+    put(f.config, doc);
+    put(f.state() + "/format_version", "2\n");
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    const std::string ready = f.s("ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
+                             log, ready, false));
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(sock.size(), sizeof addr.sun_path);
+    std::memcpy(addr.sun_path, sock.data(), sock.size());
+    int idle = -1;
+    for (int i = 0; i < 200; ++i) {
+        idle = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ASSERT_GE(idle, 0);
+        if (::connect(idle, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0) {
+            break;
+        }
+        ::close(idle);
+        idle = -1;
+        ::usleep(5000);
+    }
+    ASSERT_GE(idle, 0);
+    char first[256] {};
+    ASSERT_GT(::read(idle, first, sizeof first), 0);
+    const SocketReply next = request_reply(sock, f.root, {"status"});
+    EXPECT_EQ(next.exit, 75);
+    EXPECT_NE(next.error.find("state format 2 is not supported by this release"), std::string::npos) << next.error;
+    ::close(idle);
+}
+
+TEST(StateFormat, SigtermWithIdleRefusalExitsPromptly) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    put(f.state() + "/format_version", "2\n");
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--config", f.config, "--request-timeout-seconds", "5"}, log, f.s("ready"), false));
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(sock.size(), sizeof addr.sun_path);
+    std::memcpy(addr.sun_path, sock.data(), sock.size());
+    int idle = -1;
+    for (int i = 0; i < 200; ++i) {
+        idle = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ASSERT_GE(idle, 0);
+        if (::connect(idle, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0) {
+            break;
+        }
+        ::close(idle);
+        idle = -1;
+        ::usleep(5000);
+    }
+    ASSERT_GE(idle, 0);
+    char reply[256] {};
+    ASSERT_GT(::read(idle, reply, sizeof reply), 0);
+    ASSERT_EQ(::kill(server.pid(), SIGTERM), 0) << std::strerror(errno);
+    int status = 0;
+    bool exited = false;
+    for (int i = 0; i < 100; ++i) {
+        if (::waitpid(server.pid(), &status, WNOHANG) == server.pid()) {
+            exited = true;
+            break;
+        }
+        ::usleep(5000);
+    }
+    ::close(idle);
+    ASSERT_TRUE(exited) << "SIGTERM waited for an idle refusal worker";
+    EXPECT_EQ(status, 0);
+    server.forget();
+}
+
+TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    // The Go recorder's fixture has an empty state. Remove this file's broad
+    // recovery fixture so this test isolates runStart's failing store root and
+    // its next reap attempt rather than waiting on unrelated recovery journals.
+    std::filesystem::remove_all(f.state());
+    ASSERT_TRUE(::mkdir(f.state().c_str(), 0700) == 0) << std::strerror(errno);
+    std::filesystem::remove_all(f.s("root"));
+    put(f.s("root"), "not a directory\n");
+    std::string doc = ws::test::read_file(f.config);
+    doc = replace_value(doc, "reap_interval_seconds", "1");
+    ASSERT_FALSE(doc.empty());
+    put(f.config, doc);
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    const std::string ready = f.s("ready");
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "5"},
+                             log, ready, false));
+    // startGate has four states. The recorded oracle is the initial running
+    // attempt, but its scheduling is deliberately unconstrained by Go. Wait
+    // for the deterministic state after this failed attempt instead: Go
+    // runStart arms this exact cause until the next reap retry.
+    SocketReply before;
+    for (int i = 0; i < 200; ++i) {
+        before = request_reply(sock, f.root, {"status"});
+        if (before.exit == 75 &&
+            before.error.find(": store recovery: mkdir " + f.s("root") + ": not a directory;") != std::string::npos) {
+            break;
+        }
+        ::usleep(5000);
+    }
+    ASSERT_EQ(before.exit, 75) << "reply error=" << before.error << "\nserver log:\n" << log.take();
+    const ws::json::Value oracle = startgate_oracle("start-gate");
+    const ws::json::Value *before_oracle = oracle.field("before");
+    ASSERT_NE(before_oracle, nullptr);
+    const ws::json::Value *expected_reply = before_oracle->field("reply");
+    ASSERT_NE(expected_reply, nullptr);
+    EXPECT_EQ(before.exit, oracle_int(*expected_reply, "exit"));
+    std::string expected_before = oracle_string(*expected_reply, "error");
+    const std::size_t time_at = expected_before.find("<time>");
+    ASSERT_NE(time_at, std::string::npos);
+    expected_before.replace(time_at, 6, "<time>");
+    const std::string recorded_root = "<work>/start-gate";
+    const std::size_t work_at = expected_before.find(recorded_root);
+    ASSERT_NE(work_at, std::string::npos);
+    expected_before.replace(work_at, recorded_root.size(), dir.path());
+    EXPECT_EQ(normalize_startgate(before.error), expected_before)
+        << "reply error=" << before.error << "\nserver log:\n" << log.take();
+    ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
+    ASSERT_TRUE(::mkdir(f.s("root").c_str(), 0700) == 0) << std::strerror(errno);
+    SocketReply after;
+    for (int i = 0; i < 400; ++i) {
+        after = request_reply(sock, f.root, {"status"});
+        if (after.exit == 0) {
+            break;
+        }
+        ::usleep(5000);
+    }
+    ASSERT_EQ(after.exit, 0) << "reply error=" << after.error << "\nserver log:\n" << log.take();
+    EXPECT_TRUE(exists(ready));
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits
