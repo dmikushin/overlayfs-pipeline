@@ -73,7 +73,11 @@ struct ControlConfig {
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path);
 /// Decode and validate DATA read from PATH. The fs-read parent uses this after
 /// its helper has bounded the filesystem operation, so it never reopens PATH.
-std::expected<ControlConfig, std::string> parse_control_config(const std::string &path, std::string_view data);
+std::expected<ControlConfig, std::string> parse_control_config(const std::string &path, std::string_view data,
+                                                               bool reject_unknown = true, bool validate = true);
+/// Decode JSON into Config without config.go's subsequent validate step. The
+/// fs-read helper uses this encoding/json phase for its stdin Config.
+std::expected<ControlConfig, std::string> decode_control_config(std::string_view data);
 
 /// One member of a JSON document decoded by Go's encoding/json contract.
 struct JsonMember {

@@ -81,4 +81,15 @@ TEST(FsRead, RequestDecoderAcceptsTrailingBytes) {
     EXPECT_EQ(reply.out, "{\"value\":1}\n");
 }
 
+TEST(FsRead, ConfigUsesTheRealGoConfigDecoder) {
+    const Reply unknown = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"unknown\":5}}\n");
+    ASSERT_EQ(unknown.exit, 0) << unknown.err;
+    EXPECT_EQ(unknown.out, "{\"value\":1}\n");
+
+    const Reply number = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":5}\n");
+    EXPECT_EQ(number.exit, 2);
+    EXPECT_EQ(number.out, "");
+    EXPECT_EQ(number.err, "fs-read: parse the config on stdin: json: cannot unmarshal number into Go value of type engine.Config\n");
+}
+
 } // namespace

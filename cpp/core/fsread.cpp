@@ -341,15 +341,14 @@ int main() {
     const json::Value *config = request->field("config");
     std::string state;
     if (config != nullptr) {
-        if (!config->is_object() && !config->is_null()) {
-            const std::string type = config->kind() == json::Value::Kind::Int ? "number" : "string";
-            write_all(STDERR_FILENO, "fs-read: parse the config on stdin: json: cannot unmarshal " + type + " into Go value of type engine.Config\n");
+        // fsReadMain unmarshals RawMessage into the real Config type.  That
+        // decoder permits unknown fields and does not invoke Config.validate.
+        const auto decoded = decode_control_config(config->dump());
+        if (!decoded) {
+            write_all(STDERR_FILENO, "fs-read: parse the config on stdin: " + decoded.error() + "\n");
             return 2;
         }
-        if (config->is_object()) {
-            if (const json::Value *configured_state = config->field("state"); configured_state != nullptr &&
-                configured_state->kind() == json::Value::Kind::String) state = configured_state->str();
-        }
+        state = decoded->state;
     }
 
     json::Value value = json::Value::null();

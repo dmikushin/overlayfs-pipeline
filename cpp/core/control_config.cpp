@@ -805,7 +805,8 @@ bool go_json_int64_takes(std::string_view text) { return int64_takes(text); }
 
 int64_t go_json_int64(std::string_view text) { return int64_value(text); }
 
-std::expected<ControlConfig, std::string> parse_control_config(const std::string &at, std::string_view data) {
+std::expected<ControlConfig, std::string> parse_control_config(const std::string &at, std::string_view data,
+                                                               bool reject_unknown, bool validate) {
     // json.NewDecoder(...).Decode: the whole text is parsed first, so a
     // syntax error anywhere is reported before any member is judged
     // ("invalid character '}' in numeric literal" for a 1e the scanner could
@@ -835,7 +836,10 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
     // after a bad one is still refused).
     for (const auto &[key, value] : object) {
         if (!known_key(key)) {
-            return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(key));
+            if (reject_unknown) {
+                return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(key));
+            }
+            continue;
         }
         std::string_view go_type;
         if (!go_type_of(key, go_type) || value.kind == Kind::Null) {
@@ -963,6 +967,10 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
     cfg.quota_bytes = uint_of("quota_bytes");
     cfg.default_reservation_bytes = uint_of("default_reservation_bytes");
     cfg.default_worktree_reservation_bytes = uint_of("default_worktree_reservation_bytes");
+
+    if (!validate) {
+        return cfg;
+    }
 
     // validate (config.go:300-417), rule by rule in its order.
     std::vector<std::string> problems;
@@ -1094,6 +1102,19 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
         return std::unexpected("config loader: " + at + ": " + joined);
     }
     return cfg;
+}
+
+std::expected<ControlConfig, std::string> decode_control_config(std::string_view data) {
+    auto decoded = parse_control_config("", data, false, false);
+    if (!decoded) {
+        constexpr std::string_view prefix = "config loader: parse : ";
+        std::string error = decoded.error();
+        if (error.starts_with(prefix)) {
+            error.erase(0, prefix.size());
+        }
+        return std::unexpected(error);
+    }
+    return decoded;
 }
 
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path) {
