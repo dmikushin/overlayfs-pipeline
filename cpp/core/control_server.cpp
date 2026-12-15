@@ -20,6 +20,7 @@
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
@@ -1343,6 +1344,10 @@ int serve(const ServerOptions &options) {
     }
     g_stop_pipe.store(pipes[1], std::memory_order_release);
     const std::string daemon_invocation = new_short_id();
+    set_daemon_log_identity(daemon_invocation, sysx::get_pid());
+    struct ClearDaemonLogIdentity {
+        ~ClearDaemonLogIdentity() { clear_daemon_log_identity(); }
+    } clear_daemon_log_identity;
     struct sigaction action {};
     action.sa_handler = on_stop_signal;
     ::sigaction(SIGTERM, &action, nullptr);
@@ -1388,6 +1393,28 @@ int serve(const ServerOptions &options) {
             return 1;
         }
         serving_config = std::move(*cfg);
+    }
+
+    // daemon.go calls setupJobCgroups only after the Config is available; a
+    // configuration refusal therefore never moves the process.
+    supervisor::killable_by_oom();
+    const commands::JobCgroups cgroups = commands::setup_job_cgroups();
+    if (serving_config) {
+        if (cgroups.error.empty()) {
+            if (auto capped = commands::limit_daemon_leaf(cgroups.service, serving_config->service_memory_max_bytes); !capped) {
+                const std::string line = ws::slog_text_line("daemon memory limit not applied",
+                                                            {{"component", std::string(kProgramName)}, {"op", "daemon"},
+                                                             {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())},
+                                                             {"error", capped.error()}});
+                std::fputs(line.c_str(), stderr);
+            }
+        } else {
+            const std::string line = ws::slog_text_line(
+                "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+                {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                 {"pid", std::to_string(sysx::get_pid())}, {"error", cgroups.error}});
+            std::fputs(line.c_str(), stderr);
+        }
     }
 
     // daemon.go writes daemon.json and its reserve after state-format migration
@@ -1496,6 +1523,15 @@ int serve(const ServerOptions &options) {
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
+    }
+    // Go logs the listener before its asynchronous start attempt, while every
+    // request remains behind the gate until that attempt completes.
+    if (serving_config) {
+        const std::string line = ws::slog_text_line(
+            "control socket open; refusing requests until the start completes",
+            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+             {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
+        std::fputs(line.c_str(), stderr);
     }
     // A daemon without a config has no start attempt; it starts serving as
     // soon as its listener is ready. Configured daemons publish readiness only
@@ -1648,9 +1684,12 @@ int serve(const ServerOptions &options) {
                     reaper_layout.state = serving_config->state;
                     reaper = std::make_unique<SnapshotReaper>(
                         std::move(reaper_layout), period,
-                        [](Level level, std::string_view message, std::vector<Attr> attrs) {
+                        [&daemon_invocation](Level level, std::string_view message, std::vector<Attr> attrs) {
                             std::vector<std::pair<std::string, std::string>> fields;
                             fields.emplace_back("component", kProgramName);
+                            fields.emplace_back("op", "daemon");
+                            fields.emplace_back("invocation", daemon_invocation);
+                            fields.emplace_back("pid", std::to_string(sysx::get_pid()));
                             for (const Attr &attr : attrs) {
                                 switch (attr.kind) {
                                 case Attr::Kind::String:
@@ -1685,13 +1724,24 @@ int serve(const ServerOptions &options) {
                                        stderr);
                             std::fflush(stderr);
                         });
+                    const std::string serving_line = ws::slog_text_line(
+                        "serving", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                                    {"pid", std::to_string(sysx::get_pid())}, {"root", serving_config->root},
+                                    {"socket", serving_config->socket}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
+                    std::fputs(serving_line.c_str(), stderr);
                     reaper->start();
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
-                    space_loop = commands::start_space_loop(*serving_config);
+                    space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
+                    const std::string listening_line = ws::slog_text_line(
+                        "daemon listening", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                                            {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path},
+                                            {"socket", serving_config->socket}, {"max_clients", std::to_string(serving_config->max_clients)},
+                                            {"pid", std::to_string(sysx::get_pid())}}, "INFO");
+                    std::fputs(listening_line.c_str(), stderr);
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
                         if (ready >= 0) {

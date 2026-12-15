@@ -132,6 +132,10 @@ endif()
 add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/atomic_write.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/audit.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/archive_admission.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/archive_snapshot.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/archive_transient.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/restore_snapshot.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/sysx.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/path_util.cpp"
@@ -144,6 +148,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/mount_worker.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_base.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_seed.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
@@ -162,7 +167,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_plan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapserve.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapshot_chain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_cache.cpp"
@@ -362,7 +367,7 @@ endif()
 # The library names the release where Go's own words carry it (the state
 # format refusal: "<commit> reads format 1", identity.go:74-78), so the request
 # child needs the same stamp the tests assert against.
-target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
+target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
