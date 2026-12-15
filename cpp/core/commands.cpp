@@ -2324,9 +2324,14 @@ int cmd_sweep(const std::vector<std::string> &argv) {
 int cmd_remove(const EngineConfig &cfg, const std::vector<std::string> &args) {
     bool apply = false;
     std::vector<std::string> positional;
-    for (const std::string &arg : args) {
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
         if (arg == "-apply") {
             apply = true;
+        } else if (arg == "-config") {
+            if (++i == args.size()) {
+                return usage_error("flag needs an argument: -config");
+            }
         } else if (arg.starts_with("-")) {
             return usage_error("flag provided but not defined: " + arg);
         } else {
