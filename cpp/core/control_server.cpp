@@ -1469,6 +1469,18 @@ int serve(const ServerOptions &options) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
+    // A daemon without a config has no start attempt; it starts serving as
+    // soon as its listener is ready. Configured daemons publish readiness only
+    // after their successful start attempt below.
+    if (!serving_config && !options.ready_path.empty()) {
+        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+        if (ready >= 0) {
+            const char text[] = "serving\n";
+            const ssize_t n = ::write(ready, text, sizeof text - 1);
+            (void)n;
+            ::close(ready);
+        }
+    }
     // daemon.go startMaintenance starts this only after the first successful
     // attempt, and its owner joins the ticker during daemon shutdown.
     std::unique_ptr<SpaceLoopRunner> space_loop;
