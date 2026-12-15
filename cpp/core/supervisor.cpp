@@ -104,20 +104,31 @@ int report_fd(int extra) {
 }
 
 void killable_by_oom() {
-    const int fd = ::open("/proc/self/oom_score_adj", O_RDWR | O_CLOEXEC);
-    if (fd < 0) return;
+    const int read_fd = ::open("/proc/self/oom_score_adj", O_RDONLY | O_CLOEXEC);
+    if (read_fd < 0) return;
     char text[32]{};
-    const ssize_t n = ::read(fd, text, sizeof(text) - 1);
-    if (n > 0 && std::strtol(text, nullptr, 10) < 0) {
-        if (::pwrite(fd, "0", 1, 0) != 1) {
-            const std::string value(text, static_cast<std::size_t>(n));
-            std::fprintf(stderr,
-                         "time=%s level=WARN msg=\"oom_score_adj stays negative: a memory.max cannot kill this process\" "
-                         "component=workspaced value=%s error=%s\n",
-                         slog_time().c_str(), slog_quote(value).c_str(), slog_quote(errno_text(errno)).c_str());
-        }
+    const ssize_t bytes = ::read(read_fd, text, sizeof(text) - 1);
+    ::close(read_fd);
+    const int value = bytes > 0 ? std::strtol(text, nullptr, 10) : 0;
+    if (bytes <= 0 || value >= 0) return;
+    const int write_fd = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (write_fd >= 0) {
+        const ssize_t written = ::write(write_fd, "0", 1);
+        const int error = written == 1 ? 0 : errno;
+        ::close(write_fd);
+        if (written == 1) return;
+        std::fprintf(stderr,
+                     "time=%s level=WARN msg=\"oom_score_adj stays negative: a memory.max cannot kill this process\" "
+                     "component=workspaced value=%d error=%s\n",
+                     slog_time().c_str(), value,
+                     slog_quote("write /proc/self/oom_score_adj: " + errno_text(error)).c_str());
+        return;
     }
-    ::close(fd);
+    std::fprintf(stderr,
+                 "time=%s level=WARN msg=\"oom_score_adj stays negative: a memory.max cannot kill this process\" "
+                 "component=workspaced value=%d error=%s\n",
+                 slog_time().c_str(), value,
+                 slog_quote("open /proc/self/oom_score_adj: " + errno_text(errno)).c_str());
 }
 
 void close_extra_fds(int extra) {
@@ -183,16 +194,50 @@ std::string look_path(const char *name) {
     struct sigaction child_action {};
     child_action.sa_handler = on_child;
     ::sigaction(SIGCHLD, &child_action, nullptr);
+    int exec_result[2];
+    if (::pipe2(exec_result, O_CLOEXEC) != 0) {
+        std::fprintf(stderr, "request-supervisor: start %s: pipe: %s\n", command[0], errno_text(errno).c_str());
+        _exit(1);
+    }
     const pid_t pid = ::fork();
     if (pid == 0) {
+        ::close(exec_result[0]);
+        // The supervisor's Notify handlers are process-local in Go's exec'd
+        // command. Reset both dispositions and the inherited blocked mask so a
+        // forwarded signal reaches the new program, never a stale C++ handler.
+        const int signals[] = {SIGTERM, SIGINT, SIGHUP, SIGALRM, SIGCHLD};
+        for (const int signal : signals) {
+            struct sigaction reset {};
+            reset.sa_handler = SIG_DFL;
+            ::sigaction(signal, &reset, nullptr);
+        }
+        sigset_t empty;
+        sigemptyset(&empty);
+        (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
         ::setsid();
         std::string path = look_path(command[0]);
         ::execvp(path.c_str(), command);
-        std::fprintf(stderr, "request-supervisor: start %s: fork/exec %s: %s\n", command[0], command[0], errno_text(errno).c_str());
+        const int error = errno;
+        (void)::write(exec_result[1], &error, sizeof(error));
+        _exit(127);
+    }
+    ::close(exec_result[1]);
+    if (pid < 0) {
+        ::close(exec_result[0]);
+        std::fprintf(stderr, "request-supervisor: start %s: fork: %s\n", command[0], errno_text(errno).c_str());
         _exit(1);
     }
-    if (pid < 0) {
-        std::fprintf(stderr, "request-supervisor: start %s: fork: %s\n", command[0], errno_text(errno).c_str());
+    // A CLOEXEC pipe closes only after execvp succeeded. This is the
+    // StartProcess completion point before Go sends a pending termination.
+    int exec_error = 0;
+    const ssize_t exec_state = ::read(exec_result[0], &exec_error, sizeof(exec_error));
+    ::close(exec_result[0]);
+    if (exec_state != 0) {
+        if (exec_state < 0) exec_error = errno;
+        int status;
+        (void)::waitpid(pid, &status, 0);
+        std::fprintf(stderr, "request-supervisor: start %s: fork/exec %s: %s\n", command[0], command[0],
+                     errno_text(exec_error).c_str());
         _exit(1);
     }
     // os.StartProcess duplicates the files into the command, then Go closes its
@@ -220,6 +265,7 @@ std::string look_path(const char *name) {
         int status = 0;
         const pid_t got = ::waitpid(-1, &status, WNOHANG);
         if (got == pid) { command_status = status_of(status); command_done = true; break; }
+        if (got > 0) continue; // reaped an orphan: probe every child again
         if (got < 0 && errno == ECHILD) break;
         // Signals stay blocked from the no-child observation through this
         // atomic unblock-and-sleep, so none can land in a lost wait window.
