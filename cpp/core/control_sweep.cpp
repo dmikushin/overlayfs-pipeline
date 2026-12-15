@@ -411,9 +411,9 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         run.stderr_text += flags.error + "\n" + flag_usage();
         return fail_early(Fault{ErrorKind::Usage, flags.error});
     }
-    // The config (main.go:364-372): an empty -config value deliberately falls
-    // back to BUILD_SNAPSHOTTER_CONFIG in Go's loadConfig.
-    const std::string config_path = flags.values.count("config") != 0 && !flags.values.at("config").empty()
+    // Go's loadConfig performs the empty -config fallback itself; preserve its
+    // empty argument here so a cleared environment reaches the same usage error.
+    const std::string config_path = flags.values.count("config") != 0
                                         ? flags.values.at("config")
                                         : sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
     auto cfg = load_control_config(config_path);

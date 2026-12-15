@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <string>
+#include <string_view>
 
 #include "core/audit.hpp"
 
@@ -64,6 +65,10 @@ struct ServerOptions {
 /// is not absolute). The socket file is left in place: a successor may already
 /// have the name (daemon.go SetUnlinkOnClose(false)).
 int serve(const ServerOptions &options);
+
+/// The integer carried by supervisor.go's 16-byte report. Non-decimal reports
+/// do not replace the outer supervisor's exit status.
+bool parse_supervisor_report(std::string_view report, int &code);
 
 /// `--request-stub` / `--request-stub-hold`. Returns the process exit code.
 int stub_main(int argc, char **argv);

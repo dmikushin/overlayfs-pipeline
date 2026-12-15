@@ -8,6 +8,8 @@
 #include "core/control_server.hpp"
 #include "core/fsread.hpp"
 #include "core/quota.hpp"
+#include "core/request_updown.hpp"
+#include "core/supervisor.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -38,10 +40,25 @@ int main(int argc, char **argv) {
         if (mode == "fs-read") {
             return ws::fsread::main();
         }
-        // main.go's dispatch of the operator and client commands this slice
-        // adds. Each word after the command is the flag set's (flags start at
-        // argv[2]; a word that is not a flag ends the flags). journal-points
-        // and init are read before any flag set (main.go:264, :286).
+        if (mode == "request-supervisor") {
+            return ws::supervisor::supervise_request(argc - 1, argv + 1);
+        }
+        if (ws::commands::domain_command(mode) || ws::request::handles(mode)) {
+            // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
+            // command and every following word intact while adapting only the
+            // request_main entry marker; in particular, -config is part of the
+            // request child's Go command shape, not a server-only option.
+            std::vector<char *> request;
+            request.reserve(static_cast<std::size_t>(argc) + 1);
+            request.push_back(argv[0]);
+            request.push_back(const_cast<char *>("--request"));
+            request.insert(request.end(), argv + 1, argv + argc);
+            request.push_back(nullptr);
+            return ws::commands::request_main(argc + 1, request.data());
+        }
+        // main.go's dispatch of the operator commands. Each word after the
+        // command belongs to that command's flag set; journal-points and init
+        // are dispatched before any flag set (main.go:264, :286).
         std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
             args.emplace_back(argv[i]);
