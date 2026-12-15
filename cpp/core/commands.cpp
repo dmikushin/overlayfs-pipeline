@@ -1350,7 +1350,11 @@ void log_failure(std::string_view command, std::string_view message, int code) {
 std::string flag_usage(std::string_view command);
 int command_usage_error(std::string_view command, std::string_view message);
 
-int cmd_head(const EngineConfig &cfg) {
+int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("head", flags.error.empty() ? "head takes no positional arguments" : flags.error);
+    }
     auto head = read_head(cfg);
     if (!head) {
         log_failure("head", head.error(), kExitFailure);
@@ -1401,7 +1405,11 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
-int cmd_ps(const EngineConfig &cfg) {
+int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("ps", flags.error.empty() ? "ps takes no positional arguments" : flags.error);
+    }
     std::string list_error;
     const std::vector<std::string> names = project_names(cfg, list_error);
     if (!list_error.empty()) {
@@ -3323,6 +3331,12 @@ std::string flag_usage(std::string_view command) {
         return "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n";
     }
+    if (command == "head") {
+        return "Usage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
+    if (command == "ps") {
+        return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     return {};
 }
 
@@ -3833,6 +3847,9 @@ int request_main(int argc, char **argv) {
     } else if (command == "explain") {
         early_flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
         early_usage = flag_usage("explain");
+    } else if (command == "head" || command == "ps") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = flag_usage(command);
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -3907,11 +3924,11 @@ int request_main(int argc, char **argv) {
     if (command == "status") {
         code = cmd_status(*cfg, args);
     } else if (command == "ps") {
-        code = cmd_ps(*cfg);
+        code = cmd_ps(*cfg, args);
     } else if (command == "list") {
         code = cmd_list(*cfg, args);
     } else if (command == "head") {
-        code = cmd_head(*cfg);
+        code = cmd_head(*cfg, args);
     } else if (command == "config") {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
@@ -3937,9 +3954,8 @@ int request_main(int argc, char **argv) {
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // Flag-parser refusals returned before setupLogging. Command argument
-    // refusals reach main.go's deferred logger; pin has its own audited usage
-    // error path through the same deferred record.
+    // Flag-parser refusals returned before setupLogging; command argument
+    // refusals reach main.go's deferred logger through log_error below.
     if (code != 0 && !g_recorded) {
         if (g_pin_cancelled != 0) {
             log_cancelled(code);
