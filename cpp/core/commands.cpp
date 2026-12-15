@@ -2104,9 +2104,9 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
 /// returned, which main.go's deferred func records.
 int command_usage_error(std::string_view command, std::string_view message);
 
-/// logger_warn: a WARN record through the process's logger (slog's default
-/// logger), on the client's stderr and in the audit log, after the process's
-/// own attributes.
+/// logger_warn: a WARN record through auditLogger, in the audit log only,
+/// after the process's own attributes. logs -full-argv is a read-only command:
+/// its disclosure must not enter its client stderr or transcript.
 void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs);
 
 /// config (daemon.go:105, main.go:475-476): showConfig -project P, the stored
@@ -3030,12 +3030,9 @@ int logs_of_request(const EngineConfig &cfg, const std::string &id, bool full) {
         }
         full_args = std::move(*filled);
         // Who saw which command lines is itself on record (explain.go
-        // logsOfRequest). The record goes to the audit log only: this file's
-        // request child is the process the Go daemon runs, whose read-only
-        // helper is the model for the rec, and that helper's client stderr and
-        // transcript are the ones this child's are (the disclosure line is in
-        // neither of them).
-        (void)logger_warn;
+        // logsOfRequest). auditLogger, unlike the request's client logger,
+        // writes this disclosure to JSONL only.
+        logger_warn("full argv disclosed", {{"event", "full_argv"}, {"subject", id}});
     }
     std::vector<RecordFields> records;
     auto read = read_audit(cfg, [&](const RecordFields &fields) {
@@ -3270,9 +3267,9 @@ FlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std:
     return out;
 }
 
-/// logger_warn: a WARN record through the process's logger (slog's default
-/// logger), on the client's stderr and in the audit log, after the process's
-/// own attributes (component, op, request, invocation, pid).
+/// logger_warn: a WARN record through auditLogger after the request's own
+/// attributes (component, op, request, invocation, pid). auditLogger is not
+/// the client logger, so this writes JSONL only.
 void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
     const std::string when = now_rfc3339();
     const std::vector<std::pair<std::string, std::string>> base = {
@@ -3282,14 +3279,6 @@ void logger_warn(std::string_view message, const std::vector<std::pair<std::stri
         {"invocation", g_invocation},
         {"pid", std::to_string(sysx::get_pid())},
     };
-    std::string text = "time=" + text_value(when) + " level=WARN msg=" + text_value(message);
-    for (const auto &item : base) {
-        text += " " + item.first + "=" + text_value(item.second);
-    }
-    for (const auto &item : attrs) {
-        text += " " + item.first + "=" + text_value(item.second);
-    }
-    write_fd(STDERR_FILENO, text + "\n");
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
@@ -3338,6 +3327,11 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return 0;
     }
     const bool full = flags.values.count("full-argv") != 0 && flags.values.at("full-argv") == "true";
+    // main.go gives a read-only logs request no audit logger, except that
+    // -full-argv must audit both its disclosure and a possible failure.
+    if (full) {
+        g_log_cfg = const_cast<EngineConfig *>(&cfg);
+    }
     const std::string project = flags.values.count("project") != 0 ? flags.values.at("project") : std::string();
     // main.go:477-479: the request's id route takes the one positional id
     // with or without -full-argv; everything else is the project form.
