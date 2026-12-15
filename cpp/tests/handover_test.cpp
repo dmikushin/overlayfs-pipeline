@@ -17,6 +17,7 @@
 #include "core/handover.hpp"
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <iterator>
@@ -499,11 +500,13 @@ TEST(Handover, ZeroCutAndRecord) {
     const std::string current = dir.walk("p") + "/current";
     std::filesystem::create_directory_symlink(release, current);
     const std::string sock = dir("c.sock");
+    const std::string config = ws::test::write_corpus_config(dir.path());
+    ASSERT_FALSE(config.empty());
     // dir("run"), created for its mode: the plugin socket's parent.
     std::filesystem::create_directories(dir("run"));
     const std::string ready = dir("ready");
     const std::string program = current + "/workspaced";
-    const pid_t pid = spawn_server(program, {"--control", sock, "--ready", ready}, dir("predecessor.log"), started);
+    const pid_t pid = spawn_server(program, {"--control", sock, "--ready", ready, "--config", config}, dir("predecessor.log"), started);
     ASSERT_GT(pid, 0);
     Stopped old_server(pid);
     ASSERT_TRUE(wait_file(ready, 3000)) << "predecessor did not listen: " << slurp(dir("predecessor.log"));
@@ -930,9 +933,11 @@ TEST(Handover, BadReleaseKeepsServing) {
     // dir("run"), created for its mode: the plugin socket's parent.
     std::filesystem::create_directories(dir("run"));
     const std::string sock = dir.walk("r") + "/c.sock";
+    const std::string config = ws::test::write_corpus_config(dir.path());
+    ASSERT_FALSE(config.empty());
     const std::string ready = dir("ready");
-    const pid_t pid =
-        spawn_server(dir.walk("p") + "/current/workspaced", {"--control", sock, "--ready", ready}, dir("server.log"), started);
+    const pid_t pid = spawn_server(dir.walk("p") + "/current/workspaced",
+                                   {"--control", sock, "--ready", ready, "--config", config}, dir("server.log"), started);
     ASSERT_GT(pid, 0);
     Stopped server(pid);
     ASSERT_TRUE(wait_file(ready, 3000)) << slurp(dir("server.log"));
