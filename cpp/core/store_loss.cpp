@@ -330,7 +330,6 @@ std::vector<std::string> projects_up(const Layout &layout) {
             skip_broken_project("store-loss record", name, IoError(EINVAL, "parse its record: file is not a string"));
             continue;
         }
-        project_loads(name);
         if (!down) {
             up.push_back(name);
         }
