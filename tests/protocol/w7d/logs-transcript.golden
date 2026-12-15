@@ -1,0 +1,13 @@
+argv: logs abababababab
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 000000000006
+reply.exit: 0
+reply.error: 
+stdout: |
+  # transcript /home/marcusmae/scratch/wst/w7d/serv/f/requests/abababababab.log
+  time=<time> level=INFO msg="started" component=workspaced op=exec
+  the tool said echo s3cret twice, echo s3cret
+stderr: |
+  workspaced: request 000000000006 (explain: workspaced explain 000000000006)

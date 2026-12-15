@@ -1,0 +1,11 @@
+argv: config -project missing
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: 000000000001
+reply.exit: 1
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request 000000000001 (explain: workspaced explain 000000000001)
+  time=<time> level=ERROR msg="project missing does not exist on this service" component=workspaced op=config request=000000000001 invocation=<invocation> pid=<pid> exit=1

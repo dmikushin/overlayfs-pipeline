@@ -39,6 +39,9 @@ struct EngineConfig {
     std::string view;
     std::string projects;
     std::string log_file;
+    /// previous_log_file (Go's Config PreviousLogFile): where the audit log was
+    /// before log_file moved; readAudit reads its rotations first.
+    std::string previous_log_file;
     std::string user_quota;
     /// control (Go's Config.Control): the daemon's control socket for
     /// clients. pipelineDirs (project.go:1189-1197) reads its directory, so
