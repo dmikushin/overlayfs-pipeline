@@ -1,16 +1,14 @@
 {
   "after": {
     "reply": {
-      "exit": 0,
-      "request": "37522bd98c29"
+      "exit": 0
     },
     "stderr": ""
   },
   "before": {
     "reply": {
-      "error": "workspaced daemon: starting since 2026-12-15T15:03:32Z; retry when it is done",
-      "exit": 75,
-      "request": "92f7d87f08de"
+      "error": "workspaced daemon: not serving since <time>: store recovery: mkdir <work>/start-gate/root: not a directory; every request is refused until a start attempt succeeds (retried every 1s)",
+      "exit": 75
     },
     "stderr": ""
   },

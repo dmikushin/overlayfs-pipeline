@@ -71,8 +71,9 @@ def normalize(value):
     if isinstance(value, dict):
         return {k: normalize(v) for k, v in value.items() if k != "request"}
     if isinstance(value, str):
-        return re.sub(r"[0-9a-f]{12}(?:\\+dirty)?", "<release>",
-                      re.sub(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z", "<time>", value))
+        value = value.replace(str(WORK), "<work>")
+        value = re.sub(r"[0-9a-f]{12}(?:\\+dirty)?", "<release>", value)
+        return re.sub(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z", "<time>", value)
     return value
 
 

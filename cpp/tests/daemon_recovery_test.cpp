@@ -730,7 +730,7 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
     ASSERT_NE(expected_reply, nullptr);
     EXPECT_EQ(reply.exit, oracle_int(*expected_reply, "exit"));
     const std::string expected_error = oracle_string(*expected_reply, "error");
-    const std::string release = std::string(WS_RELEASE_COMMIT);
+    const std::string release = ws::release_id(WS_RELEASE_COMMIT);
     const std::size_t release_at = expected_error.find("<release>");
     ASSERT_NE(release_at, std::string::npos);
     EXPECT_EQ(reply.error, expected_error.substr(0, release_at) + release + expected_error.substr(release_at + 9));
@@ -787,9 +787,9 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     const std::size_t time_at = expected_before.find("<time>");
     ASSERT_NE(time_at, std::string::npos);
     expected_before.replace(time_at, 6, "<time>");
-    const std::size_t root_at = expected_before.find("/root: not a directory");
-    ASSERT_NE(root_at, std::string::npos);
-    expected_before.replace(time_at + 6, root_at - (time_at + 6), f.s("root"));
+    const std::size_t work_at = expected_before.find("<work>");
+    ASSERT_NE(work_at, std::string::npos);
+    expected_before.replace(work_at, 6, dir.path());
     EXPECT_EQ(normalize_startgate(before.error), expected_before)
         << "reply error=" << before.error << "\nserver log:\n" << log.take();
     ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
