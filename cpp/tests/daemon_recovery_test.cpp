@@ -54,6 +54,7 @@
 #include "core/atomic_write.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
@@ -787,9 +788,10 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
     const std::size_t time_at = expected_before.find("<time>");
     ASSERT_NE(time_at, std::string::npos);
     expected_before.replace(time_at, 6, "<time>");
-    const std::size_t work_at = expected_before.find("<work>");
+    const std::string recorded_root = "<work>/start-gate";
+    const std::size_t work_at = expected_before.find(recorded_root);
     ASSERT_NE(work_at, std::string::npos);
-    expected_before.replace(work_at, 6, dir.path());
+    expected_before.replace(work_at, recorded_root.size(), dir.path());
     EXPECT_EQ(normalize_startgate(before.error), expected_before)
         << "reply error=" << before.error << "\nserver log:\n" << log.take();
     ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
