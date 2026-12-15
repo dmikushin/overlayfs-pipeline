@@ -39,8 +39,8 @@ std::string clean_path(const std::string &path);
 /// The file at PATH trimmed, "" when it is missing or unreadable.
 std::string read_trim(std::string_view path);
 
-/// syscall.Errno.Error's bare, lowercase text for ERR. libc's strerror begins
-/// with an uppercase letter on glibc, unlike Go's syscall.Errno.Error.
+/// syscall.Errno.Error's exact Linux text for ERR. Go uses its generated
+/// zerrors_linux.go table and formats missing entries as "errno N".
 std::string go_errno_text(int err);
 
 /// One engine log line on stderr. LEVEL is the slog level word (WARN, INFO);
