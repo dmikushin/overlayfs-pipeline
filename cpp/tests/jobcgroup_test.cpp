@@ -24,12 +24,16 @@ std::string read_file(const std::string &path) {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
-void add_file(std::vector<std::pair<std::string, ws::json::Value>> &out, const std::string &service,
-              const std::string &name) {
-    const std::string value = read_file(service + "/" + name);
-    if (!value.empty() || std::filesystem::exists(service + "/" + name)) {
-        out.emplace_back(name, ws::json::Value::string(value));
+ws::json::Value snapshot(const std::string &service) {
+    std::vector<std::pair<std::string, ws::json::Value>> values;
+    for (const char *name : {"cgroup.subtree_control", "memory.max", "daemon/cgroup.procs", "daemon/memory.max", "daemon/memory.swap.max"}) {
+        const std::string path = service + "/" + name;
+        const std::string value = read_file(path);
+        if (!value.empty() || std::filesystem::exists(path)) {
+            values.emplace_back(name, ws::json::Value::string(value));
+        }
     }
+    return ws::json::Value::object(std::move(values));
 }
 
 TEST(JobCgroup, RealScopeRecorder) {
@@ -39,9 +43,14 @@ TEST(JobCgroup, RealScopeRecorder) {
         GTEST_SKIP() << "tests/jobcgroup/record.py did not mark a transient scope";
     }
     const std::string before = read_file("/proc/self/cgroup");
+    std::string service = ws::self_cgroup(ws::EnginePaths{});
+    if (std::filesystem::path(service).filename() == "daemon") {
+        service = std::filesystem::path(service).parent_path().string();
+    }
+    const ws::json::Value before_values = snapshot(service);
     const auto cgroups = ws::commands::setup_job_cgroups();
     if (cgroups.error.empty()) {
-        ASSERT_TRUE(ws::commands::limit_daemon_leaf(cgroups.service, static_cast<uint64_t>(::getpid() + 1)));
+        ASSERT_TRUE(ws::commands::limit_daemon_leaf(cgroups.service, uint64_t{4} << 20));
     }
     const std::string after = read_file("/proc/self/cgroup");
     std::vector<std::pair<std::string, ws::json::Value>> record = {
@@ -49,6 +58,8 @@ TEST(JobCgroup, RealScopeRecorder) {
         {"after", ws::json::Value::string(after)},
         {"service", ws::json::Value::string(cgroups.service)},
         {"error", ws::json::Value::string(cgroups.error)},
+        {"before_values", before_values},
+        {"after_values", snapshot(service)},
     };
     if (!cgroups.service.empty()) {
         std::vector<std::string> files;
@@ -59,9 +70,6 @@ TEST(JobCgroup, RealScopeRecorder) {
         std::vector<ws::json::Value> values;
         for (const auto &name : files) values.push_back(ws::json::Value::string(name));
         record.emplace_back("files", ws::json::Value::array(std::move(values)));
-        for (const char *name : {"cgroup.subtree_control", "memory.max", "daemon/cgroup.procs", "daemon/memory.max", "daemon/memory.swap.max"}) {
-            add_file(record, cgroups.service, name);
-        }
     }
     std::ofstream out(output, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(out) << output;

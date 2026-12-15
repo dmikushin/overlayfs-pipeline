@@ -34,17 +34,21 @@ func TestJobCgroupRecorder(t *testing.T) {
   if out == "" { t.Fatal("JOBCGROUP_RECORD is required") }
   cg, _ := os.ReadFile("/proc/self/cgroup")
   before := strings.TrimSpace(string(cg))
+  service := selfCgroup()
+  if filepath.Base(service) == "daemon" { service = filepath.Dir(service) }
+  observed := []string{"cgroup.subtree_control", "memory.max", "daemon/cgroup.procs", "daemon/memory.max", "daemon/memory.swap.max"}
+  snapshot := func() map[string]string { values := map[string]string{}; for _, name := range observed {
+    if b, e := os.ReadFile(filepath.Join(service, name)); e == nil { values[name] = string(b) }
+  }; return values }
+  prior := snapshot()
   got := setupJobCgroups()
-  if got.err == nil { _ = limitDaemonLeaf(got.service, uint64(os.Getpid()+1)) }
+  if got.err == nil { _ = limitDaemonLeaf(got.service, 4 << 20) }
   after, _ := os.ReadFile("/proc/self/cgroup")
-  rec := map[string]any{"before":before,"after":strings.TrimSpace(string(after)),"service":got.service,"error":""}
+  rec := map[string]any{"before":before,"after":strings.TrimSpace(string(after)),"service":got.service,"error":"","before_values":prior,"after_values":snapshot()}
   if got.err != nil { rec["error"] = got.err.Error() }
   if got.service != "" {
     names, _ := os.ReadDir(got.service); var files []string
     for _, n := range names { files = append(files, n.Name()) }; sort.Strings(files); rec["files"] = files
-    for _, name := range []string{"cgroup.subtree_control", "memory.max", "daemon/cgroup.procs", "daemon/memory.max", "daemon/memory.swap.max"} {
-      if b, e := os.ReadFile(filepath.Join(got.service, name)); e == nil { rec[name] = string(b) }
-    }
   }
   b, e := json.Marshal(rec); if e != nil { t.Fatal(e) }
   if e = os.WriteFile(out, append(b, '\n'), 0600); e != nil { t.Fatal(e) }
