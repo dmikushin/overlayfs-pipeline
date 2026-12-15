@@ -570,6 +570,20 @@ constexpr int kKeptLines = 64;
 
 } // namespace
 
+std::string slog_daemon_text_line(Level level, std::string_view message, std::string_view invocation,
+                                  int pid, std::string_view extra) {
+    const sysx::Realtime ts = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(ts.sec);
+    const int millis = ts.nsec / 1000000;
+    const std::string time = local.ok
+                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
+                                                       local.second, millis * 1000000, local.offset_seconds)
+                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
+    return "time=" + time + " level=" + level_string(level) + " msg=" + slog_json_string(message) +
+           " component=workspaced op=daemon invocation=" + std::string(invocation) +
+           " pid=" + std::to_string(pid) + std::string(extra) + "\n";
+}
+
 // One line of the argv file (argv.go argvSink.write): the full words, the
 // key they were redacted under, the ref, the request and the time. NO_WORDS
 // is a request line that could not be read, whose argv Go holds as a nil

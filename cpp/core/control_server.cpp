@@ -50,51 +50,37 @@
 namespace ws::control {
 namespace {
 
-int g_stop_pipe = -1;
+std::atomic<int> g_stop_pipe{-1};
 
 // The handler only selects a byte and writes the self-pipe. Logging belongs to
 // serve(), where stdio and the logger's formatting are safe to use.
 void on_stop_signal(int sig) {
     const int saved_errno = errno;
-    if (g_stop_pipe >= 0) {
+    const int fd = g_stop_pipe.load(std::memory_order_relaxed);
+    if (fd >= 0) {
         const char byte = sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't');
-        const ssize_t n = ::write(g_stop_pipe, &byte, 1);
+        const ssize_t n = ::write(fd, &byte, 1);
         (void)n;
     }
     errno = saved_errno;
 }
 
-std::string daemon_log_line(Level level, std::string_view message, std::string_view invocation,
-                            std::string_view extra = {}) {
-    const sysx::Realtime ts = sysx::realtime_clock();
-    const sysx::LocalTime local = sysx::local_time(ts.sec);
-    const std::string time = local.ok
-                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
-                                                       local.second, ts.nsec, local.offset_seconds)
-                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
-    std::string line = "time=" + time + " level=";
-    line += level == Level::Warn ? "WARN" : "INFO";
-    line += " msg=" + slog_json_string(message) + " component=workspaced op=daemon invocation=" +
-            std::string(invocation) + " pid=" + std::to_string(sysx::get_pid());
-    line += extra;
-    line.push_back('\n');
-    return line;
-}
 
 void log_ignored_hup(std::string_view invocation) {
-    const std::string line = daemon_log_line(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
-                                             invocation);
+    const std::string line = slog_daemon_text_line(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
+                                                   invocation, sysx::get_pid());
     std::fputs(line.c_str(), stderr);
 }
 
 void log_stopping(char signal, std::string_view invocation) {
     const char *name = signal == 'i' ? "interrupt" : "terminated";
-    const std::string line = daemon_log_line(Level::Info, "daemon stopping", invocation, " signal=" + std::string(name));
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopping", invocation, sysx::get_pid(),
+                                                   " signal=" + std::string(name));
     std::fputs(line.c_str(), stderr);
 }
 
 void log_stopped(std::string_view invocation) {
-    const std::string line = daemon_log_line(Level::Info, "daemon stopped", invocation);
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopped", invocation, sysx::get_pid());
     std::fputs(line.c_str(), stderr);
 }
 
@@ -1128,7 +1114,7 @@ int serve(const ServerOptions &options) {
         std::fprintf(stderr, "control: pipe: %s\n", errno_text(errno).c_str());
         return 1;
     }
-    g_stop_pipe = pipes[1];
+    g_stop_pipe.store(pipes[1], std::memory_order_release);
     struct sigaction action {};
     action.sa_handler = on_stop_signal;
     ::sigaction(SIGTERM, &action, nullptr);
@@ -1370,7 +1356,6 @@ int serve(const ServerOptions &options) {
         recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
         recovery->start(std::chrono::seconds{serving_config->reap_interval_seconds});
     }
-    bool stopped_by_signal = false;
     int rc = 0;
     for (;;) {
         pollfd pfds[2] {};
@@ -1400,7 +1385,6 @@ int serve(const ServerOptions &options) {
                     }
                     if (bytes[i] == 'i' || bytes[i] == 't') {
                         log_stopping(bytes[i], daemon_invocation);
-                        stopped_by_signal = true;
                         stopping.store(true);
                     }
                 }
@@ -1491,12 +1475,18 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     recovery.reset();
-    if (stopped_by_signal) {
+    if (rc == 0) {
         log_stopped(daemon_invocation);
+    } else {
+        const std::string line = slog_daemon_text_line(Level::Error, "daemon stopped by an error", daemon_invocation,
+                                                       sysx::get_pid(), " error=\"control server failed\"");
+        std::fputs(line.c_str(), stderr);
     }
-    g_stop_pipe = -1;
+    // The handler can have loaded the old descriptor before this exchange. Keep
+    // the write end open through process exit, so that write can never target a
+    // descriptor a later open reused; SignalPipe uses the same lifetime rule.
+    g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
     ::close(pipes[0]);
-    ::close(pipes[1]);
     // On return, every worker has been joined (on_exit): slot_clear goes first
     // (declared after the session, so destroyed before it), and the session's
     // destructor appends what it still holds, as daemon.go's audit.Close does.

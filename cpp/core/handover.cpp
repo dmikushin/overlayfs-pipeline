@@ -409,33 +409,21 @@ void on_signal(int sig) {
     errno = saved_errno;
 }
 
-std::string daemon_log_line(const char *level, std::string_view message, std::string_view invocation,
-                            std::string_view extra = {}) {
-    const sysx::Realtime ts = sysx::realtime_clock();
-    const sysx::LocalTime local = sysx::local_time(ts.sec);
-    const std::string time = local.ok
-                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
-                                                       local.second, ts.nsec, local.offset_seconds)
-                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
-    return "time=" + time + " level=" + level + " msg=" + slog_json_string(message) +
-           " component=workspaced op=daemon invocation=" + std::string(invocation) +
-           " pid=" + std::to_string(sysx::get_pid()) + std::string(extra) + "\n";
-}
-
 void log_ignored_hup(std::string_view invocation) {
-    const std::string line = daemon_log_line("WARN", "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
-                                             invocation);
+    const std::string line = slog_daemon_text_line(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
+                                                   invocation, sysx::get_pid());
     std::fputs(line.c_str(), stderr);
 }
 
 void log_stopping(char signal, std::string_view invocation) {
     const char *name = signal == 'i' ? "interrupt" : "terminated";
-    const std::string line = daemon_log_line("INFO", "daemon stopping", invocation, " signal=" + std::string(name));
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopping", invocation, sysx::get_pid(),
+                                                   " signal=" + std::string(name));
     std::fputs(line.c_str(), stderr);
 }
 
 void log_stopped(std::string_view invocation) {
-    const std::string line = daemon_log_line("INFO", "daemon stopped", invocation);
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopped", invocation, sysx::get_pid());
     std::fputs(line.c_str(), stderr);
 }
 
@@ -1060,7 +1048,6 @@ int serve(const ServeOptions &options) {
     bool handover_running = false;
     unsigned pending_handover = 0;
     std::atomic<bool> stopping {false};
-    bool stopped_by_signal = false;
     auto drain = [&] {
         std::unique_lock lock(live_mu);
         live_done.wait(lock, [&] { return live == 0; });
@@ -1095,7 +1082,6 @@ int serve(const ServeOptions &options) {
                     }
                     if (bytes[i] == 'i' || bytes[i] == 't') {
                         log_stopping(bytes[i], daemon_invocation);
-                        stopped_by_signal = true;
                         stopping.store(true);
                     }
                 }
@@ -1238,9 +1224,7 @@ int serve(const ServeOptions &options) {
             thread.join();
         }
     }
-    if (stopped_by_signal) {
-        log_stopped(daemon_invocation);
-    }
+    log_stopped(daemon_invocation);
     // The pipes are not closed: they close with this process.
     return 0;
 }
