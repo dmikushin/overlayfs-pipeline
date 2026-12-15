@@ -3939,16 +3939,17 @@ int request_main(int argc, char **argv) {
         }
     }
     g_request_id = sysx::get_env(control::kRequestEnv);
+    const bool daemon_request = !g_request_id.empty();
     g_invocation = control::new_request_id();
     // setupLogging (ops.go:83-92): a command invoked outside the daemon owns
     // its request, so every record names this invocation as its request.
-    if (g_request_id.empty()) {
+    if (!daemon_request) {
         g_request_id = g_invocation;
     }
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go): only daemon requests have
-    // a request id and therefore an id line; operator invocations do not.
-    if (!g_request_id.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
+    // setupLogging's topOfRequest branch (ops.go:89): only a request passed
+    // down by the daemon emits this request-id line.
+    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1") {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
