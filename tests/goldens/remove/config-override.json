@@ -1,0 +1,12 @@
+{
+  "exit": 1,
+  "state": {
+    "audit": "",
+    "lease_exists": false,
+    "snapshots": [
+      "free"
+    ]
+  },
+  "stderr": "time=<time> level=ERROR msg=\"config loader: read <fixture>/missing-config.json: open <fixture>/missing-config.json: no such file or directory\" component=workspaced exit=1\n",
+  "stdout": ""
+}

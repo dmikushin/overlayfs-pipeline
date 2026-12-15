@@ -363,8 +363,9 @@ TEST(GcSweep, FolderViewRecordIsARootAndUnmanagedTransientsKeepThemselves) {
 }
 
 TEST(GcSweep, KillPointsAreGoSExportInOrder) {
-    // journalpoints.go:64-65, daemon-store family, in journalPoints() order.
-    EXPECT_EQ(ws::gc_sweep_kill_points(), (std::vector<std::string>{"sweep-removed", "prune-lease-removed"}));
+    // journalpoints.go:64-66, daemon-store family, in journalPoints() order.
+    EXPECT_EQ(ws::gc_sweep_kill_points(),
+              (std::vector<std::string>{"sweep-removed", "prune-lease-removed", "remove-snapshot-removed"}));
 }
 
 #if defined(WS_TESTHOOKS)
@@ -411,6 +412,40 @@ TEST(GcSweep, SweepRemovedDiesInAForkedChildAndTheStoreStaysConsistent) {
     ASSERT_TRUE(rerun) << (rerun ? "" : rerun.error().to_string());
     EXPECT_FALSE(exists(leases + "/loose.lease"));
     EXPECT_EQ(read_file(s.state + "/maintenance.stamp"), std::to_string(ws::gc_stamp_pid()) + "\n");
+}
+
+TEST(GcSweep, RemoveSnapshotRemovedDiesBeforeTheLeaseUnlink) {
+    ws::test::TempDir dir;
+    Store s = make_store(dir);
+    {
+        auto store = open_store(s.root);
+        commit_snapshot(store, "free", "");
+    }
+    const std::string leases = s.state + "/leases";
+    ASSERT_EQ(::mkdir(leases.c_str(), 0700), 0);
+    const std::string lease = leases + "/free.lease";
+    free_lease(lease);
+    const std::string kill_once = dir("once");
+    ASSERT_EQ(::mkdir(kill_once.c_str(), 0700), 0);
+
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", "remove-snapshot-removed", 1);
+        ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_ONCE", kill_once.c_str(), 1);
+        auto removed = ws::gc_safe_remove(s.config(), "free", true, std::chrono::milliseconds{1000});
+        ::_exit(removed ? 0 : 1);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) << status;
+    EXPECT_TRUE(exists(kill_once + "/remove-snapshot-removed.killed")) << "the point was reached";
+    // gc.go safeRemove kills after Remove and before os.Remove(lease): recovery
+    // has no journal work; the removed record stays absent and its free lease
+    // remains for the next sweep to prune.
+    auto after = open_store(s.root);
+    EXPECT_TRUE(names_of(after).empty());
+    EXPECT_TRUE(exists(lease));
 }
 
 TEST(GcSweep, PruneLeaseRemovedDiesInAForkedChildBeforeTheStamp) {
