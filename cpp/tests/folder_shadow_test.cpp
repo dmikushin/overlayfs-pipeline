@@ -614,6 +614,42 @@ TEST(GitState, RepoRunnerReadsStashNotesAndHelpers) {
     EXPECT_EQ(ws::git_state_missing(state, {commit, commit}, {}), std::vector<std::string>({commit}));
 }
 
+TEST(GitState, HiddenEditsReadNoFollowViewFiles) {
+    ws::test::TempDir dir;
+    const std::string work = dir("work");
+    std::filesystem::create_directories(work);
+    git_id(work, {"init", "-q", "-b", "main"});
+    write_file(work + "/assume.txt", "base assume\n", 0644);
+    write_file(work + "/skip.txt", "base skip\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "base"});
+    git_id(work, {"update-index", "--assume-unchanged", "assume.txt"});
+    git_id(work, {"update-index", "--skip-worktree", "skip.txt"});
+    write_file(work + "/assume.txt", "changed assume\n", 0644);
+    write_file(work + "/skip.txt", "changed skip\n", 0644);
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = work + "/.git";
+    folder.git->canonical = work + "/.git";
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, folder.git->repo, work, folder.git->repo + "/objects", {}};
+    auto edits = ws::git_state_hidden(state, work, {});
+    ASSERT_TRUE(edits) << edits.error().to_string();
+    ASSERT_EQ(edits->size(), 2u);
+    EXPECT_EQ((*edits)[0].path, "assume.txt");
+    EXPECT_EQ((*edits)[0].mode, "100644");
+    EXPECT_EQ((*edits)[0].data, "changed assume\n");
+    EXPECT_EQ((*edits)[1].path, "skip.txt");
+    EXPECT_EQ((*edits)[1].mode, "100644");
+    EXPECT_EQ((*edits)[1].data, "changed skip\n");
+    ASSERT_EQ(::unlink((work + "/skip.txt").c_str()), 0);
+    auto missing = ws::git_state_hidden(state, work, {});
+    ASSERT_TRUE(missing) << missing.error().to_string();
+    ASSERT_EQ(missing->size(), 1u);
+    EXPECT_EQ((*missing)[0].path, "assume.txt");
+}
+
 TEST(FolderShadow, ExcludesPublishedLineNotTheBase) {
     require_fuse();
     ws::test::TempDir dir;

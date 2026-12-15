@@ -36,6 +36,17 @@ std::vector<std::string> git_state_unique_strings(const std::vector<std::string>
 std::string git_state_first_n(std::string_view text, std::size_t n);
 std::string git_state_waiting(std::string_view what);
 
+struct GitStateEdit {
+    std::string path;
+    std::string mode;
+    std::string data;
+};
+
+/// gitStateHidden: index entries marked assume-unchanged or skip-worktree
+/// whose no-follow view file no longer hashes to their index object.
+std::expected<std::vector<GitStateEdit>, IoError> git_state_hidden(const GitStateRepo &repo, std::string_view view,
+                                                                    std::string_view prefix);
+
 /// gitStateMissing: direct missing tips first, then missing objects reachable
 /// from TIPS but not from PUBLISHED. A Git failure means every tip is unknown,
 /// except rev-list whose Go diagnostic is returned as its sole missing entry.

@@ -8,7 +8,14 @@
 #include "core/folder_repo.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/openat2.h>
 #include <sstream>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ws {
@@ -57,6 +64,65 @@ void env_set(std::vector<std::string> &env, std::string_view key, std::string_vi
         }
     }
     env.push_back(prefix + std::string(value));
+}
+
+std::expected<std::string, IoError> read_file_no_follow(std::string_view root, std::string_view relative) {
+    const int root_fd = ::open(std::string(root).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (root_fd < 0) {
+        return std::unexpected(IoError(errno, "open " + std::string(root)));
+    }
+    open_how how {};
+    how.flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    const int fd = static_cast<int>(::syscall(SYS_openat2, root_fd, std::string(relative).c_str(), &how, sizeof(how)));
+    const int open_error = errno;
+    ::close(root_fd);
+    if (fd < 0) {
+        return std::unexpected(IoError(open_error, "open " + std::string(relative)));
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        const int error = errno;
+        ::close(fd);
+        return std::unexpected(IoError(error, "fstat " + std::string(relative)));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return std::unexpected(IoError(EINVAL, "open " + std::string(relative)));
+    }
+    std::string data;
+    char buffer[8192];
+    for (;;) {
+        const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+        if (n > 0) {
+            data.append(buffer, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n == 0) {
+            ::close(fd);
+            return data;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        const int error = errno;
+        ::close(fd);
+        return std::unexpected(IoError(error, "read " + std::string(relative)));
+    }
+}
+
+std::vector<std::string> split_nul(std::string_view text) {
+    std::vector<std::string> out;
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const std::size_t end = text.find('\0', begin);
+        out.emplace_back(text.substr(begin, end == std::string_view::npos ? text.size() - begin : end - begin));
+        if (end == std::string_view::npos) {
+            break;
+        }
+        begin = end + 1;
+    }
+    return out;
 }
 
 } // namespace
@@ -126,6 +192,57 @@ std::string git_state_waiting(std::string_view what) {
     return std::string(what) +
            ": not in the service's repositories (the shadow repository, the canonical objects); the engine does not "
            "read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)";
+}
+
+std::expected<std::vector<GitStateEdit>, IoError> git_state_hidden(const GitStateRepo &repo, std::string_view view,
+                                                                    std::string_view prefix) {
+    auto listed = repo.git({}, {}, {"ls-files", "-s", "-z"});
+    if (!listed) {
+        return std::unexpected(listed.error());
+    }
+    struct Stage { std::string mode; std::string oid; };
+    std::unordered_map<std::string, Stage> stage;
+    for (const std::string &item : split_nul(*listed)) {
+        const std::size_t tab = item.find('\t');
+        if (tab == std::string::npos) {
+            continue;
+        }
+        const std::vector<std::string> meta = fields(std::string_view(item).substr(0, tab));
+        if (meta.size() >= 2) {
+            stage.emplace(item.substr(tab + 1), Stage{meta[0], meta[1]});
+        }
+    }
+    auto flagged = repo.git({}, {}, {"ls-files", "-v", "-z"});
+    if (!flagged) {
+        return std::unexpected(flagged.error());
+    }
+    std::vector<GitStateEdit> out;
+    for (const std::string &item : split_nul(*flagged)) {
+        if (item.size() <= 2 || (item.front() >= 'A' && item.front() <= 'Z' && item.front() != 'S')) {
+            continue;
+        }
+        const std::string path = item.substr(2);
+        const auto entry = stage.find(path);
+        if (entry == stage.end()) {
+            continue;
+        }
+        const std::string full = prefix.empty() ? path : std::string(prefix) + "/" + path;
+        auto data = read_file_no_follow(view, full);
+        if (!data) {
+            if (data.error().errno_value == ENOENT) {
+                continue;
+            }
+            return std::unexpected(data.error());
+        }
+        auto oid = repo.git(*data, {}, {"hash-object", "--no-filters", "--stdin"});
+        if (!oid) {
+            return std::unexpected(oid.error());
+        }
+        if (*oid != entry->second.oid) {
+            out.push_back(GitStateEdit{full, entry->second.mode, std::move(*data)});
+        }
+    }
+    return out;
 }
 
 std::vector<std::string> git_state_missing(const GitStateRepo &repo, const std::vector<std::string> &tips,
