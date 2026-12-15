@@ -1,0 +1,10 @@
+{
+  "exit": 0,
+  "state": {
+    "audit": "{\"time\":\"<time>\",\"level\":\"INFO\",\"msg\":\"snapshot removed\",\"component\":\"workspaced\",\"op\":\"remove\",\"request\":\"0123456789ab\",\"invocation\":\"<invocation>\",\"pid\":\"<pid>\",\"snapshot\":\"free\",\"parent\":\"\"}\n",
+    "lease_exists": false,
+    "snapshots": []
+  },
+  "stderr": "workspaced: request 0123456789ab (explain: workspaced explain 0123456789ab)\ntime=<time> level=INFO msg=\"snapshot removed\" component=workspaced op=remove request=0123456789ab invocation=<invocation> pid=<pid> snapshot=free parent=\"\"\n",
+  "stdout": "removed free\n"
+}
