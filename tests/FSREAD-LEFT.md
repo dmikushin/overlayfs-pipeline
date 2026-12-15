@@ -49,3 +49,21 @@ this is not a filesystem-read behavior.
 A future ordinary-command slice should construct a live Go-compatible service
 fixture for `status`, `ps`, and `list`, then port the snapshotter/service endpoint
 path rather than changing this fs-read probe.
+
+## Operator format-gate dispatch
+
+The direct `wscore_control` operator path calls `run_pause`, `run_resume`,
+`run_project`, and `run_generation` in `cpp/core/commands_ops.cpp`; request
+children reach `request_main` in `cpp/core/commands.cpp`. Both paths currently
+perform a format gate. Go has one gate in `internal/engine/main.go` before its
+command dispatch, after each command's flags parse and config load.
+
+A direct attempt to route the operators to `request_main` established why the
+refactor cannot be a mechanical call-site replacement: `pause -bad` changed
+from Go's and the direct C++ path's exit 2 flag usage to request_main's exit 1
+`no config` failure, because request_main has no early parser for pause,
+resume, project, or generation. The same issue affects their argument ordering.
+The owning slice must factor a shared dispatch that parses each operator's flags
+before config loading, performs exactly one format gate, and then calls the
+operator body. Until then, `commands_ops.cpp` retains its direct-path gate and
+request_main retains its request-child gate.
