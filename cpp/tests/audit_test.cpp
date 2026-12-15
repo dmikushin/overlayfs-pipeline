@@ -598,7 +598,20 @@ TEST(Audit, JsonParityMatchesGoProbe) {
     EXPECT_EQ(checked, 31);
 }
 
-TEST(Audit, HungAuditFifoDropsWithinTheBound) {
+TEST(Audit, GoRecordedNormalAndHungFifoCases) {
+    // cpp/tests/record-auditbound-go.sh records this from an unmodified scratch
+    // copy of internal/engine. Keep the C++ conditions and expected outcome
+    // coupled to Go's own auditbound behavior.
+    const std::string oracle = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/auditbound-go.golden");
+    ASSERT_EQ(oracle, "normal=\"{\\\"msg\\\":\\\"normal\\\"}\\n\"\nhung=dropped\ndropped=1\nbound=true\n");
+    ScratchDir normal_dir;
+    auto normal_cfg = corpus_config(normal_dir);
+    auto normal = ws::AuditSession::open(normal_cfg, "corpus");
+    ASSERT_TRUE(normal) << normal.error().to_string();
+    (*normal)->record(ws::Level::Info, "normal", {});
+    (*normal)->flush();
+    EXPECT_NE(ws::test::read_file(normal_cfg.log_file).find("\"msg\":\"normal\""), std::string::npos);
+
     ScratchDir dir;
     auto cfg = corpus_config(dir);
     cfg.log_file = dir("audit.fifo");

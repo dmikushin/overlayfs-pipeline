@@ -1,0 +1,4 @@
+normal="{\"msg\":\"normal\"}\n"
+hung=dropped
+dropped=1
+bound=true
