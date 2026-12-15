@@ -383,12 +383,10 @@ int main() {
                 error = "state format: read " + format_path + ": read " + format_path + ": " + go_errno(errno);
                 value = json::Value::integer(0);
             } else {
-                const auto first = text.find_first_not_of(" \t\n\v\f\r");
-                const auto last = text.find_last_not_of(" \t\n\v\f\r");
-                text = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
+                text = trim_space(text);
                 char *end = nullptr;
                 errno = 0;
-                const long parsed = std::strtol(text.c_str(), &end, 10);
+                const long long parsed = std::strtoll(text.c_str(), &end, 10);
                 const bool numeric = end != text.c_str() && *end == '\0' && errno != ERANGE && parsed >= 1 && parsed <= INT_MAX;
                 if (!numeric || parsed != kStateFormatVersion) {
                     const std::string shown = numeric ? std::to_string(parsed) : json::Value::string(text).dump();
