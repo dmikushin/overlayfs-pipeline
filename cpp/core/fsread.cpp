@@ -6,6 +6,7 @@
 
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 
@@ -179,9 +180,16 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
     }
     const std::string self = self_path();
     std::vector<std::string> env_text;
+    auto set_env = [&](const std::string &key, const std::string &value) {
+        const std::string prefix = key + "=";
+        env_text.erase(std::remove_if(env_text.begin(), env_text.end(), [&](const std::string &entry) {
+            return entry.starts_with(prefix);
+        }), env_text.end());
+        env_text.push_back(prefix + value);
+    };
     for (char **entry = environ; *entry != nullptr; ++entry) env_text.emplace_back(*entry);
-    for (const auto &[key, value] : env) env_text.push_back(key + "=" + value);
-    env_text.push_back(std::string(kHelperEnv) + "=1");
+    for (const auto &[key, value] : env) set_env(key, value);
+    set_env(kHelperEnv, "1");
     std::vector<char *> envp;
     for (auto &entry : env_text) envp.push_back(entry.data());
     envp.push_back(nullptr);
@@ -210,6 +218,7 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
         return std::unexpected(op + ": start the helper: " + error);
     }
     close_fd(in[0]); close_fd(out[1]); close_fd(err[1]); close_fd(exec[1]);
+    int child_pidfd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
     std::thread writer([fd = in[1], input = stdin_bytes] {
         sigset_t set{};
         ::sigemptyset(&set);
@@ -225,10 +234,17 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
     std::string stdout_text, stderr_text;
     int status = 0;
     while (!out_closed || !err_closed || !exited) {
-        pollfd fds[] = {{out[0], POLLIN | POLLHUP, 0}, {err[0], POLLIN | POLLHUP, 0}};
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
         const int left = std::max(0, bound_ms - static_cast<int>(elapsed));
-        (void)::poll(fds, 2, left);
+        if (out_closed && err_closed && !exited && child_pidfd >= 0) {
+            // Both readers saw EOF. Go's select now waits only for cmd.Wait;
+            // polling two closed fds would return immediately and spin.
+            pollfd child{child_pidfd, POLLIN | POLLHUP, 0};
+            (void)::poll(&child, 1, left);
+        } else {
+            pollfd fds[] = {{out[0], POLLIN | POLLHUP, 0}, {err[0], POLLIN | POLLHUP, 0}};
+            (void)::poll(fds, 2, left);
+        }
         if (!out_closed) stdout_text += read_ready(out[0], out_closed);
         if (!err_closed) stderr_text += read_ready(err[0], err_closed);
         if (!exited && ::waitpid(pid, &status, WNOHANG) == pid) exited = true;
@@ -239,7 +255,7 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
             if (unix_addr(abandoned, abandon_addr, abandon_len) && ::bind(abandon, reinterpret_cast<sockaddr *>(&abandon_addr), abandon_len) == 0) {
                 (void)::listen(abandon, 1);
             }
-            close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); ::close(mark); ::close(abandon);
+            close_fd(in[1]); close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); close_fd(child_pidfd); ::close(mark); ::close(abandon);
             return std::unexpected("filesystem unresponsive: " + op +
                                    " has not returned for " + elapsed_duration(started) +
                                    " (bound " + go_duration(bound_ms) + "); its helper pid " + std::to_string(pid) +
@@ -249,7 +265,7 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
     close_fd(out[0]); close_fd(err[0]);
     int exec_error = 0;
     const ssize_t exec_n = ::read(exec[0], &exec_error, sizeof exec_error);
-    close_fd(exec[0]); ::close(mark); ::close(abandon);
+    close_fd(exec[0]); close_fd(child_pidfd); ::close(mark); ::close(abandon);
     if (exec_n == static_cast<ssize_t>(sizeof exec_error)) {
         return std::unexpected(op + ": start the helper: " + go_errno(exec_error));
     }
