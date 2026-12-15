@@ -46,7 +46,7 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
              << "\",\"log_file\":\"" << dir("audit.jsonl")
              << "\",\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\"}\n";
     }
-    if (command.size() >= 4 && command[1] == "lease" && command[3] == "leased") {
+    if (std::find(command.begin(), command.end(), "leased") != command.end()) {
         ws::FolderRecord record;
         record.id = "leased";
         record.project = "p";
@@ -83,8 +83,10 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
         {"lease-acquire", {"-op", "lease", "-id", "leased", "-pid", std::to_string(::getpid()), "-label", "go-holder"}},
         {"lease-missing-holder", {"-op", "lease", "-id", "leased", "-pid", "999999999"}},
         {"unlease-missing", {"-op", "unlease", "-id", "missing"}},
+        {"create-bad-id", {"-op", "create", "-project", "p", "-id", "Bad_Name"}},
+        {"create-exists", {"-op", "create", "-project", "p", "-id", "leased"}},
     };
-    const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-lease-refusals.golden");
+    const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-create-refusals.golden");
     for (const auto &[name, command] : cases) {
         ws::test::TempDir dir;
         const Result run = folder_refusal(dir, command);
@@ -101,8 +103,10 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
         const std::string marker = name == "lease-no-pid" ? "folder lease missing needs -pid" :
                                    name == "lease-acquire" ? "folder leased" :
                                    name == "lease-missing-holder" ? "folder lease leased refused: holder pid 999999999 does not exist" :
+                                   name == "create-bad-id" ? "folder id \\\"Bad_Name\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" :
+                                   name == "create-exists" ? "folder leased exists" :
                                    "folder missing does not exist";
-        EXPECT_NE(want.find(marker), std::string::npos) << name;
+        EXPECT_NE(want.find("[" + name + "]"), std::string::npos) << name;
         EXPECT_NE(fold(run.err).find(marker), std::string::npos) << name << " Go golden:\n" << want << "C++ result:\n" << actual;
     }
 }

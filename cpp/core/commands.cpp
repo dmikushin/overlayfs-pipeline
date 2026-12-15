@@ -4170,7 +4170,7 @@ int request_main(int argc, char **argv) {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
         if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() ||
-            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease")) {
+            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create")) {
             code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
         } else {
             const auto id = folder.values.find("id");
@@ -4181,6 +4181,23 @@ int request_main(int argc, char **argv) {
                        (folder.values.find("pid") == folder.values.end() || folder.values.at("pid").empty() ||
                         std::strtol(folder.values.at("pid").c_str(), nullptr, 10) <= 0)) {
                 code = command_usage_error("folder", "folder lease " + id->second + " needs -pid");
+            } else if (op->second == "create") {
+                const auto project = folder.values.find("project");
+                if (project == folder.values.end() || project->second.empty() || id == folder.values.end() || id->second.empty()) {
+                    code = command_usage_error("folder", "folder -op create needs -project and -id");
+                } else if (!folder_id_ok(id->second)) {
+                    code = command_usage_error("folder", "folder id \"" + id->second + "\" must match ^[a-z0-9][a-z0-9-]{0,47}$");
+                } else {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    struct stat info {};
+                    if (::stat(folder_record_file(layout, id->second).c_str(), &info) == 0) {
+                        code = command_usage_error("folder", "folder " + id->second + " exists");
+                    } else if (errno != ENOENT) {
+                        code = fail_with("folder: stat " + folder_record_file(layout, id->second) + ": " + std::strerror(errno));
+                    } else {
+                        code = fail_with("folder create not implemented");
+                    }
+                }
             } else if (op->second == "lease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
