@@ -136,14 +136,28 @@ std::string slog_line_early(std::string_view level, const std::string &message,
 // request, then invocation and pid, then the record's own attributes. The
 // request attribute is ops.go:88-98: $BUILD_SNAPSHOTTER_REQUEST, or this
 // invocation when no request named the process.
+std::string slog_attr_text(const GcSweepAttr &attr) {
+    switch (attr.kind) {
+    case GcSweepAttr::Kind::String:
+        return attr.text;
+    case GcSweepAttr::Kind::Int:
+        return std::to_string(attr.i);
+    case GcSweepAttr::Kind::Bool:
+        return attr.b ? "true" : "false";
+    }
+    return "";
+}
+
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
-                      const std::string &invocation,
-                      const std::vector<std::pair<std::string, std::string>> &attrs) {
+                      const std::string &invocation, const std::vector<GcSweepAttr> &attrs) {
     std::vector<std::pair<std::string, std::string>> all = {
         {"component", std::string(kProgram)}, {"op", "sweep"},
         {"request", request.empty() ? invocation : request}, {"invocation", invocation},
         {"pid", std::to_string(static_cast<long>(::getpid()))}};
-    all.insert(all.end(), attrs.begin(), attrs.end());
+    all.reserve(all.size() + attrs.size());
+    for (const GcSweepAttr &attr : attrs) {
+        all.emplace_back(attr.key, slog_attr_text(attr));
+    }
     return slog_text_line(message, all, level);
 }
 
@@ -446,7 +460,7 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     auto fail = [&](const Fault &fault) {
         const int code = exit_code_of(fault);
         run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
-                                     {{"exit", std::to_string(code)}});
+                                     {GcSweepAttr::integer("exit", code)});
         if (audit) {
             audit->record(Level::Error, fault.text, {Attr::integer("exit", code)});
             audit->flush();
@@ -500,15 +514,17 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
             }
             std::vector<Attr> attrs;
             attrs.reserve(record.attrs.size());
-            for (const auto &[key, value] : record.attrs) {
-                if (key == "apply") {
-                    attrs.push_back(Attr::boolean(key, value == "true"));
-                } else if (key == "kept" || key == "eligible" || key == "removed" || key == "failed" ||
-                           key == "left" || key == "leases_removed" || key == "count" ||
-                           key == "sweep_timeout_seconds") {
-                    attrs.push_back(Attr::integer(key, std::stoll(value)));
-                } else {
-                    attrs.push_back(Attr::str(key, value));
+            for (const GcSweepAttr &attr : record.attrs) {
+                switch (attr.kind) {
+                case GcSweepAttr::Kind::String:
+                    attrs.push_back(Attr::str(attr.key, attr.text));
+                    break;
+                case GcSweepAttr::Kind::Int:
+                    attrs.push_back(Attr::integer(attr.key, attr.i));
+                    break;
+                case GcSweepAttr::Kind::Bool:
+                    attrs.push_back(Attr::boolean(attr.key, attr.b));
+                    break;
                 }
             }
             audit->record(level, record.msg, std::move(attrs));
