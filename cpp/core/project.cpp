@@ -651,8 +651,12 @@ void skip_broken_project(std::string_view pass, std::string_view name, const IoE
         return;
     }
     at->second = error.to_string();
-    std::fprintf(stderr, "component=workspaced level=ERROR msg=\"stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served\" project=%.*s pass=%.*s error=%s\n",
-                 static_cast<int>(name.size()), name.data(), static_cast<int>(pass.size()), pass.data(), error.to_string().c_str());
+    std::fputs(ws::slog_text_line("stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served",
+                                  {{"component", "workspaced"}, {"project", std::string(name)}, {"pass", std::string(pass)},
+                                   {"error", error.to_string()}},
+                                  "ERROR")
+                   .c_str(),
+               stderr);
 }
 
 void project_loads(std::string_view name) {

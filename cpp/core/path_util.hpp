@@ -59,6 +59,16 @@ void note(const char *level, std::string_view msg);
 /// project's build).
 void note_from(std::string_view component, const char *level, std::string_view msg);
 
+/// A structured engine log record. ATTRS follow the daemon identity when
+/// set_daemon_log_identity installed it for the serving process.
+void note_from(std::string_view component, const char *level, std::string_view msg,
+               const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// Give startup helpers the fields setupLogging attaches to each Go daemon
+/// record. The server sets this before cgroup and store recovery run.
+void set_daemon_log_identity(std::string_view invocation, int pid);
+void clear_daemon_log_identity();
+
 /// Go slog's TextHandler representation for one string value: needsQuoting and
 /// strconv.Quote, including Go's Unicode tables and malformed UTF-8 handling.
 std::string slog_text_value(std::string_view value);
