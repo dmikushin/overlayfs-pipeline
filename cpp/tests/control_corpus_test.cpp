@@ -946,6 +946,12 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
         Answer answer;
         const pid_t pid = ::fork();
         if (pid == 0) {
+            // The sender's write ends are not command descriptors. Closing
+            // them in this forked command prevents a prior burst's inherited
+            // writer from keeping its next stream open after the sender ends.
+            for (const int fd : burst_fds) {
+                ::close(fd);
+            }
             for (std::size_t i = 0; i < fds.size(); ++i) {
                 ::dup2(fds[i], static_cast<int>(i) + 3);
             }
