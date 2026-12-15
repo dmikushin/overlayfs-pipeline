@@ -598,6 +598,24 @@ TEST(Audit, JsonParityMatchesGoProbe) {
     EXPECT_EQ(checked, 31);
 }
 
+TEST(Audit, HungAuditFifoDropsWithinTheBound) {
+    ScratchDir dir;
+    auto cfg = corpus_config(dir);
+    cfg.log_file = dir("audit.fifo");
+    cfg.append_bound = 150ms;
+    ASSERT_EQ(::mkfifo(cfg.log_file.c_str(), 0600), 0) << std::strerror(errno);
+    auto session = ws::AuditSession::open(cfg, "corpus");
+    ASSERT_TRUE(session) << session.error().to_string();
+    (*session)->record(ws::Level::Info, "hung", {});
+    const auto start = std::chrono::steady_clock::now();
+    (*session)->flush();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, 1s);
+    auto drops = ws::AuditDrops::fill(cfg.state_dir, 1s);
+    ASSERT_TRUE(drops) << drops.error().to_string();
+    EXPECT_EQ(drops->count().first, 1);
+}
+
 void write_file(const std::string &path, const std::string &bytes) {
     std::filesystem::create_directories(std::filesystem::path(path).parent_path());
     std::ofstream out(path, std::ios::binary);

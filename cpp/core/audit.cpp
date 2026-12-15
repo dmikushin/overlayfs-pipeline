@@ -8,6 +8,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <poll.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -1233,61 +1237,73 @@ void AuditSession::flush() {
     count_drop(impl_->drops, dropped);
 }
 
-void AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
+bool AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
                                 std::vector<std::string> argvs) {
     const auto counted = impl.drops.count();
     const int lost = counted.second ? counted.first : 0;
-    std::vector<std::string> lines;
     if (lost > 0) {
-        lines.push_back(drop_note(lost, impl.identity.component, impl.identity.pid));
+        records.insert(records.begin(), drop_note(lost, impl.identity.component, impl.identity.pid));
     }
-    for (std::string &line : records) {
-        lines.push_back(std::move(line));
+    int in[2] = {-1, -1}, out[2] = {-1, -1};
+    if (::pipe2(in, O_CLOEXEC) != 0 || ::pipe2(out, O_CLOEXEC) != 0) return false;
+    char self[4096]{};
+    const ssize_t self_n = ::readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (self_n <= 0) return false;
+    const pid_t child = ::fork();
+    if (child == 0) {
+        (void)::setsid();
+        (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (::getppid() == 1) ::_exit(127);
+        (void)::dup2(in[0], STDIN_FILENO);
+        (void)::dup2(out[1], STDOUT_FILENO);
+        ::close(in[0]); ::close(in[1]); ::close(out[0]); ::close(out[1]);
+        char *const argv[] = {self, const_cast<char *>("audit-append"), nullptr};
+        ::execv(self, argv);
+        ::_exit(127);
     }
-    std::expected<void, IoError> err;
-    if (!lines.empty()) {
-        auto file = open_rotating_path(impl.config.log_file, impl.config.log_max_bytes, impl.config.log_keep,
-                                       kAuditLogMode, impl.config.lock_timeout);
-        if (!file) {
-            err = std::unexpected(file.error());
-        } else if (auto held = lock_within(file->as_raw_fd(), LockMode::Exclusive, impl.config.lock_timeout,
-                                           "audit log", impl.config.log_file);
-                   !held) {
-            err = std::unexpected(held.error());
-        } else {
-            for (const std::string &line : lines) {
-                // err is engaged until the first failure; operator bool is that.
-                if (auto w = ovl::sys::stdfs::write_all(file->as_raw_fd(), line); !w && err) {
-                    err = fail(w.error());
-                }
-            }
+    if (child < 0) return false;
+    ::close(in[0]); ::close(out[1]);
+    json::Value request = json::Value::object({
+        {"config_path", json::Value::string(impl.config.state_dir)},
+        {"config", json::Value::object({{"log_file", json::Value::string(impl.config.log_file)},
+                                          {"log_max_bytes", json::Value::integer(impl.config.log_max_bytes)},
+                                          {"log_keep", json::Value::integer(impl.config.log_keep)},
+                                          {"lock_timeout_seconds", json::Value::integer(impl.config.lock_timeout.count() / 1000)}})},
+        {"records", json::Value::strings(records)}, {"argv", json::Value::strings(argvs)}});
+    const std::string input = request.dump();
+    (void)::write(in[1], input.data(), input.size());
+    ::close(in[1]);
+    (void)::fcntl(out[0], F_SETFL, ::fcntl(out[0], F_GETFL) | O_NONBLOCK);
+    std::string reply;
+    const auto deadline = std::chrono::steady_clock::now() + std::max(std::chrono::milliseconds(1), impl.config.append_bound - std::chrono::seconds(2));
+    int status = 0;
+    for (;;) {
+        char buf[4096];
+        const ssize_t n = ::read(out[0], buf, sizeof buf);
+        if (n > 0) reply.append(buf, static_cast<std::size_t>(n));
+        const pid_t waited = ::waitpid(child, &status, WNOHANG);
+        if (waited == child) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            (void)::kill(-child, SIGKILL);
+            ::close(out[0]);
+            const int dropped = static_cast<int>(records.size() + argvs.size()) - (lost > 0 ? 1 : 0);
+            count_drop(impl.drops, dropped);
+            return false;
         }
+        pollfd fd{out[0], POLLIN | POLLHUP, 0};
+        (void)::poll(&fd, 1, 5);
     }
-    // err is engaged on success. operator bool is that, so a failed open above
-    // (err disengaged) must not be followed by an argv write that hides it.
-    if (err && !argvs.empty()) {
-        auto file = open_rotating_path(argv_file_path(impl.config.log_file), impl.config.log_max_bytes,
-                                       impl.config.log_keep, kArgvFileMode, impl.config.lock_timeout);
-        if (!file) {
-            err = std::unexpected(file.error());
-        } else {
-            for (const std::string &line : argvs) {
-                if (auto w = ovl::sys::stdfs::write_all(file->as_raw_fd(), line); !w && err) {
-                    err = fail(w.error());
-                }
-            }
-        }
+    for (;;) { char buf[4096]; const ssize_t n = ::read(out[0], buf, sizeof buf); if (n <= 0) break; reply.append(buf, static_cast<std::size_t>(n)); }
+    ::close(out[0]);
+    const auto parsed = json::parse(reply);
+    const json::Value *error = parsed && parsed->is_object() ? parsed->field("error") : nullptr;
+    if (!parsed || !parsed->is_object() || (error != nullptr && error->kind() == json::Value::Kind::String) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        const int dropped = static_cast<int>(records.size() + argvs.size()) - (lost > 0 ? 1 : 0);
+        count_drop(impl.drops, dropped);
+        return false;
     }
-    if (err) {
-        if (lost > 0) {
-            (void)impl.drops.update([lost](int n) { return n - lost; });
-        }
-        return;
-    }
-    const int n = static_cast<int>(records.size() + argvs.size());
-    if (n > 0) {
-        (void)impl.drops.update([n](int v) { return v + n; });
-    }
+    if (lost > 0) (void)impl.drops.update([lost](int n) { return n - lost; });
+    return true;
 }
 
 ClientWriter::ClientWriter(std::string name, std::function<void(std::string_view)> out, int depth)

@@ -16,13 +16,9 @@
 // renames left that slot free; shifting from log_keep again would drop one),
 // then WS_KILL_POINT("log-rotating"), then the live file becomes .1.
 //
-// The Go helper process (workspaced audit-append, SIGKILL past the request
-// bound) is not a separate binary here. The caller does not wait on the log
-// filesystem: records are queued and one thread appends them, and the flock
-// wait is lock_within. A write that the kernel does not return is still that
-// thread's, which is the part a helper exists to cut; this slice has no
-// workspaced to exec, and a fork from the worker is unsafe while other threads
-// exist.
+// Every batch is written by a self-reexeced `audit-append` helper in its own
+// session. The parent kills that session when request_timeout_seconds expires,
+// so a kernel write blocked by the audit filesystem cannot retain this process.
 
 #pragma once
 
@@ -284,7 +280,7 @@ private:
     AuditSession(LogConfig config, LogIdentity identity, std::shared_ptr<Impl> impl);
 
     static void audit_thread(std::shared_ptr<Impl> impl);
-    static void append_batch(Impl &impl, std::vector<std::string> records, std::vector<std::string> argvs);
+    static bool append_batch(Impl &impl, std::vector<std::string> records, std::vector<std::string> argvs);
     static int take_undrained(Impl &impl);
     static void count_drop(AuditDrops &drops, int n);
 
