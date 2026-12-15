@@ -58,10 +58,24 @@ func TestJobCgroupRecorder(t *testing.T) {
 def run(cmd, env, cwd=None):
     return subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd)
 
+def in_scope(command, delegated, no_memory, env):
+    scope = ["systemd-run", "--user", "--scope", "--quiet", f"--unit=jobcgroup-record-{uuid.uuid4().hex[:12]}"]
+    if delegated or no_memory:
+        scope += ["-p", "Delegate=yes"]
+    if no_memory:
+        # This shell is inside the transient scope it owns. It moves itself into
+        # a child before exec; the parent has not enabled +memory, so the child
+        # lacks memory in cgroup.controllers without touching any outer cgroup.
+        # systemd consumes $$ in ExecStart; $$$$ hands shell its own $$ PID.
+        command = ["sh", "-c", "cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir \"$cg/nomem\"; printf '%s\\n' \"$$$$\" > \"$cg/nomem/cgroup.procs\"; exec \"$@\"", "sh", *command]
+    return run(scope + command, env)
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--side", choices=("go", "cpp"), required=True)
     p.add_argument("--delegate", action="store_true")
+    p.add_argument("--no-memory", action="store_true",
+                   help="run below a child whose parent has not enabled +memory")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--cpp-test")
     a = p.parse_args()
@@ -85,17 +99,14 @@ def main():
                         env | {"GO111MODULE": "on"}, ROOT)
             if built.returncode:
                 sys.stderr.write(built.stderr); sys.stderr.write(built.stdout); return built.returncode
-            scope = ["systemd-run", "--user", "--scope", "--quiet", f"--unit=jobcgroup-record-{uuid.uuid4().hex[:12]}"]
-            if a.delegate: scope += ["-p", "Delegate=yes"]
             # engine TestMain otherwise re-execs the test binary into its own
             # MemoryMax=8G scope, escaping the scope this recorder created.
-            r = run(scope + [str(binary), "-test.run=^TestJobCgroupRecorder$", "-test.count=1"],
-                    env | {"BS_TEST_MEMORY_CAPPED": "1"})
+            r = in_scope([str(binary), "-test.run=^TestJobCgroupRecorder$", "-test.count=1"],
+                         a.delegate, a.no_memory, env | {"BS_TEST_MEMORY_CAPPED": "1"})
     else:
         if not a.cpp_test: p.error("--cpp-test is required for C++")
-        scope = ["systemd-run", "--user", "--scope", "--quiet", f"--unit=jobcgroup-record-{uuid.uuid4().hex[:12]}"]
-        if a.delegate: scope += ["-p", "Delegate=yes"]
-        r = run(scope + [a.cpp_test, "--gtest_filter=JobCgroup.RealScopeRecorder"], env)
+        r = in_scope([a.cpp_test, "--gtest_filter=JobCgroup.RealScopeRecorder"],
+                     a.delegate, a.no_memory, env)
     if r.returncode:
         sys.stderr.write(r.stderr); sys.stderr.write(r.stdout); return r.returncode
     return 0

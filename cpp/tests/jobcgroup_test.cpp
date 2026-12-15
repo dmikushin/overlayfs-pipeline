@@ -59,6 +59,18 @@ std::map<std::string, std::string> delta_of(const ws::json::Value &record) {
     return delta;
 }
 
+std::string mask_scope(std::string text) {
+    constexpr std::string_view marker = "jobcgroup-record-";
+    std::size_t at = 0;
+    while ((at = text.find(marker, at)) != std::string::npos) {
+        const std::size_t end = text.find(".scope", at);
+        if (end == std::string::npos) break;
+        text.replace(at, end + std::string(".scope").size() - at, "<scope>");
+        at += std::string("<scope>").size();
+    }
+    return text;
+}
+
 std::string masked_delta(const ws::json::Value &record) {
     auto delta = delta_of(record);
     auto pid = delta.find("daemon/cgroup.procs");
@@ -76,16 +88,17 @@ ws::json::Value parse_record(const std::string &path) {
 
 TEST(JobCgroup, HostDeltaMatchesGoGolden) {
     const std::string host = std::string(WS_REPO) + "/tests/jobcgroup/host/";
-    for (const char *name : {"go", "go-deleg"}) {
+    for (const char *name : {"go", "go-deleg", "go-nomem"}) {
         const ws::json::Value go = parse_record(host + name + ".json");
-        const std::string cpp_name = std::string(name) == "go" ? "cpp" : "cpp-deleg";
+        const std::string cpp_name = std::string(name) == "go" ? "cpp" :
+                                     std::string(name) == "go-deleg" ? "cpp-deleg" : "cpp-nomem";
         const ws::json::Value cpp = parse_record(host + cpp_name + ".json");
         EXPECT_EQ(masked_delta(cpp), masked_delta(go)) << name;
         const ws::json::Value *go_error = go.field("error");
         const ws::json::Value *cpp_error = cpp.field("error");
         ASSERT_NE(go_error, nullptr) << name;
         ASSERT_NE(cpp_error, nullptr) << name;
-        EXPECT_EQ(cpp_error->dump(), go_error->dump()) << name;
+        EXPECT_EQ(mask_scope(cpp_error->dump()), mask_scope(go_error->dump())) << name;
         const ws::json::Value *go_files = go.field("files");
         const ws::json::Value *cpp_files = cpp.field("files");
         ASSERT_NE(go_files, nullptr) << name;
