@@ -1188,15 +1188,6 @@ int serve(const ServerOptions &options) {
             return 1;
         }
     }
-    if (!options.ready_path.empty()) {
-        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-        if (ready >= 0) {
-            const char text[] = "serving\n";
-            const ssize_t n = ::write(ready, text, sizeof text - 1);
-            (void)n;
-            ::close(ready);
-        }
-    }
     // daemon.go's startMaintenance starts the ledger after serving begins.
     // Its owner stays in serve() and joins its ticker at shutdown.
     std::unique_ptr<SpaceLoopRunner> space_loop;
@@ -1339,8 +1330,6 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<commands::RecoveryRunner> recovery;
     if (serving_config && recovery_has_config) {
         recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, recovery_audit, recovery_has_config);
-        recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
-                        std::chrono::seconds{serving_config->reap_interval_seconds});
     }
     // daemon.go startMaintenance starts the transient snapshot reaper once the
     // daemon is serving. Its one-slot kick channel runs it at start, after each
@@ -1373,6 +1362,23 @@ int serve(const ServerOptions &options) {
                 std::fflush(stderr);
             });
         reaper->start();
+    }
+    // startMaintenance calls startReaper, then recoveryPass. Go queues the
+    // reaper's first asynchronous pass before it performs the synchronous
+    // recovery pass; its start gate then opens and reports readiness without
+    // waiting for either runner's later work.
+    if (reaper && recovery) {
+        recovery->start([&pipes] { return ::write(pipes[1], "s", 1) < 0; },
+                        std::chrono::seconds{serving_config->reap_interval_seconds});
+    }
+    if (!options.ready_path.empty()) {
+        const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+        if (ready >= 0) {
+            const char text[] = "serving\n";
+            const ssize_t n = ::write(ready, text, sizeof text - 1);
+            (void)n;
+            ::close(ready);
+        }
     }
     int rc = 0;
     for (;;) {

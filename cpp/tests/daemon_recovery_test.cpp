@@ -662,21 +662,39 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
         return joined.empty() ? "<none>" : joined;
     };
     std::string records;
-    auto runs = [&] {
-        std::size_t count = 0;
-        for (std::size_t at = 0; (at = records.find("reaper: run finished", at)) != std::string::npos; ++count) {
-            ++at;
+    auto lines = [&] {
+        std::vector<std::string> out;
+        std::size_t begin = 0;
+        while (begin < records.size()) {
+            const std::size_t end = records.find('\n', begin);
+            const std::string line = records.substr(begin, end - begin);
+            if (line.find("reaper: run finished") != std::string::npos) {
+                out.push_back(line);
+            }
+            begin = end == std::string::npos ? records.size() : end + 1;
         }
-        return count;
+        return out;
     };
-    auto wait_for_run = [&](std::size_t expected) {
-        for (int i = 0; i < 400 && runs() < expected; ++i) {
-            ::usleep(5000);
+    auto wait_for_runs = [&](std::size_t expected) {
+        for (int i = 0; i < 800; ++i) {
             records += log.take();
+            if (lines().size() >= expected) {
+                return true;
+            }
+            ::usleep(5000);
         }
-        return runs() >= expected;
+        return false;
     };
-    ASSERT_TRUE(wait_for_run(1)) << "server stderr:\n" << records << "\nsnapshots: " << snapshot_names();
+    // The Go recording at gorec/reaper.json has four finished records: the
+    // queued start pass, the request and ticker passes in either order, then
+    // the remaining request/ticker pass. Compare those observable records and
+    // their work, rather than wall-clock delays between independent triggers.
+    auto has_counts = [](const std::string &line, int snapshots, int removed) {
+        return line.find("snapshots=" + std::to_string(snapshots) + " removed=" + std::to_string(removed)) !=
+               std::string::npos;
+    };
+    ASSERT_TRUE(wait_for_runs(1)) << "server stderr:\n" << records << "\nsnapshots: " << snapshot_names();
+    EXPECT_TRUE(has_counts(lines()[0], 1, 1)) << records;
     EXPECT_TRUE(absent(at_start)) << "start kick left the transient snapshot\n" << records;
 
     auto add = [&](const std::string &name) {
@@ -689,15 +707,18 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
     const std::string after_request = "ckpt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     add(after_request);
     ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
-    ASSERT_TRUE(wait_for_run(2)) << records;
+    ASSERT_TRUE(wait_for_runs(3)) << "server stderr:\n" << records << "\nsnapshots: " << snapshot_names();
+    const std::vector<std::string> middle = lines();
+    EXPECT_TRUE((has_counts(middle[1], 1, 1) && has_counts(middle[2], 0, 0)) ||
+                (has_counts(middle[1], 0, 0) && has_counts(middle[2], 1, 1)))
+        << records;
     EXPECT_TRUE(absent(after_request)) << "post-request kick left the transient snapshot\n" << records;
 
-    // The Go recorder writes a second, no-work `reaper: run finished` one
-    // reap_interval after its initial run. SnapshotReaper must do the same even
-    // after the request's run completed. The count is the observable trigger;
-    // no snapshot is introduced here, so no run is attributed by timing.
-    ASSERT_TRUE(wait_for_run(3)) << records;
-    EXPECT_NE(records.find("snapshots=0 removed=0"), std::string::npos) << records;
+    const std::string after_interval = "arch-cccccccccccccccccccccccccccccccc";
+    add(after_interval);
+    ASSERT_TRUE(wait_for_runs(4)) << "server stderr:\n" << records << "\nsnapshots: " << snapshot_names();
+    EXPECT_TRUE(has_counts(lines()[3], 1, 1)) << records;
+    EXPECT_TRUE(absent(after_interval)) << "interval run left the transient snapshot\n" << records;
 }
 
 // loadConfig runs before Go creates the daemon, so every validate refusal exits
