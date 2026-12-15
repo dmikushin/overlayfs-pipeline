@@ -26,7 +26,7 @@ TEST(MountWorker, RunsInPrivateNamespaceAndLeavesTargetEmpty) {
     EXPECT_TRUE(std::filesystem::is_empty(target));
 }
 
-TEST(MountWorker, SubcommandConsumesGoMountJSON) {
+TEST(MountWorker, ParentReexecutesTheWorkerWithGoMountJSON) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string source = dir.walk("source");
@@ -37,12 +37,9 @@ TEST(MountWorker, SubcommandConsumesGoMountJSON) {
         std::ofstream file(source + "/input");
         file << "same Go JSON\n";
     }
-    ws::test::Exec child(WS_CONTROL,
-                         {"mount-worker", target,
-                          "[{\"Type\":\"bind\",\"Source\":\"" + source +
-                              "\",\"Target\":\"\",\"Options\":[\"ro\",\"rbind\"]}]",
-                          "null", "/bin/sh", "-c", "test \"$(cat input)\" = 'same Go JSON'"});
-    EXPECT_EQ(child.wait(), 0);
+    EXPECT_EQ(ws::run_mount_worker(target, {ws::SnapMount{"bind", source, "", {"ro", "rbind"}}},
+                                   {"/bin/sh", "-c", "test \"$(cat input)\" = 'same Go JSON'"}),
+              0);
     EXPECT_TRUE(std::filesystem::is_empty(target));
 }
 
