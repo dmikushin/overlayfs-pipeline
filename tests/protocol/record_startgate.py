@@ -62,7 +62,7 @@ def wait_socket(path, daemon):
         if path.exists():
             return
         if daemon.poll() is not None:
-            raise RuntimeError("Go daemon exited before binding control socket")
+            raise RuntimeError("Go daemon exited before binding control socket: " + str(daemon.returncode))
         time.sleep(0.005)
     raise RuntimeError("Go daemon did not bind control socket")
 
@@ -88,8 +88,24 @@ def record_case(name, setup, repair=None):
     stderr = open(root / "daemon.stderr", "w+b")
     daemon = subprocess.Popen([str(BINARY), "daemon", "-config", str(cfg)], stdout=subprocess.DEVNULL, stderr=stderr)
     try:
-        wait_socket(root / "s" / "control.sock", daemon)
-        before = request(root / "s" / "control.sock", root)
+        control = root / "s" / "control.sock"
+        try:
+            wait_socket(control, daemon)
+        except RuntimeError as error:
+            stderr.flush()
+            stderr.seek(0)
+            raise RuntimeError(str(error) + "; stderr: " + stderr.read().decode()) from error
+        # The listener first exposes the scheduler-dependent "starting" text.
+        # For the retry case record only Go's deterministic failed-attempt state.
+        before = request(control, root)
+        if repair is not None:
+            for _ in range(1000):
+                before = request(control, root)
+                if before["reply"].get("exit") == 75 and ": store recovery:" in before["reply"].get("error", ""):
+                    break
+                time.sleep(0.005)
+            else:
+                raise RuntimeError("Go daemon did not reach deterministic not-serving state")
         after = None
         if repair is not None:
             repair(root)

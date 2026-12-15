@@ -51,6 +51,21 @@ namespace {
 
 int g_stop_pipe = -1;
 
+// time.Duration.String for the integral-second periods accepted by EngineConfig.
+std::string go_duration(std::chrono::seconds value) {
+    const auto total = value.count();
+    if (total < 60) {
+        return std::to_string(total) + "s";
+    }
+    const auto hours = total / 3600;
+    const auto minutes = (total % 3600) / 60;
+    const auto seconds = total % 60;
+    if (hours != 0) {
+        return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
+    }
+    return std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
+}
+
 void on_stop_signal(int) {
     if (g_stop_pipe >= 0) {
         const char byte = 1;
@@ -861,22 +876,18 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         }
         reply(Reply{code, std::move(error), {}});
     };
+    // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
+    // Consequently a gated daemon returns 75 even for garbage or no descriptors.
+    if (const std::string reason = start_gate.reason(); !reason.empty()) {
+        reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
+        return;
+    }
     if (!read.ok) {
-        // daemon.go handle: err from readRequest skips checkRequest and goes
-        // to reply(), whose error path records and flushes.
         reply_refused(kExitUsage, read.error, {});
         return;
     }
-    // The runtime gate and the store loss gate (daemon.go:1101-1189) refuse an
-    // up of a project here, before it is admitted; this slice has neither, so
-    // no reply on that path exists. The declared-mount check of an up
-    // (daemon.go:1193-1203) is checkRequest, whose refusal reply() records.
     if (const std::string why = check_request(read.request.argv, static_cast<int>(read.fds.size()) - 3); !why.empty()) {
         reply_refused(kExitUsage, why, {});
-        return;
-    }
-    if (const std::string reason = start_gate.reason(); !reason.empty()) {
-        reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
         return;
     }
     // The document this daemon was given does not load (Go's config loader
@@ -1165,19 +1176,18 @@ int serve(const ServerOptions &options) {
         serving_config = std::move(*cfg);
     }
 
-    std::string error;
-    const int listen_fd = listen_socket(options.socket_path, error);
-    if (listen_fd < 0) {
-        std::fprintf(stderr, "%s\n", error.c_str());
-        return 1;
-    }
-    // The state format is checked before anything else writes its state. A
-    // release that cannot read it owns the socket solely to answer 75, exactly
-    // as daemon.go:318-356; it does not run recovery or prepare_serving.
+    // daemon.go writes daemon.json and its reserve after state-format migration
+    // but before binding the control listener. Neither is retried by runStart.
     if (serving_config) {
         ws::Layout format_layout;
         format_layout.state = serving_config->state;
         if (auto migrated = ws::migrate_state(format_layout); !migrated) {
+            std::string error;
+            const int listen_fd = listen_socket(options.socket_path, error);
+            if (listen_fd < 0) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 1;
+            }
             const std::string reason = migrated.error();
             std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
             for (;;) {
@@ -1219,12 +1229,21 @@ int serve(const ServerOptions &options) {
             return 0;
         }
     }
-    // daemon.go's startMaintenance starts the ledger after serving begins.
-    // Its owner stays in serve() and joins its ticker at shutdown.
-    std::unique_ptr<SpaceLoopRunner> space_loop;
     if (serving_config) {
-        space_loop = commands::start_space_loop(*serving_config);
+        if (auto prepared = commands::prepare_daemon_record(*serving_config); !prepared) {
+            std::fprintf(stderr, "daemon: %s\n", prepared.error().c_str());
+            return 1;
+        }
     }
+    std::string error;
+    const int listen_fd = listen_socket(options.socket_path, error);
+    if (listen_fd < 0) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+    }
+    // daemon.go startMaintenance starts this only after the first successful
+    // attempt, and its owner joins the ticker during daemon shutdown.
+    std::unique_ptr<SpaceLoopRunner> space_loop;
     // The daemon's audit log: opened once, before the first request is
     // handled, and closed after the last worker has returned (daemon.go
     // setupLogging's audit.Close in the command's defer). A server given no
@@ -1282,6 +1301,7 @@ int serve(const ServerOptions &options) {
                        ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
         starter = std::thread([&] {
             const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
+            const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
             while (!start_stop.load()) {
                 ws::Layout store_layout;
                 store_layout.root = serving_config->root;
@@ -1300,15 +1320,11 @@ int serve(const ServerOptions &options) {
                     }
                 }
                 if (failure.empty()) {
-                    // A completed start attempt makes the control socket usable.
-                    // Recovery maintenance is separate background work; it must not
-                    // keep the start gate armed after the successful store and
-                    // prepare steps.
-                    // Go's startMaintenance runs recoveryPass once before
-                    // runStart clears startGate. This preserves that ordering;
-                    // only a successful start owns the runner.
+                    // Go starts every maintenance loop only after the first
+                    // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
+                    space_loop = commands::start_space_loop(*serving_config);
                     start_gate.open();
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
@@ -1321,10 +1337,9 @@ int serve(const ServerOptions &options) {
                     }
                     return;
                 }
-                start_gate.arm(std::string(kProgramName) + " daemon: not serving since " +
-                               ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + ": " + failure +
+                start_gate.arm(std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
                                "; every request is refused until a start attempt succeeds (retried every " +
-                               std::to_string(period.count()) + "s)");
+                               go_duration(period) + ")");
                 std::unique_lock lock(start_wait_mu);
                 start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
             }

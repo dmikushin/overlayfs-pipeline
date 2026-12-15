@@ -91,13 +91,12 @@ std::expected<EngineConfig, std::string> load_config(std::string path);
 /// that cannot be read is an error.
 std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path);
 
-/// What the Go daemon writes before it serves: daemon.json, the reserve pool
-/// (fillReserve: counter and four spares), an empty snapshot store, the lease
-/// directory, and a space view so status can copy daemon_memory_max out.
-/// The sampler loop is not this slice; the view is the ledger's published
-/// document with a zero sample, which is enough for the keys status copies.
-/// prepare_serving's writes after state-format migration. Calling it before
-/// migrate_state would mutate a state this release must leave untouched.
+/// daemon.go writes daemon.json and fills its reserve exactly once, after a
+/// usable state-format migration and before it binds the control listener.
+std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
+
+/// The retryable portion of a start attempt. It opens the snapshot store but
+/// does not rewrite daemon.json or the reserve pool.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
 /// The operator and client commands this slice added to main.go's dispatch:

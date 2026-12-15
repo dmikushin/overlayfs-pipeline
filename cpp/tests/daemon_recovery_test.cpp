@@ -97,6 +97,27 @@ std::string normalize_startgate(std::string text) {
     return text;
 }
 
+ws::json::Value startgate_oracle(const char *name) {
+    const std::string path = std::string(WS_PROTOCOL) + "/startgate/" + name + ".json";
+    const auto parsed = ws::json::parse(ws::test::read_file(path));
+    EXPECT_TRUE(parsed) << path;
+    return parsed ? *parsed : ws::json::Value::null();
+}
+
+std::string oracle_string(const ws::json::Value &value, std::string_view key) {
+    const ws::json::Value *field = value.field(key);
+    EXPECT_NE(field, nullptr) << key;
+    EXPECT_TRUE(field != nullptr && field->kind() == ws::json::Value::Kind::String) << key;
+    return field != nullptr && field->kind() == ws::json::Value::Kind::String ? field->str() : std::string();
+}
+
+int oracle_int(const ws::json::Value &value, std::string_view key) {
+    const ws::json::Value *field = value.field(key);
+    EXPECT_NE(field, nullptr) << key;
+    EXPECT_TRUE(field != nullptr && field->kind() == ws::json::Value::Kind::Int) << key;
+    return field != nullptr && field->kind() == ws::json::Value::Kind::Int ? static_cast<int>(field->integer()) : -1;
+}
+
 // One whole stderr of the daemon, emptied after each phase so one phase's
 // records are read alone. Open before the fork, so the daemon's fd is this
 // file's and a read sees every byte already written (a file the daemon kept
@@ -702,9 +723,17 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
         }
         ::usleep(5000);
     }
-    EXPECT_EQ(reply.exit, 75);
-    EXPECT_EQ(reply.error, "state format 2 is not supported by this release (" + std::string(WS_RELEASE_COMMIT) +
-                               " reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 2");
+    const ws::json::Value oracle = startgate_oracle("state-format");
+    const ws::json::Value *before = oracle.field("before");
+    ASSERT_NE(before, nullptr);
+    const ws::json::Value *expected_reply = before->field("reply");
+    ASSERT_NE(expected_reply, nullptr);
+    EXPECT_EQ(reply.exit, oracle_int(*expected_reply, "exit"));
+    const std::string expected_error = oracle_string(*expected_reply, "error");
+    const std::string release = std::string(WS_RELEASE_COMMIT);
+    const std::size_t release_at = expected_error.find("<release>");
+    ASSERT_NE(release_at, std::string::npos);
+    EXPECT_EQ(reply.error, expected_error.substr(0, release_at) + release + expected_error.substr(release_at + 9));
     EXPECT_FALSE(exists(ready));
     EXPECT_FALSE(exists(f.state() + "/daemon.json"));
 }
@@ -748,9 +777,19 @@ TEST(StartGate, FailedStartRefusesThenOpensAfterTheNextReap) {
         ::usleep(5000);
     }
     ASSERT_EQ(before.exit, 75) << "reply error=" << before.error << "\nserver log:\n" << log.take();
-    const std::string expected_before =
-        "workspaced daemon: not serving since <time>: store recovery: mkdir " + f.s("root") + ": not a directory; "
-        "every request is refused until a start attempt succeeds (retried every 1s)";
+    const ws::json::Value oracle = startgate_oracle("start-gate");
+    const ws::json::Value *before_oracle = oracle.field("before");
+    ASSERT_NE(before_oracle, nullptr);
+    const ws::json::Value *expected_reply = before_oracle->field("reply");
+    ASSERT_NE(expected_reply, nullptr);
+    EXPECT_EQ(before.exit, oracle_int(*expected_reply, "exit"));
+    std::string expected_before = oracle_string(*expected_reply, "error");
+    const std::size_t time_at = expected_before.find("<time>");
+    ASSERT_NE(time_at, std::string::npos);
+    expected_before.replace(time_at, 6, "<time>");
+    const std::size_t root_at = expected_before.find("/root: not a directory");
+    ASSERT_NE(root_at, std::string::npos);
+    expected_before.replace(time_at + 6, root_at - (time_at + 6), f.s("root"));
     EXPECT_EQ(normalize_startgate(before.error), expected_before)
         << "reply error=" << before.error << "\nserver log:\n" << log.take();
     ASSERT_TRUE(::unlink(f.s("root").c_str()) == 0) << std::strerror(errno);
