@@ -3949,6 +3949,15 @@ int request_main(int argc, char **argv) {
         code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
+    } else if (command == "project") {
+        return run_project(args);
+    } else if (command == "folder") {
+        const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
+        const auto op = folder.values.find("op");
+        if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() || op->second != "ls") {
+            return command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
+        }
+        return 0;
     } else if (command == "sweep") {
         // The operator's sweep (W8A, control_sweep.hpp): its run writes the
         // request's records itself, so main.go's deferred func logs nothing

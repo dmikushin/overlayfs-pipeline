@@ -707,8 +707,8 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     // daemon itself has an explicit config. The inherited corpus default is
     // deliberately only sweep's operator config, not a daemon configuration.
     const bool domain = !options.config_path.empty() && !request.argv.empty() &&
-                        (commands::domain_command(request.argv[0]) ||
-                         ws::request::handles(request.argv[0]));
+                        (commands::domain_command(request.argv[0]) || request.argv[0] == "project" ||
+                         request.argv[0] == "folder" || ws::request::handles(request.argv[0]));
     // Sweep remains a request child for a framing-only corpus server.
     const bool sweep = !request.argv.empty() && request.argv[0] == "sweep";
     // daemon.go runRequest: this outer child is one request supervisor.  Its
@@ -759,12 +759,12 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
     }
     // The child is the request's first process, so setupLogging's topOfRequest
-    // (ops.go) holds and it appears in its environment. It clears the mark a
-    // descendant carries; a mark inherited from whatever started the common
-    // parent (a test's own run) must not hide the child's banner.
-    env.erase(std::find_if(env.begin(), env.end(), [](const std::string &item) {
-        return item.starts_with(std::string(control::kRequestNestedEnv) + "=");
-    }), env.end());
+    // must see no inherited marker. A test binary can itself inherit either
+    // marker; retaining it suppresses this request's Go banner and error log.
+    std::erase_if(env, [](const std::string &item) {
+        return item.starts_with(std::string(control::kRequestNestedEnv) + "=") ||
+               item.starts_with("BUILD_SNAPSHOTTER_REQUEST_TOP=");
+    });
     std::vector<char *> argv_p;
     argv_p.reserve(argv.size() + 1);
     for (std::string &arg : argv) {
@@ -1044,6 +1044,21 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         if (config) {
             const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
             if (!precheck.error.empty()) {
+                // Go reports this daemon-side refusal through the request's
+                // client logger before its reply, so reproduce the banner and
+                // final slog record rather than returning silently.
+                const std::string invocation = control::new_request_id();
+                if (!read.request.quiet) {
+                    const std::string banner = std::string(kProgramName) + ": request " + request_id +
+                                               " (explain: " + std::string(kProgramName) + " explain " + request_id + ")\n";
+                    (void)::write(read.fds[2], banner.data(), banner.size());
+                }
+                const std::string record = "time=" + ws::utc_rfc3339(ws::sysx::realtime_clock().sec) +
+                                           " level=ERROR msg=" + ws::control::go_quote(precheck.error) +
+                                           " component=" + std::string(kProgramName) + " op=up request=" + request_id +
+                                           " invocation=" + invocation + " pid=" + std::to_string(ws::sysx::get_pid()) +
+                                           " exit=" + std::to_string(precheck.exit) + "\n";
+                (void)::write(read.fds[2], record.data(), record.size());
                 reply_refused(precheck.exit, precheck.error, {});
                 return;
             }
