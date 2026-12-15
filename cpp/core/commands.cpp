@@ -3617,6 +3617,27 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
         // the load, and there is no document to run that command with.
         return std::unexpected("config loader: " + filled.cfg.path + ": a field has the wrong type");
     }
+    // The two numeric fields validate refuses at their floor (config.go
+    // validate): Go's loader returns validate's sentence, and Go's daemon
+    // start (loadConfig) exits with it before it serves. The refusal goes into
+    // the document like the quota's, so a server started over this document
+    // has the reason for its stderr and runs no pass (serve()).
+    std::vector<std::string> numeric;
+    if (filled.cfg.lock_timeout_seconds < 1) {
+        numeric.push_back("lock_timeout_seconds must be at least 1");
+    }
+    if (filled.cfg.reap_interval_seconds < 1) {
+        numeric.push_back("reap_interval_seconds must be at least 1");
+    }
+    if (!numeric.empty()) {
+        std::string sentence;
+        for (const std::string &problem : numeric) {
+            sentence += sentence.empty() ? problem : "; " + problem;
+        }
+        filled.cfg.error = "config loader: " + filled.cfg.path + ": " + sentence;
+        filled.cfg.error_record = config_loader_record(filled.cfg, filled.cfg.error);
+        return filled.cfg;
+    }
     // The refusal in the order validate checks it (config.go validate).
     if (json_int(parsed->field("min_free_bytes"), 0) < 0 || json_int(parsed->field("max_backend_bytes"), 0) < 0) {
         return std::unexpected("commands: config " + filled.cfg.path +
@@ -3635,12 +3656,10 @@ std::expected<EngineConfig, std::string> load_config_or_refusal(std::string path
 }
 
 std::expected<EngineConfig, std::string> load_serving_config(const std::string &path) {
-    // daemon.go start: the file is read to place the record and the directories
-    // the daemon writes, but a document validate refuses does not stop it (Go
-    // reads the file again in each request child and refuses that request).
-    // Measured: a running Go daemon whose config was rewritten to
-    // user_quota=sometimes answers status with exit 1 and the loader's record.
-    // Only a file the loader cannot read at all keeps Go from starting.
+    // Go's dispatch runs loadConfig (validate included) before daemon(), so any
+    // refusal stops the start; serve() exits 1 on this error (ruling R19). A
+    // document rewritten under a running server is re-read by each request
+    // child and refused per request, as Go's request child does.
     return load_config_or_refusal(path);
 }
 
