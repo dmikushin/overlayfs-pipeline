@@ -48,3 +48,13 @@ The expected command path is:
 No direct filesystem checkout substitutes for Go's `run -commit`: Go materializes
 inside the snapshot mount and its namespace, so doing that on the host would add
 a mechanism the reference does not have.
+
+## Next: project build isolation (restore-runtime)
+
+The operator path deliberately has no `OVERLAY_LAND_PROJECT`. The restore-runtime
+slice must port the project branch of `Config.isolation`
+(`internal/engine/isolation.go:93-164`), including claims, `minimal_root`, and
+its project exposes. It must then port `forkFiles` and its post-pivot helper
+mount (`internal/engine/forkmount.go:92-200`,
+`internal/engine/main.go:978-1013`), followed by the private network and the
+build's second user/mount namespace (`internal/engine/main.go:1018-1044`).

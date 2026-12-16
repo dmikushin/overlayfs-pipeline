@@ -3592,6 +3592,75 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store);
 int archive_restore_error(const IoError &error);
 
+std::string run_isolation_json(const EngineConfig &cfg) {
+    // Port Config.isolation() for an operator run. Project builds set
+    // OVERLAY_LAND_PROJECT and require the later minimal-root/fork-helper path.
+    const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
+        std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
+                                                                  {"writable", json::Value::boolean(writable)}};
+        if (single) fields.emplace_back("single", json::Value::boolean(true));
+        return json::Value::object(std::move(fields));
+    };
+    const auto parent_dir = [](const std::string &path) {
+        if (path.empty()) return std::string(".");
+        const std::size_t slash = path.rfind('/');
+        if (slash == std::string::npos) return std::string(".");
+        return slash == 0 ? std::string("/") : path.substr(0, slash);
+    };
+    std::vector<std::string> ro{cfg.root, cfg.state, parent_dir(cfg.socket)};
+    if (!cfg.log_file.empty()) ro.push_back(parent_dir(cfg.log_file));
+    if (!cfg.projects.empty()) ro.push_back(cfg.projects);
+    if (!cfg.control.empty() && cfg.control.front() == '/') ro.push_back(parent_dir(cfg.control));
+    std::vector<std::string> forbidden;
+    for (const std::string *dir : {&cfg.root, &cfg.state, &cfg.view, &cfg.projects}) {
+        if (!dir->empty() && *dir != ".") forbidden.push_back(*dir);
+    }
+    for (const std::string *path : {&cfg.socket, &cfg.log_file, &cfg.control}) {
+        const std::string dir = parent_dir(*path);
+        if (!path->empty() && dir != ".") forbidden.push_back(dir);
+    }
+    forbidden.insert(forbidden.end(), {"/run", "/proc", "/sys"});
+    if (!cfg.projects.empty()) {
+        std::error_code error;
+        std::vector<std::string> claims;
+        for (const auto &entry : std::filesystem::directory_iterator(cfg.projects, error)) {
+            if (error || !entry.is_regular_file(error)) continue;
+            const std::string path = entry.path().string();
+            if (path.ends_with(".claim")) claims.push_back(path);
+        }
+        std::sort(claims.begin(), claims.end()); // filepath.Glob order
+        for (const std::string &path : claims) {
+            auto data = ovl::sys::stdfs::read_to_string(path);
+            if (!data) continue;
+            auto claim = parse_claim(*data);
+            if (!claim) continue;
+            for (const std::string &dir : *claim) {
+                if (dir.starts_with(kLegacyWorktreeClaimPrefix)) continue;
+                forbidden.push_back(dir);
+                ro.push_back(dir);
+            }
+        }
+    }
+    std::sort(ro.begin(), ro.end());
+    std::vector<json::Value> covers;
+    for (const std::string &dir : ro) {
+        if (!covers.empty() && covers.back().field("dir")->str() == dir) continue;
+        bool nested = false;
+        for (const json::Value &parent : covers) {
+            const std::string &parent_dir = parent.field("dir")->str();
+            nested = nested || (dir.size() > parent_dir.size() && dir.starts_with(parent_dir) && dir[parent_dir.size()] == '/');
+        }
+        if (!nested) covers.push_back(cover_json(dir));
+    }
+    return json::Value::object({
+        {"covers", json::Value::array(std::move(covers))},
+        {"exposes", json::Value::array({cover_json(cfg.view, true)})},
+        {"network", json::Value::boolean(true)},
+        {"forbidden", [&] { std::vector<json::Value> values; for (const std::string &dir : forbidden) values.push_back(json::Value::string(dir)); return json::Value::array(std::move(values)); }()},
+        {"minimal_root", json::Value::boolean(false)},
+    }).dump();
+}
+
 std::expected<std::vector<SnapMount>, IoError> run_fork_mounts(std::vector<SnapMount> mounts) {
     for (SnapMount &mount : mounts) {
         if (mount.type != "overlay") continue;
@@ -3782,48 +3851,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     g_run_cancelled = 0;
     g_run_child = -1;
-    const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
-        std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
-                                                                  {"writable", json::Value::boolean(writable)}};
-        if (single) fields.emplace_back("single", json::Value::boolean(true));
-        return json::Value::object(std::move(fields));
-    };
-    std::vector<json::Value> covers;
-    for (const std::string *dir : {&cfg.root, &cfg.state}) covers.push_back(cover_json(*dir));
-    const auto parent_dir = [](const std::string &path) {
-        const std::size_t slash = path.rfind('/');
-        return slash == 0 ? std::string("/") : path.substr(0, slash);
-    };
-    covers.push_back(cover_json(parent_dir(cfg.socket)));
-    if (!cfg.log_file.empty()) covers.push_back(cover_json(parent_dir(cfg.log_file)));
-    if (!cfg.projects.empty()) covers.push_back(cover_json(cfg.projects));
-    if (!cfg.control.empty() && cfg.control.front() == '/') covers.push_back(cover_json(parent_dir(cfg.control)));
-    // publication.go:275 mounts and executes the verification folder at
-    // cfg.View.  The active transient's state/mnt directory is lifecycle
-    // bookkeeping only; using it here changed both the worker's CWD and the
-    // isolation payload from Go's execute(cfg.View, ...).
-    std::vector<json::Value> exposes{cover_json(cfg.view, true)};
-    std::sort(covers.begin(), covers.end(), [](const json::Value &a, const json::Value &b) {
-        return a.field("dir")->str() < b.field("dir")->str();
-    });
-    std::vector<json::Value> normalized_covers;
-    for (const json::Value &cover : covers) {
-        const std::string &dir = cover.field("dir")->str();
-        if (!normalized_covers.empty() && normalized_covers.back().field("dir")->str() == dir) continue;
-        bool nested = false;
-        for (const json::Value &parent : normalized_covers) {
-            const std::string &parent_dir = parent.field("dir")->str();
-            nested = nested || (dir.size() > parent_dir.size() && dir.starts_with(parent_dir) && dir[parent_dir.size()] == '/');
-        }
-        if (!nested) normalized_covers.push_back(cover);
-    }
-    const std::string isolation_json = json::Value::object({
-        {"covers", json::Value::array(std::move(normalized_covers))},
-        {"exposes", json::Value::array(std::move(exposes))},
-        {"network", json::Value::boolean(true)},
-        {"forbidden", json::Value::array({})},
-        {"minimal_root", json::Value::boolean(false)},
-    }).dump();
+    const std::string isolation_json = run_isolation_json(cfg);
     int status = forked ? run_mount_worker(cfg.view, *forked, flags.positional, isolation_json,
                                             active->lease_fd(), &g_run_child) : 1;
     g_run_child = -1;
