@@ -4134,8 +4134,13 @@ int dispatch_main(int argc, char **argv) {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
-    // folderCommand performs its syntax and admission boundary before loading
-    // config or setting up its audit logger.
+    if (!early_usage.empty() && early_flags.help) {
+        write_fd(STDERR_FILENO, early_usage);
+        return 0;
+    }
+    // folderCommand is selected before main.go builds the general FlagSet and
+    // logging session. Its FlagSet and local admission refusals therefore show
+    // folder usage with a bare component/exit record and never enter audit.
     if (command == "folder" && early_flags.error.empty()) {
         const auto pid = early_flags.values.find("pid");
         if (pid != early_flags.values.end()) {
@@ -4145,6 +4150,15 @@ int dispatch_main(int argc, char **argv) {
                 early_flags.error = "invalid value " + go_quote(pid->second) + " for flag -pid: parse error";
             }
         }
+    }
+    if (command == "folder" && !early_flags.error.empty()) {
+        write_fd(STDERR_FILENO, early_flags.error + "\n" + early_usage);
+        write_fd(STDERR_FILENO, slog_text_line(early_flags.error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
+    if (command == "folder" && early_flags.error.empty()) {
         const auto op = early_flags.values.find("op");
         const bool valid_op = op != early_flags.values.end() &&
             (op->second == "ls" || op->second == "status" || op->second == "lease" || op->second == "unlease" ||
@@ -4152,25 +4166,18 @@ int dispatch_main(int argc, char **argv) {
              (sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() && (op->second == "recover" || op->second == "shadow" || op->second == "tick")));
         const bool id_required = op != early_flags.values.end() &&
             (op->second == "status" || op->second == "lease" || op->second == "unlease" || op->second == "undelete");
-        if (early_flags.error.empty() && (!valid_op || (op->second != "undelete" && !early_flags.positional.empty()))) {
-            early_flags.error = "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]";
-        } else if (early_flags.error.empty() && id_required && (!early_flags.values.contains("id") || early_flags.values.at("id").empty())) {
-            early_flags.error = "folder -op " + op->second + " needs -id";
+        std::string admission;
+        if (!valid_op || (op->second != "undelete" && !early_flags.positional.empty())) {
+            admission = "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]";
+        } else if (id_required && (!early_flags.values.contains("id") || early_flags.values.at("id").empty())) {
+            admission = "folder -op " + op->second + " needs -id";
         }
-    }
-    if (!early_usage.empty() && early_flags.help) {
-        write_fd(STDERR_FILENO, early_usage);
-        return 0;
-    }
-    // folderCommand is selected before main.go builds the general FlagSet and
-    // logging session. Its FlagSet and local admission refusals therefore show
-    // folder usage with a bare component/exit record and never enter audit.
-    if (command == "folder" && !early_flags.error.empty()) {
-        write_fd(STDERR_FILENO, early_flags.error + "\n" + early_usage);
-        write_fd(STDERR_FILENO, slog_text_line(early_flags.error,
-                                               {{"component", std::string(kProgramName)},
-                                                {"exit", std::to_string(kExitUsage)}}));
-        return kExitUsage;
+        if (!admission.empty()) {
+            write_fd(STDERR_FILENO, slog_text_line(admission,
+                                                   {{"component", std::string(kProgramName)},
+                                                    {"exit", std::to_string(kExitUsage)}}));
+            return kExitUsage;
+        }
     }
     if (!early_usage.empty() && !early_flags.error.empty()) {
         if (command == "remove") {
@@ -4283,7 +4290,7 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
     } else if (command == "folder") {
-        RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
+        RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "json", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
         if (!folder.error.empty() || (op != folder.values.end() && op->second != "undelete" && !folder.positional.empty()) || op == folder.values.end() ||
             (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create" && op->second != "release" && op->second != "recover" && op->second != "shadow" && op->second != "tick" && op->second != "undelete" && op->second != "rechain")) {
