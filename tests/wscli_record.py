@@ -1239,48 +1239,85 @@ def _rv(body):
 
 
 _RV_DOCS = {
-    'esc': b'{"name":"c\\u0031","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'esc-unit': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c\\u0031.service","attachments":[],"caches":[]}',
-    'badesc': b'{"name":"c\\x1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'ctrl': b'{"name":"c\x011","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'badutf8-unit': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1\xff.service","attachments":[],"caches":[]}',
-    'badutf8-name': b'{"name":"c\xff1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'lone-surrogate-unit': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1\\ud800.service","attachments":[],"caches":[]}',
-    'nested-git-array': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"kind":"git","git":["x"]}],"caches":[]}',
-    'nested-target-obj': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"kind":"git","target":{"a":1}}],"caches":[]}',
-    'caches-object': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":{"cache":"k"}}',
-    'attach-array-of-array': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[[1]],"caches":[]}',
-    'toplevel-array': b'[{"name":"c1"}]',
-    'toplevel-null': b'null',
-    'toplevel-string': b'"c1"',
-    'uid-1e400': b'{"name":"c1","uid":1e400,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'name-1e400': b'{"name":1e400,"uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'uid-minus0': b'{"name":"c1","uid":-0,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'uid-1.0': b'{"name":"c1","uid":1.0,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'uid-hugeexp': b'{"name":"c1","uid":1e99999999999999999999,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'uid-int64max1': b'{"name":"c1","uid":9223372036854775808,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'uid-int64min': b'{"name":"c1","uid":-9223372036854775808,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'dup-unit-str-then-num': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-zz.service","unit":7,"attachments":[],"caches":[]}',
-    'dup-unit-num-then-str': b'{"name":"c1","uid":1000,"unit":7,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'dup-unit-two-str': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-zz.service","unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'dup-uid': b'{"name":"c1","uid":4242,"uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'trailing-garbage': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]} x',
-    'unknown-field': b'{"name":"c1","uid":1000,"zzz":[1,{"a":null}],"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    't-1e2': b'{"uid":1e2}',
-    't-neg': b'{"uid":-99999999999999999999}',
-    't-caches1': b'{"caches":[1]}',
-    't-git7': b'{"attachments":[{"git":7}]}',
-    't-attstr': b'{"attachments":"x"}',
-    't-name-true': b'{"name":true}',
-    'x-dup-unit-num-mid': b'{"name":"c1","uid":1000,"unit":"a","unit":7,"unit":"b","attachments":[],"caches":[]}',
-    'x-dup-uid-string': b'{"name":"c1","uid":4242,"uid":"7","unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'x-dup-name': b'{"name":"c1","name":"c2","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'x-dup-attachments': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"git":"a","target":"/a","folder":"fa"}],"attachments":[{"git":"b","target":"/b","folder":"fb"}],"caches":[]}',
-    'x-dup-attachments-wrong': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"git":"a","target":"/a","folder":"fa"}],"attachments":7,"caches":[]}',
-    'x-surrogate-pair-name': b'{"name":"c1\\ud83d\\ude00","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'x-lone-surrogate-name': b'{"name":"c1\\udc00","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
-    'x-native-invalid': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","native":{"a":"x\xffy"},"attachments":[],"caches":[]}',
-    'x-invalid-utf8-key': b'{"name":"c1","uid":1000,"nam\xffe":"z","unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    # probe.py documents
+    "esc": _rv(b'"name":"c\\u0031","uid":' + _RV_UID + b',' + _RV_REST),
+    "esc-unit": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                    b'"unit":"overlayfs-workspace-c\\u0031.service","attachments":[],"caches":[]'),
+    "badesc": _rv(b'"name":"c\\x1","uid":' + _RV_UID + b',' + _RV_REST),
+    "ctrl": _rv(b'"name":"c\x011","uid":' + _RV_UID + b',' + _RV_REST),
+    "badutf8-unit": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                        b'"unit":"overlayfs-workspace-c1\xff.service","attachments":[],"caches":[]'),
+    "badutf8-name": _rv(b'"name":"c\xff1","uid":' + _RV_UID + b',' + _RV_REST),
+    "lone-surrogate-unit": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                               b'"unit":"overlayfs-workspace-c1\\ud800.service","attachments":[],"caches":[]'),
+    "nested-git-array": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                            b'","attachments":[{"kind":"git","git":["x"]}],"caches":[]'),
+    "nested-target-obj": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                             b'","attachments":[{"kind":"git","target":{"a":1}}],"caches":[]'),
+    "caches-object": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                         b'","attachments":[],"caches":{"cache":"k"}'),
+    "attach-array-of-array": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                                 b'","attachments":[[1]],"caches":[]'),
+    "toplevel-array": b'[{"name":"c1"}]',
+    "toplevel-null": b'null',
+    "toplevel-string": b'"c1"',
+    "uid-1e400": _rv(b'"name":"c1","uid":1e400,' + _RV_REST),
+    "name-1e400": _rv(b'"name":1e400,"uid":' + _RV_UID + b',' + _RV_REST),
+    "uid-minus0": _rv(b'"name":"c1","uid":-0,' + _RV_REST),
+    "uid-1.0": _rv(b'"name":"c1","uid":1.0,' + _RV_REST),
+    "uid-hugeexp": _rv(b'"name":"c1","uid":1e99999999999999999999,' + _RV_REST),
+    "uid-int64max1": _rv(b'"name":"c1","uid":9223372036854775808,' + _RV_REST),
+    "uid-int64min": _rv(b'"name":"c1","uid":-9223372036854775808,' + _RV_REST),
+    "dup-unit-str-then-num": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                                 b'"unit":"overlayfs-workspace-zz.service","unit":7,"attachments":[],"caches":[]'),
+    "dup-unit-num-then-str": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                                 b'"unit":7,"unit":"' + _RV_U.encode() + b'","attachments":[],"caches":[]'),
+    "dup-unit-two-str": _rv(b'"name":"c1","uid":' + _RV_UID + b',' + b'"unit":"overlayfs-workspace-zz.service",'
+                            b'"unit":"' + _RV_U.encode() + b'","attachments":[],"caches":[]'),
+    "dup-uid": _rv(b'"name":"c1","uid":4242,"uid":' + _RV_UID + b',' + _RV_REST),
+    "case-insensitive": _rv(b'"NAME":"c1","UID":' + _RV_UID + b',"Unit":"' + _RV_U.encode() +
+                            b'","attachments":[],"caches":[]'),
+    "trailing-garbage": _rv(b'"name":"c1","uid":' + _RV_UID + b',' + _RV_REST) + b' x',
+    "unknown-field": _rv(b'"name":"c1","uid":' + _RV_UID + b',"zzz":[1,{"a":null}],' + _RV_REST),
+    # probe2.py documents
+    "t-1e2": b'{"uid":1e2}',
+    "t-neg": b'{"uid":-99999999999999999999}',
+    "t-caches1": b'{"caches":[1]}',
+    "t-git7": b'{"attachments":[{"git":7}]}',
+    "t-attstr": b'{"attachments":"x"}',
+    "t-name-true": b'{"name":true}',
+    # duplicate keys, case-folded names and surrogates beyond the probes
+    "x-dup-unit-num-mid": _rv(b'"name":"c1","uid":' + _RV_UID +
+                              b',"unit":"a","unit":7,"unit":"b","attachments":[],"caches":[]'),
+    "x-dup-unit-err-case": _rv(b'"name":"c1","uid":' + _RV_UID +
+                               b',"unit":"a","UNIT":7,"attachments":[],"caches":[]'),
+    "x-dup-uid-string": _rv(b'"name":"c1","uid":4242,"uid":"7",' + _RV_REST),
+    "x-dup-name": _rv(b'"name":"c1","name":"c2","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                      b'","attachments":[],"caches":[]'),
+    "x-dup-attachments": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                             b'","attachments":[{"git":"a","target":"/a","folder":"fa"}],'
+                             b'"attachments":[{"git":"b","target":"/b","folder":"fb"}],"caches":[]'),
+    "x-dup-attachments-wrong": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                                   b'","attachments":[{"git":"a","target":"/a","folder":"fa"}],'
+                                   b'"attachments":7,"caches":[]'),
+    "x-case-nested": _rv(b'"NAME":"c1","UID":' + _RV_UID + b',"Unit":"' + _RV_U.encode() +
+                         b'","ATTACHMENTS":[{"KIND":"git","Git":"g","TARGET":"/t","FOLDER":"f"}],'
+                         b'"CACHES":[{"Cache":"k","TARGET":"/d","SOCKET":"/s/k.sock"}],'
+                         b'"Control_Socket":"/cs"'),
+    "x-case-nested-err": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                              b'","attachments":[{"GIT":7}],"caches":[]'),
+    "x-nested-dup-case": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                             b'","attachments":[{"git":"a","GIT":"b","target":"/t","folder":"f"}],"caches":[]'),
+    "x-kelvin-kind": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                         b'","attachments":[{"\\u212Aind":"git","git":"g","target":"/t","folder":"f"}],"caches":[]'),
+    "x-longs-socket": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                          b'","attachments":[],"caches":[{"cache":"k","target":"/d","\\u017Focket":"/s/k.sock"}]'),
+    "x-surrogate-pair-name": _rv(b'"name":"c1\\ud83d\\ude00","uid":' + _RV_UID + b',' + _RV_REST),
+    "x-lone-surrogate-name": _rv(b'"name":"c1\\udc00","uid":' + _RV_UID + b',' + _RV_REST),
+    "x-native-invalid": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                            b'","native":{"a":"x\xffy"},"attachments":[],"caches":[]'),
+    "x-invalid-utf8-key": _rv(b'"name":"c1","uid":' + _RV_UID + b',"nam\xffe":"z",' + _RV_REST),
+    "x-control-camel-ignored": _rv(b'"name":"c1","uid":' + _RV_UID + b',"ControlSocket":"/cs",' + _RV_REST),
 }
 
 

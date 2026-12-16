@@ -42,17 +42,100 @@ struct FieldType {
 };
 
 // The JSON names of the record, attachment and cache fields, as the Go struct
-// tags declare them.
+// tags declare them. Go's encoding/json over json/v2 (DefaultOptionsV1) matches
+// a key against these exactly first, else with strings.EqualFold
+// (MatchCaseInsensitiveNames with MatchCaseSensitiveDelimiter: the underscore
+// of control_socket must be written as an underscore).
 constexpr std::string_view kRecordFieldNames[] = {"name",        "uid",    "unit",           "native",
                                                   "attachments", "caches", "control_socket"};
 constexpr std::string_view kAttachmentFieldNames[] = {"kind", "git", "target", "folder"};
 constexpr std::string_view kCacheFieldNames[] = {"cache", "target", "socket"};
 
-// The field JSON name KEY selects.
+// One rune's fold used for field matching: ASCII letters fold to lower case;
+// U+212A KELVIN SIGN folds to 'k' and U+017F LATIN SMALL LETTER LONG S to 's',
+// the only non-ASCII runes whose unicode.SimpleFold set holds an ASCII letter
+// (measured on Go 1.27).
+unsigned fold_rune(unsigned r) {
+    if (r >= 'A' && r <= 'Z') {
+        return r + ('a' - 'A');
+    }
+    if (r == 0x212a) {
+        return 'k';
+    }
+    if (r == 0x017f) {
+        return 's';
+    }
+    return r;
+}
+
+// utf8.DecodeRune: one rune at AT, or U+FFFD of width 1 for a malformed byte.
+void decode_utf8(std::string_view s, std::size_t at, unsigned &rune, std::size_t &width) {
+    const auto lead = static_cast<unsigned char>(s[at]);
+    if (lead < 0x80) {
+        rune = lead;
+        width = 1;
+        return;
+    }
+    std::size_t need = 0;
+    if ((lead & 0xe0) == 0xc0) {
+        need = 2;
+    } else if ((lead & 0xf0) == 0xe0) {
+        need = 3;
+    } else if ((lead & 0xf8) == 0xf0) {
+        need = 4;
+    }
+    if (need == 0 || at + need > s.size()) {
+        rune = 0xfffd;
+        width = 1;
+        return;
+    }
+    unsigned cp = lead & (need == 2 ? 0x1f : need == 3 ? 0x0f : 0x07);
+    for (std::size_t k = 1; k < need; ++k) {
+        const auto next = static_cast<unsigned char>(s[at + k]);
+        if ((next & 0xc0) != 0x80) {
+            rune = 0xfffd;
+            width = 1;
+            return;
+        }
+        cp = (cp << 6) | (next & 0x3f);
+    }
+    if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) || (need == 4 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) {
+        rune = 0xfffd;
+        width = 1;
+        return;
+    }
+    rune = cp;
+    width = need;
+}
+
+// strings.EqualFold(KEY, NAME) for one of the ASCII field names here.
+bool equal_fold(std::string_view key, std::string_view name) {
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < key.size() && j < name.size()) {
+        unsigned kr = 0;
+        std::size_t width = 0;
+        decode_utf8(key, i, kr, width);
+        if (fold_rune(kr) != fold_rune(static_cast<unsigned char>(name[j]))) {
+            return false;
+        }
+        i += width;
+        ++j;
+    }
+    return i == key.size() && j == name.size();
+}
+
+// The field JSON name KEY selects: an exact match wins over a folded one.
 template <std::size_t N>
 std::string_view match_field(std::string_view key, const std::string_view (&names)[N]) {
     for (const std::string_view &name : names) {
         if (key == name) {
+            return name;
+        }
+    }
+    for (const std::string_view &name : names) {
+        if (equal_fold(key, name)) {
             return name;
         }
     }
