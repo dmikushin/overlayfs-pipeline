@@ -285,9 +285,11 @@ struct Row {
     std::string stderr_text;
     std::vector<std::string> audit;
     std::string path;
+    std::vector<std::string> path_entries;
     bool up_marker = false;
     bool restore_state = false;
     int snapshots = 0;
+    std::vector<std::string> snapshot_entries;
     std::vector<std::string> leases;
 };
 
@@ -364,13 +366,27 @@ Row build_row(const std::string &name, const std::string &root_path, const std::
         }
     }
     row.path = path_state(target);
+    if (row.path.starts_with("dir:") && std::filesystem::is_directory(target)) {
+        for (const auto &entry : std::filesystem::directory_iterator(target)) {
+            row.path_entries.push_back(entry.path().filename().string());
+        }
+        std::sort(row.path_entries.begin(), row.path_entries.end());
+    }
     row.up_marker = std::filesystem::exists(root + "/state/runtime/p.up.json");
     row.restore_state = std::filesystem::exists(root + "/state/restore/p.json");
     const std::string snaps_dir = root + "/backend/snapshots";
     if (std::filesystem::is_directory(snaps_dir)) {
         for (const auto &entry : std::filesystem::directory_iterator(snaps_dir)) {
-            if (entry.is_directory()) ++row.snapshots;
+            if (!entry.is_directory()) continue;
+            ++row.snapshots;
+            const std::string fs = entry.path().string() + "/fs";
+            if (std::filesystem::is_directory(fs)) {
+                for (const auto &item : std::filesystem::directory_iterator(fs)) {
+                    row.snapshot_entries.push_back(item.path().filename().string());
+                }
+            }
         }
+        std::sort(row.snapshot_entries.begin(), row.snapshot_entries.end());
     }
     const std::string lease_dir = root + "/state/leases";
     if (std::filesystem::is_directory(lease_dir)) {
@@ -392,9 +408,15 @@ Row row_from_json(const ws::json::Value &row) {
         for (const auto &item : v->array()) out.audit.push_back(item.str());
     }
     if (const auto *v = row.field("path")) out.path = v->str();
+    if (const auto *v = row.field("path_entries"); v != nullptr && v->is_array()) {
+        for (const auto &item : v->array()) out.path_entries.push_back(item.str());
+    }
     if (const auto *v = row.field("up_marker")) out.up_marker = v->boolean();
     if (const auto *v = row.field("restore_state")) out.restore_state = v->boolean();
     if (const auto *v = row.field("snapshots")) out.snapshots = static_cast<int>(v->integer());
+    if (const auto *v = row.field("snapshot_entries"); v != nullptr && v->is_array()) {
+        for (const auto &item : v->array()) out.snapshot_entries.push_back(item.str());
+    }
     if (const auto *v = row.field("leases"); v != nullptr && v->is_array()) {
         for (const auto &item : v->array()) out.leases.push_back(item.str());
     }
@@ -429,14 +451,18 @@ TEST(RestoreRuntime, CommandRowsMatchGoGolden) {
         EXPECT_EQ(got.stderr_text, want.stderr_text);
         EXPECT_EQ(got.audit, want.audit);
         EXPECT_EQ(got.path, want.path);
+        EXPECT_EQ(got.path_entries, want.path_entries);
         EXPECT_EQ(got.up_marker, want.up_marker);
         EXPECT_EQ(got.restore_state, want.restore_state);
         EXPECT_EQ(got.snapshots, want.snapshots);
+        EXPECT_EQ(got.snapshot_entries, want.snapshot_entries);
         EXPECT_EQ(got.leases, want.leases);
         ++rows_total;
         if (got.exit == want.exit && got.stdout_text == want.stdout_text && got.stderr_text == want.stderr_text &&
-            got.audit == want.audit && got.path == want.path && got.up_marker == want.up_marker &&
-            got.restore_state == want.restore_state && got.snapshots == want.snapshots && got.leases == want.leases) {
+            got.audit == want.audit && got.path == want.path && got.path_entries == want.path_entries &&
+            got.up_marker == want.up_marker && got.restore_state == want.restore_state &&
+            got.snapshots == want.snapshots && got.snapshot_entries == want.snapshot_entries &&
+            got.leases == want.leases) {
             ++rows_equal;
         }
     }

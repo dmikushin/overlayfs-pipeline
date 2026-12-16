@@ -3614,8 +3614,7 @@ int archive_restore_error(const IoError &error);
 
 std::string run_isolation_json_impl(const EngineConfig &cfg) {
     // Config.isolation (isolation.go:82-165), including the project branch
-    // selected by OVERLAY_LAND_PROJECT. The mount worker's minimal-root/pivot
-    // port is later; cmd_run still refuses a project build before starting it.
+    // selected by OVERLAY_LAND_PROJECT.
     const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
         std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
                                                                   {"writable", json::Value::boolean(writable)}};
@@ -3964,12 +3963,6 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                     std::pair<std::string, std::string>{"commit", commit->second}});
     WS_KILL_POINT("vfolder-prepared");
     auto forked = run_fork_mounts(*mounts);
-    // Go selects project isolation from OVERLAY_LAND_PROJECT.  This C++ slice
-    // intentionally has no pivot/fork implementation, so it must not send the
-    // operator payload and weaken a project build.
-    if (const char *project = ::getenv("OVERLAY_LAND_PROJECT"); project != nullptr && *project != '\0') {
-        return fail_with("project build isolation is not ported");
-    }
     const std::string isolation_json = run_isolation_json(cfg);
     // Cancelled before the command started: Go's exec refuses a done context.
     const bool cancelled_before = g_run_cancelled != 0;

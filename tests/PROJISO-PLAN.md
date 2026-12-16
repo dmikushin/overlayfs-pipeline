@@ -319,11 +319,14 @@ Landed:
 
 Remaining:
 
-- item 9 part 2: remove the R23 `cmd_run` refusal (`commands.cpp:3912-3914`)
-  and let `run` pass a project isolation payload through the mount-worker
-  path; replace `RunGoParity.RefusesProjectBuildIsolationUntilProjectPathSlice`
-  with a Go-vs-C++ project build test; wire `prepare_source_snapshot_command`
-  into the up/restore hooks and port the daemon-side restore series
-  (`startRestore`/`runtimeGate`) where it stays on the RUNTIMEREC branch.
-  `cmd_run` still refuses every non-empty `OVERLAY_LAND_PROJECT`, so the
-  restore-runtime seed of a missing generation remains blocked until part 2.
+- item 9 part 2 (`projiso7`): removed the R23 `cmd_run` refusal
+  (`commands.cpp`); `run` now passes the project isolation payload (minimal
+  root, fork helper, post-pivot nsenter and gate) to the mount worker.
+  `RunGoParity.ProjectBuildIsolationMatchesGo` replaces the refusal test as a
+  positive Go-vs-C++ parity test, and the restore-runtime missing-generation
+  seed row (`success-missing-generation-seed`) records the `run -commit` seed
+  snapshot (`.git`, `hello`) and lease. R23 is satisfied/superseded; the
+  ruling file is left untouched by request.
+- still open on other branches: wiring `prepare_source_snapshot_command` into
+  the `up`/`finish_existing_up` hooks and the daemon-side restore series
+  (`startRestore`/`runtimeGate`) that stays on the RUNTIMEREC branch.

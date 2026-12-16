@@ -215,8 +215,16 @@ def record_case(name, options):
                      if '"op":"restore-runtime"' in line]
         snapshots = 0
         snaps_dir = root / "backend" / "snapshots"
+        snapshot_entries = []
         if snaps_dir.is_dir():
-            snapshots = len([d for d in snaps_dir.iterdir() if d.is_dir()])
+            dirs = sorted(d for d in snaps_dir.iterdir() if d.is_dir())
+            snapshots = len(dirs)
+            for d in dirs:
+                fs = d / "fs"
+                if fs.is_dir():
+                    snapshot_entries.extend(sorted(os.listdir(fs)))
+        snapshot_entries.sort()
+        path_entries = sorted(os.listdir(target)) if target.is_dir() and not target.is_symlink() else []
         lease_dir = root / "state" / "leases"
         leases = sorted(norm_text(name, root) for name in os.listdir(lease_dir)) if lease_dir.is_dir() else []
         return {
@@ -226,9 +234,11 @@ def record_case(name, options):
             "stderr": norm_text(result.stderr, root),
             "audit": audit,
             "path": path_state(target),
+            "path_entries": path_entries,
             "up_marker": (root / "state" / "runtime" / "p.up.json").exists(),
             "restore_state": (root / "state" / "restore" / "p.json").exists(),
             "snapshots": snapshots,
+            "snapshot_entries": snapshot_entries,
             "leases": leases,
         }
     finally:
@@ -244,6 +254,7 @@ def record_case(name, options):
 SCENARIOS = [
     ("success-generation-present", {"seed": True, "path": "present"}),
     ("success-generation-present-path-missing", {"seed": True, "path": "missing"}),
+    ("success-missing-generation-seed", {"path": "missing"}),
     ("success-down", {"down": True, "path": "missing"}),
     ("failure-symlink-path", {"seed": True, "path": "symlink"}),
     ("failure-unknown-kind", {"kind": "bzr", "path": "missing"}),
