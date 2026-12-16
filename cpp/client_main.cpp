@@ -173,8 +173,13 @@ bool workspace_frontend(ws::control::Call &request) {
             return false;
         }
     } else if (command == "folder") {
-        if (args.size() == 1 && args[0] == "ls") {
+        if (!args.empty() && args[0] == "ls" && (args.size() == 1 || (args.size() == 2 && args[1] == "-json"))) {
             request.argv = {"folder", "-op", "ls"};
+            if (args.size() == 2) {
+                request.argv.push_back("-json");
+            }
+        } else if (args.size() == 2 && (args[0] == "release" || args[0] == "status")) {
+            request.argv = {"folder", "-op", args[0], "-id", args[1]};
         }
     } else if (command == "up") {
         if (!flag_before(args, "name")) {

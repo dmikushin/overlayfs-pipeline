@@ -29,6 +29,24 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-ls-json": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-release": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"folder-123\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-status": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"status\",\"-id\",\"folder-123\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "head": {
     "exit": 0,
     "request": "{\"argv\":[\"head\"]}\n",

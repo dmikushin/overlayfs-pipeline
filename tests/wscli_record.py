@@ -35,6 +35,9 @@ CASES = [
     ("sweep-apply", ["sweep", "-apply"]),
     ("sweep-after-dash", ["sweep", "--", "-apply"]),
     ("folder-ls", ["folder", "ls"]),
+    ("folder-ls-json", ["folder", "ls", "-json"]),
+    ("folder-release", ["folder", "release", "folder-123"]),
+    ("folder-status", ["folder", "status", "folder-123"]),
     ("up-file", ["up", "-f", "project.yml"]),
 ]
 
