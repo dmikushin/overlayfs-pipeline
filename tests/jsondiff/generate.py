@@ -28,6 +28,18 @@ for field in fields:
     cases.append(b'{"' + field.upper().encode() + b'":"upper","' + field.encode() + b'":"lower"}')
 for key in [b"\xc5\xbfocket", b"\xe2\x84\xaAeep_timeout_seconds", b"\xffroot"]:
     cases.append(b'{"' + key + b'":"x"}')
+# fs-read accepts both supported groups and preserves Config's raw JSON token.
+# These 200 successful requests deliberately vary Config fields, JSON escapes,
+# duplicate/case-folded keys, and invalid UTF-8 bytes inside string values.
+for group in [b"config", b"format"]:
+    for i in range(120):
+        raw = b'{"root":"/r\\u%04x","socket":"s%d","log_keep":%d,"project_paths":["/p%d","\\u2028\\u200b"],"fuse_overlayfs":"f%d"}' % (
+            0x20 + (i % 0x5f), i, i, i, i)
+        if i % 10 == 0:
+            raw = b'{"root":"bad-\xff-%d","log_file":"\\u0000","folders":["x\\n%d"]}' % (i, i)
+        elif i % 10 == 1:
+            raw = b'{"ROOT":"upper%d","root":"lower\\u2028%d","user_quota":"auto"}' % (i, i)
+        cases.append(b'{"group":"' + group + b'","config_path":"/cfg\\u%04x","config":' % (0x80 + i) + raw + b'}')
 for depth in [9999, 10000, 10001]:
     cases.append(b"[" * depth + b"0" + b"]" * depth)
 while len(cases) < 5000:
