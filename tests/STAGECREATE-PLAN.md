@@ -262,3 +262,37 @@ Go-recorded case: `spaceloop_test.go` measured refusals (FUSE mount limit,
 bytes with user quota, memory short, `folderCreated` release) and the Go daemon
 answers; once AGENTSRV is merged, its create chord test is the end-to-end
 proof; `RunGoParity`-style test compares the daemon reply and the space view.
+
+#### Remaining admission gap in the daemon wiring
+
+`SpaceLoopRunner`'s constructor (`cpp/core/space_loop.cpp:94-131`) wires only
+`measure`, `dev_of`, `folder_cap`, `ceiling`, `publish` and `state_path`.
+Three hooks and the wait are still missing or stubbed, so the daemon admits
+against a narrower ledger than Go's `startSpaceLoop` (`spaceloop.go:1039-1079`):
+
+- `warm` returns 0 (`space_loop.cpp:104`) instead of Go's `warmSize`
+  (`spaceloop.go:1083`, the base kind's WarmSize from the base's snapshot
+  through the control client). A create without a folder cap reserves
+  `max(default, 0)` with `basis=default`, never Go's `warm tree` reservation.
+- `steps` is never set (empty `SpaceAdmissionHooks::steps`); Go's `spaceSteps`
+  (`spaceloop.go:1006-1026`) holds the `garbage` sweep step. With no steps
+  `SpaceAdmissionLedger::episode()` (`space_ledger.cpp:536-562`) measures,
+  runs nothing, measures again, finds the sample still not healthy and sets
+  `exhausted_seq_ = episode_starts_`. The next `admit` iteration sees
+  `exhausted_seq_ > queued_after` and refuses at once with exit 75, where Go
+  queues the job and waits on `l.cond` (250 ms wake, deadline
+  `recoveryDeadline = 2*reclaimPeriod`; `spaceloop.go:436-490`) for the loop,
+  reclaim or a release to make room.
+- `consumers` is never set (empty); Go sets `l.consumers = largestConsumers`
+  (`spaceloop.go:959,1058`), so the refusal text lacks Go's
+  `; largest consumers: ...` sentence.
+- Go's `rateOK`/throttle (`spaceloop.go:420-434`) and the cond broadcast made
+  by `folderCreated`/`dropFolder`/`observe` are not in the C++ admit: it runs
+  under `SpaceLoopRunner::ledger_mu_`, re-measures in a tight `guard < 1000`
+  loop, and returns `admission ledger did not settle` for a job queued behind
+  another one instead of waiting.
+
+Remaining work: port `warmSize`/`baseKind.WarmSize` into `hooks.warm`,
+`largestConsumers` into `hooks.consumers`, the reclaim `garbage` sweep into
+`hooks.steps`, and Go's queued wait (`rateOK`/throttle, cond wait with the
+recovery deadline and the loop's wake) in place of the inline episode loop.
