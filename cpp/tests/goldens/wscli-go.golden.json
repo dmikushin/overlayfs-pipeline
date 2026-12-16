@@ -1,4 +1,434 @@
 {
+  "agent-bogus-flag": {
+    "agent": [],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "flag provided but not defined: -bogus\nUsage of agent:\ntime=TIME level=ERROR msg=\"flag provided but not defined: -bogus\" component=workspace op=agent request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "agent-connect-missing": {
+    "agent": [],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\ntime=TIME level=ERROR msg=\"client: connect to the pipeline daemon at CASE/no-agent.sock (set $BUILD_SNAPSHOTTER_CONTROL, or pass -config to run locally): dial unix CASE/no-agent.sock: connect: no such file or directory\" component=workspace op=agent request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "agent-dash-word": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"-\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-dashdash": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"status\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-explain-bad-rev": {
+    "agent": [],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 128,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: Needed a single revision\ntime=TIME level=ERROR msg=\"git rev-parse --verify nosuchrev^{commit}: exit status 128\" component=workspace op=agent request=ID invocation=ID pid=PID exit=128\n",
+    "stdout": ""
+  },
+  "agent-explain-oid": {
+    "agent": [
+      {
+        "fds": 4,
+        "frame": "{\"argv\":[\"explain\",\"0123456789abcdef0123456789abcdef01234567\"]}\n",
+        "payloads": [
+          "UEFDSwAAAAIAAAAAAp0IgjvYqOq1EK1qx1yCPP0+0x4="
+        ]
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-explain-request": {
+    "agent": [
+      {
+        "fds": 4,
+        "frame": "{\"argv\":[\"explain\",\"0123456789ab\"]}\n",
+        "payloads": [
+          "UEFDSwAAAAIAAAAAAp0IgjvYqOq1EK1qx1yCPP0+0x4="
+        ]
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-explain-rev": {
+    "agent": [
+      {
+        "fds": 4,
+        "frame": "{\"argv\":[\"explain\",\"afe17499c623ba1a1741d1b1b71397d860e94953\"],\"tips\":[\"afe17499c623ba1a1741d1b1b71397d860e94953\"]}\n",
+        "payloads": [
+          "UEFDSwAAAAIAAAALlg14nJXLSwoCMQwA0H1P0b0gSdMviHiVNM1gYX6M9XN8wRu4eqs3DlVLgplSCphqaUGJqkeIMtXcMvrkJpIKUZPZ+dB12CAam0+uATCoEwoRPANNBZ1IZGCshcQbfo77dtj3Q+ZuLz9u+uFln/Xc1xfPvV1tyYiJEKI9AQAY2Zalj6H/PiO8tt54qPkCrl1AnJYNeJyVy0sKwyAQANC9p3BfKOMnaqCUXmUcZ6igSUhM2+MXeoOu3uqNnVk7CSLRuMiRBZz1MJmM0UwmB+u5QLIykUtqw52XoSWL8xEsi0QfqJQkQjgjkqNIJhFL8DYXhed4rrt+H9Sqvv148Af71vhalxe2Wu56TsZEZyDoCwCAorX3Ogb/+9Rx5r6Ws7H6Ap3yQnKWDXiclctLCgIxDADQfU/RvSDJpJO2IOJVMmmKhfkx1s/xBW/g6q1eP8w8h6xSjcdcIKIIhzhMEC0iZcoxFQ3TyBncLoet3aNWJgi5pjSQctGkCAhixhSYRQayxGxOnv2+Hf790Ln5y4+bfWTZZzu39SVzK1efE2IkBPYnAACn27K03u3f51TW0op0c1+YzEBtlAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAqwZ4nDM0MDAzMVHQS88syc1PKc1JLWZo2L/sgsy5vRW9lend0awiU3Zce8pgCFGWnJiXkpmSWJLKMFPG7PWiCn0Zt60Gxw0b7d9e1zXgMTQzMDAwUCguTWLYryNWxexasGv5l+seotfdI1/v1dMEAHWMKPy+AXiciy4uTcrNTynNSVVQKi5NUorl4ixILMlQsFUoLk3iAgCkJgnIvQF4nEvLz0lJLdJNLkpNLEnVTUosTtUtLk3KzU8pzUnlAgCnQQrtqwZ4nDM0MDAzMVHQS88syc1PKc1JLWZo2L/sgsy5vRW9lend0awiU3Zce8pgCFGWnJiXkpmSWJLKYPRn5Q/RRC2m2Uy5e3xW9O+Yu8nmnaGZgYGBgUJxaRLDfh2xKmbXgl3Lv1z3EL3uHvl6r54mALBdKpy9AXicS8vPSUkt0k0uSk0sSdVNSixO1S0oTcrJLM5ITeECAKb4Ct2lAnicMzQwMDMxUUhOzEvJTEksSWUw+rPyh2iiFtNsptw9Piv6d8zdZPMOAO0CDtggeJwDAAAAAAEg90hAUJdyutHwDBPH1U3gYS72LQ=="
+        ]
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": "2222222222222222222222222222222222222222\n",
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": ""
+  },
+  "agent-help": {
+    "agent": [],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "Usage of agent:\ntime=TIME level=ERROR msg=\"flag: help requested\" component=workspace op=agent request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "agent-ls": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"ls\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-ls-json": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"ls\",\"-json\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-ls-json-output": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"ls\",\"-json\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": "{\"folders\":[]}\n"
+  },
+  "agent-noargs": {
+    "agent": [],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"usage: agent sync | status | ls [-json] | explain KEY | undelete [PATH...]\" component=workspace op=agent request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "agent-status": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"status\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-status-after-flags": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"status\",\"-json\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-status-exit": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"status\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 7,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-status-output": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"status\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": "status-line\n"
+  },
+  "agent-status-refused": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"status\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 3,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\nworkspace: daemon refused status (request abcdef012345): refused here\n",
+    "stdout": ""
+  },
+  "agent-sync-outside": {
+    "agent": [
+      {
+        "fds": 4,
+        "frame": "{\"argv\":[\"sync\"]}\n",
+        "payloads": [
+          "UEFDSwAAAAIAAAAAAp0IgjvYqOq1EK1qx1yCPP0+0x4="
+        ]
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-sync-repo": {
+    "agent": [
+      {
+        "fds": 4,
+        "frame": "{\"argv\":[\"sync\"],\"tips\":[\"afe17499c623ba1a1741d1b1b71397d860e94953\"]}\n",
+        "payloads": [
+          "UEFDSwAAAAIAAAALlg14nJXLSwoCMQwA0H1P0b0gSdMviHiVNM1gYX6M9XN8wRu4eqs3DlVLgplSCphqaUGJqkeIMtXcMvrkJpIKUZPZ+dB12CAam0+uATCoEwoRPANNBZ1IZGCshcQbfo77dtj3Q+ZuLz9u+uFln/Xc1xfPvV1tyYiJEKI9AQAY2Zalj6H/PiO8tt54qPkCrl1AnJYNeJyVy0sKwyAQANC9p3BfKOMnaqCUXmUcZ6igSUhM2+MXeoOu3uqNnVk7CSLRuMiRBZz1MJmM0UwmB+u5QLIykUtqw52XoSWL8xEsi0QfqJQkQjgjkqNIJhFL8DYXhed4rrt+H9Sqvv148Af71vhalxe2Wu56TsZEZyDoCwCAorX3Ogb/+9Rx5r6Ws7H6Ap3yQnKWDXiclctLCgIxDADQfU/RvSDJpJO2IOJVMmmKhfkx1s/xBW/g6q1eP8w8h6xSjcdcIKIIhzhMEC0iZcoxFQ3TyBncLoet3aNWJgi5pjSQctGkCAhixhSYRQayxGxOnv2+Hf790Ln5y4+bfWTZZzu39SVzK1efE2IkBPYnAACn27K03u3f51TW0op0c1+YzEBtlAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAqwZ4nDM0MDAzMVHQS88syc1PKc1JLWZo2L/sgsy5vRW9lend0awiU3Zce8pgCFGWnJiXkpmSWJLKMFPG7PWiCn0Zt60Gxw0b7d9e1zXgMTQzMDAwUCguTWLYryNWxexasGv5l+seotfdI1/v1dMEAHWMKPy+AXiciy4uTcrNTynNSVVQKi5NUorl4ixILMlQsFUoLk3iAgCkJgnIvQF4nEvLz0lJLdJNLkpNLEnVTUosTtUtLk3KzU8pzUnlAgCnQQrtqwZ4nDM0MDAzMVHQS88syc1PKc1JLWZo2L/sgsy5vRW9lend0awiU3Zce8pgCFGWnJiXkpmSWJLKYPRn5Q/RRC2m2Uy5e3xW9O+Yu8nmnaGZgYGBgUJxaRLDfh2xKmbXgl3Lv1z3EL3uHvl6r54mALBdKpy9AXicS8vPSUkt0k0uSk0sSdVNSixO1S0oTcrJLM5ITeECAKb4Ct2lAnicMzQwMDMxUUhOzEvJTEksSWUw+rPyh2iiFtNsptw9Piv6d8zdZPMOAO0CDtggeJwDAAAAAAEg90hAUJdyutHwDBPH1U3gYS72LQ=="
+        ]
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": "1111111111111111111111111111111111111111\n",
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": ""
+  },
+  "agent-sync-tmp-missing": {
+    "agent": [],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\ntime=TIME level=ERROR msg=\"agent: an unnamed temporary file in CASE/no-tmp (O_TMPFILE): no such file or directory\" component=workspace op=agent request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "agent-undelete": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"undelete\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-undelete-dash": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"undelete\",\"--\",\"-x\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
+  "agent-undelete-paths": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"undelete\",\"a.txt\",\"dir/b.txt\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
   "config-flags": {
     "exit": 0,
     "request": "{\"argv\":[\"config\",\"-json\",\"-project\",\"alpha\"]}\n",
