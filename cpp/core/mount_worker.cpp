@@ -18,6 +18,7 @@
 
 #include <dirent.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,13 @@ void close_on_exec_above2() {
     ::closedir(fds);
 }
 
+std::string signal_exit(int signal, bool core_dumped) {
+    std::string name = ::strsignal(signal);
+    for (char &c : name) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+    if (core_dumped) name += " (core dumped)";
+    return "signal: " + name;
+}
+
 int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
     const pid_t child = ::fork();
     if (child < 0) return 1;
@@ -71,7 +79,8 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
 }
 
 int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const std::vector<std::string> &argv) {
@@ -146,7 +155,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
 } // namespace
 
 int run_mount_worker(const std::string &target, const std::vector<SnapMount> &snapshot,
-                     const std::vector<std::string> &argv, int lease_fd) {
+                     const std::vector<std::string> &argv, int lease_fd, volatile sig_atomic_t *child_pid) {
     if (argv.empty()) return 1;
     char self[4096];
     const ssize_t self_n = ::readlink("/proc/self/exe", self, sizeof self - 1);
@@ -157,7 +166,8 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
         if (i != 0) mounts += ',';
         const SnapMount &mount = snapshot[i];
         mounts += "{\"Type\":" + json::Value::string(mount.type).dump() + ",\"Source\":" +
-                  json::Value::string(mount.source).dump() + ",\"Target\":\"\",\"Options\":[";
+                  json::Value::string(mount.source).dump() + ",\"Target\":" +
+                  json::Value::string(mount.target).dump() + ",\"Options\":[";
         for (std::size_t j = 0; j < mount.options.size(); ++j) {
             if (j != 0) mounts += ',';
             mounts += json::Value::string(mount.options[j]).dump();
@@ -169,6 +179,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     if (::pipe2(ready, O_CLOEXEC) != 0) return 1;
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | SIGCHLD, nullptr));
     if (child < 0) { ::close(ready[0]); ::close(ready[1]); return 1; }
+    if (child_pid != nullptr) *child_pid = child;
     if (child == 0) {
         ::close(ready[1]);
         char byte;
@@ -205,8 +216,10 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     ::close(ready[1]);
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (child_pid != nullptr) *child_pid = -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
 }
 
 int mount_worker_main(int argc, char **argv) {
@@ -250,8 +263,10 @@ int mount_worker_main(int argc, char **argv) {
         }
     }
     if (status != 0) {
-        std::fputs(slog_text_line("exit status " + std::to_string(status),
-                                  {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
+        std::string exit = "exit status " + std::to_string(status);
+        if (status >= 128) exit = signal_exit(status - 128, false);
+        std::fputs(slog_text_line(exit, {{"component", "workspaced"},
+                                  {"exit", std::to_string(status >= 128 ? 1 : status)}}).c_str(), stderr);
     }
     return status;
 }
