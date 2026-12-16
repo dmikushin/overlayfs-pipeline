@@ -163,9 +163,9 @@ struct LifecycleWorld {
     std::function<void(std::string_view message,
                        const std::vector<std::pair<std::string, std::string>> &attrs)>
         warn_log;
-    /// folderRecover's rechain arm needs the folder-job world (project object
-    /// store, views root and mount host), which the command supplies.
-    std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
+    /// folderRecover's rechain arm needs the folder-job world (dialed snapshot
+    /// store, unit runner and job host), which the command supplies.
+    std::function<std::expected<void, IoError>(std::string_view, const FolderRechainJournal &)> recover_rechain;
     /// The folder command's Go context (Main's signal.NotifyContext): SIGTERM
     /// or SIGINT while a folder job waits cancels it. Null: never cancelled.
     FolderCancelContext *cancel = nullptr;

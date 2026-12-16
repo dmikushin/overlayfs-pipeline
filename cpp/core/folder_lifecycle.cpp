@@ -1508,7 +1508,7 @@ std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std:
         }
         std::expected<void, IoError> ran = std::unexpected(fail(EINVAL, "folder recovery has no rechain job world"));
         if (world.recover_rechain) {
-            ran = world.recover_rechain(id);
+            ran = world.recover_rechain(id, *journal);
         }
         if (!ran) {
             IoError error = ran.error();

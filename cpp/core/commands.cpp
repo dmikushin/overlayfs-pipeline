@@ -4028,6 +4028,107 @@ std::expected<void, IoError> folder_list_cmd(const EngineConfig &cfg, const Layo
     return {};
 }
 
+std::string folder_io_text(const IoError &error) {
+    return error.text.empty() ? error.to_string() : error.text;
+}
+
+// finishRechain (folder.go:1350-1376), shared by folder -op rechain and
+// recoverOne. Each step is idempotent: a recovery of a journal whose record
+// already names the new view resumes after the record.
+std::expected<void, IoError> folder_rechain_finish(LifecycleWorld &world, FolderRecord &r,
+                                                   const FolderRechainJournal &journal, const json::Value *report) {
+    if (r.view != journal.view) {
+        r.views += 1;
+        r.view = journal.view;
+        r.lowers = journal.lowers;
+        r.generation = journal.generation;
+        if (!r.git) r.git = FolderGit{};
+        r.git->base = journal.base;
+        r.git->gen_commit = journal.base;
+        if (report != nullptr) {
+            if (const json::Value *head = report->field("head");
+                head != nullptr && head->kind() == json::Value::Kind::String) {
+                r.git->head = head->str();
+            }
+            r.git->conflicts.clear();
+            if (const json::Value *conflicts = report->field("conflicts");
+                conflicts != nullptr && conflicts->is_array()) {
+                for (const json::Value &item : conflicts->array()) {
+                    if (item.kind() == json::Value::Kind::String) r.git->conflicts.push_back(item.str());
+                }
+            }
+            FolderCleaned cleaned;
+            cleaned.base = journal.base;
+            if (const json::Value *outputs = report->field("deleted_build_outputs");
+                outputs != nullptr && outputs->is_array()) {
+                cleaned.files = static_cast<int64_t>(outputs->array().size());
+            }
+            if (const json::Value *bytes = report->field("deleted_build_bytes");
+                bytes != nullptr && bytes->kind() == json::Value::Kind::Int) {
+                cleaned.bytes = bytes->integer();
+            }
+            r.git->cleaned = cleaned;
+        }
+        r.git->rechains += 1;
+        r.pending.reset();
+        auto saved = save_folder(world.layout, r);
+        if (!saved) return saved;
+    }
+    WS_KILL_POINT("folder-recorded");
+    if (world.snaps == nullptr) {
+        return std::unexpected(IoError(ENOTCONN, "folder " + r.id + ": no snapshot store for the old view"));
+    }
+    auto old_removed = world.snaps->remove(journal.old_view);
+    if (!old_removed && !old_removed.error().is_not_found()) {
+        log_info("folder: old view not removed",
+                 {{"folder", r.id}, {"view", journal.old_view}, {"error", old_removed.error().text}}, "WARN");
+    }
+    WS_KILL_POINT("folder-old-view-removed");
+    if (auto started = start_folder_mount_units(world.layout, r, world.config_path, world.self_path); !started) {
+        return started;
+    }
+    const std::string plan = join_path(r.store, "rechain-plan");
+    std::error_code ec;
+    std::filesystem::remove_all(plan, ec);
+    if (ec) return std::unexpected(IoError(ec.value(), "remove " + plan + ": " + ec.message()));
+    return remove_folder_rechain_journal(world.layout, r.id);
+}
+
+// rollBackRechain (folder.go:1380-1398): the upper is untouched, so the folder
+// comes back on its old chain. Returns success once rolled back; the caller
+// keeps the cause as its own error. A failure carries Go's cause-prefixed text.
+std::expected<void, IoError> folder_rechain_rollback(LifecycleWorld &world, FolderRecord &r,
+                                                     const FolderRechainJournal &journal, const std::string &cause) {
+    const std::string prefix = cause.empty() ? std::string("%!w(<nil>)") : cause;
+    FolderPending settle;
+    settle.op = "settle";
+    auto settled = folder_job_run(world, r, settle);
+    if (!settled) {
+        return std::unexpected(IoError(settled.error().errno_value,
+                                       prefix + "; rolling back: " + folder_io_text(settled.error())));
+    }
+    if (world.snaps == nullptr) {
+        return std::unexpected(IoError(ENOTCONN, "folder " + r.id + ": no snapshot store for the view"));
+    }
+    auto removed = world.snaps->remove(journal.view);
+    if (!removed && !removed.error().is_not_found()) {
+        return std::unexpected(IoError(EINVAL, prefix + "; rolling back: remove view " + journal.view + ": " +
+                                                    removed.error().text));
+    }
+    r.pending.reset();
+    auto saved = save_folder(world.layout, r);
+    if (!saved) return saved;
+    auto started = start_folder_mount_units(world.layout, r, world.config_path, world.self_path);
+    if (!started) {
+        return std::unexpected(IoError(started.error().errno_value,
+                                       prefix + "; and the folder could not be mounted again: " +
+                                           folder_io_text(started.error())));
+    }
+    auto gone = remove_folder_rechain_journal(world.layout, r.id);
+    if (!gone) return gone;
+    return {};
+}
+
 /// parse_flags implements flag.RequestFlagSet.Parse with ContinueOnError for the
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
 /// first positional argument, and lets a defined flag be set repeatedly.
@@ -5869,8 +5970,11 @@ int dispatch_main(int argc, char **argv) {
                                             }
                                             if (ready) {
                                                 if (!record->git) {
+                                                    // Ruling R22: Go dereferences the missing
+                                                    // git part here and panics; refuse with exit 2.
                                                     ready = false;
-                                                    failure = "folder " + record->id + ": no git part";
+                                                    failure_code = 2;
+                                                    failure = "folder rechain: folder " + record->id + " has no git record";
                                                 } else {
                                                     const GitCaptured descends =
                                                         git_capture({"-C", project->repo, "merge-base", "--is-ancestor",
@@ -5949,98 +6053,6 @@ int dispatch_main(int argc, char **argv) {
                                                     const auto err_text = [](const IoError &error) {
                                                         return error.text.empty() ? error.to_string() : error.text;
                                                     };
-                                                    const auto cause_text = [](const std::string &cause) {
-                                                        return cause.empty() ? std::string("%!w(<nil>)") : cause;
-                                                    };
-                                                    // rollBackRechain (folder.go:1380-1398): returns
-                                                    // the error text, "" when the folder is back on its
-                                                    // old chain.
-                                                    const auto roll_back = [&](const std::string &cause) -> std::string {
-                                                        FolderPending settle;
-                                                        settle.op = "settle";
-                                                        auto settled = folder_job_run(world, r, settle);
-                                                        if (!settled) {
-                                                            return cause_text(cause) + "; rolling back: " + err_text(settled.error());
-                                                        }
-                                                        auto removed = world.snaps->remove(journal.view);
-                                                        if (!removed && !removed.error().is_not_found()) {
-                                                            return cause_text(cause) + "; rolling back: remove view " + journal.view +
-                                                                   ": " + removed.error().text;
-                                                        }
-                                                        r.pending.reset();
-                                                        auto saved = save_folder(layout, r);
-                                                        if (!saved) return err_text(saved.error());
-                                                        auto started = start_folder_mount_units(world.layout, r, world.config_path, world.self_path);
-                                                        if (!started) {
-                                                            return cause_text(cause) +
-                                                                   "; and the folder could not be mounted again: " +
-                                                                   err_text(started.error());
-                                                        }
-                                                        auto gone = remove_folder_rechain_journal(layout, r.id);
-                                                        if (!gone) return err_text(gone.error());
-                                                        return {};
-                                                    };
-                                                    // finishRechain (folder.go:1350-1376).
-                                                    const auto finish = [&](const json::Value *report) -> std::expected<void, IoError> {
-                                                        if (r.view != journal.view) {
-                                                            r.views += 1;
-                                                            r.view = journal.view;
-                                                            r.lowers = journal.lowers;
-                                                            r.generation = journal.generation;
-                                                            if (!r.git) r.git = FolderGit{};
-                                                            r.git->base = journal.base;
-                                                            r.git->gen_commit = journal.base;
-                                                            if (report != nullptr) {
-                                                                if (const json::Value *head = report->field("head");
-                                                                    head != nullptr && head->kind() == json::Value::Kind::String) {
-                                                                    r.git->head = head->str();
-                                                                }
-                                                                r.git->conflicts.clear();
-                                                                if (const json::Value *conflicts = report->field("conflicts");
-                                                                    conflicts != nullptr && conflicts->is_array()) {
-                                                                    for (const json::Value &item : conflicts->array()) {
-                                                                        if (item.kind() == json::Value::Kind::String) r.git->conflicts.push_back(item.str());
-                                                                    }
-                                                                }
-                                                                FolderCleaned cleaned;
-                                                                cleaned.base = journal.base;
-                                                                if (const json::Value *outputs = report->field("deleted_build_outputs");
-                                                                    outputs != nullptr && outputs->is_array()) {
-                                                                    cleaned.files = static_cast<int64_t>(outputs->array().size());
-                                                                }
-                                                                if (const json::Value *bytes = report->field("deleted_build_bytes");
-                                                                    bytes != nullptr && bytes->kind() == json::Value::Kind::Int) {
-                                                                    cleaned.bytes = bytes->integer();
-                                                                }
-                                                                r.git->cleaned = cleaned;
-                                                            }
-                                                            r.git->rechains += 1;
-                                                            r.pending.reset();
-                                                            auto saved = save_folder(layout, r);
-                                                            if (!saved) return saved;
-                                                        }
-                                                        WS_KILL_POINT("folder-recorded");
-                                                        auto old_removed = world.snaps->remove(journal.old_view);
-                                                        if (!old_removed && !old_removed.error().is_not_found()) {
-                                                            log_info("folder: old view not removed",
-                                                                     {{"folder", r.id},
-                                                                      {"view", journal.old_view},
-                                                                      {"error", old_removed.error().text}},
-                                                                     "WARN");
-                                                        }
-                                                        WS_KILL_POINT("folder-old-view-removed");
-                                                        if (auto started = start_folder_mount_units(world.layout, r, world.config_path, world.self_path);
-                                                            !started) {
-                                                            return started;
-                                                        }
-                                                        const std::string plan = join_path(r.store, "rechain-plan");
-                                                        std::error_code ec;
-                                                        std::filesystem::remove_all(plan, ec);
-                                                        if (ec) {
-                                                            return std::unexpected(IoError(ec.value(), "remove " + plan + ": " + ec.message()));
-                                                        }
-                                                        return remove_folder_rechain_journal(layout, r.id);
-                                                    };
                                                     const auto write_view_with_report = [&](const json::Value &report) {
                                                         std::vector<std::pair<std::string, json::Value>> fields =
                                                             folder_view_json(*cfg, layout, r).object();
@@ -6064,8 +6076,8 @@ int dispatch_main(int argc, char **argv) {
                                                             WS_KILL_POINT("folder-view");
                                                             auto stopped = stop_folder_mount_units(layout, r);
                                                             if (!stopped) {
-                                                                const std::string back = roll_back(err_text(stopped.error()));
-                                                                code = fail_with(back.empty() ? err_text(stopped.error()) : back);
+                                                                auto back = folder_rechain_rollback(world, r, journal, err_text(stopped.error()));
+                                                                code = fail_with(back ? err_text(stopped.error()) : err_text(back.error()));
                                                             } else {
                                                                 WS_KILL_POINT("folder-stopped");
                                                                 FolderPending pending;
@@ -6081,8 +6093,9 @@ int dispatch_main(int argc, char **argv) {
                                                                         code = fail_with(err_text(ran.error()) +
                                                                                          "; the rechain's plan exists, so the next recovery pass finishes it");
                                                                     } else {
-                                                                        const std::string back = roll_back(err_text(ran.error()));
-                                                                        code = fail_with(back.empty() ? err_text(ran.error()) : back);
+                                                                        const std::string cause = err_text(ran.error());
+                                                                        auto back = folder_rechain_rollback(world, r, journal, cause);
+                                                                        code = fail_with(back ? cause : err_text(back.error()));
                                                                     }
                                                                 } else {
                                                                     auto report = json::parse(*ran);
@@ -6096,9 +6109,9 @@ int dispatch_main(int argc, char **argv) {
                                                                         }
                                                                         if (!waiting.empty()) {
                                                                             // Ruling F8 (folder.go:1257-1276).
-                                                                            const std::string back = roll_back("");
-                                                                            if (!back.empty()) {
-                                                                                code = fail_with(back);
+                                                                            auto back = folder_rechain_rollback(world, r, journal, "");
+                                                                            if (!back) {
+                                                                                code = fail_with(err_text(back.error()));
                                                                             } else {
                                                                                 FolderWaiting deferred;
                                                                                 deferred.at = folder_now_rfc3339();
@@ -6124,7 +6137,7 @@ int dispatch_main(int argc, char **argv) {
                                                                         } else {
                                                                             if (!r.git) r.git = FolderGit{};
                                                                             r.git->waiting_rechain.reset();
-                                                                            auto finished = finish(&*report);
+                                                                            auto finished = folder_rechain_finish(world, r, journal, &*report);
                                                                             if (!finished) {
                                                                                 code = fail_with(err_text(finished.error()));
                                                                             } else {
@@ -6206,7 +6219,8 @@ int dispatch_main(int argc, char **argv) {
                     world.fuse_bin = WS_FUSE_BIN;
                     world.audit = g_audit_session.get();
                     world.plugin_socket = cfg->socket;
-                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                    world.plugin_timeout_seconds =
+                        cfg->readonly_plugin_timeout_seconds == 0 ? 10 : cfg->readonly_plugin_timeout_seconds;
                     world.info_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs);
@@ -6215,30 +6229,47 @@ int dispatch_main(int argc, char **argv) {
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "WARN");
                     };
-                    world.recover_rechain = [&](std::string_view recover_id) -> std::expected<void, IoError> {
-                        auto record = load_folder_record(layout, recover_id);
+                    world.recover_rechain = [&](std::string_view recover_id,
+                                                const FolderRechainJournal &journal) -> std::expected<void, IoError> {
+                        // recoverOne (folder.go:1470-1514): loadFolder, dial, then
+                        // the record, plan or rollback arm.
+                        auto record = ws::load_folder(layout, recover_id);
                         if (!record) return std::unexpected(record.error());
-                        auto project = ws::load_project(project_config_of(*cfg), record->project);
-                        if (!project) return std::unexpected(project.error());
-                        RechainWorld rechain;
-                        rechain.layout = layout;
-                        rechain.folder_locked = true;
-                        rechain.info_log = world.info_log;
-                        rechain.audit = world.audit;
-                        rechain.fuse_bin = WS_FUSE_BIN;
-                        rechain.views_root = cfg->view;
-                        rechain.object_store = project->repo + "/objects";
-                        rechain.mount_request.id = record->id;
-                        rechain.mount_request.store = record->store;
-                        rechain.mount_request.lowers = record->lowers;
-                        rechain.mount_request.mountpoint = record->mount;
-                        rechain.mount_request.owner_uid = static_cast<int>(record->owner_uid);
-                        rechain.mount_request.owner_gid = static_cast<int>(record->owner_gid);
-                        rechain.mount_request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
-                        rechain.mount_request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes);
-                        rechain.mount_request.build_dirs = record->build_dirs;
-                        if (record->git) rechain.mount_request.git_repo = record->git->repo;
-                        return recover_rechain(rechain, recover_id);
+                        auto store = RecoveryStore::open(world);
+                        if (!store) return std::unexpected(store.error());
+                        FolderRecord r = *record;
+                        const auto log_recovered = [&](std::string_view message) {
+                            log_info(message, {{"folder", r.id}, {"base", journal.base}});
+                        };
+                        if (r.view == journal.view) {
+                            log_recovered("folder rechain recovered: rolled forward from the record");
+                            return folder_rechain_finish(world, r, journal, nullptr);
+                        }
+                        const std::string plan = join_path(join_path(r.store, "rechain-plan"), "plan.json");
+                        struct stat plan_st {};
+                        if (!journal.lowers.empty() && ::stat(plan.c_str(), &plan_st) == 0) {
+                            auto stopped = stop_folder_mount_units(layout, r);
+                            if (!stopped) return stopped;
+                            FolderPending pending;
+                            pending.op = "rechain";
+                            pending.base = journal.base;
+                            pending.old_base = journal.old_base;
+                            pending.new_lowers = journal.lowers;
+                            auto ran = folder_job_run(world, r, pending);
+                            if (!ran) return std::unexpected(ran.error());
+                            auto report = json::parse(*ran);
+                            if (!report || !report->is_object()) {
+                                return std::unexpected(IoError(EINVAL, report ? "invalid rechain report" : report.error()));
+                            }
+                            log_recovered("folder rechain recovered: rolled forward from its plan");
+                            return folder_rechain_finish(world, r, journal, &*report);
+                        }
+                        const std::string cause =
+                            "folder " + r.id + ": rechain onto " + journal.base + " interrupted before its plan";
+                        auto back = folder_rechain_rollback(world, r, journal, cause);
+                        if (!back) return back;
+                        log_recovered("folder rechain recovered: rolled back");
+                        return {};
                     };
                     auto recovered = recover_folder_journals(world, id->second);
                     if (!recovered) {

@@ -898,6 +898,334 @@ exit 0
     }
 }
 
+// recoverOne's rechain arms (folder.go:1470-1514) on the fake systemd-run
+// fixture: rolled forward from the record, rolled forward from the plan,
+// rolled back before the plan, and recovery's own dial. Recorded from Go's
+// workspaced (release hooks).
+TEST(FolderOpsGo, RechainRecoverMatchesRecordedGo) {
+    const std::string golden = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-rechain-recover.golden");
+    const std::string fake_script = R"SH(#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+*"/usr/bin/systemctl --user is-active"*)
+  echo inactive; exit 0 ;;
+*"/usr/bin/systemctl"*)
+  exit 0 ;;
+*"-folder-job@"*)
+  case "$*" in
+  *"folder leased settle"*) exit 0 ;;
+  *"folder leased rechain"*)
+    cat "$FAKE_REPORT"; exit 0 ;;
+  esac
+  exit 0 ;;
+*-folder@*|*-folder-git@*)
+  exit 0 ;;
+esac
+exit 0
+)SH";
+    const std::string success_report =
+        R"({"base": "x", "conflicts": ["c.txt"], "deleted": ["old.txt"], "deleted_build_bytes": 123, "deleted_build_outputs": ["out.o"], "dropped_same_as_new_lower": ["lib.h"], "head": "headfix", "mode": "rechain", "resumed": false, "skipped_gitlinks": [], "touched": ["a.txt"], "written": ["a.txt"]})";
+    struct Case {
+        const char *name;
+        const char *state;
+        bool view_exists;
+        bool plan_exists;
+        bool serve;
+    };
+    const std::vector<Case> cases = {
+        {"recover-from-record", "finished", true, true, true},
+        {"recover-from-plan", "pending", true, true, true},
+        {"recover-rollback", "original", true, false, true},
+        {"recover-dial-missing", "original", true, false, false},
+    };
+    const std::vector<std::pair<std::string, std::string>> genv = {
+        {"GIT_CONFIG_NOSYSTEM", "1"},
+        {"GIT_CONFIG_GLOBAL", "/dev/null"},
+        {"GIT_AUTHOR_NAME", "agent"},
+        {"GIT_AUTHOR_EMAIL", "agent@x"},
+        {"GIT_COMMITTER_NAME", "agent"},
+        {"GIT_COMMITTER_EMAIL", "agent@x"},
+        {"GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z"},
+        {"GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z"},
+    };
+    for (const Case &c : cases) {
+        SCOPED_TRACE(c.name);
+        const GoldenBlock want = parse_golden_block(golden, c.name);
+        ASSERT_FALSE(want.exit.empty()) << "Go recording missing in " << WS_PROTOCOL;
+        ws::test::TempDir dir;
+        const std::string fx = dir.path();
+        for (const char *sub : {"root", "state/folders", "view", "projects", "run", "store", "fakebin"}) {
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
+        }
+        {
+            std::ofstream(fx + "/state/format_version") << "1\n";
+        }
+        const std::string config = fx + "/config.json";
+        {
+            std::ofstream file(config);
+            file << "{\"root\":\"" << fx << "/root\",\"socket\":\"" << fx
+                 << "/run/plugin.sock\",\"state\":\"" << fx << "/state\",\"view\":\"" << fx
+                 << "/view\",\"projects\":\"" << fx << "/projects\",\"log_file\":\"" << fx
+                 << "/audit.jsonl\",\"control\":\"" << fx
+                 << "/run/control.sock\",\"project_paths\":[\"/source\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":5,\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}\n";
+        }
+        {
+            std::ofstream(fx + "/projects/p.json")
+                << "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"git\"}\n";
+        }
+        {
+            std::ofstream fake(fx + "/fakebin/systemd-run");
+            fake << fake_script;
+            ::chmod((fx + "/fakebin/systemd-run").c_str(), 0755);
+        }
+        const std::string bare = fx + "/projects/p.git";
+        ASSERT_EQ(run_git({"init", "-q", "--bare", bare}, fx, fx + "/.g-bare", genv).code, 0);
+        const std::string work = fx + "/_work";
+        ASSERT_TRUE(std::filesystem::create_directories(work));
+        ASSERT_EQ(run_git({"init", "-q", work}, fx, fx + "/.g-winit", genv).code, 0);
+        const auto wg = [&](const std::vector<std::string> &args, const std::string &tag) {
+            GitRunResult r = run_git(args, work, fx + "/.g-" + tag, genv);
+            EXPECT_EQ(r.code, 0) << r.err;
+            return r.out;
+        };
+        const auto wfile = [&](const char *name, const char *body) {
+            std::ofstream out(work + "/" + name);
+            out << body;
+        };
+        wfile("a.txt", "A\n");
+        (void)wg({"add", "a.txt"}, "add1");
+        const std::string R = wg({"commit-tree", wg({"write-tree"}, "tr"), "-m", "root"}, "cr");
+        wfile("b.txt", "B1\n");
+        (void)wg({"add", "b.txt"}, "add2");
+        const std::string B1 = wg({"commit-tree", wg({"write-tree"}, "tb"), "-p", R, "-m", "base"}, "cb");
+        wfile("c.txt", "C\n");
+        (void)wg({"add", "c.txt"}, "add3");
+        const std::string P = wg({"commit-tree", wg({"write-tree"}, "tp"), "-p", B1, "-m", "published"}, "cp");
+        ASSERT_EQ(run_git({"--git-dir=" + bare, "fetch", "-q", work, P + ":refs/heads/published"}, fx,
+                          fx + "/.g-fetch", genv).code, 0);
+        std::filesystem::remove_all(work);
+        std::filesystem::create_directories(fx + "/root/snapshots/1/fs");
+        std::filesystem::create_directories(fx + "/root/snapshots/1/work");
+        if (c.view_exists) {
+            std::filesystem::create_directories(fx + "/root/snapshots/3/fs");
+            std::filesystem::create_directories(fx + "/root/snapshots/3/work");
+        }
+        {
+            std::ofstream meta(fx + "/root/metadata.db");
+            meta << "{\"version\": 1, \"next\": 3, \"snaps\": [{\"id\": \"1\", \"name\": \"p.1.git-" << P
+                 << "\", \"parent\": \"\", \"kind\": \"committed\", \"size\": 0, \"inodes\": 0, \"created\": 0, \"updated\": 0}";
+            if (c.view_exists) {
+                meta << ", {\"id\": \"3\", \"name\": \"folder-leased-2\", \"parent\": \"p.1.git-" << P
+                     << "\", \"kind\": \"view\", \"size\": 0, \"inodes\": 0, \"created\": 0, \"updated\": 0}";
+            }
+            meta << "]}\n";
+        }
+        if (c.plan_exists) {
+            std::filesystem::create_directories(fx + "/store/rechain-plan");
+            std::ofstream(fx + "/store/rechain-plan/plan.json") << "{}\n";
+        }
+        {
+            std::ofstream report(fx + "/report.json");
+            report << success_report << "\n";
+        }
+        const std::string lower = fx + "/root/snapshots/1/fs";
+        const std::string state(c.state);
+        ws::FolderRecord rec;
+        rec.id = "leased";
+        rec.project = "p";
+        rec.owner_uid = ::geteuid();
+        rec.owner_gid = ::getegid();
+        rec.kind = "git";
+        rec.store = fx + "/store";
+        rec.created = "2026-12-16T00:00:00Z";
+        rec.view = state == "finished" ? "folder-leased-2" : "folder-leased-1";
+        rec.views = state == "finished" ? 2 : 1;
+        if (state == "finished") {
+            rec.generation = "p.1.git-" + P;
+            rec.lowers = {lower};
+        }
+        ws::FolderGit git_part;
+        git_part.base = state == "finished" ? P : B1;
+        git_part.gen_commit = state == "finished" ? P : "";
+        git_part.head = state == "finished" ? "headfix" : P;
+        git_part.repo = fx + "/folders/leased.repo/leased.git";
+        git_part.repo_parent = fx + "/folders/leased.repo";
+        git_part.empty_hooks = fx + "/folders/hooks";
+        git_part.canonical = fx + "/projects/p.git";
+        if (state == "finished") {
+            git_part.rechains = 1;
+            git_part.conflicts = {"c.txt"};
+            git_part.cleaned = ws::FolderCleaned{P, 1, 123};
+        }
+        rec.git = git_part;
+        if (state == "pending") {
+            rec.pending = ws::FolderPending{"rechain", {}, P, B1, {lower}};
+        }
+        const ws::Layout layout{fx + "/root", fx + "/state", fx + "/projects", fx + "/run/control.sock"};
+        auto saved = ws::save_folder(layout, rec);
+        ASSERT_TRUE(saved) << (saved ? "" : saved.error().to_string());
+        {
+            std::ofstream journal(fx + "/state/folders/leased.rechain");
+            journal << "{\"base\":\"" << P << "\",\"old_base\":\"" << B1 << "\",\"generation\":\"p.1.git-" << P
+                    << "\",\"view\":\"folder-leased-2\",\"old_view\":\"folder-leased-1\",\"lowers\":[\"" << lower
+                    << "\"],\"started\":\"2026-12-16T00:00:00Z\"}\n";
+        }
+        ServeChild serve;
+        if (c.serve) {
+            ASSERT_TRUE(serve.start(config, fx + "/serve.log", fx + "/run/plugin.sock"));
+        }
+        const std::string out_path = fx + "/stdout", err_path = fx + "/stderr";
+        const pid_t parent = ::getpid();
+        const pid_t pid = ::fork();
+        ASSERT_NE(pid, -1);
+        if (pid == 0) {
+            const int out = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent ||
+                ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) {
+                ::_exit(127);
+            }
+            ::clearenv();
+            ::setenv("PATH", (fx + "/fakebin:/usr/bin:/bin").c_str(), 1);
+            ::setenv("FAKE_LOG", (fx + "/fake.log").c_str(), 1);
+            ::setenv("FAKE_REPORT", (fx + "/report.json").c_str(), 1);
+            std::vector<std::string> arguments = {WS_CONTROL, "folder", "-config", config, "-op", "recover"};
+            std::vector<char *> argv;
+            for (auto &argument : arguments) argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            ::execv(WS_CONTROL, argv.data());
+            ::_exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+        serve.stop();
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? -WTERMSIG(status) : -1;
+
+        std::string audit_text;
+        {
+            std::istringstream in(ws::test::read_file(fx + "/audit.jsonl"));
+            for (std::string line; std::getline(in, line);) {
+                if (line.find("\"op\":\"folder\"") != std::string::npos) audit_text += line + "\n";
+            }
+        }
+        const std::string self = WS_CONTROL;
+        const std::string self_dir = std::filesystem::path(self).parent_path().string();
+        const auto norm = [&](std::string text) {
+            const auto replace_all = [](std::string &s, const std::string &from, const std::string &to) {
+                if (from.empty()) return;
+                for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) {
+                    s.replace(at, from.size(), to);
+                }
+            };
+            replace_all(text, self, "<self>");
+            replace_all(text, self_dir, "<bin>");
+            const std::vector<std::pair<std::string, std::string>> oids = {
+                {R, "<R>"}, {B1, "<B1>"}, {P, "<P>"}};
+            for (const auto &[from, to] : oids) replace_all(text, from, to);
+            return normalize_no_base(std::move(text), fx);
+        };
+        EXPECT_EQ(std::to_string(code), want.exit) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(ws::test::read_file(out_path)), want.out) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(ws::test::read_file(err_path)), want.err) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(audit_text), want.audit) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(ws::test::read_file(fx + "/fake.log")), want.calls) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(root_state_snapshot(fx)) + "\n", want.disk) << "Go golden:\n" << golden;
+    }
+}
+
+// Ruling R22: a git-less folder record on rechain would panic in Go at the
+// descendant check; the port refuses with exit 2 naming the missing git record.
+TEST(FolderOpsGo, RechainGitNullRecordRefusesR22) {
+    ws::test::TempDir dir;
+    const std::string fx = dir.path();
+    for (const char *sub : {"root", "state/folders", "view", "projects", "run"}) {
+        ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
+    }
+    std::ofstream(fx + "/state/format_version") << "1\n";
+    const std::string config = fx + "/config.json";
+    {
+        std::ofstream file(config);
+        file << "{\"root\":\"" << fx << "/root\",\"socket\":\"" << fx
+             << "/run/plugin.sock\",\"state\":\"" << fx << "/state\",\"view\":\"" << fx
+             << "/view\",\"projects\":\"" << fx << "/projects\",\"log_file\":\"" << fx
+             << "/audit.jsonl\",\"control\":\"" << fx
+             << "/run/control.sock\",\"project_paths\":[\"/source\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":5,\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}\n";
+    }
+    {
+        std::ofstream(fx + "/projects/p.json")
+            << "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"git\"}\n";
+    }
+    {
+        std::ofstream meta(fx + "/root/metadata.db");
+        meta << "{\"version\": 1, \"next\": 1, \"snaps\": []}\n";
+    }
+    const std::vector<std::pair<std::string, std::string>> genv = {
+        {"GIT_CONFIG_NOSYSTEM", "1"}, {"GIT_CONFIG_GLOBAL", "/dev/null"},
+        {"GIT_AUTHOR_NAME", "agent"}, {"GIT_AUTHOR_EMAIL", "agent@x"},
+        {"GIT_COMMITTER_NAME", "agent"}, {"GIT_COMMITTER_EMAIL", "agent@x"},
+        {"GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z"}, {"GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z"}};
+    const std::string bare = fx + "/projects/p.git";
+    ASSERT_EQ(run_git({"init", "-q", "--bare", bare}, fx, fx + "/.g-bare", genv).code, 0);
+    const std::string work = fx + "/_work";
+    ASSERT_TRUE(std::filesystem::create_directories(work));
+    ASSERT_EQ(run_git({"init", "-q", work}, fx, fx + "/.g-winit", genv).code, 0);
+    const auto wg = [&](const std::vector<std::string> &args, const std::string &tag) {
+        GitRunResult r = run_git(args, work, fx + "/.g-" + tag, genv);
+        EXPECT_EQ(r.code, 0) << r.err;
+        return r.out;
+    };
+    std::ofstream(work + "/a.txt") << "A\n";
+    (void)wg({"add", "a.txt"}, "add1");
+    const std::string P = wg({"commit-tree", wg({"write-tree"}, "tr"), "-m", "root"}, "cr");
+    ASSERT_EQ(run_git({"--git-dir=" + bare, "fetch", "-q", work, P + ":refs/heads/published"}, fx,
+                      fx + "/.g-fetch", genv).code, 0);
+    std::filesystem::remove_all(work);
+    ws::FolderRecord rec;
+    rec.id = "leased";
+    rec.project = "p";
+    rec.owner_uid = ::geteuid();
+    rec.owner_gid = ::getegid();
+    rec.kind = "overlay";
+    rec.store = fx + "/store";
+    rec.view = "folder-leased-1";
+    rec.views = 1;
+    rec.created = "2026-12-16T00:00:00Z";
+    const ws::Layout layout{fx + "/root", fx + "/state", fx + "/projects", fx + "/run/control.sock"};
+    auto saved = ws::save_folder(layout, rec);
+    ASSERT_TRUE(saved) << (saved ? "" : saved.error().to_string());
+    ServeChild serve;
+    ASSERT_TRUE(serve.start(config, fx + "/serve.log", fx + "/run/plugin.sock"));
+    const std::string out_path = fx + "/stdout", err_path = fx + "/stderr";
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    ASSERT_NE(pid, -1);
+    if (pid == 0) {
+        const int out = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent ||
+            ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) {
+            ::_exit(127);
+        }
+        ::clearenv();
+        ::setenv("PATH", "/usr/bin:/bin", 1);
+        std::vector<std::string> arguments = {WS_CONTROL, "folder", "-config", config,
+                                              "-op", "rechain", "-id", "leased", "-base", P};
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        ::execv(WS_CONTROL, argv.data());
+        ::_exit(127);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    serve.stop();
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WIFEXITED(status) ? WEXITSTATUS(status) : -1, 2);
+    const std::string err = ws::test::read_file(err_path);
+    EXPECT_NE(err.find("msg=\"folder rechain: folder leased has no git record\""), std::string::npos) << err;
+    EXPECT_FALSE(std::filesystem::exists(fx + "/state/folders/leased.rechain"));
+}
+
 TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
     const std::vector<std::pair<std::string, std::vector<std::string>>> cases{
         {"lease-no-pid", {"-op", "lease", "-id", "missing"}},
