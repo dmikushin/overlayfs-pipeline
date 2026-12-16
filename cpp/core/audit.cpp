@@ -6,6 +6,7 @@
 #include "core/audit.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -649,24 +650,25 @@ int audit_append_main() {
         auto file = open_rotating_path(path, log_max->integer(), static_cast<int>(log_keep->integer()), mode,
                                        std::chrono::seconds(lock_timeout->integer()));
         if (!file) {
-            error = "open the audit log " + std::string(path) + ": " + file.error().to_string();
+            error = std::string(lock ? "open the audit log " : "open the argv file ") + std::string(path) + ": " +
+                    file.error().to_string();
             return;
         }
-        if (lock) {
-            auto held = lock_within(file->as_raw_fd(), LockMode::Exclusive,
-                                    std::chrono::seconds(lock_timeout->integer()), "audit log", path);
-            if (!held) {
-                error = "lock the audit log " + std::string(path) + ": " + held.error().to_string();
-                return;
-            }
+        if (lock && ::flock(file->as_raw_fd(), LOCK_EX) != 0) {
+            error = "lock the audit log " + std::string(path) + ": " + go_errno(errno);
+            return;
         }
         for (const json::Value &line : lines->array()) {
             if (line.kind() != json::Value::Kind::String) {
                 continue;
             }
             if (auto wrote = ovl::sys::stdfs::write_all(file->as_raw_fd(), line.str()); !wrote && error.empty()) {
-                error = "append to " + std::string(path) + ": " + std::strerror(wrote.error());
+                error = "append to " + std::string(path) + ": write " + std::string(path) + ": " +
+                        go_errno(wrote.error());
             }
+        }
+        if (lock) {
+            (void)::flock(file->as_raw_fd(), LOCK_UN);
         }
     };
     append(records, log_file->str(), kAuditLogMode, true);
