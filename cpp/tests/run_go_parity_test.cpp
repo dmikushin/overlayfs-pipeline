@@ -326,6 +326,33 @@ TEST(RunGoParity, SuccessCommitsWrittenFile) {
     assert_equal_run(fixture, {"-commit", "written", "--", "sh", "-ec", "printf committed > result"}, 0, "committed");
 }
 
+TEST(RunGoParity, IsolationViewMatchesGo) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    std::string worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    Process go_serve, cpp_serve;
+    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
+    const std::string script =
+        "printf 'root\\n'; LC_ALL=C ls -1 / | LC_ALL=C sort; "
+        "printf 'proc-count\\n'; LC_ALL=C ls -1 /proc | wc -l; "
+        "printf 'state\\n'; LC_ALL=C ls -1 \"$1\" | LC_ALL=C sort; "
+        "printf 'cwd\\n'; pwd; printf 'env\\n'; env | LC_ALL=C sort";
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config,
+                                  {"-commit", "isolation-go", "--", "sh", "-ec", script, "sh", fixture.dir("go/state")},
+                                  "go", false);
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config,
+                                   {"-commit", "isolation-cpp", "--", "sh", "-ec", script, "sh", fixture.dir("cpp/state")},
+                                   "cpp", true);
+    go_serve.stop();
+    cpp_serve.stop();
+    ASSERT_EQ(go.code, 0) << go.err;
+    EXPECT_EQ(cpp.code, go.code) << cpp.err;
+    EXPECT_EQ(normalize(cpp.out), normalize(go.out));
+}
+
 TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
     Fixture fixture;
     ASSERT_TRUE(fixture.start());
