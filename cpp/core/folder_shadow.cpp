@@ -692,9 +692,9 @@ std::expected<ShadowReport, IoError> take_shadow(Take &s) {
         joined += layers[i];
     }
     (void)unmount_quiet(s.view);
-    auto up = mount_view(s.fuse, s.view, "lowerdir=" + joined);
+    auto up = mount_view(s.fuse, s.folder->id, s.view, "lowerdir=" + joined);
     if (!up) {
-        return std::unexpected(err_text("folder " + s.folder->id + ": mount " + s.view + ": " + up.error().to_string()));
+        return std::unexpected(up.error());
     }
     HeldMount mounted{s.view};
     auto refs = view_refs(s.git_view, {"refs/heads", "refs/tags"});

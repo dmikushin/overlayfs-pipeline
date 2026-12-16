@@ -137,6 +137,12 @@ int run_project(const std::vector<std::string> &args);
 int run_check_state(const std::vector<std::string> &args);
 int run_journal_points(const std::vector<std::string> &args);
 
+/// `folder-mount` and `folder-job`: the two service-manager unit commands.
+/// They parse the direct invocation flags, load the folder record, and dispatch
+/// its FUSE mount or pending operation without contacting the control socket.
+int run_folder_unit(std::string_view command, const std::vector<std::string> &args,
+                    std::string_view self_path);
+
 /// `init`: the flag set of config.go initPipeline with every Config default,
 /// the private directories it makes, and one JSON object written atomically.
 /// Returns the process exit code.
