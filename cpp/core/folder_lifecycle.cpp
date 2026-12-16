@@ -70,6 +70,9 @@ namespace ws {
 /// here rather than including path_util.hpp, whose join_path would join this
 /// file's own join_path in overload resolution at every call site.
 std::string go_errno_text(int error);
+/// path_util.cpp: strconv.Quote for the job's stdout in the printed-no-report
+/// error (Go's %q), declared here for the same overload reason.
+std::string go_quote(std::string_view text);
 
 struct FolderCancelContext::Impl {
     int read_fd = -1;
@@ -1338,7 +1341,7 @@ std::expected<json::Value, IoError> folder_job_report(LifecycleWorld &world, con
     if (!report) {
         return std::unexpected(fail(EINVAL, "folder " + source.id + ": the " + pending.op +
                                                " job printed no report: " + report.error() + ": " +
-                                               json::Value::string(*ran).dump()));
+                                               go_quote(*ran)));
     }
     return *report;
 }
