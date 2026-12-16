@@ -4044,7 +4044,9 @@ int dispatch_main(int argc, char **argv) {
     if (bounded_config && !config_path.empty()) {
         auto data = fsread::read_config_bounded(config_path);
         if (!data) {
-            cfg = std::unexpected("config loader: " + data.error());
+            // read_config_bounded is loadConfigBounded's fs-read boundary and
+            // returns the loader's complete diagnostic, including its prefix.
+            cfg = std::unexpected(data.error());
         } else {
             auto parsed = parse_control_config(config_path, *data);
             cfg = parsed ? std::expected<EngineConfig, std::string>(engine_config(*parsed))
