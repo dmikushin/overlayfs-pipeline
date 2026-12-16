@@ -3,6 +3,7 @@
 #include "core/project.hpp"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <unistd.h>
@@ -25,6 +26,7 @@
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
 #include "core/project_claim.hpp"
+#include "core/snapclient.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"
@@ -613,6 +615,13 @@ struct JournalGuard {
 
 void set_project_recovery_config(std::optional<ProjectConfig> cfg) { recovery_config_slot() = std::move(cfg); }
 
+std::expected<UpLockHold, IoError> acquire_project_up_lock(const Layout &layout, std::string_view name,
+                                                           std::string_view what) {
+    return project_up_lock(layout, name, what);
+}
+
+std::expected<void, IoError> prepare_project_path(std::string_view path) { return prepare_path(path); }
+
 namespace {
 std::mutex broken_projects_mutex;
 std::map<std::string, std::string> broken_projects;
@@ -764,6 +773,120 @@ std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std
     record.file = std::move(*spec);
     project_loads(name);
     return record;
+}
+
+// sourceCheckout (project.go:593-618): the script `run -commit` executes in a
+// fresh snapshot to materialize a commit's source at the project path.
+const char *const kSourceCheckout = R"GO(
+path=$1 repo=$2 tip=$3 mirrors=$4
+modules() {
+    local dir=$1 prefix=$2 key name path
+    [ -f "$dir/.gitmodules" ] || return 0
+    git -C "$dir" config -f .gitmodules --get-regexp "^submodule\..*\.path$" | while read -r key path; do
+        name=${key#submodule.}
+        name=${name%.path}
+        git -C "$dir" config "submodule.$name.url" "$mirrors/$prefix$path.git"
+        [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "$mirrors/$prefix$path.git"
+        git -C "$dir" -c protocol.file.allow=always -c core.hooksPath=/dev/null submodule update -q --init -- "$path"
+        modules "$dir/$path" "$prefix$path/"
+    done
+}
+mount --bind "$PWD" "$path"
+cd "$path"
+git init -q .
+git config core.hooksPath /dev/null
+alt=.git/objects/info/alternates
+grep -qxF "$repo/objects" "$alt" 2>/dev/null || echo "$repo/objects" >> "$alt"
+git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"
+git checkout -q --detach "$tip"
+modules . ""
+dirty=$(git status --porcelain --ignore-submodules=none)
+test -z "$dirty" || { printf "workspaced: the checkout of %s is not clean:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
+)GO";
+
+std::expected<SourceSnapshotCommand, IoError> prepare_source_snapshot_command(const ProjectConfig &cfg,
+                                                                              const ProjectRecord &project,
+                                                                              int64_t epoch, std::string_view tip) {
+    if (project.file.path.empty()) {
+        return fail(EINVAL, "project " + project.name + " declares no path");
+    }
+    char self[PATH_MAX];
+    const ssize_t self_len = ::readlink("/proc/self/exe", self, sizeof self - 1);
+    if (self_len <= 0 || self_len >= static_cast<ssize_t>(sizeof self - 1)) {
+        return fail(errno, "readlink /proc/self/exe: " + IoError{errno}.to_string());
+    }
+    self[self_len] = '\0';
+    const std::string name = project.name + "." + std::to_string(epoch) + ".git-" + std::string(tip);
+    const int64_t timeout = cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds;
+    if (auto plugin = dial_snapshot_plugin(cfg.socket, timeout); !plugin) {
+        return fail(EIO, plugin.error());
+    }
+    auto store = SnapshotStore::open_shared(cfg.layout.root);
+    if (!store) {
+        return fail(EIO, "open snapshot store " + cfg.layout.root + ": " + store.error().text);
+    }
+    auto info = store->stat(name);
+    if (info && info->kind == SnapKind::Committed) {
+        SourceSnapshotCommand out;
+        out.noop = true;
+        return out;
+    }
+    std::map<std::string, SnapKind> records;
+    auto walked = store->walk([&](const SnapInfo &entry) -> std::expected<void, SnapError> {
+        records.emplace(entry.name, entry.kind);
+        return {};
+    });
+    if (!walked) {
+        return fail(walked.error().errno_value, walked.error().text);
+    }
+    std::string parent;
+    GitCaptured history = git_capture({"-C", project.repo, "rev-list", "--first-parent", "--max-count=256",
+                                       std::string(tip) + "^", "--"});
+    if (history.code == 0) {
+        const auto is_space = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+        };
+        for (std::size_t at = 0; at < history.out.size() && parent.empty();) {
+            while (at < history.out.size() && is_space(history.out[at])) ++at;
+            const std::size_t start = at;
+            while (at < history.out.size() && !is_space(history.out[at])) ++at;
+            if (at == start) continue;
+            const std::string oid = history.out.substr(start, at - start);
+            const std::string candidate = project.name + "." + std::to_string(epoch) + ".git-" + oid;
+            for (const std::string &option : {candidate, "flat-" + candidate}) {
+                const auto found = records.find(option);
+                if (found != records.end() && found->second == SnapKind::Committed) {
+                    parent = option;
+                    break;
+                }
+            }
+        }
+    }
+    SourceSnapshotCommand out;
+    out.noop = false;
+    out.program = std::string(self, static_cast<std::size_t>(self_len));
+    out.args = {"run", "-config", cfg.config_path, "-commit", name};
+    if (!parent.empty()) {
+        out.args.push_back("-generation");
+        out.args.push_back(parent);
+    }
+    const std::string modules = project_join_path(cfg.layout.projects, project.name + ".modules");
+    out.args.insert(out.args.end(), {"--", "bash", "-euc", kSourceCheckout, "seed", project.file.path, project.repo,
+                                     std::string(tip), modules});
+    out.env = {
+        {"BUILD_SNAPSHOTTER_CONFIG", cfg.config_path},
+        {"OVERLAY_LAND_PROJECT", project.name},
+        {"OVERLAY_LAND_REPO", project.repo},
+        {"OVERLAY_LAND_MODULES", modules},
+        {"OVERLAY_LAND_PATH", project.file.path},
+        {"GIT_CONFIG_COUNT", "2"},
+        {"GIT_CONFIG_KEY_0", "gc.auto"},
+        {"GIT_CONFIG_VALUE_0", "0"},
+        {"GIT_CONFIG_KEY_1", "maintenance.auto"},
+        {"GIT_CONFIG_VALUE_1", "false"},
+    };
+    out.dir = project.repo;
+    return out;
 }
 
 std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const ProjectRecord &record) {
@@ -1463,8 +1586,6 @@ std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, st
     }
     return out;
 }
-
-std::expected<void, IoError> prepare_project_path(std::string_view path) { return prepare_path(path); }
 
 std::expected<UpLockHold, IoError> take_project_up_lock(const Layout &layout, std::string_view name,
                                                         std::string_view what) {

@@ -87,6 +87,14 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
                     const std::vector<std::pair<std::string, std::string>> &env_add,
                     std::string_view cwd, bool merge_stderr = false);
 
+/// The same spawn with ENV as the child's entire environment (exec.Cmd.Env
+/// set to the same list), not a merge with the inherited one. workspaceUserTool
+/// runs systemctl with scrubEnv(os.Environ()) plus the runtime defaults.
+std::expected<ovl::sys::Spawned, int>
+spawn_piped_session_env(std::string_view program, const std::vector<std::string> &args,
+                        const std::vector<std::string> &env, std::string_view cwd,
+                        bool merge_stderr = false);
+
 /// Start PROGRAM in a session of its own while retaining this process's stdin,
 /// stdout and stderr. The child reports a setsid or exec failure over a private
 /// status pipe before exiting 127; success returns its pid for waitpid.

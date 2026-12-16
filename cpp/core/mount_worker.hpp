@@ -27,4 +27,13 @@ inline int run_mount_worker(const std::string &target, const std::vector<SnapMou
 /// pass nil, as archiveSnapshot and restoreSnapshot do.
 int mount_worker_main(int argc, char **argv);
 
+/// `mount-worker-wait CHILD GATE-FD`, Go mountWorkerWait's internal surface:
+/// pid 1 of the build's PID namespace writes the gate byte, reaps the build
+/// and exits with its status.
+int mount_worker_wait(int argc, char **argv);
+
+/// `fork-mount-helper TARGET OPTIONS`, Go forkMountHelper's internal surface:
+/// execs the fork bound at /.overlayfs-pipeline/fuse-overlayfs.
+int fork_mount_helper(int argc, char **argv);
+
 } // namespace ws

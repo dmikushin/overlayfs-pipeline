@@ -397,11 +397,12 @@ TEST(RunGoParity, RefusesPausedBuild) {
     EXPECT_EQ(normalize(cpp.err), normalize(go.err));
 }
 void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, int expected_exit,
-                      const std::string &expected_file = {}, bool compare_records = true) {
+                      const std::string &expected_file = {}, bool compare_records = true,
+                      const std::vector<std::pair<std::string, std::string>> &env = {}) {
     Process go_serve, cpp_serve;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
-    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go");
-    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp");
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go", env);
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp", env);
     go_serve.stop();
     cpp_serve.stop();
     ASSERT_EQ(go.code, expected_exit) << go.err;
@@ -419,27 +420,17 @@ void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, in
     }
 }
 
-// R23: project builds may not fall back to the operator isolation payload.
-// This refusal is intentionally removed only by the next project-path slice.
-TEST(RunGoParity, RefusesProjectBuildIsolationUntilProjectPathSlice) {
+// R23 positive parity: a project build (OVERLAY_LAND_PROJECT set) gets the
+// minimal-root isolation in both Go and C++ and commits what it wrote.
+TEST(RunGoParity, ProjectBuildIsolationMatchesGo) {
     Fixture fixture;
     ASSERT_TRUE(fixture.start());
-    Process go_serve, cpp_serve;
-    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
-    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config,
-                                   {"-commit", "project-refused", "--", "sh", "-ec", "printf ran > result"}, "cpp",
-                                   {{"OVERLAY_LAND_PROJECT", "project"}});
-    go_serve.stop();
-    cpp_serve.stop();
-    EXPECT_EQ(cpp.code, 1);
-    EXPECT_TRUE(cpp.out.empty());
-    EXPECT_NE(cpp.err.find(" level=ERROR msg=\"project build isolation is not ported\" component=workspaced op=run "),
-              std::string::npos) << cpp.err;
-    // Refused before the mount worker starts: nothing ran, nothing committed.
-    EXPECT_EQ(cpp.err.find("build command"), std::string::npos) << cpp.err;
-    for (const std::string &snapshot : snapshots(fixture.dir("cpp/backend"))) {
-        EXPECT_EQ(snapshot.find("project-refused"), std::string::npos) << snapshot;
-    }
+    std::string worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    assert_equal_run(fixture, {"-commit", "written", "--", "sh", "-ec", "printf isolated > result"}, 0, "isolated",
+                     true, {{"OVERLAY_LAND_PROJECT", "project"}});
 }
 
 TEST(RunGoParity, SuccessCommitsWrittenFile) {

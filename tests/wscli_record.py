@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -155,17 +156,163 @@ CASES = [
     ("git-create-up-refused", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
     ("git-create-not-repo", ["git", "create", "--git-root", "ROOT/gits", "v", "ROOT/plain"]),
     ("git-create-runtime-blocked", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
+    # `workspace overlay` (internal/engine/workspace_overlay.go): dispatch and
+    # manual --git-root refusals, create/ls/rm against scripted daemon replies,
+    # name rules, missing overlays, help at each level and the non-owner purge
+    # refusal of ruling R2.
+    ("overlay-bare", ["overlay"]),
+    ("overlay-h", ["overlay", "-h"]),
+    ("overlay-help", ["overlay", "--help"]),
+    ("overlay-help-word", ["overlay", "help"]),
+    ("overlay-ls-extra", ["overlay", "ls", "extra"]),
+    ("overlay-ls-h", ["overlay", "ls", "-h"]),
+    ("overlay-rm-noargs", ["overlay", "rm"]),
+    ("overlay-rm-h", ["overlay", "rm", "-h"]),
+    ("overlay-rm-two", ["overlay", "rm", "a", "b"]),
+    ("overlay-rm-bad-name", ["overlay", "rm", "Bad"]),
+    ("overlay-rm-name-65", ["overlay", "rm", "a" * 65]),
+    ("overlay-rm-name-49-absent", ["overlay", "rm", "a" * 49]),
+    ("overlay-rm-absent", ["overlay", "rm", "vola"]),
+    ("overlay-rm-git-kind", ["overlay", "rm", "vola"]),
+    ("overlay-rm-referenced-container", ["overlay", "rm", "vola"]),
+    ("overlay-rm-referenced-nocontainer", ["overlay", "rm", "vola"]),
+    ("overlay-rm-referenced-two", ["overlay", "rm", "vola"]),
+    ("overlay-rm-state-invalid", ["overlay", "rm", "vola"]),
+    ("overlay-rm-other-project", ["overlay", "rm", "vola"]),
+    ("overlay-rm-remove", ["overlay", "rm", "vola"]),
+    ("overlay-rm-down-fails", ["overlay", "rm", "vola"]),
+    ("overlay-rm-down-refused", ["overlay", "rm", "vola"]),
+    ("overlay-create-noargs", ["overlay", "create"]),
+    ("overlay-create-one", ["overlay", "create", "v"]),
+    ("overlay-create-h", ["overlay", "create", "-h"]),
+    ("overlay-create-h-three", ["overlay", "create", "-h", "v", "ROOT/src"]),
+    ("overlay-create-three", ["overlay", "create", "v", "ROOT/src", "extra"]),
+    ("overlay-create-flag-novalue", ["overlay", "create", "v", "ROOT/src", "--git-root"]),
+    ("overlay-create-missing-root", ["overlay", "create", "v", "ROOT/src"]),
+    ("overlay-create-empty-root", ["overlay", "create", "--git-root=", "v", "ROOT/src"]),
+    ("overlay-create-bad-name", ["overlay", "create", "Bad", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-name-49", ["overlay", "create", "a" * 49, "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-dir-absent", ["overlay", "create", "v", "ROOT/absent", "--git-root", "ROOT/gits"]),
+    ("overlay-create-dir-file", ["overlay", "create", "v", "ROOT/plainfile", "--git-root", "ROOT/gits"]),
+    ("overlay-create-runtime-blocked", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-tmp-missing", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-fifo", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-socket", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-ok", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-ok-equals", ["overlay", "create", "v", "ROOT/src", "--git-root=ROOT/gits///"]),
+    ("overlay-create-root-first", ["overlay", "create", "--git-root", "ROOT/gits", "v", "ROOT/src"]),
+    ("overlay-create-relative", ["overlay", "create", "v", "src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-name-48", ["overlay", "create", "a" * 48, "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-up-fails", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-create-up-refused", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    ("overlay-ls-basic", ["overlay", "ls"]),
+    ("overlay-ls-empty", ["overlay", "ls"]),
+    ("overlay-ls-trim", ["overlay", "ls"]),
+    ("overlay-ls-kind-error", ["overlay", "ls"]),
+    ("overlay-ls-project-fails", ["overlay", "ls"]),
+    ("overlay-ls-project-refused", ["overlay", "ls"]),
+    ("overlay-ls-folder-fails", ["overlay", "ls"]),
+    ("overlay-ls-folder-bad-json", ["overlay", "ls"]),
+    # `workspace logs` (internal/engine/workspace_logs.go): argv and name
+    # refusals, the record lookup and uid refusal, the log file (content,
+    # empty, missing, directory), and the unit's systemd result lines.
+    ("logs-noargs", ["logs"]),
+    ("logs-two", ["logs", "c1", "c2"]),
+    ("logs-flag-like", ["logs", "-h"]),
+    ("logs-dashdash", ["logs", "--"]),
+    ("logs-bad-name", ["logs", "Bad"]),
+    ("logs-name-empty", ["logs", ""]),
+    ("logs-name-49", ["logs", "a" * 49]),
+    ("logs-name-48", ["logs", "a" * 48]),
+    ("logs-absent", ["logs", "vola"]),
+    ("logs-other-uid", ["logs", "c1"]),
+    ("logs-output-failed", ["logs", "c1"]),
+    ("logs-output-short", ["logs", "c1"]),
+    ("logs-output-large", ["logs", "c1"]),
+    ("logs-empty-log", ["logs", "c1"]),
+    ("logs-missing-log", ["logs", "c1"]),
+    ("logs-log-unreadable", ["logs", "c1"]),
+    ("logs-unit-active", ["logs", "c1"]),
+    ("logs-unit-partial", ["logs", "c1"]),
+    ("logs-unit-noactive", ["logs", "c1"]),
+    ("logs-unit-error", ["logs", "c1"]),
+    ("logs-unit-error-notfound", ["logs", "c1"]),
+    ("logs-unit-unknown", ["logs", "k1"]),
+    ("logs-record-invalid", ["logs", "c1"]),
+    ("logs-state-blocked", ["logs", "c1"]),
+    ("logs-runtime-blocked", ["logs", "c1"]),
+    ("logs-no-systemctl", ["logs", "c1"]),
 ]
 
 
-def write_workspace_record(case_root, name, attachments):
+def write_workspace_record(case_root, name, attachments, uid=None, unit=None):
     directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
     os.makedirs(directory, exist_ok=True)
-    record = {"name": name, "uid": os.getuid(), "unit": "overlayfs-workspace-" + name + ".service",
+    record = {"name": name, "uid": os.getuid() if uid is None else uid,
+              "unit": "overlayfs-workspace-" + name + ".service" if unit is None else unit,
               "attachments": attachments, "caches": []}
     with open(os.path.join(directory, name + ".json"), "w", encoding="utf-8") as stream:
         json.dump(record, stream, indent=1)
         stream.write("\n")
+
+
+# The scripted user manager for `workspace logs` cases, matching the Go tests'
+# fixture systemctl: units come from its units file, the exact argv of every
+# call is appended to its log file. The recorder records both files' names in
+# the disk snapshot and the call log in the observed result.
+SYSTEMCTL_FIXTURE = """#!/bin/sh
+units_file=@UNITS@
+{
+  for a in "$@"; do printf '<%s>' "$a"; done
+  printf '\\n'
+} >> @LOG@
+verb=; rest=
+for a in "$@"; do
+  [ "$a" = "--user" ] && continue
+  if [ -z "$verb" ]; then verb=$a; else rest=$a; fi
+done
+state=
+while read -r u st; do
+  if [ "$u" = "$rest" ]; then state=$st; fi
+done < "$units_file"
+case $state in
+active) printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+failed) printf 'ActiveState=failed\\nSubState=dead\\nMainPID=0\\nResult=exit-code\\nExecMainStatus=1\\nLoadState=loaded\\n' ;;
+inactive) printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+partial) printf 'ActiveState=active\\nLoadState=loaded\\n' ;;
+noactive) printf 'LoadState=loaded\\n' ;;
+error) printf 'unit query failed\\n' >&2; exit 1 ;;
+error-notfound) printf 'LoadState=not-found\\n'; exit 1 ;;
+empty) exit 0 ;;
+*) printf 'LoadState=not-found\\n' ;;
+esac
+"""
+
+
+def logs_setup(units=(), records=(), log=None, log_name="c1", extra=None):
+    def setup(case_root, root, repo):
+        bin_dir = os.path.join(case_root, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        units_path = os.path.join(bin_dir, "systemctl.units")
+        log_path = os.path.join(bin_dir, "systemctl.log")
+        with open(units_path, "w", encoding="utf-8") as stream:
+            for unit, state in units:
+                stream.write(unit + " " + state + "\n")
+        script = SYSTEMCTL_FIXTURE.replace("@UNITS@", shlex.quote(units_path)).replace("@LOG@", shlex.quote(log_path))
+        script_path = os.path.join(bin_dir, "systemctl")
+        with open(script_path, "w", encoding="utf-8") as stream:
+            stream.write(script)
+        os.chmod(script_path, 0o755)
+        for name, uid, unit in records:
+            write_workspace_record(case_root, name, [], uid=uid, unit=unit)
+        if log is not None:
+            runtime = os.path.join(case_root, "run", "overlayfs-workspace")
+            os.makedirs(runtime, exist_ok=True)
+            with open(os.path.join(runtime, log_name + ".log"), "wb") as stream:
+                stream.write(log)
+        if extra is not None:
+            extra(case_root)
+    return setup
 
 
 def make_dir(case_root, name):
@@ -175,6 +322,75 @@ def make_dir(case_root, name):
 def make_file(case_root, name):
     with open(os.path.join(case_root, name), "w", encoding="utf-8") as stream:
         stream.write("x")
+
+
+def set_mtime(path, sec, nsec=0, follow_symlinks=True):
+    stamp = sec * 1_000_000_000 + nsec
+    os.utime(path, ns=(stamp, stamp), follow_symlinks=follow_symlinks)
+
+
+def write_fixture_file(path, content, mode, sec, nsec=0):
+    with open(path, "wb") as stream:
+        stream.write(content)
+    os.chmod(path, mode)
+    set_mtime(path, sec, nsec)
+
+
+def setup_overlay_mini(case_root, root, repo):
+    src = os.path.join(case_root, "src")
+    os.makedirs(src, exist_ok=True)
+    write_fixture_file(os.path.join(src, "mini.txt"), b"m", 0o644, 1700000000)
+    os.chmod(src, 0o755)
+    set_mtime(src, 1700000000)
+
+
+def setup_overlay_tree(case_root, root, repo):
+    src = os.path.join(case_root, "src")
+    sub = os.path.join(src, "sub")
+    emptydir = os.path.join(src, "emptydir")
+    os.makedirs(sub, exist_ok=True)
+    os.makedirs(emptydir, exist_ok=True)
+    long_name = "n" * 105
+    write_fixture_file(os.path.join(src, "alpha.txt"), b"alpha\n", 0o644, 1700000001, 0)
+    write_fixture_file(os.path.join(src, "bin.dat"), b"B" * 600, 0o755, 1700000003, 1)
+    write_fixture_file(os.path.join(src, "empty"), b"", 0o600, 1700000002, 500000000)
+    write_fixture_file(os.path.join(sub, "deep.txt"), b"deep\n", 0o640, 1700000005, 999999999)
+    write_fixture_file(os.path.join(sub, long_name), b"long\n", 0o600, 1700000007, 42)
+    link = os.path.join(src, "link")
+    os.symlink("alpha.txt", link)
+    set_mtime(link, 1700000008, 123, follow_symlinks=False)
+    longlink = os.path.join(src, "longlink")
+    os.symlink("t" * 110, longlink)
+    set_mtime(longlink, 1700000009, 0, follow_symlinks=False)
+    for directory, mode, sec, nsec in ((emptydir, 0o700, 1700000006, 0),
+                                       (sub, 0o750, 1700000004, 0),
+                                       (src, 0o755, 1700000100, 123456789)):
+        os.chmod(directory, mode)
+        set_mtime(directory, sec, nsec)
+
+
+def setup_overlay_fifo(case_root, root, repo):
+    setup_overlay_mini(case_root, root, repo)
+    os.mkfifo(os.path.join(case_root, "src", "a-fifo"))
+
+
+def setup_overlay_socket(case_root, root, repo):
+    setup_overlay_mini(case_root, root, repo)
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind(os.path.join(case_root, "src", "sock"))
+    sock.close()
+
+
+def overlay_script(project, kinds=(), folders='{"folders":[]}', down=None):
+    script = [{"argv": ["project"], "stdout": project}]
+    for name, kind in kinds:
+        script.append({"argv": ["project", "-project", name],
+                       "stdout": "" if kind is None else "kind=" + kind + "\n"})
+    if folders is not None:
+        script.append({"argv": ["folder", "-op", "ls", "-json"], "stdout": folders})
+    if down is not None:
+        script.append(down)
+    return script
 
 
 def setup_records(*records):
@@ -275,7 +491,152 @@ CASE_CONFIG = {
     "git-create-up-refused": {"script": [{"prefix": ["up"], "exit": 3, "error": "bad project", "request": "r3"}]},
     "git-create-not-repo": {"setup": lambda c, r, p: make_dir(c, "plain"), "script": []},
     "git-create-runtime-blocked": {"setup": lambda c, r, p: make_file(c, "run"), "script": []},
+    "overlay-rm-name-49-absent": {"script": [{"argv": ["project"], "stdout": ""}]},
+    "overlay-rm-absent": {"script": [{"argv": ["project"], "stdout": "volb\n"}]},
+    "overlay-rm-git-kind": {"script": overlay_script("vola\n", (("vola", "git"),), folders=None)},
+    "overlay-rm-referenced-container": {
+        "setup": setup_records(("c1", "vola", "folder-123")),
+        "script": overlay_script("vola\n", (("vola", "overlay"),),
+                                 folders_json(("folder-123", "vola")))},
+    "overlay-rm-referenced-nocontainer": {
+        "script": overlay_script("vola\n", (("vola", "overlay"),),
+                                 folders_json(("folder-123", "vola")))},
+    "overlay-rm-referenced-two": {
+        "setup": setup_records(("c2", "vola", "folder-2"), ("c1", "vola", "folder-1")),
+        "script": overlay_script("vola\n", (("vola", "overlay"),),
+                                 folders_json(("folder-2", "vola"), ("folder-1", "vola")))},
+    "overlay-rm-state-invalid": {
+        "setup": lambda c, r, p: (write_workspace_record(c, "c9", []),
+                                  open(os.path.join(c, "state", "overlayfs-pipeline", "workspaces", "c9.json"), "w").write("{bad")),
+        "script": overlay_script("vola\n", (("vola", "overlay"),),
+                                 folders_json(("folder-1", "vola")))},
+    "overlay-rm-other-project": {
+        "script": overlay_script("vola\n", (("vola", "overlay"),), folders_json(("folder-1", "other")),
+                                 down={"argv": ["down", "-project", "vola", "-purge"],
+                                       "stdout": "project vola is purged\n"})},
+    "overlay-rm-remove": {
+        "script": overlay_script("vola\nvolb\n", (("vola", "overlay"), ("volb", "git")),
+                                 down={"argv": ["down", "-project", "vola", "-purge"],
+                                       "stdout": "project vola is purged: 2 snapshots released, base tar deleted\n"})},
+    "overlay-rm-down-fails": {
+        "script": overlay_script("vola\n", (("vola", "overlay"),),
+                                 down={"argv": ["down", "-project", "vola", "-purge"], "exit": 1,
+                                       "stdout": "cannot purge\n"})},
+    "overlay-rm-down-refused": {
+        "script": overlay_script("vola\n", (("vola", "overlay"),),
+                                 down={"argv": ["down", "-project", "vola", "-purge"], "exit": 2,
+                                       "error": "project vola belongs to uid 1000, not to the caller 4242",
+                                       "request": "r2"})},
+    "overlay-create-missing-root": {"env": {"WORKSPACE_GIT_ROOT": None}},
+    "overlay-create-dir-file": {"setup": lambda c, r, p: make_file(c, "plainfile")},
+    "overlay-create-runtime-blocked": {"setup": lambda c, r, p: (setup_overlay_mini(c, r, p), make_file(c, "run"))},
+    "overlay-create-tmp-missing": {"env": {"TMPDIR": "ROOT/no-tmp"}, "setup": setup_overlay_mini},
+    "overlay-create-fifo": {"setup": setup_overlay_fifo},
+    "overlay-create-socket": {"setup": setup_overlay_socket},
+    "overlay-create-ok": {"setup": setup_overlay_tree,
+                          "script": [{"prefix": ["up"], "exit": 0, "stdout": "project v is up\n"}]},
+    "overlay-create-ok-equals": {"setup": setup_overlay_mini},
+    "overlay-create-root-first": {"setup": setup_overlay_mini},
+    "overlay-create-relative": {"setup": setup_overlay_mini, "cwd": "case"},
+    "overlay-create-name-48": {"setup": setup_overlay_mini},
+    "overlay-create-up-fails": {"setup": setup_overlay_mini,
+                                "script": [{"prefix": ["up"], "exit": 7, "stdout": "up says no\n"}]},
+    "overlay-create-up-refused": {"setup": setup_overlay_mini,
+                                  "script": [{"prefix": ["up"], "exit": 3, "error": "bad project", "request": "r3"}]},
+    "overlay-ls-basic": {"script": overlay_script(
+        "zvol\navol\ngvol\n", (("zvol", "overlay"), ("avol", "overlay"), ("gvol", "git")),
+        folders_json(("folder-2", "avol"), ("folder-1", "avol"), ("folder-3", "zvol")))},
+    "overlay-ls-empty": {"script": overlay_script("")},
+    "overlay-ls-trim": {"script": overlay_script(
+        "  vola  \n\n\tvolb\n", (("vola", "overlay"), ("volb", "overlay")))},
+    "overlay-ls-kind-error": {"script": [
+        {"argv": ["project"], "stdout": "vola\nvolb\n"},
+        {"argv": ["project", "-project", "vola"], "exit": 1, "stdout": "boom\n"},
+        {"argv": ["project", "-project", "volb"], "stdout": "kind=overlay\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": '{"folders":[]}'},
+    ]},
+    "overlay-ls-project-fails": {"script": [{"argv": ["project"], "exit": 1, "stdout": "boom\n"}]},
+    "overlay-ls-project-refused": {"script": [{"argv": ["project"], "exit": 3, "error": "nope", "request": "r1"}]},
+    "overlay-ls-folder-fails": {"script": [
+        {"argv": ["project"], "stdout": ""},
+        {"argv": ["folder", "-op", "ls", "-json"], "exit": 2, "stdout": "bad\n"},
+    ]},
+    "overlay-ls-folder-bad-json": {"script": [
+        {"argv": ["project"], "stdout": ""},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": "{"},
+    ]},
+    "logs-other-uid": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", os.getuid() + 1, "overlayfs-workspace-c1.service")],
+        log=b"another-caller's-output\n")},
+    "logs-output-failed": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "failed")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"container-c1-started\nline two\n")},
+    "logs-output-short": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"short-output\n")},
+    "logs-output-large": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"".join(("line-%03d\n" % index).encode() for index in range(400)))},
+    "logs-empty-log": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "inactive")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"")},
+    "logs-missing-log": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")])},
+    "logs-log-unreadable": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"secret-output\n",
+        extra=lambda case_root: os.chmod(
+            os.path.join(case_root, "run", "overlayfs-workspace", "c1.log"), 0))},
+    "logs-unit-active": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"active-log\n")},
+    "logs-unit-partial": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "partial")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"partial-log\n")},
+    "logs-unit-noactive": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "noactive")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"noactive-log\n")},
+    "logs-unit-error": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "error")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"error-log\n")},
+    "logs-unit-error-notfound": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "error-notfound")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        log=b"notfound-log\n")},
+    "logs-unit-unknown": {"setup": logs_setup(
+        units=[],
+        records=[("k1", None, "overlayfs-workspace-k1.service")],
+        log=b"output-without-a-unit\n", log_name="k1")},
+    "logs-record-invalid": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        extra=lambda case_root: open(
+            os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "c1.json"), "w").write(
+                "{\"uid\":\"x\"}"))},
+    "logs-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
+    "logs-runtime-blocked": {"setup": logs_setup(
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        extra=lambda case_root: make_file(case_root, "run"))},
+    "logs-no-systemctl": {
+        "env": {"PATH": "ROOT/tmp"},
+        "setup": logs_setup(
+            records=[("c1", None, "overlayfs-workspace-c1.service")],
+            log=b"log-before-unit\n")},
 }
+for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
+              "overlay-create-name-48"):
+    CASE_CONFIG.setdefault(_name, {}).setdefault("script", [{"prefix": ["up"], "exit": 0}])
 for _name in ("git-create-ok", "git-create-ok-equals", "git-create-ok-flag-last", "git-create-trailing-slash",
               "git-create-ok-env", "git-create-dot-dir", "git-create-up-fails", "git-create-up-refused",
               "git-create-runtime-blocked"):
@@ -287,7 +648,7 @@ def normalize(text, root=None, case_root=None):
         text = text.replace(case_root, "CASE")
     if root:
         text = text.replace(root, "ROOT")
-    text = re.sub(r"(/git-[^/\s]+-)[0-9]+(\.yml)", r"\1PID\2", text)
+    text = re.sub(r"(/(?:git|overlay)-[^/\s]+-)[0-9]+(\.yml)", r"\1PID\2", text)
     text = re.sub(r"time=[^ ]+", "time=TIME", text)
     text = re.sub(r"(?:request|invocation)=[0-9a-f]+", lambda m: m.group(0).split("=")[0] + "=ID", text)
     text = re.sub(r"pid=[0-9]+", "pid=PID", text)
@@ -430,24 +791,27 @@ def run_case(program, cpp, name, args, root, repo, env):
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(path)
     listener.listen(8)
-    git_case = name.startswith("git-")
+    local_case = name.startswith("git-") or name.startswith("overlay-") or name.startswith("logs-")
+    logs_case = name.startswith("logs-")
     config = CASE_CONFIG.get(name, {})
     case_root = os.path.join(root, "cases", name)
     os.makedirs(case_root, exist_ok=True)
     os.makedirs(os.path.join(case_root, "tmp"), exist_ok=True)
     execution_env = {**env, "BUILD_SNAPSHOTTER_CONTROL": path}
-    if git_case:
+    if local_case:
         execution_env.update({"TMPDIR": os.path.join(case_root, "tmp"),
                               "XDG_STATE_HOME": os.path.join(case_root, "state"),
                               "XDG_RUNTIME_DIR": os.path.join(case_root, "run")})
+    if logs_case:
+        execution_env["PATH"] = os.path.join(case_root, "bin") + os.pathsep + execution_env["PATH"]
     for key, value in config.get("env", {}).items():
         if value is None:
             execution_env.pop(key, None)
         else:
-            execution_env[key] = value.replace("ROOT", case_root) if git_case else value
+            execution_env[key] = value.replace("ROOT", case_root) if local_case else value
     if "setup" in config:
         config["setup"](case_root, root, repo)
-    resolved_args = [item.replace("ROOT", case_root) for item in args] if git_case else args
+    resolved_args = [item.replace("ROOT", case_root) for item in args] if local_case else args
     with open(os.path.join(root, "project.yml"), "wb") as project:
         project.write(b"project: alpha\n")
     command = [program]
@@ -465,7 +829,7 @@ def run_case(program, cpp, name, args, root, repo, env):
 
         def receive():
             while True:
-                got = handle_request(listener, root, case_root if git_case else None, script)
+                got = handle_request(listener, root, case_root if local_case else None, script)
                 if got is None:
                     break
                 received.append(got)
@@ -493,16 +857,23 @@ def run_case(program, cpp, name, args, root, repo, env):
         payloads = [] if final is None else final["payloads"]
         observed = {"exit": process.returncode,
                     "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape"), root,
-                                        case_root if git_case else None),
+                                        case_root if local_case else None),
                     "stderr": normalize(stderr.decode("utf-8", errors="surrogateescape"), root,
-                                        case_root if git_case else None),
+                                        case_root if local_case else None),
                     "request": request}
-        if project or git_case:
+        if project or local_case:
             observed["payloads"] = payloads
-        if git_case:
+        if local_case:
             observed["requests"] = [normalize_request(item["line"].decode("utf-8", errors="surrogateescape"))
                                     for item in received]
             observed["disk"] = disk_snapshot(case_root)
+        if logs_case:
+            call_log = os.path.join(case_root, "bin", "systemctl.log")
+            text = ""
+            if os.path.exists(call_log):
+                with open(call_log, "rb") as stream:
+                    text = stream.read().decode("utf-8", errors="surrogateescape")
+            observed["systemctl"] = normalize(text, root, case_root)
         return observed
     finally:
         listener.close()
