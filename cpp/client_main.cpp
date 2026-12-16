@@ -6,12 +6,17 @@
 // dial_control is exit 2 and does not connect.
 
 #include "core/control_client.hpp"
+#include "core/git_source.hpp"
+#include "core/goflag.hpp"
+#include "core/modules.hpp"
 #include "core/path_util.hpp"
 #include "core/workspace_cache.hpp"
 
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -51,9 +56,12 @@ bool request_id(const std::string &arg) {
     return true;
 }
 
-void report_workspace_error(std::string message, int exit_code) {
+int workspace_error_exit = 2;
+
+void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
+    workspace_error_exit = exit_code;
     const std::string invocation = ws::control::new_request_id();
-    std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", "workspace"},
+    std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", std::string(op)},
         {"request", invocation}, {"invocation", invocation}, {"pid", std::to_string(::getpid())},
         {"exit", std::to_string(exit_code)}}).c_str(), stderr);
 }
@@ -143,10 +151,309 @@ void rewrite_client_argv(std::vector<std::string> &argv) {
     argv = std::move(rewritten);
 }
 
+bool flag_before(const std::vector<std::string> &args, std::string_view name) {
+    for (const std::string &arg : args) {
+        if (arg == "--") {
+            return false;
+        }
+        const std::size_t first = arg.find_first_not_of('-');
+        const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
+        if (bare != arg && (bare == name || (bare.starts_with(name) && bare.size() > name.size() && bare[name.size()] == '='))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> tail(const std::vector<std::string> &argv) {
+    return {argv.begin() + 1, argv.end()};
+}
+
+bool full_hex_object_id(const std::string &value) {
+    if (value.size() != 40) {
+        return false;
+    }
+    for (const char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string git_commit(const std::string &revision) {
+    int pipefd[2] = {-1, -1};
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+        return {};
+    }
+    const pid_t child = ::fork();
+    if (child == 0) {
+        if (::setsid() < 0) ::_exit(127);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        ::execlp("git", "git", "rev-parse", "--verify", (revision + "^{commit}").c_str(), nullptr);
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    std::string output;
+    char buf[128];
+    for (ssize_t n; (n = ::read(pipefd[0], buf, sizeof buf)) > 0;) {
+        output.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    if (child < 0 || ::waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || output.size() != 41 || output.back() != '\n') {
+        return {};
+    }
+    output.pop_back();
+    return output;
+}
+
+
+int spool_bytes(std::string_view bytes, std::string_view name, std::string &error) {
+    const char *tmpdir = std::getenv("TMPDIR");
+    const std::string dir = tmpdir == nullptr ? "/tmp" : tmpdir;
+    const int fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        error = "client: spool " + std::string(name) + " in " + dir + " (TMPDIR): open an unnamed file (O_TMPFILE): " + std::strerror(errno);
+        return -1;
+    }
+    if (::write(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) || ::lseek(fd, 0, SEEK_SET) < 0) {
+        const int saved = errno;
+        ::close(fd);
+        error = "client: spool " + std::string(name) + " in " + dir + " (TMPDIR): " + std::strerror(saved);
+        return -1;
+    }
+    return fd;
+}
+
+// Go's flag.FlagSet.Parse writes the failure itself (the error line, or only
+// the defaults for ErrHelp) before the caller's usageError is logged.
+std::string flag_failure_output(const ws::goflag::FlagSet &flags) {
+    return flags.help() ? flags.PrintDefaults() : flags.error() + "\n" + flags.PrintDefaults();
+}
+
+bool workspace_frontend(ws::control::Call &request) {
+    const std::string &command = request.argv.front();
+    const std::vector<std::string> args = tail(request.argv);
+    if (command == "service-logs") {
+        request.argv.front() = "logs";
+    } else if (command == "sweep") {
+        if (flag_before(args, "apply")) {
+            report_workspace_error("sweep -apply is the service's: it runs on the daemon's own machine "
+                                   "(`workspaced sweep -config FILE -apply`); this program prints the plan", 2);
+            return false;
+        }
+    } else if (command == "folder") {
+        const std::string usage = "usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]";
+        if (args.empty() || (args[0] != "create" && args[0] != "release" && args[0] != "ls" && args[0] != "status" && args[0] != "rechain" && args[0] != "lease" && args[0] != "unlease")) {
+            report_workspace_error(usage, 2, "folder");
+            return false;
+        }
+        const std::string op = args[0];
+        ws::goflag::FlagSet flags("folder " + op, ws::goflag::ErrorHandling::ContinueOnError);
+        flags.String("project", "", "project name (create)");
+        flags.String("name", "", "folder id (create; default: a generated one)");
+        flags.String("base", "", "base commit: a revision of the repository in the current directory (create, rechain)");
+        flags.Bool("json", false, "print one JSON object");
+        flags.Int("pid", static_cast<int>(::getppid()), "holder process (lease, unlease; default: the caller's parent)");
+        flags.String("label", "", "holder label (lease)");
+        std::vector<std::string> rest = tail(args);
+        std::vector<std::string> positional;
+        while (!rest.empty()) {
+            if (!flags.Parse(rest)) {
+                const std::string text = flag_failure_output(flags);
+                std::fwrite(text.data(), 1, text.size(), stderr);
+                report_workspace_error(flags.error(), 2, "folder");
+                return false;
+            }
+            rest = flags.args();
+            if (!rest.empty()) {
+                positional.push_back(rest.front());
+                rest.erase(rest.begin());
+            }
+        }
+        std::string project = flags.StringValue("project");
+        std::string name = flags.StringValue("name");
+        const std::string base = flags.StringValue("base");
+        const std::string label = flags.StringValue("label");
+        const int64_t pid = flags.Int64Value("pid");
+        const bool as_json = flags.BoolValue("json");
+        request.argv = {"folder", "-op", op};
+        if (op == "create") {
+            if (project.empty() || !positional.empty()) { report_workspace_error("folder create --project P [--name N] [--base REV] [--json]", 2, "folder"); return false; }
+            if (name.empty()) name = project + "-" + ws::control::new_request_id().substr(0, 8);
+            request.argv.insert(request.argv.end(), {"-project", project, "-id", name});
+        } else if (op == "ls") {
+            if (!positional.empty()) { report_workspace_error("folder ls takes no arguments", 2, "folder"); return false; }
+        } else {
+            if (positional.size() != 1) { report_workspace_error("folder " + op + " takes one folder id", 2, "folder"); return false; }
+            request.argv.insert(request.argv.end(), {"-id", positional[0]});
+            if (op == "lease" || op == "unlease") {
+                request.argv.insert(request.argv.end(), {"-pid", std::to_string(pid)});
+                if (!label.empty()) request.argv.insert(request.argv.end(), {"-label", label});
+            }
+        }
+        if (!base.empty() && op == "rechain") {
+            std::string commit = git_commit(base);
+            if (commit.empty() && full_hex_object_id(base)) commit = base;
+            if (commit.empty()) {
+                report_workspace_error("git rev-parse --verify " + base + "^{commit}: exit status 128", 128, "folder");
+                return false;
+            }
+            request.argv.insert(request.argv.end(), {"-base", commit});
+        }
+        if (!base.empty() && op == "create") {
+            int project_pipe[2];
+            if (::pipe2(project_pipe, O_CLOEXEC) != 0) { report_workspace_error("client: capture project: pipe: " + ws::go_errno_text(errno), 1, "folder"); return false; }
+            ws::control::Call project_request;
+            project_request.argv = {"project", "-project", project};
+            project_request.quiet = true;
+            project_request.stdout_fd = project_pipe[1];
+            const ws::control::Outcome project_reply = ws::control::call(project_request);
+            ::close(project_pipe[1]);
+            std::string text;
+            char buffer[4096];
+            for (ssize_t n; (n = ::read(project_pipe[0], buffer, sizeof buffer)) > 0;) text.append(buffer, static_cast<std::size_t>(n));
+            ::close(project_pipe[0]);
+            if (!project_reply.replied || project_reply.exit_code != 0) return false;
+            std::string repo, ref;
+            for (std::size_t at = 0; at < text.size();) {
+                const std::size_t nl = text.find('\n', at);
+                const std::string_view line(text.data() + at, (nl == std::string::npos ? text.size() : nl) - at);
+                if (line.starts_with("repo=")) repo = line.substr(5);
+                if (line.starts_with("ref=")) ref = line.substr(4);
+                if (nl == std::string::npos) break;
+                at = nl + 1;
+            }
+            if (repo.empty() || ref.empty()) {
+                report_workspace_error("client: project " + project + " did not name its repository and ref (got " + ws::go_quote(text) + ")", 1, "folder");
+                return false;
+            }
+            const std::string commit = git_commit(base);
+            if (commit.empty()) {
+                report_workspace_error("git rev-parse --verify " + base + "^{commit}: exit status 128", 128, "folder");
+                return false;
+            }
+            const ws::GitCaptured listed = ws::git_capture({"-c", "safe.directory=" + repo, "ls-remote", repo, ref});
+            if (listed.code != 0) return false;
+            const std::size_t tab = listed.out.find('\t');
+            const std::string published = listed.out.substr(0, tab);
+            if (!full_hex_object_id(published)) {
+                report_workspace_error("client: the canonical repository has no " + ref + " (ls-remote printed " + ws::go_quote(listed.out) + ")", 1, "folder");
+                return false;
+            }
+            const ws::GitCaptured fetched = ws::git_capture({"-c", "safe.directory=" + repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", repo, ref});
+            if (fetched.code != 0) return false;
+            const ws::GitCaptured known = ws::git_capture({"cat-file", "-e", published + "^{commit}"});
+            std::string revs = commit + "\n";
+            if (known.code == 0) revs += "^" + published + "\n";
+            const ws::GitCaptured parent = ws::git_capture({"rev-parse", "--verify", "--quiet", commit + "^"});
+            const ws::GitCaptured packed = ws::git_capture({"pack-objects", "--stdout", "--revs", "--thin", "-q"}, revs);
+            std::string error;
+            const int objects = packed.code == 0 ? spool_bytes(packed.out, "objects", error) : -1;
+            const auto modules = objects >= 0 ? ws::module_packs(".", commit, parent.code == 0 ? parent.out.substr(0, parent.out.find('\n')) : "")
+                                              : std::expected<std::string, ws::IoError>(std::unexpected(ws::IoError{EINVAL, error}));
+            if (!modules) error = modules.error().to_string();
+            if (objects < 0 || !modules) {
+                if (objects >= 0) ::close(objects);
+                report_workspace_error(error, 1, "folder");
+                return false;
+            }
+            request.argv.insert(request.argv.end(), {"-base", commit, "-objects-fd", "3"});
+            request.extra_fds.push_back(objects);
+        }
+        if (as_json) request.argv.push_back("-json");
+    } else if (command == "up") {
+        if (!flag_before(args, "name")) {
+            ws::goflag::FlagSet flags("up", ws::goflag::ErrorHandling::ContinueOnError);
+            flags.String("f", "overlayfs-pipeline.yml", "project file");
+            flags.String("source", "", "repository whose HEAD becomes the source of a new project, or fast-forwards an existing one");
+            flags.String("dir", "", "directory for the project file's relative paths (default: the working directory)");
+            if (!flags.Parse(args)) {
+                const std::string text = flag_failure_output(flags);
+                std::fwrite(text.data(), 1, text.size(), stderr);
+                report_workspace_error(flags.error(), 2, "up");
+                return false;
+            }
+            const std::string file = flags.StringValue("f");
+            const std::string source = flags.StringValue("source");
+            const std::string dir = flags.StringValue("dir");
+            const auto local = [&](const std::string &path) {
+                return !dir.empty() && !path.starts_with('/') ? ws::clean_path(dir + "/" + path) : path;
+            };
+            const int fd = ::open(local(file).c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                report_workspace_error("client: read project file: open " + local(file) + ": " + ws::go_errno_text(errno), 1, "up");
+                return false;
+            }
+            request.argv = {"up", "-file-fd", "3"};
+            request.extra_fds.push_back(fd);
+            if (!source.empty()) {
+                const std::string source_dir = local(source);
+                const ws::GitCaptured resolved = ws::git_capture({"-C", source_dir, "rev-parse", "--verify", "HEAD^{commit}"});
+                if (resolved.code != 0) {
+                    ::close(fd);
+                    request.extra_fds.clear();
+                    std::fputs(resolved.err.c_str(), stderr);
+                    report_workspace_error("git rev-parse --verify HEAD^{commit}: exit status " + std::to_string(resolved.code), resolved.code, "up");
+                    return false;
+                }
+                const std::string tip = resolved.out.substr(0, resolved.out.find('\n'));
+                const ws::GitCaptured packed = ws::git_capture({"-C", source_dir, "pack-objects", "--stdout", "--revs", "--thin", "-q"}, tip + "\n");
+                std::string error;
+                const int objects = packed.code == 0 ? spool_bytes(packed.out, "objects", error) : -1;
+                if (packed.code != 0) error = "client: prepare objects: exit status " + std::to_string(packed.code);
+                const auto packed_modules = objects >= 0 ? ws::module_packs(source_dir, tip, "")
+                                                         : std::expected<std::string, ws::IoError>(std::unexpected(ws::IoError{EINVAL, error}));
+                const int modules = packed_modules ? spool_bytes(*packed_modules, "modules", error) : -1;
+                if (!packed_modules) error = packed_modules.error().to_string();
+                if (objects < 0 || modules < 0) {
+                    if (objects >= 0) ::close(objects);
+                    ::close(fd);
+                    request.extra_fds.clear();
+                    report_workspace_error(error, 1);
+                    return false;
+                }
+                request.argv.insert(request.argv.end(), {"-objects-fd", "4", "-modules-fd", "5", "-tip", tip});
+                request.extra_fds.push_back(objects);
+                request.extra_fds.push_back(modules);
+            }
+        } else {
+            ws::goflag::FlagSet flags("workspace up", ws::goflag::ErrorHandling::ContinueOnError);
+            flags.String("f", "", "the container file");
+            flags.String("name", "", "the container's name");
+            flags.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)");
+            if (!flags.Parse(args)) {
+                const std::string text = flag_failure_output(flags);
+                std::fwrite(text.data(), 1, text.size(), stderr);
+                report_workspace_error(flags.error(), 2);
+                return false;
+            }
+            report_workspace_error("workspace up container route is excluded from this control-client slice", 2);
+            return false;
+        }
+    } else if (command == "agent" || command == "git" || command == "overlay" || command == "run-container" ||
+               command == "ps" || command == "down" || command == "rm" || command == "logs") {
+        // Local container front-end words (tests/WSCLI-PLAN.md items 9-11, 14, 16-19)
+        // are excluded from this control-client slice; say so rather than claim
+        // the word does not exist.
+        report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);
+        return false;
+    } else if (command != "cache" && command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
+        report_workspace_error("unknown workspace command " + ws::go_quote(command), 2);
+        return false;
+    }
+    rewrite_client_argv(request.argv);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     ws::control::Call request;
+    bool explicit_workspace_program = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--") {
@@ -163,6 +470,7 @@ int main(int argc, char **argv) {
             const std::string name = need(i, argc, argv, "--program");
             if (name == "workspace") {
                 request.program = ws::control::Program::Workspace;
+                explicit_workspace_program = true;
             } else if (name == "workspaced") {
                 request.program = ws::control::Program::Workspaced;
             } else {
@@ -198,7 +506,9 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    rewrite_client_argv(request.argv);
+    if (!explicit_workspace_program) {
+        rewrite_client_argv(request.argv);
+    }
     if (request.program == ws::control::Program::Workspace) {
         if (request.argv.empty()) {
             std::fputs(kWorkspaceUsage.data(), stderr);
@@ -213,9 +523,12 @@ int main(int argc, char **argv) {
             report_workspace_error("workspace runs with the caller's own, ordinary credentials", 2);
             return 2;
         }
-        if (request.argv[0] == "cache") {
-            return workspace_cache_command(request.argv);
+        if (explicit_workspace_program && !workspace_frontend(request)) {
+            return workspace_error_exit;
         }
+    }
+    if (request.program == ws::control::Program::Workspace && !request.argv.empty() && request.argv[0] == "cache") {
+        return workspace_cache_command(request.argv);
     }
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {

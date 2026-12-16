@@ -1,0 +1,115 @@
+# WSCLI front-end port plan
+
+## Scope and oracle
+
+This slice ports Go's user-facing `workspace` front end from
+`cmd/workspace/main.go`, `internal/engine/workspace_command.go`, and
+`internal/engine/project.go:client`.  The oracle is a freshly built Go
+`cmd/workspace` binary, never an inferred C++ behavior.
+
+Each implemented step adds a recording Unix control socket and a checked-in
+Go-recorded golden.  For every listed client route, the test runs Go and
+`wscore_client` with identical workspace arguments against fresh recorder
+instances and compares exact control request bytes, stdout, stderr, and exit
+status.  The recorder's socket is test-owned and is never `/run` or a real
+service socket.  A non-client route has no control bytes; its golden records
+that absence together with stdout, stderr, and exit status.
+
+The current `wscore_client` is a control-call harness: its workspace invocation
+is `wscore_client --program workspace -- <workspace args>`.  Its existing
+`rewrite_client_argv` is not a completed front-end dispatcher.
+
+## Go branch inventory and C++ status
+
+1. **Empty argument vector** — **Ported and Go-recorded.** Go writes
+   `workspaceUsage` to stderr and returns the `no workspace command given`
+   usage error; the C++ front end matches the recorded stdout, stderr, exit,
+   and absence of a control request.
+2. **`-h`, `--help`, or `help`** — **Ported and Go-recorded.** Go writes only
+   `workspaceUsage` to stdout, exits zero, and opens no control socket; C++
+   matches the oracle.
+3. **First-argument validation (`workspaceArg(args, 0)`)** — **Completed as an
+   unreachable Go guard.** The empty-argument case covers it; C++ deliberately
+   adds no separate mechanism.
+4. **Root or changed-effective-UID refusal** — **Ported and Go-recorded.**
+   `unshare -r` supplies an isolated effective root without changing the host;
+   both front ends return Go's credential usage error before opening the
+   recorder socket. No test-only product hook was added.
+5. **Client words: `folder`, `status`, `explain`, `config`, `list`, `head`** —
+   **Ported and Go-recorded.** The recorder covers each generic word and the
+   distinct Go `folderClient` forms; matching includes exact request bytes,
+   stdout, stderr, exit status, and descriptors.
+6. **`service-logs`** — Go calls `client("logs", tail)`, preserving the
+   container meaning of `logs`.  **Ported and Go-recorded**: the front end
+   dispatches the alias before the generic relay; `service-logs` with a request
+   id, project positional, and flags is byte-equal to Go's `logs` request.
+7. **`sweep` with `-apply` before a `--` separator** — **Ported and
+   Go-recorded.** C++ makes Go's local refusal and sends no request; the oracle
+   includes both an ordinary `-apply` refusal and `-- -apply`, which relays.
+8. **`sweep` without that refusal** — **Ported and Go-recorded.** C++ sends
+   `sweep` and its tail unchanged.
+9. **`agent`** — **Excluded local front-end command: separate agent transport.** Go calls the separate
+   agent socket client, not the control socket.  This slice excludes that
+   transport, and routing it to the control recorder would invent a Go-absent
+   mechanism.
+10. **`git`** — **Excluded local front-end command: local git subcommands need workspace state and
+    source import, not a control-client route.** Go calls `workspaceGitMain`;
+    this slice records only front-end control transport and excludes git
+    subcommands.
+11. **`overlay`** — **Excluded local front-end command: local overlay subcommands create and transmit
+    a tar source descriptor.** Go calls `workspaceOverlayMain`; this slice does
+    not add container/base creation beyond the existing tar writer and therefore
+    excludes overlay subcommands.
+12. **`up` with no `-name` before `--`** — **Ported and Go-recorded.** C++
+    follows Go's separate `clientUp` route; the recorder compares the project
+    source descriptor and the nested-module descriptors byte for byte.
+13. **`up` with `-name` before `--`** — **Excluded local front-end command.**
+    Go calls `workspaceUpArgs`; it is not server-dependent and this slice does
+    not run or emulate the container runtime. The control client rejects this
+    route locally, and its `-h` parse refusal is Go-recorded.
+14. **`run-container`** — **Excluded local front-end command: container bridge requires its FIFO,
+    workspace record, leases, and bwrap runtime.** Go calls
+    `workspaceBridgeArgs`; no stand-in control socket can establish this local
+    runtime behavior, and this slice must not start containers.
+15. **`cache`** — **Done.** The C++ front end performs Go's local cache
+    registration and removal; the recorded golden covers no-argument, help,
+    create-help, and unknown-subcommand refusals without control traffic.
+16. **`ps`** — **Excluded local front-end command: local container listing.** Go validates no tail and
+    calls `workspacePs`; this slice excludes container commands.
+17. **`down`** — **Excluded local front-end command: local container stop.** Go requires one container
+    name and calls `workspaceDown`; this slice excludes container commands.
+    The daemon `client()` positional rewrite remains covered separately below.
+18. **`rm`** — **Excluded local front-end command: container removal requires workspace record,
+    systemd unit state, and folder release operations.** Go calls
+    `workspaceRmArgs`; this slice does not run or emulate container lifecycle
+    commands.
+19. **`logs`** — **Excluded local front-end command: local container logs.** Go calls
+    `workspaceLogsArgs`; this remains distinct from the completed
+    `service-logs` alias and is excluded with container commands.
+20. **Unknown top-level word** — **Ported and Go-recorded.** Both programs
+    return Go's usage error without opening a control socket.
+21. **`client()` special routes: `folder` and `up`** — **Ported and
+    Go-recorded.** `folderClient` cases are in item 5 and `clientUp`, including
+    its descriptors, is in item 12; neither falls back to the generic relay.
+22. **`client()` argv rewrites and generic relay** — **Ported and
+    Go-recorded.** The recorder proves positive and refusal cases for
+    `config` and `service-logs` (the `down`/`logs` words are excluded local
+    front-end commands, item 17/19; under `--program workspace` they are
+    refused before any rewrite, as Go also refuses `client("down")` from
+    `workspaceCommand`); all recorded request bytes are equal to Go.
+
+## Port order
+
+1. Add the recorder and Go goldens for all in-scope local refusal, help, and
+   client-routing cases; prove the C++ baseline differs where an item says it
+   is not equal.
+2. Port common presentation and dispatch for help, empty, credential, unknown,
+   client-word table, `service-logs`, and `sweep -apply` refusal.
+3. Port and compare the wire paths for generic client words, `service-logs`,
+   sweep plan, and the `client()` rewrite matrix.
+4. Port `up` only after its Go recorder establishes the exact `clientUp` wire
+   behavior; do not add a fallback for the container `-name` form.
+5. Run `cpp/run-tests.sh -R 'Client|Workspace|ControlClient|Flag'` in release
+   and testhooks configurations with
+   `OVERLAYFS_PIPELINE_SCRATCH=/home/marcusmae/scratch/overlayfs-pipeline` and
+   no `TMPDIR`, then commit each completed step.

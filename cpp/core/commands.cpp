@@ -4,10 +4,12 @@
 // the descriptors the client sent, and the exit code is the reply's exit.
 
 #include "core/commands.hpp"
+#include "core/goflag.hpp"
 #include "core/folder_overlay.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -453,7 +455,8 @@ bool managed_name(std::string_view name) {
 
 Walked walk_records(const EngineConfig &cfg) {
     Walked out;
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
         out.error = plugin.error();
         return out;
@@ -1309,7 +1312,8 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
         return fail_with(plugin.error());
     }
@@ -1354,7 +1358,8 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     // ps dials the store even when no project is recorded (git_source.go).
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
         return fail_with(plugin.error());
     }
@@ -3376,75 +3381,21 @@ int command_usage_error(std::string_view command, std::string_view message) {
 } // namespace
 
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
-                    const std::vector<std::string> &bools) {
-    RequestFlagSet out;
-    const auto is_defined = [&defined](const std::string &name) {
-        return std::find(defined.begin(), defined.end(), name) != defined.end();
-    };
-    const auto is_bool = [&bools](const std::string &name) {
-        return std::find(bools.begin(), bools.end(), name) != bools.end();
-    };
-    const auto parse_bool = [](std::string_view value) -> std::optional<bool> {
-        if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
-            return true;
-        }
-        if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") {
-            return false;
-        }
-        return std::nullopt;
-    };
-    std::size_t i = 0;
-    for (; i < argv.size(); ++i) {
-        const std::string &arg = argv[i];
-        if (arg == "--") {
-            ++i;
-            break;
-        }
-        if (arg.size() < 2 || arg[0] != '-' || arg == "-") {
-            break;
-        }
-        std::string name = arg.substr(1);
-        if (!name.empty() && name[0] == '-') {
-            name.erase(0, 1);
-        }
-        if (name.empty() || name[0] == '-' || name[0] == '=') {
-            out.error = "bad flag syntax: " + arg;
-            return out;
-        }
-        std::string value;
-        bool has_value = false;
-        if (const std::size_t equal = name.find('=', 1); equal != std::string::npos) {
-            value = name.substr(equal + 1);
-            name.resize(equal);
-            has_value = true;
-        }
-        if (!is_defined(name)) {
-            if (name == "h" || name == "help") {
-                out.help = true;
-                return out;
-            }
-            out.error = "flag provided but not defined: -" + name;
-            return out;
-        }
-        if (is_bool(name)) {
-            const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
-            if (!parsed) {
-                out.error = "invalid boolean value " + go_quote(value) + " for -" + name + ": parse error";
-                return out;
-            }
-            out.bools[name] = *parsed;
-            continue;
-        }
-        if (!has_value) {
-            if (i + 1 == argv.size()) {
-                out.error = "flag needs an argument: -" + name;
-                return out;
-            }
-            value = argv[++i];
-        }
-        out.values[name] = std::move(value);
+                            const std::vector<std::string> &bools) {
+    goflag::FlagSet set("request", goflag::ErrorHandling::ContinueOnError);
+    for (const std::string &name : defined) {
+        if (std::find(bools.begin(), bools.end(), name) != bools.end()) set.Bool(name, false, "");
+        else set.String(name, "", "");
     }
-    out.positional.insert(out.positional.end(), argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
+    RequestFlagSet out;
+    (void)set.Parse(argv);
+    out.error = set.error();
+    out.help = set.help();
+    out.positional = set.args();
+    for (const std::string &name : defined) {
+        if (std::find(bools.begin(), bools.end(), name) != bools.end()) out.bools[name] = set.BoolValue(name);
+        else out.values[name] = set.StringValue(name);
+    }
     return out;
 }
 
@@ -3647,6 +3598,84 @@ bool wait_maintenance(const EngineConfig &cfg, std::chrono::system_clock::time_p
 std::string go_duration(std::chrono::milliseconds duration);
 int archive_restore_error(const IoError &error);
 
+std::string run_isolation_json_impl(const EngineConfig &cfg) {
+    // Port Config.isolation() for an operator run. Project builds set
+    // OVERLAY_LAND_PROJECT and require the later minimal-root/fork-helper path.
+    const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
+        std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
+                                                                  {"writable", json::Value::boolean(writable)}};
+        if (single) fields.emplace_back("single", json::Value::boolean(true));
+        return json::Value::object(std::move(fields));
+    };
+    const auto parent_dir = [](const std::string &path) {
+        if (path.empty()) return std::string(".");
+        const std::size_t slash = path.rfind('/');
+        if (slash == std::string::npos) return std::string(".");
+        return slash == 0 ? std::string("/") : path.substr(0, slash);
+    };
+    std::vector<std::string> ro{cfg.root, cfg.state, parent_dir(cfg.socket)};
+    if (!cfg.log_file.empty()) ro.push_back(parent_dir(cfg.log_file));
+    if (!cfg.projects.empty()) ro.push_back(cfg.projects);
+    if (!cfg.control.empty() && cfg.control.front() == '/') ro.push_back(parent_dir(cfg.control));
+    std::vector<std::string> forbidden;
+    for (const std::string *dir : {&cfg.root, &cfg.state, &cfg.view, &cfg.projects}) {
+        if (!dir->empty() && *dir != ".") forbidden.push_back(*dir);
+    }
+    for (const std::string *path : {&cfg.socket, &cfg.log_file, &cfg.control}) {
+        const std::string dir = parent_dir(*path);
+        if (!path->empty() && dir != ".") forbidden.push_back(dir);
+    }
+    forbidden.insert(forbidden.end(), {"/run", "/proc", "/sys"});
+    if (!cfg.projects.empty()) {
+        std::error_code error;
+        std::vector<std::string> claims;
+        // filepath.Glob(path.Join(projects, "*.claim")) treats glob metacharacters
+        // in projects as patterns; mirror it rather than iterating the literal dir.
+        const std::filesystem::path project_path(cfg.projects);
+        const std::filesystem::path parent = project_path.parent_path();
+        const std::string pattern = project_path.filename().string();
+        for (const auto &dir : std::filesystem::directory_iterator(parent.empty() ? "." : parent, error)) {
+            if (error || !dir.is_directory(error)) continue;
+            if (::fnmatch(pattern.c_str(), dir.path().filename().c_str(), 0) != 0) continue;
+            for (const auto &entry : std::filesystem::directory_iterator(dir.path(), error)) {
+                if (error || !entry.is_regular_file(error)) continue;
+                const std::string path = entry.path().string();
+                if (path.ends_with(".claim")) claims.push_back(path);
+            }
+        }
+        std::sort(claims.begin(), claims.end()); // filepath.Glob order
+        for (const std::string &path : claims) {
+            auto data = ovl::sys::stdfs::read_to_string(path);
+            if (!data) continue;
+            auto claim = parse_claim(*data);
+            if (!claim) continue;
+            for (const std::string &dir : *claim) {
+                if (dir.starts_with(kLegacyWorktreeClaimPrefix)) continue;
+                forbidden.push_back(dir);
+                ro.push_back(dir);
+            }
+        }
+    }
+    std::sort(ro.begin(), ro.end());
+    std::vector<json::Value> covers;
+    for (const std::string &dir : ro) {
+        if (!covers.empty() && covers.back().field("dir")->str() == dir) continue;
+        bool nested = false;
+        for (const json::Value &parent : covers) {
+            const std::string &parent_dir = parent.field("dir")->str();
+            nested = nested || (dir.size() > parent_dir.size() && dir.starts_with(parent_dir) && dir[parent_dir.size()] == '/');
+        }
+        if (!nested) covers.push_back(cover_json(dir));
+    }
+    return json::Value::object({
+        {"covers", json::Value::array(std::move(covers))},
+        {"exposes", json::Value::null()},
+        {"network", json::Value::boolean(true)},
+        {"forbidden", [&] { std::vector<json::Value> values; for (const std::string &dir : forbidden) values.push_back(json::Value::string(dir)); return json::Value::array(std::move(values)); }()},
+        {"minimal_root", json::Value::boolean(false)},
+    }).dump();
+}
+
 std::expected<std::vector<SnapMount>, IoError> run_fork_mounts(std::vector<SnapMount> mounts) {
     for (SnapMount &mount : mounts) {
         if (mount.type != "overlay") continue;
@@ -3753,7 +3782,8 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     // runBuild dials the plugin once before all direct SnapshotStore calls;
     // the Go plugin itself exposes readiness only, not snapshot RPC methods.
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) return fail_with(plugin.error());
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) return fail_with(store.error().text);
@@ -3876,10 +3906,18 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                     std::pair<std::string, std::string>{"commit", commit->second}});
     WS_KILL_POINT("vfolder-prepared");
     auto forked = run_fork_mounts(*mounts);
+    // Go selects project isolation from OVERLAY_LAND_PROJECT.  This C++ slice
+    // intentionally has no pivot/fork implementation, so it must not send the
+    // operator payload and weaken a project build.
+    if (const char *project = ::getenv("OVERLAY_LAND_PROJECT"); project != nullptr && *project != '\0') {
+        return fail_with("project build isolation is not ported");
+    }
+    const std::string isolation_json = run_isolation_json(cfg);
     // Cancelled before the command started: Go's exec refuses a done context.
     const bool cancelled_before = g_run_cancelled != 0;
     int status = forked && !cancelled_before
-                     ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd(), &g_run_child)
+                     ? run_mount_worker(cfg.view, *forked, flags.positional, isolation_json, active->lease_fd(),
+                                        &g_run_child)
                      : 1;
     g_run_child = -1;
     restore_workdirs(*mounts);
@@ -4283,6 +4321,8 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 
 } // namespace
 
+std::string run_isolation_json(const EngineConfig &cfg) { return run_isolation_json_impl(cfg); }
+
 void command_failure(std::string_view message, int) { g_last_error = message; }
 
 void command_record(std::string_view message, const std::vector<Attr> &attrs) {
@@ -4419,6 +4459,40 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "project" || command == "generation") {
         early_flags = parse_flags(args, {"config", "project"}, {});
         early_usage = flag_usage(command);
+    } else if (ws::request::handles(command)) {
+        goflag::FlagSet flags(command, goflag::ErrorHandling::ContinueOnError);
+        flags.String("config", "", "pipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)");
+        if (command == "up") {
+            flags.Int("file-fd", -1, "descriptor carrying the project file (required)");
+            flags.String("kind", "", "kind of base: git (default) or overlay");
+            flags.Int("tar-fd", -1, "descriptor carrying a tar of the base's directory (up -kind overlay)");
+            flags.Int64("tar-bytes", 0, "the tar's byte count, as the client declares it (up -kind overlay)");
+            flags.String("tar-sha256", "", "the tar's sha256, as the client declares it (up -kind overlay)");
+            flags.Int("objects-fd", -1, "descriptor carrying a pack with the first published commit of a new project");
+            flags.String("tip", "", "the first published commit of a new project");
+            flags.Int("modules-fd", -1, "descriptor carrying a tar of packs of the submodule commits of the published tip");
+        } else {
+            flags.String("project", "", "project name");
+            flags.Bool("purge", false, "also delete the canonical repository and the stored file (operator only)");
+        }
+        const bool parsed = flags.Parse(args);
+        early_usage = flags.PrintDefaults();
+        early_flags.values["config"] = flags.StringValue("config");
+        early_flags.positional = flags.args();
+        early_flags.help = flags.help();
+        early_flags.error = flags.error();
+        if (parsed) {
+            early_flags.values["file-fd"] = std::to_string(flags.Int64Value("file-fd", -1));
+            early_flags.values["kind"] = flags.StringValue("kind");
+            early_flags.values["tar-fd"] = std::to_string(flags.Int64Value("tar-fd", -1));
+            early_flags.values["tar-bytes"] = std::to_string(flags.Int64Value("tar-bytes"));
+            early_flags.values["tar-sha256"] = flags.StringValue("tar-sha256");
+            early_flags.values["objects-fd"] = std::to_string(flags.Int64Value("objects-fd", -1));
+            early_flags.values["tip"] = flags.StringValue("tip");
+            early_flags.values["modules-fd"] = std::to_string(flags.Int64Value("modules-fd", -1));
+            early_flags.values["project"] = flags.StringValue("project");
+            early_flags.bools["purge"] = flags.BoolValue("purge");
+        }
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -4549,7 +4623,9 @@ int dispatch_main(int argc, char **argv) {
     // Go dials before the command switch, so these commands report an absent
     // plugin before their command-specific positional or filesystem checks.
     if (command == "sweep" || command == "remove" || command == "archive" || command == "restore") {
-        if (auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds); !plugin) {
+        if (auto plugin = dial_snapshot_plugin(cfg->socket,
+                                               cfg->readonly_plugin_timeout_seconds == 0 ? 10 : cfg->readonly_plugin_timeout_seconds);
+            !plugin) {
             g_last_error = plugin.error();
             log_error(kExitFailure);
             return kExitFailure;
@@ -4589,10 +4665,20 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "sweep") {
         code = cmd_sweep(*cfg, early_flags);
     } else if (ws::request::handles(command)) {
-        std::vector<std::string> updown_argv;
-        updown_argv.push_back(command);
-        updown_argv.insert(updown_argv.end(), args.begin(), args.end());
-        return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
+        request::UpDownFlags flags;
+        flags.command = command;
+        flags.positional = early_flags.positional;
+        flags.file_fd = std::stoll(early_flags.values["file-fd"]);
+        flags.kind = early_flags.values["kind"];
+        flags.tar_fd = std::stoll(early_flags.values["tar-fd"]);
+        flags.tar_bytes = std::stoll(early_flags.values["tar-bytes"]);
+        flags.tar_sha256 = early_flags.values["tar-sha256"];
+        flags.objects_fd = std::stoll(early_flags.values["objects-fd"]);
+        flags.tip = early_flags.values["tip"];
+        flags.modules_fd = std::stoll(early_flags.values["modules-fd"]);
+        flags.project = early_flags.values["project"];
+        flags.purge = early_flags.bools["purge"];
+        return ws::request::run_updown(flags, *cfg, static_cast<int>(cfg->line_max_bytes));
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     } else if (command == "archive") {

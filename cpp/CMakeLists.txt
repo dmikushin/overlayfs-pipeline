@@ -145,6 +145,7 @@ add_library(wscore STATIC
     "${WS_CHILD_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/json_go.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/goflag.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
@@ -158,6 +159,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_restore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/tar_writer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/project_yaml.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/space_ledger.cpp"
@@ -209,9 +211,6 @@ endif()
 
 add_executable(wscore_control "${CMAKE_CURRENT_SOURCE_DIR}/control_main.cpp")
 target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
-
-add_executable(wscore_handover "${CMAKE_CURRENT_SOURCE_DIR}/handover_main.cpp")
-target_link_libraries(wscore_handover PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_client "${CMAKE_CURRENT_SOURCE_DIR}/client_main.cpp")
 target_link_libraries(wscore_client PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
@@ -347,7 +346,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
-    "WS_HANDOVER=\"$<TARGET_FILE:wscore_handover>\""
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
@@ -411,6 +409,12 @@ add_test(NAME WorkspaceCache.Golden
         --verify "$<TARGET_FILE:wscore_client>"
         --golden "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/golden.json")
 set_tests_properties(WorkspaceCache.Golden PROPERTIES
+    ENVIRONMENT "OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+add_test(NAME Workspace.GoFrontEndGolden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/wscli_record.py"
+        --verify "$<TARGET_FILE:wscore_client>"
+        --golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/wscli-go.golden.json")
+set_tests_properties(Workspace.GoFrontEndGolden PROPERTIES
     ENVIRONMENT "OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
 add_test(NAME JsonDiff.MatchesGo
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/verify.py"

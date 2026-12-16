@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/ISOLATION/internal/engine/isolation_recorder_test.go": "/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/ISOLATION/tests/isolation/recorder_test.go"
+  }
+}
