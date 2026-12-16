@@ -589,6 +589,21 @@ private:
         if (sink_ != nullptr) {
             sink_->request_record(level, msg, all);
         }
+        std::vector<std::pair<std::string, std::string>> fields{
+            {"component", std::string(kProgramName)}, {"op", "daemon"},
+            {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())}};
+        for (const Attr &attr : all) {
+            if (attr.kind == Attr::Kind::String) {
+                fields.emplace_back(attr.key, attr.text);
+            } else if (attr.kind == Attr::Kind::Int) {
+                fields.emplace_back(attr.key, std::to_string(attr.i));
+            } else if (attr.kind == Attr::Kind::Uint) {
+                fields.emplace_back(attr.key, std::to_string(attr.u));
+            }
+        }
+        std::fputs(ws::slog_text_line(msg, fields,
+                                      level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+        std::fflush(stderr);
     }
 
     std::vector<Attr> carrier_;
@@ -1037,34 +1052,9 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
     // Consequently a gated daemon returns 75 even for garbage or no descriptors.
     if (const std::string reason = start_gate.reason(); !reason.empty()) {
-        // daemon.go handle writes both records through the daemon's text
-        // handler as well as its audit handler. RequestLog supplies the audit
-        // records; the control accept worker owns these text records before it
-        // returns the refusal to the client.
-        const std::vector<std::string> peer_words = fields_of_text(cmdline);
-        const auto text_attrs = [&](bool reply_record) {
-            std::vector<std::pair<std::string, std::string>> fields{
-                {"component", std::string(kProgramName)}, {"op", "daemon"},
-                {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())},
-                {"peer_uid", std::to_string(peer.uid)}, {"peer_pid", std::to_string(peer.pid)},
-                {"peer_cmdline.command", peer_words.empty() ? "" : peer_words.front()},
-                {"peer_cmdline.args", std::to_string(peer_words.empty() ? 0 : peer_words.size() - 1)},
-                {"peer_cmdline.ref", new_short_id()}, {"request", request_id},
-                {"daemon_pid", std::to_string(sysx::get_pid())},
-                {"argv.command", read.request.argv.empty() ? "" : read.request.argv.front()},
-                {"argv.args", std::to_string(read.request.argv.empty() ? 0 : read.request.argv.size() - 1)},
-                {"argv.ref", new_short_id()}};
-            if (reply_record) {
-                fields.emplace_back("exit", std::to_string(kExitTempfail));
-                fields.emplace_back("error", reason);
-            } else {
-                fields.emplace_back("reason", reason);
-            }
-            return fields;
-        };
-        std::fputs(ws::slog_text_line("client request refused: the daemon is not serving", text_attrs(false), "WARN").c_str(), stderr);
-        std::fputs(ws::slog_text_line("client request refused", text_attrs(true), "WARN").c_str(), stderr);
-        std::fflush(stderr);
+        // daemon.go handle writes both records through the daemon's logger,
+        // whose handler is the MultiHandler of stderr and the audit log
+        // (ops.go setupLogging). RequestLog::write is that one writer.
         log.warn("client request refused: the daemon is not serving",
                  {Attr::argv("argv", read.request.argv), Attr::str("reason", reason)});
         reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
