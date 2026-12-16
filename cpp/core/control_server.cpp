@@ -21,7 +21,9 @@
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/snapclient.hpp"
 #include "core/snapserve.hpp"
+#include "core/store_maintenance.hpp"
 #include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
@@ -1034,6 +1036,36 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
     // Consequently a gated daemon returns 75 even for garbage or no descriptors.
     if (const std::string reason = start_gate.reason(); !reason.empty()) {
+        // daemon.go handle writes both records through the daemon's text
+        // handler as well as its audit handler. RequestLog supplies the audit
+        // records; the control accept worker owns these text records before it
+        // returns the refusal to the client.
+        const std::vector<std::string> peer_words = fields_of_text(cmdline);
+        const auto text_attrs = [&](bool reply_record) {
+            std::vector<std::pair<std::string, std::string>> fields{
+                {"component", std::string(kProgramName)}, {"op", "daemon"},
+                {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())},
+                {"peer_uid", std::to_string(peer.uid)}, {"peer_pid", std::to_string(peer.pid)},
+                {"peer_cmdline.command", peer_words.empty() ? "" : peer_words.front()},
+                {"peer_cmdline.args", std::to_string(peer_words.empty() ? 0 : peer_words.size() - 1)},
+                {"peer_cmdline.ref", new_short_id()}, {"request", request_id},
+                {"daemon_pid", std::to_string(sysx::get_pid())},
+                {"argv.command", read.request.argv.empty() ? "" : read.request.argv.front()},
+                {"argv.args", std::to_string(read.request.argv.empty() ? 0 : read.request.argv.size() - 1)},
+                {"argv.ref", new_short_id()}};
+            if (reply_record) {
+                fields.emplace_back("exit", std::to_string(kExitTempfail));
+                fields.emplace_back("error", reason);
+            } else {
+                fields.emplace_back("reason", reason);
+            }
+            return fields;
+        };
+        std::fputs(ws::slog_text_line("client request refused: the daemon is not serving", text_attrs(false), "WARN").c_str(), stderr);
+        std::fputs(ws::slog_text_line("client request refused", text_attrs(true), "WARN").c_str(), stderr);
+        std::fflush(stderr);
+        log.warn("client request refused: the daemon is not serving",
+                 {Attr::argv("argv", read.request.argv), Attr::str("reason", reason)});
         reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
         return;
     }
@@ -1354,6 +1386,11 @@ int serve(const ServerOptions &options) {
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
     ::sigaction(SIGHUP, &action, nullptr);
+    sigset_t start_signals {};
+    sigemptyset(&start_signals);
+    sigaddset(&start_signals, SIGTERM);
+    sigaddset(&start_signals, SIGINT);
+    ::sigprocmask(SIG_UNBLOCK, &start_signals, nullptr);
 
     // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
     // path, so a second process cannot remove the live socket and then fail.
@@ -1488,12 +1525,17 @@ int serve(const ServerOptions &options) {
                         continue;
                     }
                     const ServerOptions refusal_options = options;
-                    std::thread([refusing, reason, refusal_options, fd] {
+                    std::thread([refusing, reason, refusal_options, daemon_invocation, fd] {
                         const int flags = ::fcntl(fd, F_GETFL);
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
                         write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                        ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
+                        std::vector<std::pair<std::string, std::string>> fields{
+                            {"component", std::string(kProgramName)}, {"op", "daemon"},
+                            {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())}};
+                        std::fputs(ws::slog_text_line("client request refused: state format", fields, "WARN").c_str(), stderr);
                         pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
                         const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
                         while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
@@ -1603,19 +1645,29 @@ int serve(const ServerOptions &options) {
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
-    std::thread plugin_server;
-    std::atomic<bool> plugin_stop{false};
+    // One PluginRun owns one server thread. Its stop bit is monotonic and the
+    // mutex serializes assignment and its sole join between starter/shutdown.
+    struct PluginRun {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> stopped{false};
+        std::thread thread;
+    };
+    std::mutex plugin_run_mu;
+    std::shared_ptr<PluginRun> plugin_run;
+    std::mutex plugin_failure_mu;
+    std::string plugin_failure;
     std::atomic<bool> start_stop{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
     std::thread starter;
+    std::thread attempt_thread;
     if (serving_config) {
         start_gate.arm(std::string(kProgramName) + " daemon: starting since " +
                        ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
         starter = std::thread([&] {
             const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
             const auto deadline = std::chrono::seconds{30};
-            const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
+            std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
             struct AttemptState {
                 AttemptState(int done_read, int done_write) : done_read(done_read), done_write(done_write) {}
                 ~AttemptState() {
@@ -1637,7 +1689,8 @@ int serve(const ServerOptions &options) {
                     }
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
-                    std::thread([config, attempt] {
+                    attempt_thread = std::thread([config, attempt, &plugin_run_mu, &plugin_run, &plugin_failure_mu,
+                                                  &plugin_failure, &start_wait, &daemon_invocation] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1650,8 +1703,75 @@ int serve(const ServerOptions &options) {
                             ws::Layout restore_layout;
                             restore_layout.state = config.state;
                             (void)ws::load_restores(restore_layout);
-                            if (auto prepared = commands::prepare_serving(config); !prepared) {
-                                failure = prepared.error();
+                            {
+                                auto listener = ws::plugin_listen(config.socket);
+                                if (!listener) {
+                                    failure = "plugin server: " + listener.error();
+                                } else {
+                                    auto run = std::make_shared<PluginRun>();
+                                    {
+                                        std::lock_guard lock(plugin_run_mu);
+                                        if (plugin_run != nullptr) {
+                                            failure = "plugin server: previous server still running";
+                                        } else {
+                                            plugin_run = run;
+                                        }
+                                    }
+                                    if (!failure.empty()) {
+                                        // The previous run owns the listener until it has ended.
+                                    } else {
+                                    run->thread = std::thread([config, listener = std::move(*listener), run, &plugin_failure_mu, &plugin_failure,
+                                                                 &start_wait, &daemon_invocation] () mutable {
+                                        const auto log = [&daemon_invocation](ws::Level level, std::string_view message,
+                                                                              const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                            std::vector<std::pair<std::string, std::string>> fields{
+                                                {"component", std::string(kProgramName)}, {"op", "daemon"},
+                                                {"invocation", std::string(daemon_invocation)}, {"pid", std::to_string(sysx::get_pid())}};
+                                            fields.insert(fields.end(), attrs.begin(), attrs.end());
+                                            std::fputs(ws::slog_text_line(message, fields,
+                                                level == ws::Level::Warn ? "WARN" : level == ws::Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+                                            std::fflush(stderr);
+                                        };
+                                        auto maintenance = [&config, run, log](ws::SnapshotStore &) {
+                                            commands::fill_reserve(config);
+                                            auto runner = std::make_shared<ws::StoreMaintenance>(config, log);
+                                            runner->start([run] { return run->stop.load(); });
+                                            return [runner] { runner->stop(); };
+                                        };
+                                        // The daemon owns the listener before this attempt can pass its Stat gate.
+                                        // The standalone `serve` path keeps using the same serve_plugin composition.
+                                        auto served = ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
+                                                                          [run] { return run->stop.load(); }, maintenance, log, false);
+                                        if (!run->stop.load()) {
+                                            std::lock_guard lock(plugin_failure_mu);
+                                            plugin_failure = served ? std::string("<nil>") : served.error();
+                                            run->stopped.store(true);
+                                            start_wait.notify_all();
+                                        }
+                                    });
+                                    auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
+                                    if (!ready) {
+                                        run->stop.store(true);
+                                        run->thread.join();
+                                        {
+                                            std::lock_guard lock(plugin_run_mu);
+                                            plugin_run.reset();
+                                        }
+                                        if (run->stopped.load()) {
+                                            std::lock_guard lock(plugin_failure_mu);
+                                            failure = "plugin server: daemon: plugin server did not start: " + plugin_failure;
+                                        } else if (ready.error().starts_with("plugin unresponsive: Stat timed out after ")) {
+                                            failure = "plugin server: daemon: plugin server " + config.socket +
+                                                      " did not answer a Stat within request_timeout_seconds=" +
+                                                      std::to_string(config.request_timeout_seconds) +
+                                                      " (it accepts but its store is not serving)";
+                                        } else {
+                                            failure = "plugin server: daemon: plugin server " + config.socket +
+                                                      ": readiness Stat failed: " + ready.error();
+                                        }
+                                    }
+                                    }
+                                }
                             }
                         }
                         {
@@ -1661,13 +1781,16 @@ int serve(const ServerOptions &options) {
                         const char done = 1;
                         const ssize_t wrote = ::write(attempt->done_write, &done, 1);
                         (void)wrote;
-                    }).detach();
+                    });
                     attempt_inflight = true;
                 }
                 std::string failure;
                 pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {starter_stop[0], POLLIN, 0}};
                 const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
                 if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
+                    if (attempt_thread.joinable()) {
+                        attempt_thread.join();
+                    }
                     return;
                 }
                 if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
@@ -1676,6 +1799,9 @@ int serve(const ServerOptions &options) {
                     std::lock_guard lock(attempt->mu);
                     failure = attempt->failure;
                     attempt_inflight = false;
+                    if (attempt_thread.joinable()) {
+                        attempt_thread.join();
+                    }
                     attempt.reset();
                 } else if (waited == 0) {
                     failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
@@ -1732,20 +1858,9 @@ int serve(const ServerOptions &options) {
                                        stderr);
                             std::fflush(stderr);
                         });
-                    const std::string serving_line = ws::slog_text_line(
-                        "serving", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
-                                    {"pid", std::to_string(sysx::get_pid())}, {"root", serving_config->root},
-                                    {"socket", serving_config->socket}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
-                    std::fputs(serving_line.c_str(), stderr);
                     reaper->start();
-                    plugin_stop.store(false);
-                    plugin_server = std::thread([config = *serving_config, &plugin_stop] {
-                        (void)ws::serve_plugin(config.root, config.socket, config.path,
-                                               [&plugin_stop] { return plugin_stop.load(); });
-                    });
-                    for (int i = 0; i < 500 && ::access(serving_config->socket.c_str(), F_OK) != 0; ++i) {
-                        ::usleep(2000);
-                    }
+                    // The plugin server emitted "serving" only after it opened
+                    // its store; its Stat above is the start gate, not a socket-file poll.
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
@@ -1783,11 +1898,40 @@ int serve(const ServerOptions &options) {
                             ::close(ready);
                         }
                     }
-                    return;
+                    // A later plugin exit closes Go's gate and resumes start
+                    // attempts. Its thread owns the error because it owns serveOn.
+                    std::unique_lock lock(start_wait_mu);
+                    start_wait.wait(lock, [&] {
+                        std::lock_guard run_lock(plugin_run_mu);
+                        return start_stop.load() || (plugin_run != nullptr && plugin_run->stopped.load());
+                    });
+                    if (start_stop.load()) {
+                        return;
+                    }
+                    lock.unlock();
+                    std::shared_ptr<PluginRun> ended;
+                    {
+                        std::lock_guard run_lock(plugin_run_mu);
+                        ended = std::move(plugin_run);
+                    }
+                    if (ended != nullptr && ended->thread.joinable()) {
+                        ended->thread.join();
+                    }
+                    {
+                        std::lock_guard failure_lock(plugin_failure_mu);
+                        failure = plugin_failure;
+                    }
+                    since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
                 }
-                start_gate.arm(std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
-                               "; every request is refused until a start attempt succeeds (retried every " +
-                               go_duration(period) + ")");
+                const std::string refusal = std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
+                                            "; every request is refused until a start attempt succeeds (retried every " +
+                                            go_duration(period) + ")";
+                start_gate.arm(refusal);
+                std::fputs(ws::slog_text_line(
+                    "daemon listening (refusing: start failed; retried every reap interval)",
+                    {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                     {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path}, {"error", failure}}, "ERROR").c_str(), stderr);
+                std::fflush(stderr);
                 std::unique_lock lock(start_wait_mu);
                 start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
             }
@@ -2004,13 +2148,20 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     start_stop.store(true);
-    plugin_stop.store(true);
-    start_wait.notify_all();
-    if (plugin_server.joinable()) {
-        plugin_server.join();
+    std::shared_ptr<PluginRun> stopping_run;
+    {
+        std::lock_guard lock(plugin_run_mu);
+        stopping_run = plugin_run;
+        if (stopping_run != nullptr) {
+            stopping_run->stop.store(true);
+        }
     }
+    start_wait.notify_all();
     if (starter.joinable()) {
         starter.join();
+    }
+    if (stopping_run != nullptr && stopping_run->thread.joinable()) {
+        stopping_run->thread.join();
     }
     // Go cancels its background context then returns from daemon without
     // joining startReaper's goroutine. Keep the object alive until process exit
