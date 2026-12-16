@@ -79,8 +79,10 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
 17. **`down`** — Go requires one container name and calls `workspaceDown`.
     This slice excludes container commands; the `client()` rewrite rule for a
     daemon `down` remains inventoried separately below: **out of scope here**.
-18. **`rm`** — Go calls `workspaceRmArgs`.  This slice excludes container
-    commands: **out of scope**.
+18. **`rm`** — **SKIPPED: container removal requires workspace record,
+    systemd unit state, and folder release operations.** Go calls
+    `workspaceRmArgs`; this slice does not run or emulate container lifecycle
+    commands.
 19. **`logs`** — Go calls `workspaceLogsArgs`.  This slice excludes container
     commands; it must remain distinct from the in-scope `service-logs` alias:
     **out of scope here**.
