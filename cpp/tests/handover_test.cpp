@@ -221,13 +221,17 @@ bool one_request(const std::string &path, ClientCount &count) {
     const char req[] = "{\"argv\":[\"status\"]}\n";
     std::string_view left(req, sizeof req - 1);
     while (!left.empty()) {
-        // A peer may close while handover transfers the listener. Go's net
-        // write returns EPIPE here; MSG_NOSIGNAL gives this client the same
-        // error path without changing the process-wide signal disposition.
+        // As Go's client (daemon.go ~1593-1598): EPIPE/ECONNRESET means a
+        // daemon at its connection cap answered and closed before reading;
+        // its answer is still to be read below. MSG_NOSIGNAL keeps the
+        // process-wide SIGPIPE disposition unchanged.
         const ssize_t n = ::send(fd, left.data(), left.size(), MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
+            }
+            if (errno == EPIPE || errno == ECONNRESET) {
+                break;
             }
             ::close(fd);
             count.cut.fetch_add(1);
