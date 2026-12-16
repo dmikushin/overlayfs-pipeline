@@ -141,6 +141,10 @@ std::string normalize_no_base(std::string text, const std::string &dir) {
     text = std::regex_replace(text, std::regex(R"re("owner_(uid|gid)": [0-9]+)re"), "\"owner_$1\": <n>");
     text = std::regex_replace(text, std::regex(R"re("owner_(uid|gid)":([0-9]+))re"), "\"owner_$1\":<n>");
     text = std::regex_replace(text, std::regex(R"re([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z)re"), "<time>");
+    text = std::regex_replace(text, std::regex(R"re("(created|updated)":[0-9]+)re"), "\"$1\":<n>");
+    text = std::regex_replace(text, std::regex(R"re(/run/user/[0-9]+)re"), "/run/user/<uid>");
+    text = std::regex_replace(text, std::regex(R"re((-folder-ctl@[^ ]*)-[0-9a-f]{6}\.service)re"), "$1-<attempt>.service");
+    text = std::regex_replace(text, std::regex(R"re((-folder-job@[^ ]*)\.[0-9a-f]{6}\.service)re"), "$1.<attempt>.service");
     return text;
 }
 
@@ -320,6 +324,7 @@ struct GoldenBlock {
     std::string out;
     std::string err;
     std::string audit;
+    std::string calls;
     std::string disk;
 };
 
@@ -344,6 +349,8 @@ GoldenBlock parse_golden_block(const std::string &golden, const std::string &nam
             block.err = python_repr_unquote(line.substr(7));
         } else if (line.starts_with("audit=")) {
             block.audit = python_repr_unquote(line.substr(6));
+        } else if (line.starts_with("calls=")) {
+            block.calls = python_repr_unquote(line.substr(6));
         } else if (line == "disk:") {
             in_disk = true;
         }
@@ -656,6 +663,238 @@ TEST(FolderOpsGo, RechainBaseChecksMatchRecordedGo) {
         EXPECT_EQ(norm(ws::test::read_file(err_path)), want.err) << "Go golden:\n" << golden;
         EXPECT_EQ(norm(audit_text), want.audit) << "Go golden:\n" << golden;
         EXPECT_EQ(norm(state_snapshot(fx)) + "\n", want.disk) << "Go golden:\n" << golden;
+    }
+}
+
+std::string root_state_snapshot(const std::string &fx) {
+    std::string out = state_snapshot(fx);
+    const std::string meta = fx + "/root/metadata.db";
+    if (std::filesystem::exists(meta)) {
+        std::string body = ws::test::read_file(meta);
+        while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' ')) body.pop_back();
+        out += "\nroot/metadata.db " + body;
+    }
+    return out;
+}
+
+// Go's folderRechain after the journal: chainLowers via the SnapshotStore and
+// the shared maintenance locks, stopFolderMount units, the folder-job unit
+// with the pending rechain, the waiting/rollback arm and finishRechain, on a
+// fake systemd-run fixture (folder.go:1244-1298). Recorded from Go's
+// workspaced; the kill-recorded case from its testhooks build.
+TEST(FolderOpsGo, RechainRunMatchesRecordedGo) {
+    const std::string golden = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-rechain-run.golden");
+    const std::string fake_script = R"SH(#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+*"/usr/bin/systemctl --user is-active"*)
+  echo inactive; exit 0 ;;
+*"/usr/bin/systemctl"*)
+  if [ -n "$FAKE_STOP_FAIL" ]; then
+    case "$*" in
+    *"-folder@leased.service"*) echo boom >&2; exit 1 ;;
+    esac
+  fi
+  exit 0 ;;
+*"-folder-job@"*)
+  case "$*" in
+  *"folder leased settle"*) exit 0 ;;
+  *"folder leased rechain"*)
+    if [ -n "$FAKE_JOB_FAIL" ]; then echo boom >&2; exit 1; fi
+    cat "$FAKE_REPORT"; exit 0 ;;
+  esac
+  exit 0 ;;
+*-folder@*|*-folder-git@*)
+  exit 0 ;;
+esac
+exit 0
+)SH";
+    const std::string success_report =
+        R"({"base": "x", "conflicts": ["c.txt"], "deleted": ["old.txt"], "deleted_build_bytes": 123, "deleted_build_outputs": ["out.o"], "dropped_same_as_new_lower": ["lib.h"], "head": "headfix", "mode": "rechain", "resumed": false, "skipped_gitlinks": [], "touched": ["a.txt"], "written": ["a.txt"]})";
+    const std::string waiting_report =
+        R"({"mode": "rechain", "waiting": "objects of HEAD or the index: not in the store"})";
+    struct Case {
+        const char *name;
+        bool json;
+        const char *report;
+        std::vector<std::string> env;
+        bool plan_exists;
+        bool killed;
+    };
+    const std::vector<Case> cases = {
+        {"rechain-success-json", true, success_report.c_str(), {}, false, false},
+        {"rechain-waiting-json", true, waiting_report.c_str(), {}, false, false},
+        {"rechain-job-fails-plan", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, true, false},
+        {"rechain-job-fails-rollback", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, false, false},
+        {"rechain-stop-fails-rollback", false, waiting_report.c_str(), {"FAKE_STOP_FAIL=1"}, false, false},
+        {"rechain-kill-recorded", false, success_report.c_str(), {}, false, true},
+    };
+    const std::vector<std::pair<std::string, std::string>> genv = {
+        {"GIT_CONFIG_NOSYSTEM", "1"},
+        {"GIT_CONFIG_GLOBAL", "/dev/null"},
+        {"GIT_AUTHOR_NAME", "agent"},
+        {"GIT_AUTHOR_EMAIL", "agent@x"},
+        {"GIT_COMMITTER_NAME", "agent"},
+        {"GIT_COMMITTER_EMAIL", "agent@x"},
+        {"GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z"},
+        {"GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z"},
+    };
+    for (const Case &c : cases) {
+        SCOPED_TRACE(c.name);
+        const GoldenBlock want = parse_golden_block(golden, c.name);
+        ASSERT_FALSE(want.exit.empty()) << "Go recording missing in " << WS_PROTOCOL;
+#if !defined(WS_TESTHOOKS)
+        if (c.killed) continue;
+#endif
+        ws::test::TempDir dir;
+        const std::string fx = dir.path();
+        for (const char *sub : {"root", "state/folders", "view", "projects", "run", "store", "fakebin"}) {
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
+        }
+        {
+            std::ofstream(fx + "/state/format_version") << "1\n";
+        }
+        const std::string config = fx + "/config.json";
+        {
+            std::ofstream file(config);
+            file << "{\"root\":\"" << fx << "/root\",\"socket\":\"" << fx
+                 << "/run/plugin.sock\",\"state\":\"" << fx << "/state\",\"view\":\"" << fx
+                 << "/view\",\"projects\":\"" << fx << "/projects\",\"log_file\":\"" << fx
+                 << "/audit.jsonl\",\"control\":\"" << fx
+                 << "/run/control.sock\",\"project_paths\":[\"/source\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":5,\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}\n";
+        }
+        {
+            std::ofstream(fx + "/projects/p.json")
+                << "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"git\"}\n";
+        }
+        {
+            std::ofstream fake(fx + "/fakebin/systemd-run");
+            fake << fake_script;
+            ::chmod((fx + "/fakebin/systemd-run").c_str(), 0755);
+        }
+        const std::string bare = fx + "/projects/p.git";
+        ASSERT_EQ(run_git({"init", "-q", "--bare", bare}, fx, fx + "/.g-bare", genv).code, 0);
+        const std::string work = fx + "/_work";
+        ASSERT_TRUE(std::filesystem::create_directories(work));
+        ASSERT_EQ(run_git({"init", "-q", work}, fx, fx + "/.g-winit", genv).code, 0);
+        const auto wg = [&](const std::vector<std::string> &args, const std::string &tag) {
+            GitRunResult r = run_git(args, work, fx + "/.g-" + tag, genv);
+            EXPECT_EQ(r.code, 0) << r.err;
+            return r.out;
+        };
+        const auto wfile = [&](const char *name, const char *body) {
+            std::ofstream out(work + "/" + name);
+            out << body;
+        };
+        wfile("a.txt", "A\n");
+        (void)wg({"add", "a.txt"}, "add1");
+        const std::string R = wg({"commit-tree", wg({"write-tree"}, "tr"), "-m", "root"}, "cr");
+        wfile("b.txt", "B1\n");
+        (void)wg({"add", "b.txt"}, "add2");
+        const std::string B1 = wg({"commit-tree", wg({"write-tree"}, "tb"), "-p", R, "-m", "base"}, "cb");
+        wfile("c.txt", "C\n");
+        (void)wg({"add", "c.txt"}, "add3");
+        const std::string P = wg({"commit-tree", wg({"write-tree"}, "tp"), "-p", B1, "-m", "published"}, "cp");
+        ASSERT_EQ(run_git({"--git-dir=" + bare, "fetch", "-q", work, P + ":refs/heads/published"}, fx,
+                          fx + "/.g-fetch", genv).code, 0);
+        std::filesystem::remove_all(work);
+        std::filesystem::create_directories(fx + "/root/snapshots/1/fs");
+        std::filesystem::create_directories(fx + "/root/snapshots/1/work");
+        {
+            std::ofstream meta(fx + "/root/metadata.db");
+            meta << "{\"version\": 1, \"next\": 2, \"snaps\": [{\"id\": \"1\", \"name\": \"p.1.git-" << P
+                 << "\", \"parent\": \"\", \"kind\": \"committed\", \"size\": 0, \"inodes\": 0, \"created\": 0, \"updated\": 0}]}\n";
+        }
+        if (c.plan_exists) {
+            std::filesystem::create_directories(fx + "/store/rechain-plan");
+            std::ofstream(fx + "/store/rechain-plan/plan.json") << "{}\n";
+        }
+        const std::string report_path = fx + "/report.json";
+        {
+            std::ofstream report(report_path);
+            report << c.report << "\n";
+        }
+        {
+            std::ofstream record(fx + "/state/folders/leased.json");
+            record << "{\"id\": \"leased\", \"project\": \"p\", \"owner_uid\": " << ::geteuid()
+                   << ", \"owner_gid\": " << ::getegid()
+                   << ", \"kind\": \"git\", \"generation\": \"\", \"lowers\": [], \"view\": \"folder-leased-1\", \"views\": 1, \"mount\": \"\", \"parent\": \"\", \"path_in_container\": \"\", \"store\": \""
+                   << fx << "/store\", \"max_upper_bytes\": 0, \"trash_max_bytes\": 0, \"created\": \"2026-12-16T00:00:00Z\", \"git\": {\"base\": \""
+                   << B1 << "\", \"gen_commit\": \"\", \"head\": \"" << P
+                   << "\", \"materialized\": null, \"conflicts\": null, \"sent_objects\": \"\", \"repo\": \"" << fx
+                   << "/folders/leased.repo/leased.git\", \"repo_parent\": \"" << fx
+                   << "/folders/leased.repo\", \"repo_mount\": \"\", \"empty_hooks\": \"" << fx
+                   << "/folders/hooks\", \"canonical\": \"" << fx
+                   << "/projects/p.git\", \"rechains\": 0, \"cleaned\": null, \"shadow\": null, \"shadow_refused\": null, \"waiting\": null, \"waiting_rechain\": null}}\n";
+        }
+        ServeChild serve;
+        ASSERT_TRUE(serve.start(config, fx + "/serve.log", fx + "/run/plugin.sock"));
+        const std::string out_path = fx + "/stdout", err_path = fx + "/stderr";
+        const pid_t parent = ::getpid();
+        const pid_t pid = ::fork();
+        ASSERT_NE(pid, -1);
+        if (pid == 0) {
+            const int out = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent ||
+                ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) {
+                ::_exit(127);
+            }
+            ::clearenv();
+            ::setenv("PATH", (fx + "/fakebin:/usr/bin:/bin").c_str(), 1);
+            ::setenv("FAKE_LOG", (fx + "/fake.log").c_str(), 1);
+            ::setenv("FAKE_REPORT", report_path.c_str(), 1);
+            for (const std::string &entry : c.env) {
+                const auto eq = entry.find('=');
+                if (eq != std::string::npos) ::setenv(entry.substr(0, eq).c_str(), entry.substr(eq + 1).c_str(), 1);
+            }
+            if (c.killed) ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-recorded", 1);
+            std::vector<std::string> arguments = {WS_CONTROL, "folder", "-config", config,
+                                                  "-op", "rechain", "-id", "leased", "-base", P};
+            if (c.json) arguments.push_back("-json");
+            std::vector<char *> argv;
+            for (auto &argument : arguments) argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            ::execv(WS_CONTROL, argv.data());
+            ::_exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+        serve.stop();
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? -WTERMSIG(status) : -1;
+
+        std::string audit_text;
+        {
+            std::istringstream in(ws::test::read_file(fx + "/audit.jsonl"));
+            for (std::string line; std::getline(in, line);) {
+                if (line.find("\"op\":\"folder\"") != std::string::npos) audit_text += line + "\n";
+            }
+        }
+        const std::string self = WS_CONTROL;
+        const std::string self_dir = std::filesystem::path(self).parent_path().string();
+        const std::string fake_log = fx + "/fake.log";
+        const auto norm = [&](std::string text) {
+            const auto replace_all = [](std::string &s, const std::string &from, const std::string &to) {
+                if (from.empty()) return;
+                for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) {
+                    s.replace(at, from.size(), to);
+                }
+            };
+            replace_all(text, self, "<self>");
+            replace_all(text, self_dir, "<bin>");
+            replace_all(text, report_path, "<report>");
+            replace_all(text, fake_log, "<fake-log>");
+            const std::vector<std::pair<std::string, std::string>> oids = {
+                {R, "<R>"}, {B1, "<B1>"}, {P, "<P>"}};
+            for (const auto &[from, to] : oids) replace_all(text, from, to);
+            return normalize_no_base(std::move(text), fx);
+        };
+        EXPECT_EQ(std::to_string(code), want.exit) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(ws::test::read_file(out_path)), want.out) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(ws::test::read_file(err_path)), want.err) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(audit_text), want.audit) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(ws::test::read_file(fake_log)), want.calls) << "Go golden:\n" << golden;
+        EXPECT_EQ(norm(root_state_snapshot(fx)) + "\n", want.disk) << "Go golden:\n" << golden;
     }
 }
 

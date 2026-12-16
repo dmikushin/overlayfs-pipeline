@@ -677,7 +677,7 @@ std::expected<CtlRun, IoError> run_host_ctl(const Layout &layout, std::string_vi
 }
 
 // Go's stopFolderMount: stop the folder's two mount units through hostCtl.
-std::expected<void, IoError> stop_folder_mount_units(const Layout &layout, const FolderRecord &record) {
+std::expected<void, IoError> stop_mount_units_impl(const Layout &layout, const FolderRecord &record) {
     const std::string service = control_service_name(layout);
     for (const std::string &unit : {service + "-folder@" + record.id + ".service",
                                     service + "-folder-git@" + record.id + ".service"}) {
@@ -970,8 +970,8 @@ std::vector<std::string> user_manager_env() {
 // transient unit of the service user's manager. The record is saved with the
 // pending operation before the unit starts (folder-job reads it), the job lock
 // is probed with the caller's wait and then held by the job process.
-std::expected<void, IoError> run_folder_job(LifecycleWorld &world, const FolderRecord &source,
-                                            const FolderPending &pending) {
+std::expected<std::string, IoError> run_folder_job(LifecycleWorld &world, const FolderRecord &source,
+                                                   const FolderPending &pending) {
     if (world.cancel != nullptr && world.cancel->signal() != 0) {
         // Stopped before the job started (a rollback or recovery step after
         // a cancelled job): no new job; the journal stays for the next round.
@@ -1077,13 +1077,15 @@ std::expected<void, IoError> run_folder_job(LifecycleWorld &world, const FolderR
                                             ") failed: " + go_wait_status_text(ran.status) + ": " +
                                             trim_go_space(ran.err)));
     }
-    return {};
+    return ran.out;
 }
 
 std::expected<void, IoError> remove_via_folder_job(LifecycleWorld &world, const FolderRecord &record) {
     FolderPending pending;
     pending.op = "remove";
-    return run_folder_job(world, record, pending);
+    auto ran = run_folder_job(world, record, pending);
+    if (!ran) return std::unexpected(ran.error());
+    return {};
 }
 
 std::expected<void, IoError> forget_folder(const Layout &layout, std::string_view id) {
@@ -1098,6 +1100,130 @@ std::expected<void, IoError> forget_folder(const Layout &layout, std::string_vie
 }
 
 } // namespace
+
+std::expected<void, IoError> stop_folder_mount_units(const Layout &layout, const FolderRecord &record) {
+    return stop_mount_units_impl(layout, record);
+}
+
+std::expected<void, IoError> start_folder_mount_units(const Layout &layout, const FolderRecord &record,
+                                                      const std::string &config_path,
+                                                      const std::string &self_path) {
+    const std::string service = control_service_name(layout);
+    struct MountUnit {
+        std::string unit;
+        std::string mountpoint;
+        std::string what;
+    };
+    std::vector<MountUnit> units{{service + "-folder@" + record.id + ".service", record.mount, "tree"}};
+    if (record.git && !record.git->repo.empty()) {
+        units.insert(units.begin(), MountUnit{service + "-folder-git@" + record.id + ".service",
+                                              record.git->repo_mount, "repository"});
+    }
+    for (const MountUnit &u : units) {
+        auto state = run_host_ctl(layout, record.id,
+                                  {"/usr/bin/systemctl", "--user", "is-active", u.unit});
+        if (state && trim_go_space(state->out) == "active") {
+            continue;
+        }
+        std::vector<std::string> args = {"/usr/bin/systemd-run",
+                                         "--user",
+                                         "--quiet",
+                                         "--collect",
+                                         "--unit=" + u.unit,
+                                         "-p",
+                                         "Description=overlayfs-pipeline folder " + record.id + " (" + record.project +
+                                             ") " + u.what,
+                                         "-p",
+                                         "Type=forking",
+                                         "-p",
+                                         "Restart=on-failure",
+                                         "-p",
+                                         "RestartSec=1",
+                                         "-p",
+                                         "ExecStopPost=-/usr/bin/fusermount3 -u -z " + u.mountpoint,
+                                         self_path,
+                                         "folder-mount",
+                                         "-config",
+                                         config_path,
+                                         "-id",
+                                         record.id};
+        if (u.what == "repository") {
+            args.push_back("-git");
+        }
+        auto ran = run_host_ctl(layout, record.id, args);
+        if (!ran) {
+            return std::unexpected(ran.error());
+        }
+        if (ran->exit_code != 0) {
+            return std::unexpected(fail(EIO, "folder " + record.id + ": start unit " + u.unit + ": " +
+                                                  go_exit_code_text(ran->exit_code) + ": " +
+                                                  trim_go_space(ran->out)));
+        }
+    }
+    return {};
+}
+
+std::expected<std::string, IoError> folder_job_run(LifecycleWorld &world, const FolderRecord &source,
+                                                   const FolderPending &pending) {
+    return run_folder_job(world, source, pending);
+}
+
+std::expected<std::vector<std::string>, IoError> folder_chain_lowers(LifecycleWorld &world, std::string_view name,
+                                                                     std::string_view key) {
+    if (world.snaps == nullptr) {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: chain_lowers has no snapshot store"));
+    }
+    const std::string dir = lock_dir(world.layout);
+    if (auto made = ensure_dir(dir, 0700); !made) {
+        return std::unexpected(made.error());
+    }
+    auto gate = lock_verified(join_path(dir, "maintenance.gate"), LockMode::Shared, world.lock_timeout,
+                              "maintenance gate");
+    if (!gate) {
+        return std::unexpected(gate.error());
+    }
+    auto maint = lock_verified(join_path(dir, "maintenance.lock"), LockMode::Shared, world.lock_timeout, "maintenance");
+    if (!maint) {
+        return std::unexpected(maint.error());
+    }
+    gate->reset();
+    // snapshotDepth (publication.go:325-349).
+    const std::string parent(name);
+    std::string source = parent;
+    if (!parent.empty()) {
+        const std::string flat = "flat-" + parent;
+        auto stat = world.snaps->stat(flat);
+        if (stat) {
+            if (stat->kind != SnapKind::Committed || !stat->parent.empty()) {
+                return std::unexpected(fail(EINVAL, "invalid checkpoint \"" + flat + "\""));
+            }
+            source = flat;
+        } else if (!stat.error().is_not_found()) {
+            return std::unexpected(fail(EINVAL, "inspect checkpoint \"" + flat + "\": " + stat.error().text));
+        } else {
+            for (std::string k = parent; !k.empty();) {
+                auto info = world.snaps->stat(k);
+                if (!info) {
+                    return std::unexpected(fail(EINVAL, "inspect parent \"" + k + "\": " + info.error().text));
+                }
+                if (info->kind != SnapKind::Committed) {
+                    return std::unexpected(fail(EINVAL, "parent \"" + k + "\" is not committed"));
+                }
+                k = info->parent;
+            }
+        }
+    }
+    auto mounts = world.snaps->view(key, source);
+    if (!mounts) {
+        return std::unexpected(fail(EINVAL, "folder: view of " + source + ": " + mounts.error().text));
+    }
+    auto lowers = mount_lowers(*mounts);
+    if (!lowers) {
+        (void)world.snaps->remove(key);
+        return std::unexpected(lowers.error());
+    }
+    return *lowers;
+}
 
 std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
                                                         const std::string &object_store) {
