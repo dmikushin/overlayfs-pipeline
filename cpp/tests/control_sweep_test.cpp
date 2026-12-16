@@ -148,6 +148,11 @@ bool contains(const std::string &haystack, const std::string &needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
+void start_plugin(ws::PluginServer &plugin, const ws::test::TempDir &dir) {
+    std::filesystem::create_directories(dir("s"));
+    EXPECT_TRUE(plugin.start(dir("s/plugin.sock")));
+}
+
 void commit_snapshot(ws::SnapshotStore &store, const std::string &name, const std::string &parent) {
     const std::string active = name + "-active";
     if (auto prepared = store.prepare(active, parent); !prepared) {
@@ -223,7 +228,7 @@ TEST(ControlSweepGoValues, AnUnmanagedSnapshotWarningPrecedesItsPlanRefusal) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     ws::PluginServer plugin;
-    ASSERT_TRUE(plugin.start(dir("s/plugin.sock")));
+    start_plugin(plugin, dir);
     {
         ws::SnapshotStore store = open_store(dir("root"));
         commit_snapshot(store, "free", "");
@@ -253,6 +258,8 @@ TEST(ControlSweepGoValues, AnUnmanagedSnapshotWarningPrecedesItsPlanRefusal) {
 TEST(ControlSweepGoValues, NoRootsIsExitOneWithTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, dir);
     const ChildRun run = request_child({"sweep", "-config", config}, daemon_env());
     EXPECT_EQ(run.code, 1) << run.err;
     EXPECT_EQ(run.out, "kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
@@ -277,7 +284,7 @@ TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
     const std::string config = write_config(dir);
     populate(dir);
     ws::PluginServer plugin;
-    ASSERT_TRUE(plugin.start(dir("s/plugin.sock")));
+    start_plugin(plugin, dir);
     const ChildRun run = request_child({"sweep", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
@@ -331,7 +338,7 @@ TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     const std::string config = write_config(dir);
     populate(dir);
     ws::PluginServer plugin;
-    ASSERT_TRUE(plugin.start(dir("s/plugin.sock")));
+    start_plugin(plugin, dir);
     const ChildRun run = request_child({"sweep", "-apply", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0 leases_removed=2 apply=true\n");

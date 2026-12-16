@@ -4007,6 +4007,18 @@ int dispatch_main(int argc, char **argv) {
     if (const std::optional<int> code = dispatch_operator_command(command, args)) {
         return *code;
     }
+    const bool known_command = command == "status" || command == "ps" || command == "list" || command == "head" ||
+                               command == "config" || command == "logs" || command == "explain" || command == "pin" ||
+                               command == "folder" || command == "sweep" || command == "remove" || command == "archive" ||
+                               command == "restore" || ws::request::handles(command);
+    if (!known_command) {
+        const std::string error = "unknown command \"" + command + "\"";
+        write_fd(STDERR_FILENO, usage_text());
+        write_fd(STDERR_FILENO, slog_text_line(error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
     RequestFlagSet early_flags;

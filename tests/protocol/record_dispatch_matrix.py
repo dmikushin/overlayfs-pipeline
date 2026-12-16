@@ -27,9 +27,9 @@ cli_args = parser.parse_args()
 repo = pathlib.Path(__file__).resolve().parents[2]
 out = pathlib.Path(__file__).with_name("dispatch-matrix.json")
 root = pathlib.Path("/home/marcusmae/scratch/overlayfs-pipeline/dispatch3/goflag-record")
-commands = ["pause", "resume", "generation", "project", "status", "ps", "list", "head", "config", "logs", "explain", "pin", "remove", "sweep"]
+commands = ["history", "pause", "resume", "generation", "project", "status", "ps", "list", "head", "config", "logs", "explain", "pin", "remove", "sweep"]
 valid = {
-    "pause": ["-reason", "recorded"], "resume": [], "generation": [], "project": [],
+    "history": [], "pause": ["-reason", "recorded"], "resume": [], "generation": [], "project": [],
     "status": [], "ps": [], "list": [], "head": [], "config": [], "logs": [],
     "explain": [], "pin": ["recorded"], "remove": ["recorded"], "sweep": [],
 }
@@ -46,7 +46,8 @@ bin = root / "workspaced"
 subprocess.run(["go", "build", "-tags", "testhooks", "-o", str(bin), "./cmd/workspaced"], cwd=repo, env=os.environ | {"GO111MODULE":"on"}, check=True)
 rows = []
 for number, command in enumerate(commands):
-    for label, args_spec, format_spec, without_config in cases:
+    command_cases = [("unknown-command", [], None, True)] if command == "history" else cases
+    for label, args_spec, format_spec, without_config in command_cases:
         args = args_spec[command] if isinstance(args_spec, dict) else args_spec
         format_path = root / "state" / "format_version"
         if format_path.is_dir():

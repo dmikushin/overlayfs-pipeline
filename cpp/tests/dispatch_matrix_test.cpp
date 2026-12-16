@@ -139,7 +139,7 @@ TEST(Dispatch, GoMatrix) {
     const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_PROTOCOL) + "/dispatch-matrix.json"));
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     ASSERT_TRUE(parsed->is_array());
-    ASSERT_EQ(parsed->array().size(), 84U);
+    ASSERT_EQ(parsed->array().size(), 85U);
 
     ws::test::TempDir dir;
     const std::string root = std::filesystem::canonical(dir.path()).string();
@@ -203,7 +203,7 @@ TEST(Dispatch, GoMatrix) {
             ++equal;
         }
     }
-    EXPECT_EQ(equal, 84U);
+    EXPECT_EQ(equal, 85U);
 }
 
 } // namespace

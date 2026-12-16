@@ -180,7 +180,9 @@ int main(int argc, char **argv) {
             return ws::check_quota_mount_main(args);
         }
         if (mode == "pause" || mode == "resume" || mode == "generation" || mode == "project" ||
-            mode == "check-state" || mode == "journal-points" || mode == "init") {
+            mode == "check-state" || mode == "journal-points" || mode == "init" || !mode.starts_with('-')) {
+            // Go main's FlagSet default prints Main's usage for an unknown
+            // command before it can be mistaken for a control-server option.
             std::vector<char *> request;
             request.reserve(static_cast<std::size_t>(argc) + 1);
             request.push_back(argv[0]);
