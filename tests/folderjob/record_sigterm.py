@@ -1,30 +1,21 @@
 #!/usr/bin/env python3
-"""Record Go and C++ folder-job SIGTERM behaviour in delegated transient scopes.
-
-Each case is a real `folder-job -id fj` rechain.  Its configured FUSE executable
-is a fixture program that starts a TERM-ignoring child and grandchild, then stays
-alive.  The job therefore has real descendants when the recorder sends SIGTERM.
-The recorder creates only its own systemd --user --scope and signals only the
-job PID written by its scope wrapper.
-
-The output JSON has measured exit status, stderr, elapsed signal-to-exit time,
-and the fixture PIDs' post-exit /proc existence.  The records for Go and C++
-are comparable after volatile PIDs and paths are normalized by `compare`.
-"""
+"""Compare Go and C++ folder-job SIGTERM behavior in parallel transient scopes."""
 import argparse
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+FOLDER_JOB_GRACE = 3.0
+FOLDER_JOB_CANCEL_BOUND = 5.0
 
 
 def run(command, *, cwd=None, env=None):
@@ -32,7 +23,7 @@ def run(command, *, cwd=None, env=None):
 
 
 def wait_for(path, process):
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 30
     while not path.exists():
         if process.poll() is not None:
             raise RuntimeError(f"scope command exited before {path.name}")
@@ -48,38 +39,11 @@ def read_text(path):
         return f"<read {path}: {error}>"
 
 
-def scope_procs(pid):
-    cgroup = read_text(Path(f"/proc/{pid}/cgroup"))
-    for line in cgroup.splitlines():
-        if line.startswith("0::"):
-            return read_text(Path("/sys/fs/cgroup") / line[3:].lstrip("/") / "cgroup.procs")
-    return "<no cgroup v2 line>"
-
-
-def scope_processes(pid):
-    raw = scope_procs(pid)
-    rows = []
-    for word in raw.split():
-        if not word.isdecimal():
-            continue
-        proc = Path("/proc") / word
-        rows.append({"pid": int(word), "cmdline": read_text(proc / "cmdline").replace("\0", " "),
-                     "stat": read_text(proc / "stat")})
-    return rows
-
-
 def make_fixture(work):
-    state = work / "state"
-    folders = state / "folders"
-    root = work / "root"
-    projects = work / "projects"
-    control = work / "run" / "svc" / "control.sock"
-    store = root / "folders" / "fj"
-    repo = work / "private" / "folders" / "fj.git"
-    source = work / "source"
-    empty_hooks = work / "hooks"
-    shadow = work / "private" / "shadows" / "fj.git"
-    for directory in (folders, root, projects, control.parent, store / "upper", store / "work", store / "trash", empty_hooks, shadow, source):
+    state, folders, root, projects = work / "state", work / "state/folders", work / "root", work / "projects"
+    control, store = work / "run/svc/control.sock", work / "root/folders/fj"
+    repo, source, hooks, shadow = work / "private/folders/fj.git", work / "source", work / "hooks", work / "private/shadows/fj.git"
+    for directory in (folders, root, projects, control.parent, store / "upper", store / "work", store / "trash", hooks, shadow, source):
         directory.mkdir(parents=True, exist_ok=True)
     run(["git", "init", "-q", str(source)])
     run(["git", "-C", str(source), "config", "user.email", "folderjob@example"])
@@ -88,139 +52,82 @@ def make_fixture(work):
     run(["git", "-C", str(source), "add", "file"])
     run(["git", "-C", str(source), "commit", "-q", "-m", "fixture"])
     run(["git", "clone", "-q", "--bare", str(source), str(repo)])
-    # C++ build_git_view copies packed-refs (the Go implementation copies loose
-    # refs too), so pack the fixture's branch to keep both rechain paths on the
-    # common mount operation that the recorder measures.
     run(["git", "--git-dir", str(repo), "pack-refs", "--all"])
     base = run(["git", "--git-dir", str(repo), "rev-parse", "HEAD"]).stdout.strip()
-    lower = work / "lower"
+    lower, started, children, term_stamp, killed_stamp = work / "lower", work / "started", work / "children", work / "term.ns", work / "killed.ns"
     lower.mkdir()
-    started = work / "started"
-    invoked = work / "fuse-invoked"
-    children = work / "children"
     fuse = work / "fuse"
-    fuse.write_text("#!/bin/sh\n"
-                    "set -eu\n"
-                    "trap '' TERM INT\n"
-                    f"touch {invoked}\n"
-                    f"child_file={children}\n"
-                    "( trap '' TERM INT; ( trap '' TERM INT; exec sleep 600 ) & grand=$!; printf '%s\\n' \"$grand\" > \"$child_file\"; wait \"$grand\" ) & child=$!\n"
-                    "printf '%s\\n' \"$child\" >> \"$child_file\"\n"
-                    f"touch {started}\n"
-                    "wait $child\n")
+    fuse.write_text("#!/bin/sh\nset -eu\ntrap '' TERM INT\n"
+                    f"child_file={children}\nterm_stamp={term_stamp}\nkilled_stamp={killed_stamp}\n"
+                    f"python3 -c 'import signal,time; signal.signal(signal.SIGTERM, lambda *_: open({str(term_stamp)!r}, \"w\").write(str(time.time_ns()))); signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(600)' & child=$!\n"
+                    "printf '%s\\n' \"$child\" > \"$child_file\"\n"
+                    f"touch {started}\nwait \"$child\" || true\ndate +%s%N > \"$killed_stamp\"\n")
     fuse.chmod(0o700)
-    record = {
-        "id": "fj", "project": "p", "owner_uid": os.getuid(), "owner_gid": os.getgid(), "kind": "git",
-        "generation": "p.1.git-fixture", "lowers": [str(lower)], "view": "folder-fj", "views": 1,
-        "mount": str(work / "mount"), "parent": str(work / "mount-parent"), "path_in_container": "/workspace",
-        "store": str(store), "max_upper_bytes": 1048576, "trash_max_bytes": 1048576,
-        "created": "2026-12-11T00:00:00Z", "pending": {"op": "rechain", "base": base, "new_lowers": [str(lower)]},
-        "git": {"base": base, "gen_commit": base, "head": base, "repo": str(repo),
-                "repo_parent": str(work / "repo-parent"), "repo_mount": str(work / "repo-mount"),
-                "empty_hooks": str(empty_hooks), "canonical": str(repo), "rechains": 0},
-    }
+    record = {"id": "fj", "project": "p", "owner_uid": os.getuid(), "owner_gid": os.getgid(), "kind": "git",
+              "generation": "p.1.git-fixture", "lowers": [str(lower)], "view": "folder-fj", "views": 1,
+              "mount": str(work / "mount"), "parent": str(work / "mount-parent"), "path_in_container": "/workspace",
+              "store": str(store), "max_upper_bytes": 1048576, "trash_max_bytes": 1048576, "created": "2026-12-11T00:00:00Z",
+              "pending": {"op": "rechain", "base": base, "new_lowers": [str(lower)]},
+              "git": {"base": base, "gen_commit": base, "head": base, "repo": str(repo), "repo_parent": str(work / "repo-parent"),
+                      "repo_mount": str(work / "repo-mount"), "empty_hooks": str(hooks), "canonical": str(repo), "rechains": 0}}
     (folders / "fj.json").write_text(json.dumps(record, indent=1) + "\n")
-    project_file = f"version: 1\nproject: p\npath: {work}/project-tree\n"
-    (projects / "p.json").write_text(json.dumps({"file": project_file, "epoch": 1, "down": False}) + "\n")
-    config = {"root": str(root), "socket": str(control), "state": str(state), "view": str(work / "view"),
-              "control": str(control), "projects": str(projects), "fuse_overlayfs": str(fuse), "project_paths": [str(work)],
-              "log_max_bytes": 4096, "log_keep": 1, "checkpoint_depth": 2, "user_quota": "off",
-              "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1,
-              "max_clients": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1,
-              "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1}
-    config_path = work / "config.json"
-    config_path.write_text(json.dumps(config) + "\n")
-    # Go's rechain starts its configured FUSE process only after it builds the
-    # private git view.  That view copies repository state and requires a bare
-    # repository; `git init` creates a non-bare worktree whose state is rejected.
-    return config_path, started, invoked, children
+    (projects / "p.json").write_text(json.dumps({"file": f"version: 1\nproject: p\npath: {work}/project-tree\n", "epoch": 1, "down": False}) + "\n")
+    config = {"root": str(root), "socket": str(control), "state": str(state), "view": str(work / "view"), "control": str(control),
+              "projects": str(projects), "fuse_overlayfs": str(fuse), "project_paths": [str(work)], "log_max_bytes": 4096, "log_keep": 1,
+              "checkpoint_depth": 2, "user_quota": "off", "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1,
+              "max_clients": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1}
+    config_path = work / "config.json"; config_path.write_text(json.dumps(config) + "\n")
+    return config_path, started, children, term_stamp, killed_stamp
 
 
-def record(side, binary, output, outside_scope=False):
-    with tempfile.TemporaryDirectory(prefix="folderjob-sigterm-", dir=os.environ.get("OVERLAYFS_PIPELINE_SCRATCH", str(Path.home() / "scratch"))) as raw:
-        work = Path(raw)
-        config, started, invoked, children = make_fixture(work)
-        pidfile = work / "job.pid"
-        unit = f"folderjob-sigterm-{uuid.uuid4().hex[:12]}"
-        shell_pid = "$$" if outside_scope else "$$$$"
-        wrapper = ["sh", "-c", f"printf '%s\\n' \"{shell_pid}\" > \"$1\"; shift; exec \"$@\"", "sh", str(pidfile),
-                   str(binary), "folder-job", "-config", str(config), "-id", "fj"]
-        command = wrapper if outside_scope else ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
-                                                   "-p", "Delegate=yes", *wrapper]
-        env = os.environ | {"FOLDERJOB_STARTED": str(started), "FOLDERJOB_CHILDREN": str(children)}
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        try:
-            wait_for(pidfile, process)
-            wait_for(started, process)
-            job_pid = int(pidfile.read_text().strip())
-            child_pids = [int(x) for x in children.read_text().split()]
-            before = {pid: Path(f"/proc/{pid}").exists() for pid in child_pids}
-            began = time.monotonic()
-            os.kill(job_pid, signal.SIGTERM)
-            stdout, stderr = process.communicate()
-            elapsed = time.monotonic() - began
-            survivors = [pid for pid in child_pids if Path(f"/proc/{pid}").exists()]
-            payload = {"side": side, "exit": process.returncode, "elapsed_seconds": elapsed, "stdout": stdout,
-                       "stderr": stderr, "children_before": before, "survivors": survivors}
-        except Exception as failure:
-            job_pid = int(pidfile.read_text().strip()) if pidfile.exists() else None
-            diagnostic = {
-                "failure": str(failure), "fuse_invoked": invoked.exists(), "job_pid": job_pid,
-                "job_exit_before_cleanup": process.poll(), "folder_record": read_text(work / "state/folders/fj.json"),
-                "upper_exists": (work / "root/folders/fj/upper").is_dir(), "mount_exists": (work / "mount").exists(),
-                "scope_cgroup_procs": scope_procs(job_pid) if job_pid is not None else "<job pid unavailable>",
-                "scope_processes": scope_processes(job_pid) if job_pid is not None else [],
-            }
-            if process.poll() is None and job_pid is not None:
-                os.kill(job_pid, signal.SIGKILL)
-            stdout, stderr = process.communicate()
-            diagnostic["job_exit"] = process.returncode
-            diagnostic["job_stdout"] = stdout
-            diagnostic["job_stderr"] = stderr
-            output.write_text(json.dumps(diagnostic, indent=2) + "\n")
-            unavailable = ("Failed to connect to bus" in stderr or
-                           "Failed to start transient scope unit" in stderr or
-                           "Access denied" in stderr)
-            if not outside_scope and unavailable:
-                raise SystemExit(77)
-            raise RuntimeError(f"folder-job fixture failed; see {output}")
-        finally:
-            if process.poll() is None:
-                os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
-                process.communicate()
-        output.write_text(json.dumps(payload, indent=2) + "\n")
-        return payload
+def record(side, binary, root):
+    work = root / side
+    config, started, children, term_stamp, killed_stamp = make_fixture(work)
+    pidfile, wrapper_stamp = work / "job.pid", work / "term-wrapper.ns"
+    unit = f"folderjob-sigterm-{uuid.uuid4().hex[:12]}"
+    wrapper = ["sh", "-c", f"trap 'date +%s%N > {wrapper_stamp}; kill -TERM \"$child\"; wait \"$child\"; exit $?' TERM; printf '%s\\n' \"$$$$\" > \"$1\"; shift; \"$@\" & child=$!; wait \"$child\"", "sh", str(pidfile), str(binary), "folder-job", "-config", str(config), "-id", "fj"]
+    command = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", "Delegate=yes", *wrapper]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ.copy())
+    try:
+        wait_for(pidfile, process); wait_for(started, process)
+        job_pid = int(pidfile.read_text().strip())
+        child_pid = int(children.read_text().strip())
+        os.kill(job_pid, signal.SIGTERM)
+        stdout, stderr = process.communicate()
+        term_ns = int(wrapper_stamp.read_text().strip())
+        killed_ns = int(killed_stamp.read_text().strip())
+        return {"side": side, "exit": process.returncode, "stdout": stdout, "stderr": stderr, "term_ns": term_ns, "killed_ns": killed_ns,
+                "kill_after_grace": killed_ns - term_ns >= int(FOLDER_JOB_GRACE * 1e9),
+                "within_bound": killed_ns - term_ns <= int(FOLDER_JOB_CANCEL_BOUND * 1e9), "child_gone": not Path(f"/proc/{child_pid}").exists()}
+    finally:
+        if process.poll() is None:
+            os.kill(int(pidfile.read_text().strip()), signal.SIGKILL)
+            process.communicate()
 
 
-def normalize(record):
-    text = re.sub(r"time=[^ ]+", "time=<time>", record["stderr"])
-    text = re.sub(r"/home/marcusmae/scratch/overlayfs-pipeline/folderjob-sigterm-[^/\\\"]+", "<work>", text)
-    text = re.sub(r"/home/marcusmae/scratch/folderjob-sigterm-[^/\\\"]+", "<work>", text)
-    for pid in record["children_before"]:
-        text = text.replace(str(pid), "<pid>")
-    return {"exit": record["exit"], "stderr": text, "children_before": sorted(record["children_before"].values()),
-            "survivors": len(record["survivors"]), "timing_bound": 3 <= record["elapsed_seconds"] <= 5.5}
+def normalize(value):
+    return {"exit": value["exit"], "stderr": re.sub(r"time=[^ ]+", "time=<time>", value["stderr"]),
+            "kill_after_grace": value["kill_after_grace"], "within_bound": value["within_bound"], "child_gone": value["child_gone"]}
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--side", choices=("go", "cpp"), required=True)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--compare", type=Path)
-    parser.add_argument("--golden", type=Path)
-    parser.add_argument("--outside-scope", action="store_true", help="run the fixture directly and record its pre-scope refusal")
+    parser = argparse.ArgumentParser(); parser.add_argument("--both", action="store_true"); parser.add_argument("--go", type=Path); parser.add_argument("--cpp", type=Path); parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if not args.both or not args.go or not args.cpp: raise SystemExit("--both --go --cpp are required")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    observed = record(args.side, args.binary, args.output, args.outside_scope)
-    reference_path = args.compare or args.golden
-    if reference_path:
-        reference = json.loads(reference_path.read_text())
-        expected = normalize(reference) if args.compare else reference
-        if normalize(observed) != expected:
-            raise SystemExit("folder-job SIGTERM record differs from Go golden")
-    if observed["survivors"] or not 3 <= observed["elapsed_seconds"] <= 5.5:
-        raise SystemExit("folder-job SIGTERM record leaves children or misses Go #111 timing bounds")
+    scratch = Path(os.environ["OVERLAYFS_PIPELINE_SCRATCH"])
+    with tempfile.TemporaryDirectory(prefix="folderjob-sigterm-", dir=scratch) as raw:
+        root = Path(raw); results, failures = {}, []
+        def one(side, binary):
+            try: results[side] = record(side, binary, root)
+            except Exception as error: failures.append(f"{side}: {error}")
+        threads = [threading.Thread(target=one, args=("go", args.go)), threading.Thread(target=one, args=("cpp", args.cpp))]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        args.output.write_text(json.dumps(results, indent=2) + "\n")
+        if failures: raise SystemExit("; ".join(failures))
+        if normalize(results["go"]) != normalize(results["cpp"]): raise SystemExit("folder-job SIGTERM record differs from Go")
+        for side, value in results.items():
+            if not value["kill_after_grace"] or not value["within_bound"] or not value["child_gone"]: raise SystemExit(f"{side}: signal ordering or bound failed")
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()

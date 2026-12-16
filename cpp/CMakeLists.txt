@@ -288,6 +288,20 @@ target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::
 # QuotaMount executes the operator binary, so the test target must rebuild it
 # with the library rather than inheriting a stale wscore_control from an earlier target build.
 add_dependencies(wscore_tests wscore_control)
+# Build the Go folder-job reference once per CTest build. The host comparison
+# starts both sides from this fixture instead of compiling Go inside each TEST.
+set(WS_FOLDERJOB_GO "${CMAKE_BINARY_DIR}/workspaced-folderjob-reference")
+if(WS_TESTHOOKS)
+    set(WS_FOLDERJOB_GO_TAGS -tags testhooks)
+else()
+    set(WS_FOLDERJOB_GO_TAGS)
+endif()
+add_custom_command(OUTPUT "${WS_FOLDERJOB_GO}"
+    COMMAND "${CMAKE_COMMAND}" -E env GO111MODULE=on go -C "${CMAKE_CURRENT_SOURCE_DIR}/.." build ${WS_FOLDERJOB_GO_TAGS} -o "${WS_FOLDERJOB_GO}" ./cmd/workspaced
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../cmd/workspaced/main.go"
+    VERBATIM)
+add_custom_target(wscore_folderjob_go DEPENDS "${WS_FOLDERJOB_GO}")
+add_dependencies(wscore_tests wscore_folderjob_go)
 # The samples program built FROM THIS LIBRARY: the strings test reads exactly
 # the binary the release configuration (or the testhooks one) produces.
 # The fork binary the folder FUSE tests mount with: the pinned build, named as
@@ -347,6 +361,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
+    "WS_FOLDERJOB_GO=\"${WS_FOLDERJOB_GO}\""
     "WS_HANDOVER=\"$<TARGET_FILE:wscore_handover>\""
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""

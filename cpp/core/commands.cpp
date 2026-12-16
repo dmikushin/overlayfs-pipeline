@@ -46,6 +46,7 @@
 #include "core/archive_snapshot.hpp"
 #include "core/control_client.hpp"
 #include "core/control_config.hpp"
+#include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/fsread.hpp"
@@ -4303,11 +4304,18 @@ std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string
     }
 }
 
-void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
-    // Go's signal.NotifyContext cancels Main while this worker ends its
-    // children. The main path owns the resulting slog record and exit status.
-    g_folder_job_cancel_signal = signal;
-    (void)end_folder_job_children(cfg, id);
+[[noreturn]] void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
+    // Go's cancelFolderJobOnSignal does not return to the interrupted job. It
+    // ends the children then exits, preserving the job's on-disk interruption.
+    const std::vector<pid_t> left = end_folder_job_children(cfg, id);
+    std::string message = "folder-job " + std::string(id) + ": cancelled by " +
+                          std::string(signal == SIGTERM ? "SIGTERM" : "SIGINT");
+    if (!left.empty()) {
+        message += "; children still alive after SIGKILL (left to the kernel):";
+        for (pid_t pid : left) message += " " + std::to_string(pid);
+    }
+    write_fd(STDERR_FILENO, message + "\n");
+    ::_exit(128 + signal);
 }
 
 void cancel_folder_job_on_signal(const ControlConfig &cfg, std::string id) {
@@ -4384,7 +4392,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         std::vector<std::string> argv;
         if (git_mount) {
             if (!record->git) {
-                return refuse("folder-mount: folder " + record->id + " has no repository", kExitFailure);
+                return refuse("folder-mount: folder " + record->id + " has no git record", kExitUsage);
             }
             if (auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks); !sanitized) {
                 return refuse(sanitized.error().to_string(), kExitFailure);
@@ -4413,10 +4421,20 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
             if (record->git) request.git_repo = record->git->repo;
             argv = folder_mount_argv(fuse, request);
         }
+        std::vector<std::string> environment;
+        if (environ != nullptr) {
+            for (char **entry = environ; *entry != nullptr; ++entry) environment.emplace_back(*entry);
+        }
+        // folderMount passes scrubEnv(os.Environ()), while folderGitMount passes
+        // os.Environ() directly. The two paths deliberately differ in Go.
+        if (!git_mount) environment = scrub_env(environment);
         std::vector<char *> raw; raw.reserve(argv.size() + 1);
+        std::vector<char *> envp; envp.reserve(environment.size() + 1);
         for (const std::string &word : argv) raw.push_back(const_cast<char *>(word.c_str()));
+        for (const std::string &entry : environment) envp.push_back(const_cast<char *>(entry.c_str()));
         raw.push_back(nullptr);
-        ::execve(fuse.c_str(), raw.data(), environ);
+        envp.push_back(nullptr);
+        ::execve(fuse.c_str(), raw.data(), envp.data());
         return refuse(ws::go_errno_text(errno), kExitFailure);
     }
     if (!record->pending) {
@@ -4482,6 +4500,9 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return 0;
     }
     if (op == "shadow") {
+        if (!record->git) {
+            return refuse("folder-job: folder " + record->id + " has no git record", kExitUsage);
+        }
         ShadowRun run;
         run.folder = *record;
         run.fuse_bin = fuse;
@@ -4501,6 +4522,9 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return 0;
     }
     if (op == "restore") {
+        if (!record->git) {
+            return refuse("folder-job: folder " + record->id + " has no git record", kExitUsage);
+        }
         auto done = run_restore_job(*record, record->pending->old_base);
         if (!done) return refuse(done.error().text, done.error().status);
         write_fd(STDOUT_FILENO, *done); return 0;
