@@ -26,6 +26,7 @@
 #include <fstream>
 #include <thread>
 #include <utility>
+#include <string_view>
 
 namespace {
 
@@ -871,6 +872,22 @@ TEST(ControlClient, ClientArgvMatchesGoClient) {
     }
     ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "source", "add", "file"}, {}, dir.path()).code, 0);
     ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "source", "commit", "-qm", "source"}, {}, dir.path()).code, 0);
+    // One nested gitlink proves the modules descriptor rather than only its
+    // three empty descriptors: Go and C++ must send byte-identical recursive
+    // PAX tar entries and pack bodies to the recorder.
+    ASSERT_EQ(run_exec("/usr/bin/git", {"init", "-q", "nested"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "nested", "config", "user.email", "test@example.invalid"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "nested", "config", "user.name", "test"}, {}, dir.path()).code, 0);
+    { std::ofstream out(dir.path() + "/nested/file"); out << "nested\n"; }
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "nested", "add", "file"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "nested", "commit", "-qm", "nested"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"init", "-q", "child"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "child", "config", "user.email", "test@example.invalid"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "child", "config", "user.name", "test"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-c", "protocol.file.allow=always", "-C", "child", "submodule", "add", "../nested", "nested"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "child", "commit", "-am", "nested module", "-q"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-c", "protocol.file.allow=always", "-C", "source", "submodule", "add", "../child", "child"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "source", "commit", "-am", "child module", "-q"}, {}, dir.path()).code, 0);
     int equal = 0;
     for (const Case &c : cases) {
         const RequestRun go = record_program_request(*c.go, c.argv, {}, dir.path());
@@ -884,8 +901,8 @@ TEST(ControlClient, ClientArgvMatchesGoClient) {
         ASSERT_TRUE(cpp.request.accepted) << c.name;
         EXPECT_EQ(cpp.request.argv, go.request.argv) << c.name;
         EXPECT_EQ(cpp.request.descriptors.size(), go.request.descriptors.size()) << c.name;
-        if (c.argv[0] == "up") {
-            ASSERT_GE(go.request.descriptors.size(), 4u) << c.name;
+        if (std::string_view(c.name) == "up-source") {
+            ASSERT_GE(go.request.descriptors.size(), 6u) << c.name;
             ASSERT_EQ(cpp.request.descriptors.size(), go.request.descriptors.size()) << c.name;
             for (std::size_t i = 3; i < go.request.descriptors.size(); ++i) {
                 EXPECT_EQ(cpp.request.descriptors[i], go.request.descriptors[i]) << c.name << " descriptor " << i;
