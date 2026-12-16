@@ -1018,7 +1018,7 @@ void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
         {
             std::unique_lock lock(impl->mu);
             impl->cv.wait(lock, [&] { return impl->closed || !impl->queue.empty(); });
-            if (impl->queue.empty() && impl->closed) {
+            if (impl->queue.empty()) {
                 impl->finished = true;
                 impl->drained_cv.notify_all();
                 return;
