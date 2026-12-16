@@ -10,6 +10,7 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 #include "core/identity.hpp"
+#include "core/killpoint.hpp"
 #include "core/mount_worker.hpp"
 #include "core/quota.hpp"
 #include "core/path_util.hpp"
@@ -47,6 +48,12 @@ std::string need(int &i, int argc, char **argv, const char *flag) {
 int main(int argc, char **argv) {
     if (argc >= 2) {
         const std::string mode = argv[1];
+        if (mode == "-version" || mode == "--version" || mode == "version") {
+            std::printf("workspaced commit=%s built=unknown state_format=%d testhooks=%s\n",
+                        ws::release_id(WS_RELEASE_COMMIT).c_str(), ws::kStateFormatVersion,
+                        ws::testhooks_built() ? "on" : "off");
+            return 0;
+        }
         if (mode == "serve") {
             std::string config_path;
             for (int i = 2; i < argc; ++i) {
