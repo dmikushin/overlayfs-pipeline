@@ -26,9 +26,9 @@ The expected command path is:
 | `checkName` | ported | Go probe records exact `managedName` matching (only `build|ckpt|arch|rest-` followed by 32 lowercase hex), `%q` and `clipClient`; project reserved prefixes such as `flat-` remain valid. |
 | destination/parent depth resolution | missing | `SnapshotStore::{stat,prepare,commit,remove}` exist; implement `resolve_build` without mounting. |
 | `-protect`, parent, destination leases | partly present | `project_flock` and lease machinery exist in `project.cpp`; the run-specific ownership/cleanup protocol is missing. |
-| admission | partly present | `count_admission` is in `publication.cpp`; pause, space sampling, and maintenance request wiring are not a standalone Go-equivalent `admit` yet. |
+| admission | partly present | `count_admission`, pause refusal, archive-headroom space check, and `maintenance.request` touch are in the run composition; low-space waiting for `maintenance.ran`, maintenance interval suppression, space-account diagnostic, and Go log records remain. |
 | active snapshot prepare/commit/abort | primitives present | `SnapshotStore::{prepare,commit,remove}` exist; compose only after execution becomes available. |
-| checkpoint | absent | Go `checkpoint` is out of the independently runnable subset. |
+| checkpoint | API declared, implementation absent | `checkpoint_snapshot` must materialize the merged parent into `flat-<parent>` under Go's mount/execute lifecycle. |
 | audit/log records | primitives present | audit and request logging exist; exact `runBuild` records require the run execution path. |
 | snapshot mount and command execution | unavailable on main | `swarm/ARCH` owns `cpp/core/mount_worker.{hpp,cpp}` (not landed). Its public interface is `run_mount_worker(target, snapshot, argv)`. |
 | `build-exec-gate` | independently port-able | Go `main.go:1077-1096`: fd 3 byte gate then exec. Its meaningful success path is exercised by ARCH's mount worker; unit refusal/argument cases can be ported now. |
