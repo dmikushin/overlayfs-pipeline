@@ -178,6 +178,11 @@ def record(side, binary, output, outside_scope=False):
             diagnostic["job_stdout"] = stdout
             diagnostic["job_stderr"] = stderr
             output.write_text(json.dumps(diagnostic, indent=2) + "\n")
+            unavailable = ("Failed to connect to bus" in stderr or
+                           "Failed to start transient scope unit" in stderr or
+                           "Access denied" in stderr)
+            if not outside_scope and unavailable:
+                raise SystemExit(77)
             raise RuntimeError(f"folder-job fixture failed; see {output}")
         finally:
             if process.poll() is None:

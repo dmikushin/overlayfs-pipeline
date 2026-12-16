@@ -850,7 +850,13 @@ TEST(RequestUpDown, BusyUpLockIsRefusedWithExitSevenFive) {
             ::dup2(out, 1);
             ::dup2(err, 2);
             ::dup2(in, 3);
-            ::_exit(ws::request::run_updown({"up", "-file-fd", "3"}, cfg, 0));
+            ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg_path.c_str(), 1);
+            char program[] = "workspaced";
+            char command[] = "up";
+            char file_fd[] = "-file-fd";
+            char descriptor[] = "3";
+            char *argv[] = {program, command, file_fd, descriptor, nullptr};
+            ::_exit(ws::commands::dispatch_main(4, argv));
         }
         int status = 0;
         ::waitpid(pid, &status, 0);
@@ -951,7 +957,11 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
             }
             ::dup2(out_pipe[1], 1);
             ::dup2(err_pipe[1], 2);
-            ::_exit(ws::request::run_updown(argv, cfg, 0));
+            ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg_path.c_str(), 1);
+            std::vector<char *> command_argv{const_cast<char *>("workspaced")};
+            for (const std::string &arg : argv) command_argv.push_back(const_cast<char *>(arg.c_str()));
+            command_argv.push_back(nullptr);
+            ::_exit(ws::commands::dispatch_main(static_cast<int>(command_argv.size() - 1), command_argv.data()));
         }
         ::close(out_pipe[1]);
         ::close(err_pipe[1]);

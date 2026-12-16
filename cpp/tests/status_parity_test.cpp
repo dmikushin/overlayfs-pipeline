@@ -116,8 +116,7 @@ private:
 // The Go daemon's quota sentence (durable.go quotaState) on this mount, whose
 // state the probe does not mask under user_quota=off. Called with the config.
 std::string quota_header(const std::string &config) {
-    char *const argv[] = {const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"),
-                          const_cast<char *>("status"), nullptr};
+    char *const argv[] = {const_cast<char *>(WS_CONTROL), const_cast<char *>("status"), nullptr};
     const SetEnv config_env("BUILD_SNAPSHOTTER_CONFIG", config.c_str());
     const SetEnv quiet_env("BUILD_SNAPSHOTTER_REQUEST_QUIET", "1");
     int pipe_fds[2] = {-1, -1};

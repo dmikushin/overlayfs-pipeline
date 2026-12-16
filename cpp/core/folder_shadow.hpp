@@ -33,7 +33,6 @@ namespace ws {
 inline constexpr std::string_view kShadowRefPrefix = "refs/overlayfs-pipeline/shadow/";
 inline constexpr std::string_view kShadowHeadRef = "refs/overlayfs-pipeline/head/";
 inline constexpr std::string_view kGitStateRef = "refs/overlayfs-pipeline/gitstate/";
-inline constexpr std::string_view kPublishedRef = "refs/heads/published";
 
 /// One git exec of the last shadow run. argv[0] is the program.
 struct ShadowGitCall {

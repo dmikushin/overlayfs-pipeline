@@ -1208,7 +1208,13 @@ std::expected<void, IoError> mount_view(const std::string &fuse, const std::stri
             if (!signal_name.empty()) signal_name[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(signal_name[0])));
             detail = "signal: " + signal_name + ": " + detail;
         }
-        return std::unexpected(IoError(EIO, "folder " + folder_id + ": mount " + target + ": " + detail));
+        const std::string status = ran->exit_code < 0 ? detail
+                                                     : "exit status " + std::to_string(ran->exit_code) + ": " + detail;
+        IoError error(EIO, "folder " + folder_id + ": mount " + target + ": " + status);
+        if (ran->exit_code > 0) {
+            error.exit_code = ran->exit_code;
+        }
+        return std::unexpected(std::move(error));
     }
     return {};
 }
