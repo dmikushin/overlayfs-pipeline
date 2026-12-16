@@ -1053,11 +1053,9 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
     }
 }
 
-TEST(RequestUpDown, StrictMountOwnersReturnsGoProjectNameAfterCopy) {
-    // daemon.go strictMountOwners reads the daemon-owned stream once, replaces
-    // it with a seekable memfd, then parses only to return a project name for
-    // restore takeover. Invalid project files deliberately remain for the
-    // command child; there is no mount ownership walk in Go's current body.
+TEST(RequestUpDown, StrictMountOwnersMatchesGoRecordedProjectAndCopy) {
+    const std::string expected = ws::test::read_file(std::string(WS_REPO) + "/tests/runtimerec/strict-mount-owners.golden");
+    ASSERT_FALSE(expected.empty());
     ws::test::TempDir dir;
     ws::commands::EngineConfig cfg;
     cfg.root = dir("root");
@@ -1065,19 +1063,23 @@ TEST(RequestUpDown, StrictMountOwnersReturnsGoProjectNameAfterCopy) {
     cfg.projects = dir("projects");
     cfg.project_paths = {dir.path()};
     cfg.request_timeout_seconds = 1;
-    const std::string body = "version: 1\nproject: runtime\n";
-    int pipefd[2] = {-1, -1};
-    ASSERT_EQ(::pipe2(pipefd, O_CLOEXEC), 0);
-    ASSERT_EQ(::write(pipefd[1], body.data(), body.size()), static_cast<ssize_t>(body.size()));
-    ASSERT_EQ(::close(pipefd[1]), 0);
-    std::vector<int> fds{-1, -1, -1, pipefd[0]};
-    const auto checked = ws::request::precheck_up(cfg, {"up", "-file-fd", "3"}, fds);
-    ASSERT_TRUE(checked.error.empty()) << checked.error;
-    EXPECT_EQ(checked.project, "runtime");
-    char copied[64]{};
-    ASSERT_EQ(::read(fds[3], copied, sizeof copied), static_cast<ssize_t>(body.size()));
-    EXPECT_EQ(std::string_view(copied, body.size()), body);
-    ::close(fds[3]);
+    std::string got;
+    for (const std::string &body : {std::string("version: 1\nproject: runtime\n"),
+                                    std::string("version: 2\nproject: runtime\n")}) {
+        int pipefd[2] = {-1, -1};
+        ASSERT_EQ(::pipe2(pipefd, O_CLOEXEC), 0);
+        ASSERT_EQ(::write(pipefd[1], body.data(), body.size()), static_cast<ssize_t>(body.size()));
+        ASSERT_EQ(::close(pipefd[1]), 0);
+        std::vector<int> fds{-1, -1, -1, pipefd[0]};
+        const auto checked = ws::request::precheck_up(cfg, {"up", "-file-fd", "3"}, fds);
+        ASSERT_TRUE(checked.error.empty()) << checked.error;
+        char copied[64]{};
+        ASSERT_EQ(::read(fds[3], copied, sizeof copied), static_cast<ssize_t>(body.size()));
+        ::close(fds[3]);
+        got += "body=" + ws::control::go_quote(body) + " project=" + ws::control::go_quote(checked.project) +
+               " copied=" + ws::control::go_quote(std::string_view(copied, body.size())) + "\n";
+    }
+    EXPECT_EQ(got, expected);
 }
 
 TEST(RequestUpDown, BoundedSpoolUsesGoLimitRefusal) {
