@@ -258,6 +258,192 @@ TEST(FolderOpsGo, RechainNoBaseMatchesRecordedGo) {
     EXPECT_EQ(disk_text + "\n", want_disk) << "Go golden:\n" << golden;
 }
 
+struct ServeChild {
+    pid_t pid = -1;
+    ~ServeChild() { stop(); }
+
+    bool start(const std::string &config, const std::string &log_path, const std::string &socket) {
+        const int fd = ::open(log_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        const pid_t parent = ::getpid();
+        pid = ::fork();
+        if (pid == 0) {
+            if (!ws::test::set_parent_death_signal(SIGKILL) || ::getppid() != parent) ::_exit(127);
+            ::dup2(fd, STDOUT_FILENO);
+            ::dup2(fd, STDERR_FILENO);
+            ::close(fd);
+            std::string binary = WS_CONTROL;
+            std::string serve = "serve";
+            std::string flag = "-config";
+            std::string config_arg = config;
+            char *argv[] = {binary.data(), serve.data(), flag.data(), config_arg.data(), nullptr};
+            ::execv(WS_CONTROL, argv);
+            ::_exit(127);
+        }
+        ::close(fd);
+        for (int i = 0; i < 2500; ++i) {
+            if (::access(socket.c_str(), F_OK) == 0 &&
+                ws::test::read_file(log_path).find("msg=serving") != std::string::npos) {
+                return true;
+            }
+            int status = 0;
+            if (::waitpid(pid, &status, WNOHANG) == pid) {
+                pid = -1;
+                return false;
+            }
+            ::usleep(2000);
+        }
+        return false;
+    }
+
+    void stop() {
+        if (pid <= 0) return;
+        ::kill(pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 2500; ++i) {
+            if (::waitpid(pid, &status, WNOHANG) == pid) {
+                pid = -1;
+                return;
+            }
+            ::usleep(2000);
+        }
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        pid = -1;
+    }
+};
+
+struct GoldenBlock {
+    std::string exit;
+    std::string out;
+    std::string err;
+    std::string audit;
+    std::string disk;
+};
+
+GoldenBlock parse_golden_block(const std::string &golden, const std::string &name) {
+    const std::string header = "[" + name + "]\n";
+    const auto at = golden.find(header);
+    if (at == std::string::npos) return {};
+    const auto end = golden.find("\n[", at + header.size());
+    std::istringstream in(golden.substr(at + header.size(), end == std::string::npos ? std::string::npos : end - at - header.size()));
+    GoldenBlock block;
+    std::string line;
+    bool in_disk = false;
+    while (std::getline(in, line)) {
+        if (in_disk) {
+            block.disk += line;
+            block.disk.push_back('\n');
+        } else if (line.starts_with("exit=")) {
+            block.exit = line.substr(5);
+        } else if (line.starts_with("stdout=")) {
+            block.out = python_repr_unquote(line.substr(7));
+        } else if (line.starts_with("stderr=")) {
+            block.err = python_repr_unquote(line.substr(7));
+        } else if (line.starts_with("audit=")) {
+            block.audit = python_repr_unquote(line.substr(6));
+        } else if (line == "disk:") {
+            in_disk = true;
+        }
+    }
+    return block;
+}
+
+// Go's folderRechain after dial: walkRecords (project.go:999) and the base
+// from kindOf(p).Generation (folder.go:1205-1218; git_base.go:66-94,
+// overlay_base.go:416-429). Recorded by Go's workspaced with a live serve.
+TEST(FolderOpsGo, RechainBaseResolutionMatchesRecordedGo) {
+    const std::string golden =
+        ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-rechain-base.golden");
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"rechain-no-generation-overlay", "overlay"},
+        {"rechain-no-generation-git", "git"},
+        {"rechain-unknown-project-kind", "cache"},
+    };
+    for (const auto &[name, project_kind] : cases) {
+        SCOPED_TRACE(name);
+        const GoldenBlock want = parse_golden_block(golden, name);
+        ASSERT_FALSE(want.err.empty()) << "Go recording missing in " << WS_PROTOCOL;
+
+        ws::test::TempDir dir;
+        const std::string fx = dir.path();
+        for (const char *sub : {"root", "state/folders", "view", "projects", "run", "src"}) {
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
+        }
+        {
+            std::ofstream(fx + "/state/format_version") << "1\n";
+        }
+        const std::string config = fx + "/config.json";
+        {
+            std::ofstream file(config);
+            file << "{\"root\":\"" << fx << "/root\",\"socket\":\"" << fx
+                 << "/run/plugin.sock\",\"state\":\"" << fx << "/state\",\"view\":\"" << fx
+                 << "/view\",\"projects\":\"" << fx << "/projects\",\"log_file\":\"" << fx
+                 << "/audit.jsonl\",\"control\":\"" << fx
+                 << "/run/control.sock\",\"project_paths\":[\"/source\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":5,\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}\n";
+        }
+        {
+            std::ofstream(fx + "/projects/p.json")
+                << "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\""
+                << project_kind << "\"}\n";
+        }
+        {
+            std::ofstream record(fx + "/state/folders/leased.json");
+            record << "{\"project\": \"p\", \"owner_gid\": " << ::getegid()
+                   << ", \"kind\": \"overlay\", \"generation\": \"\", \"lowers\": [], \"view\": \"\", \"views\": 0, \"mount\": \"\", \"parent\": \"\", \"path_in_container\": \"\", \"store\": \"\", \"max_upper_bytes\": 0, \"trash_max_bytes\": 0, \"created\": \"\", \"git\": null, \"id\": \"leased\", \"owner_uid\": "
+                   << ::geteuid() << "}\n";
+        }
+        if (project_kind != "overlay") {
+            ws::test::Exec git_init("/usr/bin/git", {"init", "-q", "--bare", fx + "/projects/p.git"});
+            ASSERT_EQ(git_init.wait(), 0);
+        }
+        ServeChild serve;
+        ASSERT_TRUE(serve.start(config, fx + "/serve.log", fx + "/run/plugin.sock"));
+
+        const std::string out_path = fx + "/stdout", err_path = fx + "/stderr";
+        const pid_t parent = ::getpid();
+        const pid_t pid = ::fork();
+        ASSERT_NE(pid, -1);
+        if (pid == 0) {
+            const int out = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent ||
+                ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) {
+                ::_exit(127);
+            }
+            ::clearenv();
+            ::setenv("PATH", "/usr/bin:/bin", 1);
+            std::vector<std::string> arguments = {WS_CONTROL, "folder", "-config", config,
+                                                  "-op", "rechain", "-id", "leased"};
+            std::vector<char *> argv;
+            for (auto &argument : arguments) argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            ::execv(WS_CONTROL, argv.data());
+            ::_exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+        serve.stop();
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+        std::string audit_text;
+        {
+            std::istringstream in(ws::test::read_file(fx + "/audit.jsonl"));
+            for (std::string line; std::getline(in, line);) {
+                if (line.find("\"op\":\"folder\"") != std::string::npos) audit_text += line + "\n";
+            }
+        }
+        const std::string stdout_text = normalize_no_base(ws::test::read_file(out_path), fx);
+        const std::string stderr_text = normalize_no_base(ws::test::read_file(err_path), fx);
+        const std::string disk_text = normalize_no_base(state_snapshot(fx), fx);
+        EXPECT_EQ(std::to_string(code), want.exit) << "Go golden:\n" << golden;
+        EXPECT_EQ(stdout_text, want.out) << "Go golden:\n" << golden;
+        EXPECT_EQ(stderr_text, want.err) << "Go golden:\n" << golden;
+        EXPECT_EQ(normalize_no_base(audit_text, fx), want.audit) << "Go golden:\n" << golden;
+        EXPECT_EQ(disk_text + "\n", want.disk) << "Go golden:\n" << golden;
+    }
+}
+
 TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
     const std::vector<std::pair<std::string, std::vector<std::string>>> cases{
         {"lease-no-pid", {"-op", "lease", "-id", "missing"}},

@@ -5793,7 +5793,65 @@ int dispatch_main(int argc, char **argv) {
                                     if (!store) {
                                         const std::string detail = store.error().text.empty() ? IoError{store.error().errno_value}.to_string() : store.error().text;
                                         code = fail_with("open snapshot store " + cfg->root + ": " + detail);
-                                    } else code = fail_with("folder rechain not implemented");
+                                    } else {
+                                        // walkRecords (project.go:999-1003).
+                                        std::vector<std::pair<std::string, SnapKind>> git_records;
+                                        SnapshotRecords overlay_records;
+                                        auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+                                            git_records.emplace_back(info.name, info.kind);
+                                            overlay_records.emplace(info.name, std::string(snap_kind_label(info.kind)));
+                                            return {};
+                                        });
+                                        if (!walked) {
+                                            code = fail_with(walked.error().text.empty() ? IoError{walked.error().errno_value}.to_string() : walked.error().text);
+                                        } else {
+                                            std::string base = folder.values.count("base") != 0 ? folder.values.at("base") : "";
+                                            if (!base.empty()) {
+                                                code = fail_with("folder rechain not implemented");
+                                            } else {
+                                                // base from kindOf(p).Generation (folder.go:1205-1218).
+                                                std::expected<std::string, std::string> generated =
+                                                    std::unexpected(std::string("folder: project " + project->name +
+                                                                                " has no generation on its published line"));
+                                                if (!project->kind.empty() && project->kind != "git" &&
+                                                    project->kind != "overlay") {
+                                                    generated = std::unexpected(
+                                                        "project " + project->name + ": its record names kind " +
+                                                        go_quote(clip_client(project->kind)) +
+                                                        ", and this release knows \"git\" and \"overlay\"");
+                                                } else if (project->kind == "overlay") {
+                                                    OverlayConfig overlay;
+                                                    overlay.layout = layout;
+                                                    overlay.project_paths = cfg->project_paths;
+                                                    overlay.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                                                    OverlayProject base_project;
+                                                    base_project.name = project->name;
+                                                    base_project.epoch = project->epoch;
+                                                    auto computed = overlay_generation(overlay, base_project, overlay_records);
+                                                    if (!computed) {
+                                                        generated = std::unexpected(computed.error().text.empty() ? computed.error().to_string() : computed.error().text);
+                                                    } else {
+                                                        generated = *computed;
+                                                    }
+                                                } else {
+                                                    auto computed = generation_of(project->repo, project->name, project->epoch, git_records);
+                                                    if (!computed) generated = std::unexpected(computed.error());
+                                                    else generated = *computed;
+                                                }
+                                                if (!generated) {
+                                                    code = fail_with(generated.error());
+                                                } else if (generated->empty()) {
+                                                    code = fail_with("folder: project " + project->name +
+                                                                     " has no generation on its published line");
+                                                } else {
+                                                    const std::string prefix =
+                                                        project->name + "." + std::to_string(project->epoch) + ".git-";
+                                                    base = generated->starts_with(prefix) ? generated->substr(prefix.size()) : *generated;
+                                                    code = fail_with("folder rechain not implemented");
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
