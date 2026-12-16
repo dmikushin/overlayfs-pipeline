@@ -455,6 +455,18 @@ CASES = [
     ("rc-ready-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-yml-write-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-cancel-handshake", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 14 (tests/WSCRC-PLAN.md): the record and handshake failure
+    # matrix, SIGTERM during the handshake, and cancellation while a lease or
+    # ls control call waits for its reply (the recorder gates the reply until
+    # the signal sender has signalled the bridge).
+    ("rc-record-invalid", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-up-gone", ["run-container", "--up-pid", "2147483647", "c1"]),
+    ("rc-handshake-blocked", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-state-blocked", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-home-missing", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-lease", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-ls", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -676,6 +688,21 @@ def rc_ready_fail_setup(case_root, root, repo):
 def rc_yml_fail_setup(case_root, root, repo):
     rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT)(case_root, root, repo)
     os.makedirs(os.path.join(case_root, "run", "overlayfs-workspace", "c1.yml"))
+
+
+def rc_record_invalid_setup(case_root, root, repo):
+    rc_setup(has_record=False, go_marker=False)(case_root, root, repo)
+    raw_record('{"uid":')(case_root)
+
+
+def rc_runtime_blocked_setup(case_root, root, repo):
+    rc_setup(attachments=[], go_marker=False)(case_root, root, repo)
+    make_file(case_root, "run")
+
+
+def rc_state_blocked_setup(case_root, root, repo):
+    rc_setup(has_record=False, go_marker=False)(case_root, root, repo)
+    make_file(case_root, "state")
 
 
 RC_NATIVE = {"options": [{"ro-bind": ["/usr", "/usr"]}, {"chdir": ["/work"]}]}
@@ -1684,6 +1711,49 @@ CASE_CONFIG = {
         "script": [],
         "signal": {"sig": signal.SIGINT,
                    "after_fifo": "@CASE@/run/overlayfs-workspace/c1.go"}},
+    "rc-cancel-sigterm": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, go_fifo=True),
+        "script": [],
+        "signal": {"sig": signal.SIGTERM,
+                   "after_fifo": "@CASE@/run/overlayfs-workspace/c1.go"}},
+    "rc-cancel-lease": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}}),
+             "gate": {"marker": "@CASE@/tmp/lease-seen", "wait_for": "@CASE@/tmp/lease-go"}},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/lease-seen",
+                   "then_touch": "@CASE@/tmp/lease-go"}},
+    "rc-cancel-ls": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS,
+             "gate": {"marker": "@CASE@/tmp/ls-seen", "wait_for": "@CASE@/tmp/ls-go"}},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGINT, "after": "@CASE@/tmp/ls-seen",
+                   "then_touch": "@CASE@/tmp/ls-go"}},
+    "rc-record-invalid": {
+        "setup": rc_record_invalid_setup,
+        "script": []},
+    "rc-up-gone": {
+        "setup": rc_setup(attachments=[], go_marker=True),
+        "script": []},
+    "rc-handshake-blocked": {
+        "setup": rc_runtime_blocked_setup,
+        "script": []},
+    "rc-state-blocked": {
+        "setup": rc_state_blocked_setup,
+        "script": []},
+    "rc-home-missing": {
+        "setup": rc_setup(has_record=False, go_marker=False),
+        "env": {"XDG_STATE_HOME": None, "HOME": None},
+        "script": []},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -1900,6 +1970,19 @@ def handle_request(listener, root, case_root, script, counters=None):
             for fd in fds:
                 os.close(fd)
             return {"line": line, "payloads": payloads, "fds": len(fds)}
+        gate = rule.get("gate")
+        if gate:
+            # Hold the reply: touch the marker the signal sender waits for,
+            # then wait until it has signalled the client (and touched
+            # wait_for) before answering.
+            gate_marker = gate["marker"].replace("@CASE@", case_root or root)
+            with open(gate_marker, "w", encoding="utf-8") as stream:
+                stream.write("seen\n")
+            wait_path = gate["wait_for"].replace("@CASE@", case_root or root)
+            for _ in range(1000):
+                if os.path.exists(wait_path):
+                    break
+                time.sleep(0.005)
         output = rule.get("stdout", "")
         if output:
             # The bridge checks the folder lease's pid against its own pid; the
@@ -1918,7 +2001,7 @@ def handle_request(listener, root, case_root, script, counters=None):
             os.close(fd)
         try:
             conn.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode())
-        except BrokenPipeError:
+        except OSError:
             pass
         marker = rule.get("marker")
         if marker and counters.get(rule_index) == marker.get("at", 1):
@@ -2104,6 +2187,10 @@ def run_case(program, cpp, name, args, root, repo, env):
                             pass
                         if opened >= 0:
                             os.close(opened)
+                        if signal_rule.get("then_touch"):
+                            touch_path = signal_rule["then_touch"].replace("@CASE@", case_root)
+                            with open(touch_path, "w", encoding="utf-8") as stream:
+                                stream.write("go\n")
                         return
                     time.sleep(0.005)
                 if process.poll() is None:

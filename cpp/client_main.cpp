@@ -84,6 +84,17 @@ bool request_id(const std::string &arg) {
 
 int workspace_error_exit = 2;
 
+// The container bridge's cancel context (Go's signal.NotifyContext(SIGINT,
+// SIGTERM), main.go:113): set while `workspace run-container` runs its bridge,
+// checked by the handshake poll and by control calls whose Go call() gets ctx.
+extern volatile sig_atomic_t bridge_cancel_requested;
+volatile sig_atomic_t bridge_cancel_requested = 0;
+bool bridge_control_cancellable = false;
+
+bool bridge_control_cancelled() {
+    return bridge_control_cancellable && bridge_cancel_requested != 0;
+}
+
 void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
     workspace_error_exit = exit_code;
     const std::string invocation = ws::control::new_request_id();
@@ -337,6 +348,7 @@ WorkspaceCallResult workspace_call(const std::vector<std::string> &argv) {
     ws::control::Call request;
     request.argv = argv;
     request.stdout_fd = fd;
+    request.cancelled = &bridge_control_cancelled;
     const ws::control::Outcome outcome = ws::control::call(request);
     if (outcome.usage) {
         ::close(fd);
@@ -2313,8 +2325,6 @@ BridgeResult bridge_error(std::string message) {
 // (main.go:128-132). Before bwrap runs, SIGINT is therefore NOT ignored; inside
 // workspaceRunSandbox SIGINT becomes ignored and SIGTERM/SIGHUP are forwarded
 // to the child (workspace_bridge.go:391-395).
-volatile sig_atomic_t bridge_cancel_requested = 0;
-
 void bridge_cancel_handler(int) {
     bridge_cancel_requested = 1;
 }
@@ -2523,8 +2533,13 @@ void workspace_release_folder(BridgeLease &hold) {
         hold.cv.notify_all();
         hold.worker.join();
     }
+    // Go's release uses context.Background() for the unlease (workspace_bridge.go:221):
+    // the drop still runs after the bridge's context was cancelled.
+    const bool previous = bridge_control_cancellable;
+    bridge_control_cancellable = false;
     const WorkspaceCallResult unlease =
         workspace_call({"folder", "-op", "unlease", "-id", hold.folder, "-pid", std::to_string(::getpid())});
+    bridge_control_cancellable = previous;
     if (unlease.error) {
         write_stderr_text("workspace: folder " + hold.folder + ": unlease: " + unlease.error->message + "\n");
     }
@@ -3034,16 +3049,18 @@ BridgeResult workspace_run_sandbox(const std::string &bwrap_bin, const std::stri
 }
 
 BridgeResult workspace_bridge(const std::string &name, int64_t up_pid, const std::string &bwrap_bin) {
+    // loadWorkspaceRecord's workspaceRecordPath makes the state directory
+    // first; its MkdirAll failure is the error loadWorkspaceRecord returns.
+    const StateDirResult state = workspace_command_state_dir();
+    if (!state.error.empty()) {
+        return bridge_error(state.error);
+    }
     const auto loaded = ws::load_workspace_record(name);
     if (!loaded) {
         std::string text = loaded.error().text;
         if (text.empty()) {
-            std::string state_dir;
-            if (const auto home = ws::workspace_state_home(); home) {
-                state_dir = ws::join_path(ws::join_path(*home, "overlayfs-pipeline"), "workspaces");
-            }
             text = ws::go_path_error(loaded.error().errno_value == EISDIR ? "read" : "open",
-                                     ws::join_path(state_dir, name + ".json"), loaded.error().errno_value);
+                                     ws::join_path(state.dir, name + ".json"), loaded.error().errno_value);
         }
         return bridge_error(text);
     }
@@ -3157,11 +3174,13 @@ int workspace_run_container_command(const std::vector<std::string> &args) {
     bridge_cancel_requested = 0;
     (void)::sigaction(SIGINT, &cancel_action, &old_int);
     (void)::sigaction(SIGTERM, &cancel_action, &old_term);
+    bridge_control_cancellable = true;
     const BridgeResult result = workspace_bridge(positional[0], up_pid, bwrap_bin);
+    bridge_control_cancellable = false;
     (void)::sigaction(SIGINT, &old_int, nullptr);
     (void)::sigaction(SIGTERM, &old_term, nullptr);
     if (result.error) {
-        if (result.cancelled) {
+        if (result.cancelled || bridge_cancel_requested != 0) {
             report_workspace_cancelled(result.message);
         } else {
             report_workspace_error(result.message, 1);

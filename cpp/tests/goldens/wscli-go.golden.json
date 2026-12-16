@@ -6051,6 +6051,82 @@
     "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
     "stdout": ""
   },
+  "rc-cancel-lease": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/",
+      "tmp/lease-go",
+      "tmp/lease-seen"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"workspace: folder folder-1: lease refused: workspace: `folder lease -id folder-1 -pid PID -label workspace:c1 -json`: context canceled\" exit=1\n",
+    "stdout": ""
+  },
+  "rc-cancel-ls": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/",
+      "tmp/ls-go",
+      "tmp/ls-seen"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"workspace: `folder ls -json`: context canceled\" exit=1\n",
+    "stdout": ""
+  },
+  "rc-cancel-sigterm": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": ""
+  },
   "rc-child-signaled": {
     "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-child-signaled.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
     "disk": [
@@ -6167,6 +6243,26 @@
     "stderr": "",
     "stdout": ""
   },
+  "rc-handshake-blocked": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"mkdir CASE/run: not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
   "rc-help": {
     "bwrap": null,
     "disk": [
@@ -6180,6 +6276,21 @@
     "request": null,
     "requests": [],
     "stderr": "Usage of workspace run-container:\n  -bwrap string\n    \tthe bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)\n  -up-pid int\n    \tthe pid of the up that started this bridge\ntime=TIME level=ERROR msg=\"flag: help requested\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "rc-home-missing": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: the state directory: $HOME is not defined\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   },
   "rc-lease-bad-json": {
@@ -6725,6 +6836,25 @@
     "stderr": "time=TIME level=ERROR msg=\"workspace: reporting READY in CASE/run/overlayfs-workspace/c1.ready: open CASE/run/overlayfs-workspace/c1.ready: is a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   },
+  "rc-record-invalid": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: unexpected end of JSON input\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
   "rc-sighup": {
     "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-sighup.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
     "disk": [
@@ -6868,6 +6998,22 @@
     "stderr": "",
     "stdout": ""
   },
+  "rc-state-blocked": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "state",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"mkdir CASE/state: not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
   "rc-two-names": {
     "bwrap": null,
     "disk": [
@@ -6922,6 +7068,28 @@
       "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
     ],
     "stderr": "time=TIME level=ERROR msg=\"workspace: bridge c1: folder folder-1 is not leased by this bridge: &{PID:1 Live:false}\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-up-gone": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: bridge c1: workspace up (pid 2147483647) is gone before the start\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   },
   "rc-up-pid-zero": {

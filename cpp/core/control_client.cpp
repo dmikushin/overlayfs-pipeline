@@ -199,11 +199,18 @@ void print_refusal(const Call &request, const Reply &reply) {
     (void)n;
 }
 
-std::string read_reply(Socket &sock, const std::string &path, std::chrono::milliseconds deadline, bool &timed_out) {
+std::string read_reply(Socket &sock, const std::string &path, std::chrono::milliseconds deadline, bool &timed_out,
+                       bool (*cancelled)(), bool &canceled) {
     timed_out = false;
+    canceled = false;
     const auto start = std::chrono::steady_clock::now();
     std::string buf;
     while (buf.find('\n') == std::string::npos) {
+        if (cancelled != nullptr && cancelled()) {
+            canceled = true;
+            sock.close_now();
+            return {};
+        }
         int wait = -1;
         if (deadline.count() > 0) {
             const auto left = deadline - std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
@@ -303,7 +310,12 @@ Outcome call(const Call &request) {
             return out;
         }
         bool timed_out = false;
-        const std::string raw = read_reply(sock, path, request.deadline, timed_out);
+        bool canceled = false;
+        const std::string raw = read_reply(sock, path, request.deadline, timed_out, request.cancelled, canceled);
+        if (canceled) {
+            out.error = "context canceled";
+            return out;
+        }
         if (timed_out) {
             out.error = "client: request deadline exceeded reading the reply from " + path +
                         " (connection closed; the daemon treats that as a hangup)";
@@ -345,7 +357,12 @@ Outcome call(const Call &request) {
         ::shutdown(sock.fd, SHUT_WR);
     }
     bool timed_out = false;
-    const std::string raw = read_reply(sock, path, request.deadline, timed_out);
+    bool canceled = false;
+    const std::string raw = read_reply(sock, path, request.deadline, timed_out, request.cancelled, canceled);
+    if (canceled) {
+        out.error = "context canceled";
+        return out;
+    }
     if (timed_out) {
         out.error = "client: request deadline exceeded reading the reply from " + path +
                     " (connection closed; the daemon treats that as a hangup)";
