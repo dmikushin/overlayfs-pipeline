@@ -6350,6 +6350,54 @@
     "stderr": "",
     "stdout": ""
   },
+  "rc-native-not-object": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: bridge c1: the recorded native document: json: cannot unmarshal array into Go value of type map[string]interface {}\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-native-number": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-native-number.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"numbers\":[1,2.5,0.1,-0,9007199254740992,1e+21,1e-7,0.000001,1.5e-7,1e-9,1e-10,100000000000000000000,1.2345678901234568e+29],\"options\":[{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
   "rc-no-bwrap": {
     "bwrap": null,
     "disk": [
@@ -6423,6 +6471,32 @@
     "stderr": "time=TIME level=ERROR msg=\"workspace: bridge c1: git p: folder folder-1 has no mount\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   },
+  "rc-no-native": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-no-native.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":null}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
   "rc-no-record": {
     "bwrap": null,
     "disk": [
@@ -6468,6 +6542,34 @@
       "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
     ],
     "stderr": "time=TIME level=ERROR msg=\"workspace: bridge c1: folder folder-1 names no repository mount\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-options-not-array": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-options-not-array.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "",
     "stdout": ""
   },
   "rc-other-uid": {
@@ -6671,6 +6773,162 @@
     "request": null,
     "requests": [],
     "stderr": "time=TIME level=ERROR msg=\"workspace run-container needs --up-pid PID and one container name\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "rc-view-folders-type": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal string into Go struct field .folders of type []*engine.workspaceRunView\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-view-item-type": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal number into .folders.0 of type engine.workspaceRunView\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-view-lease-type": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal string into Go struct field .folders.0.lease of type engine.workspaceFolderLease\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-view-mount-type": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal number into Go struct field .folders.0.mount of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-view-pid-type": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal string into Go struct field .folders.0.lease.pid of type int\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-view-store-type": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal string into Go struct field .folders.0.git_store of type struct { Source string \\\"json:\\\\\\\"source\\\\\\\"\\\"; Target string \\\"json:\\\\\\\"target\\\\\\\"\\\" }\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   },
   "rc-worktree-none": {

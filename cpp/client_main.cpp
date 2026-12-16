@@ -31,7 +31,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -2551,8 +2553,8 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
             continue;
         }
         if (!item.is_object()) {
-            return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(item) +
-                                " into Go value of type engine.workspaceRunView");
+            return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(item) + " into .folders." +
+                                std::to_string(index) + " of type engine.workspaceRunView");
         }
         RunView view;
         const std::string prefix = ".folders." + std::to_string(index) + ".";
@@ -2642,6 +2644,75 @@ ws::json::Value sorted_json_object(const ws::json::Value &value) {
     }
 }
 
+// encoding/json's floatEncoder (encode.go): a float64 is printed in fixed
+// notation unless its magnitude is below 1e-6 or at least 1e21, in which case
+// scientific, with the shortest round-tripping digits and Go's "e-0X" -> "e-X"
+// cleanup.
+std::string go_float64_text(double value) {
+    const double magnitude = std::fabs(value);
+    const bool scientific = magnitude != 0 && (magnitude < 1e-6 || magnitude >= 1e21);
+    char buffer[128];
+    const auto result = scientific
+                            ? std::to_chars(buffer, buffer + sizeof buffer, value, std::chars_format::scientific)
+                            : std::to_chars(buffer, buffer + sizeof buffer, value, std::chars_format::fixed);
+    std::string out(buffer, result.ptr);
+    if (scientific) {
+        const std::size_t n = out.size();
+        if (n >= 4 && out[n - 4] == 'e' && out[n - 3] == '-' && out[n - 2] == '0') {
+            out[n - 2] = out[n - 1];
+            out.pop_back();
+        }
+    }
+    return out;
+}
+
+// The native document's json.Unmarshal into map[string]any: every number
+// becomes a float64 (so 9007199254740993 prints 9007199254740992 and 1e21
+// prints 1e+21), and a number past float64 is Go's UnmarshalTypeError text,
+// whose field path and "Go struct field" prefix depend on the container.
+std::expected<ws::json::Value, std::string> go_native_value(const ws::json::Value &value, const std::string &path,
+                                                            bool parent_is_object) {
+    switch (value.kind()) {
+    case ws::json::Value::Kind::Int: {
+        const std::string &text = value.number_text();
+        errno = 0;
+        char *end = nullptr;
+        const double parsed = std::strtod(text.c_str(), &end);
+        if (std::isinf(parsed)) {
+            return std::unexpected(std::string("json: cannot unmarshal number ") + text + " into " +
+                                   (parent_is_object ? "Go struct field " : "") + "." + path + " of type float64");
+        }
+        return ws::json::Value::number(go_float64_text(parsed));
+    }
+    case ws::json::Value::Kind::Array: {
+        std::vector<ws::json::Value> items;
+        for (std::size_t index = 0; index < value.array().size(); ++index) {
+            const std::string child = path.empty() ? std::to_string(index) : path + "." + std::to_string(index);
+            auto converted = go_native_value(value.array()[index], child, false);
+            if (!converted) {
+                return std::unexpected(converted.error());
+            }
+            items.push_back(std::move(*converted));
+        }
+        return ws::json::Value::array(std::move(items));
+    }
+    case ws::json::Value::Kind::Object: {
+        std::vector<std::pair<std::string, ws::json::Value>> pairs;
+        for (const auto &entry : value.object()) {
+            const std::string child = path.empty() ? entry.first : path + "." + entry.first;
+            auto converted = go_native_value(entry.second, child, true);
+            if (!converted) {
+                return std::unexpected(converted.error());
+            }
+            pairs.emplace_back(entry.first, std::move(*converted));
+        }
+        return ws::json::Value::object(std::move(pairs));
+    }
+    default:
+        return value;
+    }
+}
+
 // workspaceRunDocument (workspace_bridge.go:266-330,342-376): the recorded
 // native document with the Workspace mounts appended: each attachment's bind,
 // the git worktree's repository bind and /git-store objects, and each cache's
@@ -2655,9 +2726,13 @@ BridgeResult workspace_run_document(const ws::WorkspaceRecord &rec, const std::s
         }
         if (!parsed->is_object()) {
             return bridge_error("workspace: bridge " + name + ": the recorded native document: json: cannot unmarshal " +
-                                json_type_name(*parsed) + " into Go value of type map[string]interface {}");
+                                json_unmarshal_kind(*parsed) + " into Go value of type map[string]interface {}");
         }
-        doc = *parsed;
+        auto converted = go_native_value(*parsed, "", false);
+        if (!converted) {
+            return bridge_error("workspace: bridge " + name + ": the recorded native document: " + converted.error());
+        }
+        doc = std::move(*converted);
     }
     std::vector<ws::json::Value> options;
     bool options_present = false;

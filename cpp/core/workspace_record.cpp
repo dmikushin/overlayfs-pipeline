@@ -338,7 +338,9 @@ void dump_pretty(std::string &out, const json::Value &v, int depth) {
         out.append(v.boolean() ? "true" : "false");
         return;
     case json::Value::Kind::Int:
-        out.append(std::to_string(v.integer()));
+        // The number's own JSON text: a RawMessage's bytes keep their literal
+        // (fractions, exponents and integers past int64 included).
+        out.append(v.number_text());
         return;
     case json::Value::Kind::String:
         plain_string(out, v.str());

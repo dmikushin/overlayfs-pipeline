@@ -428,6 +428,20 @@ CASES = [
     ("rc-cache-changed", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-ls-bad-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-ls-non-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 12 (tests/WSCRC-PLAN.md): the native document's json.Unmarshal
+    # into map[string]any (numbers become float64), non-object native and
+    # non-array options, the absent native document, and the wrong-typed
+    # folder ls views.
+    ("rc-native-number", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-native-not-object", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-options-not-array", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-native", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-folders-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-item-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-mount-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-lease-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-pid-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-store-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -1538,6 +1552,44 @@ CASE_CONFIG = {
     "rc-ls-non-json": {
         "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
         "script": rc_views_script([], ls_stdout="[]")},
+    "rc-native-number": {
+        "setup": rc_setup(native={
+            "options": [{"chdir": ["/work"]}],
+            "numbers": [1, 2.5, 0.1, -0.0, 9007199254740993, 1e21, 1e-7, 1e-6, 1.5e-7, 1e-9, 1e-10,
+                        1e20, 123456789012345678901234567890]}),
+        "script": rc_script()},
+    "rc-native-not-object": {
+        "setup": rc_setup(native=[1, 2], attachments=[]),
+        "script": rc_views_script([])},
+    "rc-options-not-array": {
+        "setup": rc_setup(native={"options": {"bind": ["/bad", "/bad"]}, "command": ["/bin/true"]},
+                          attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-no-native": {
+        "setup": rc_setup(attachments=[], caches=None),
+        "script": rc_views_script([])},
+    "rc-view-folders-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": "x"}))},
+    "rc-view-item-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [1]}))},
+    "rc-view-mount-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": 1, "lease": {"pid": 1, "live": True}}]}))},
+    "rc-view-lease-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": "/m", "lease": "x"}]}))},
+    "rc-view-pid-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": "/m", "lease": {"pid": "x", "live": True}}]}))},
+    "rc-view-store-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": "/m", "lease": {"pid": 1, "live": True}, "git_store": "x"}]}))},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
