@@ -56,6 +56,7 @@
 #include "core/folder_rechain.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_restore.hpp"
+#include "core/folder_shadow.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -4478,6 +4479,20 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
             return job_failure(ran.error());
         }
         write_fd(STDOUT_FILENO, ran->json);
+        return 0;
+    }
+    if (op == "shadow") {
+        ShadowRun run;
+        run.folder = *record;
+        run.fuse_bin = fuse;
+        run.store = record->git->canonical + "/objects";
+        run.base = record->git->base;
+        run.published = record->pending->base;
+        auto done = folder_shadow_job(run);
+        if (!done) {
+            return job_failure(done.error());
+        }
+        write_fd(STDOUT_FILENO, folder_shadow_job_json(*done));
         return 0;
     }
     if (op == "remove") {
