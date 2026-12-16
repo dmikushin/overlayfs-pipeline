@@ -55,13 +55,44 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (mode == "serve") {
+            // Main's FlagSet parses serve before loading config, logging and
+            // the shared state-format gate. No serve-specific hand parser.
             std::string config_path;
+            bool help = false;
+            std::string flag_error;
+            std::vector<std::string> positional;
             for (int i = 2; i < argc; ++i) {
-                if (std::string(argv[i]) == "-config" && i + 1 < argc) {
+                const std::string arg = argv[i];
+                if (arg == "-h" || arg == "-help" || arg == "--help") {
+                    help = true;
+                    break;
+                }
+                if (arg == "-config" || arg == "--config") {
+                    if (i + 1 >= argc) {
+                        flag_error = "flag needs an argument: -config";
+                        break;
+                    }
                     config_path = argv[++i];
                     continue;
                 }
-                std::fprintf(stderr, "serve: unexpected argument %s\n", argv[i]);
+                if (arg.starts_with("-config=") || arg.starts_with("--config=")) {
+                    config_path = arg.substr(arg.find('=') + 1);
+                    continue;
+                }
+                if (arg.size() > 1 && arg[0] == '-') {
+                    flag_error = "flag provided but not defined: " + arg;
+                    break;
+                }
+                positional.push_back(arg);
+            }
+            const std::string usage = "Usage of serve:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+            if (help) {
+                std::fputs(usage.c_str(), stderr);
+                return 0;
+            }
+            if (!flag_error.empty()) {
+                std::fputs((flag_error + "\n" + usage).c_str(), stderr);
+                std::fputs(ws::slog_text_line(flag_error, {{"component", "workspaced"}, {"exit", "2"}}).c_str(), stderr);
                 return 2;
             }
             auto cfg = ws::commands::load_serving_config(config_path);
@@ -102,6 +133,10 @@ int main(int argc, char **argv) {
                 const int code = format ? 75 : 1;
                 report(ws::Level::Error, error, code);
                 return code;
+            }
+            if (!positional.empty()) {
+                report(ws::Level::Error, "serve takes no positional arguments", 2);
+                return 2;
             }
             // AuditSession::open fills state/.reserve before serveOn accepts.
             serve_stopped = 0;
