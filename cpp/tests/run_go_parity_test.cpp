@@ -45,6 +45,7 @@ Result invoke(const char *bin, const std::vector<std::string>& words, const std:
 }
 std::string config(const ws::test::TempDir& d) {
     std::filesystem::create_directories(d("s"));
+    std::filesystem::create_directories(d("view"));
     const std::string c=d("c.json"); std::ofstream f(c);
     f << "{\"root\":\""<<d("root")<<"\",\"socket\":\""<<d("s/p.sock")<<"\",\"state\":\""<<d("state")<<"\",\"view\":\""<<d("view")<<"\",\"projects\":\""<<d("projects")<<"\",\"log_file\":\""<<d("audit")<<"\",\"control\":\""<<d("s/c.sock")<<"\",\"project_paths\":[\""<<d("src")<<"\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"log_max_bytes\":4096,\"log_keep\":1}";
     return c;
@@ -148,21 +149,30 @@ std::string committed_file(const std::string &root, const std::string &key, cons
 enum class WorkerProbe { Available, NamespaceRefused, LaunchFailed };
 
 WorkerProbe mount_worker_available(const ws::test::TempDir &dir, std::string *error) {
-    const std::string target = dir.walk("worker");
     const std::string probe_dir = dir.walk("probe");
-    if (target.empty() || probe_dir.empty()) {
-        *error = "mount-worker probe: create fixture directories failed";
+    if (probe_dir.empty()) {
+        *error = "mount-worker probe: create fixture directory failed";
         return WorkerProbe::LaunchFailed;
     }
+    const std::string cfg = config(dir);
+    ws::PluginServer plugin;
+    if (!plugin.start(dir("s/p.sock"))) {
+        *error = "mount-worker probe: start plugin";
+        return WorkerProbe::LaunchFailed;
+    }
+    // cmd_run reaches run_mount_worker, whose parent creates the user and mount
+    // namespaces before it re-execs WS_CONTROL as mount-worker. The direct
+    // mount-worker CLI deliberately omits that parent setup.
     Process probe;
-    if (!probe.start(WS_CONTROL, {"mount-worker", target, "[]", "null", "/bin/true"}, probe_dir)) {
-        *error = "mount-worker probe: start: " + std::string(std::strerror(probe.start_errno));
+    if (!probe.start(WS_CONTROL,
+                     {"--request", "run", "-config", cfg, "-commit", "probe", "--", "/bin/true"}, probe_dir)) {
+        *error = "mount-worker probe: start run: " + std::string(std::strerror(probe.start_errno));
         return WorkerProbe::LaunchFailed;
     }
     const int code = probe.wait();
     *error = ws::test::read_file(probe.err);
     if (code == 0) return WorkerProbe::Available;
-    if (error->starts_with("mount worker: make mounts private: ")) return WorkerProbe::NamespaceRefused;
+    if (error->find("mount worker: make mounts private: ") != std::string::npos) return WorkerProbe::NamespaceRefused;
     *error = "mount-worker probe exit " + std::to_string(code) + ": " + *error;
     return WorkerProbe::LaunchFailed;
 }
@@ -198,6 +208,7 @@ struct Fixture {
     std::string make_config(const std::string &side) {
         const std::string base = dir(side);
         std::filesystem::create_directories(base + "/s");
+        std::filesystem::create_directories(base + "/view");
         const std::string path = base + "/c.json";
         std::ofstream f(path);
         f << "{\"root\":\"" << base << "/root\",\"socket\":\"" << base << "/plugin.sock\",\"state\":\"" << base
