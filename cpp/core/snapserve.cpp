@@ -131,21 +131,22 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         bool done = false;
         std::optional<std::expected<SnapshotStore, SnapError>> result;
     };
+    if (log) {
+        const std::string path(config_path);
+        const std::size_t slash = path.rfind('/');
+        const std::string hook = (slash == std::string::npos ? "." : path.substr(0, slash)) +
+                                 "/test-hooks/STORE_OPEN_DELAY_SECONDS";
+        std::ifstream input(hook);
+        std::string delay((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        const std::size_t first = delay.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            const std::size_t last = delay.find_last_not_of(" \t\r\n");
+            log(Level::Info, "test hook: store open delayed", {{"seconds", delay.substr(first, last - first + 1)}});
+        }
+    }
     auto opening = std::make_shared<StoreOpen>();
-    std::thread([opening, root, config_path = std::string(config_path), stop, log] {
+    std::thread([opening, root, config_path = std::string(config_path)] {
         auto opened = SnapshotStore::open_plugin(root, [&] {
-            if (log) {
-                const std::size_t slash = config_path.rfind('/');
-                const std::string hook = (slash == std::string::npos ? "." : config_path.substr(0, slash)) +
-                                         "/test-hooks/STORE_OPEN_DELAY_SECONDS";
-                std::ifstream input(hook);
-                std::string delay((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-                const std::size_t first = delay.find_first_not_of(" \t\r\n");
-                if (first != std::string::npos) {
-                    const std::size_t last = delay.find_last_not_of(" \t\r\n");
-                    log(Level::Info, "test hook: store open delayed", {{"seconds", delay.substr(first, last - first + 1)}});
-                }
-            }
             return testhook::snapserve_open_delay(config_path, [] { return false; });
         }, [] { return false; });
         std::lock_guard lock(opening->mutex);
