@@ -14,6 +14,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/fsread.hpp"
 #include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
@@ -1400,7 +1401,29 @@ int serve(const ServerOptions &options) {
     if (serving_config) {
         ws::Layout format_layout;
         format_layout.state = serving_config->state;
-        if (auto migrated = ws::migrate_state(format_layout); !migrated) {
+        // daemon.go:318 first reads through boundedFS. At format 1 the
+        // migration ladder is empty: only an absent record is written. Never
+        // reread here, because a FIFO that the helper bounded could block a
+        // second direct read forever and Go's daemon must instead listen.
+        std::expected<void, std::string> migrated;
+        auto bounded_format = fsread::read_format_bounded(options.config_path, serving_config->state,
+                                                          serving_config->request_timeout_seconds);
+        if (!bounded_format) {
+            migrated = std::unexpected("state format: " + bounded_format.error());
+        } else if (!bounded_format->error.empty()) {
+            migrated = std::unexpected(bounded_format->error);
+        } else if (bounded_format->value > kStateFormatVersion) {
+            migrated = std::unexpected("state format " + std::to_string(bounded_format->value) +
+                                       " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
+                                       " reads format " + std::to_string(kStateFormatVersion) +
+                                       " and migrates older ones at the daemon's start): activate a release that supports format " +
+                                       std::to_string(bounded_format->value));
+        } else if (!bounded_format->recorded) {
+            if (auto wrote = write_format_version(format_layout, kStateFormatVersion); !wrote) {
+                migrated = std::unexpected(wrote.error().to_string());
+            }
+        }
+        if (!migrated) {
             std::string error;
             const int listen_fd = listen_socket(options.socket_path, error);
             if (listen_fd < 0) {

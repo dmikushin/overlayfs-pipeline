@@ -1213,6 +1213,36 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
 // Go's refuseAll starts one capped goroutine per accepted peer. The first
 // connection receives its reply but stays idle; a second must still receive its
 // own refusal rather than waiting for the first one's request timeout.
+// A FIFO makes fopen in fs-read block before a descriptor exists. The helper
+// owns that blocked call, so serve must bind its listener and refuse requests
+// instead of directly rereading format_version at daemon start.
+TEST(StateFormat, HungFormatReadIsBoundedThenRefusesEverySocketRequest) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    const std::string format = f.state() + "/format_version";
+    ASSERT_EQ(::unlink(format.c_str()), 0);
+    ASSERT_EQ(::mkfifo(format.c_str(), 0600), 0);
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--config", f.config, "--request-timeout-seconds", "1"}, log, f.s("ready"), false));
+    SocketReply reply;
+    for (int i = 0; i < 400; ++i) {
+        reply = request_reply(sock, f.root, {"status"});
+        if (reply.exit != -1) break;
+        ::usleep(5000);
+    }
+    EXPECT_EQ(reply.exit, 75) << reply.error;
+    EXPECT_NE(reply.error.find("filesystem unresponsive: fs-read format (" + f.state() + ")"), std::string::npos)
+        << reply.error;
+    EXPECT_FALSE(exists(f.state() + "/daemon.json"));
+    struct stat info {};
+    ASSERT_EQ(::stat(format.c_str(), &info), 0);
+    EXPECT_TRUE(S_ISFIFO(info.st_mode));
+}
+
 TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
