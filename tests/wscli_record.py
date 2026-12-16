@@ -568,6 +568,14 @@ CASES = [
     ("up-name-systemd-run-missing", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-start-failed-log", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-unwind-stop-unconfirmed", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # Step 13 and the remaining caveats: root/effective-uid refusal under
+    # `unshare -r`, the release's bin/bwrap beside the executable, the cancelled
+    # context in the release-go and READY loops, and the 2000-byte log tail.
+    ("up-name-root-userns", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-release-bwrap", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-cancel-release-go", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cancel-wait-ready", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-start-failed-log-long", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
 ]
 
 
@@ -1190,6 +1198,46 @@ def install_up_bwrap(case_root, check_exit=0, message=""):
     os.chmod(path, 0o755)
 
 
+# The scripted manager of the cancellation cases: the first two `show` calls
+# answer inactive then active; the third (the loop the signal interrupts) sends
+# SIGTERM to the calling up and sleeps until Go/C++ kills it; every later show
+# reports failed. The count is kept in bin/show.count.
+CANCEL_SYSTEMCTL_FIXTURE = """#!/bin/sh
+{ for a in "$@"; do printf '<%s>' "$a"; done; printf '\\n'; } >> @LOG@
+verb=
+for a in "$@"; do
+  [ "$a" = "--user" ] && continue
+  if [ -z "$verb" ]; then verb=$a; fi
+done
+if [ "$verb" = "show" ]; then
+  count_file=@COUNT@
+  n=0
+  [ -f "$count_file" ] && n=$(cat "$count_file")
+  n=$((n + 1))
+  echo "$n" > "$count_file"
+  case $n in
+  1) printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+  2) printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+  3) kill -TERM "$PPID"; sleep 5; printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+  *) printf 'ActiveState=failed\\nSubState=dead\\nMainPID=0\\nResult=exit-code\\nExecMainStatus=1\\nLoadState=loaded\\n' ;;
+  esac
+  exit 0
+fi
+exit 0
+"""
+
+
+def install_cancel_systemctl(case_root):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    script = CANCEL_SYSTEMCTL_FIXTURE.replace("@LOG@", shlex.quote(os.path.join(bin_dir, "systemctl.log")))
+    script = script.replace("@COUNT@", shlex.quote(os.path.join(bin_dir, "show.count")))
+    path = os.path.join(bin_dir, "systemctl")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(path, 0o755)
+
+
 def install_systemd_run_standin(case_root, state=None, exit_code=1,
                                 message="up fixture: systemd-run must not run in this slice\n",
                                 bridge=False):
@@ -1207,10 +1255,11 @@ def install_systemd_run_standin(case_root, state=None, exit_code=1,
             "mv \"$tmp\" " + shlex.quote(units) + " 2>/dev/null || true\n")
     if bridge:
         opened = os.path.join(bin_dir, "opened")
+        ready_line = "" if bridge == "reader" else "printf '4242\\n' > \"$runtime/$name.ready\"\n"
         actions.append(
             "runtime=$(dirname \"$log\")\n"
             "name=$(basename \"$log\" .log)\n"
-            "printf '4242\\n' > \"$runtime/$name.ready\"\n"
+            + ready_line +
             "python3 -c " + shlex.quote(SYSTEMD_RUN_READER) + " \"$runtime/$name.go\" " + shlex.quote(opened) +
             " </dev/null >/dev/null 2>&1 &\n"
             "tries=0\n"
@@ -2461,6 +2510,45 @@ CASE_CONFIG = {
             {"prefix": ["folder", "-op", "lease"], "exit": 3, "error": "already leased", "request": "r2",
              "stdout": "busy\n"},
         ]},
+    "up-name-root-userns": {
+        "wrap": ["unshare", "-r"],
+        "setup": up_setup()},
+    "up-name-release-bwrap": {
+        "self_copy": {"bwrap_exit": 1, "bwrap_message": "release bwrap refused\n"},
+        "setup": up_setup(check_exit=0),
+        "script": []},
+    "up-name-cancel-release-go": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0},
+                          extra=install_cancel_systemctl),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    "up-name-cancel-wait-ready": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0, "bridge": "reader"},
+                          extra=install_cancel_systemctl),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    "up-name-start-failed-log-long": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}',
+             "write": [
+                 {"path": "@CASE@/bin/systemctl.units",
+                  "text": "overlayfs-workspace-c1.service failed\n"},
+                 {"path": "@CASE@/run/overlayfs-workspace/c1.log",
+                  "text": "A" * 1500 + "\n" + "B" * 1500 + "\n"},
+             ]},
+        ]},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -2838,6 +2926,25 @@ def run_case(program, cpp, name, args, root, repo, env):
     if cpp:
         command += ["--program", "workspace", "--"]
     command += resolved_args
+    if "self_copy" in config:
+        # A copy of the binary with its own bin/bwrap beside it, so
+        # workspaceBwrapBin's release candidate is what runs (both engines).
+        self_copy = config["self_copy"]
+        self_dir = os.path.join(case_root, "self")
+        os.makedirs(os.path.join(self_dir, "bin"), exist_ok=True)
+        target = os.path.join(self_dir, "workspace")
+        shutil.copyfile(program, target)
+        os.chmod(target, 0o755)
+        script = BWRAP_UP_FIXTURE.replace("@LOG@", shlex.quote(os.path.join(case_root, "bin", "bwrap.log")))
+        script = script.replace("@MESSAGE@", shlex.quote(self_copy.get("bwrap_message", "")))
+        script = script.replace("@CHECK_EXIT@", str(self_copy.get("bwrap_exit", 0)))
+        bwrap_path = os.path.join(self_dir, "bin", "bwrap")
+        with open(bwrap_path, "w", encoding="utf-8") as stream:
+            stream.write(script)
+        os.chmod(bwrap_path, 0o755)
+        command = [target] + (["--program", "workspace", "--"] if cpp else []) + resolved_args
+    if config.get("wrap"):
+        command = list(config["wrap"]) + command
     try:
         received = []
         agent_received = []

@@ -413,11 +413,26 @@ prints `workspace: removing PATH: remove PATH: directory not empty` (Go's
     `up-name-unwind-stop-unconfirmed` (record stays, folders are not
     released), `up-name-no-mainpid`, `up-name-start-failed-log`.
 
-13. **Command-level and full-matrix cases** — `workspace_command.go:53-55`
-    (root/effective-uid refusal already covered by grading `WSCLI-PLAN` item
-    4); the `unshare -r` root refusal for the container route; `--bwrap` from
-    the release `bin/bwrap` (a unit test or a copied binary with a sibling
-    `bin/bwrap`). The combined `gits` + `overlays` + `caches` success case is
-    `up-name-record-mixed`. Not done: the root refusal via `unshare -r` and
-    the release `bin/bwrap` candidate (the test binaries have no sibling
-    `bin/bwrap`).
+13. **Command-level and full-matrix cases** — `workspace_command.go:53-55`.
+    C++ status: **ported** (the credential check was already in `main()`; the
+    container route is now recorded through it). Harness: a case may wrap the
+    program (`"wrap": ["unshare", "-r"]`) and `self_copy` copies the binary to
+    `CASE/self/workspace` with a sibling `CASE/self/bin/bwrap`. Cases:
+    `up-name-root-userns` (`unshare -r`: `workspace runs with the caller's own,
+    ordinary credentials`, exit 2), `up-name-release-bwrap` (the sibling
+    `bin/bwrap` is what `bwrap --check` runs; no flag, no `$BWRAP_BIN`), and
+    the combined `gits` + `overlays` + `caches` success `up-name-record-mixed`.
+
+Also closed with Go-recorded cases: the cancelled context in
+`workspaceReleaseGo` / `workspaceWaitReady` (`up-name-cancel-release-go`,
+`up-name-cancel-wait-ready`: the third `show` signals the calling up and
+sleeps, the child is killed, `workspaceStopUnit` under the cancelled context
+yields `context canceled; and the unit could not be confirmed stopped: context
+canceled` as the INFO `cancelled` line, record and folders stay) and the
+2000-byte log tail (`up-name-start-failed-log-long`). C++ installs the
+SIGINT/SIGTERM handlers for the up command, makes `workspace_systemctl`
+cancel-aware (a child running at cancellation is killed; one started after it
+runs to completion and the call still returns `context canceled`), and checks
+the cancellation between the wait-loop polls. Not covered: cancellation while
+`bwrap --check` or `systemd-run` is running (Go's `workspaceExec` returns the
+child's status rather than `ctx.Err` there).

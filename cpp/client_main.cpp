@@ -101,6 +101,15 @@ bool bridge_control_cancelled() {
     return bridge_control_cancellable.load(std::memory_order_relaxed) && bridge_cancel_requested != 0;
 }
 
+// Set while `workspace up -name` runs under its signal handlers (Go's Main
+// installs signal.NotifyContext(SIGINT, SIGTERM) for the whole program,
+// main.go:113): systemctl and the wait loops then see the cancelled context.
+std::atomic<bool> command_cancel_installed{false};
+
+bool command_cancel_requested() {
+    return command_cancel_installed.load(std::memory_order_relaxed) && bridge_cancel_requested != 0;
+}
+
 void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
     workspace_error_exit = exit_code;
     const std::string invocation = ws::control::new_request_id();
@@ -1736,10 +1745,49 @@ SystemctlResult workspace_systemctl(const std::vector<std::string> &args) {
         return result;
     }
     ovl::sys::Spawned child = std::move(*spawned);
+    // Go's exec.CommandContext kills a child running when the context ends; a
+    // child started after cancellation runs to completion, and
+    // workspaceUserTool still returns ctx.Err() (workspace_unit.go:93-95).
+    const bool cancelled_at_start = command_cancel_requested();
     child.stdin_write.reset();
-    std::thread out_reader([&] { result.out = read_fd_all(child.stdout_read.as_raw_fd()); });
-    out_reader.join();
+    const int out_fd = child.stdout_read.as_raw_fd();
+    std::string out;
+    char buffer[4096];
+    for (;;) {
+        if (!cancelled_at_start && command_cancel_requested() && child.pid > 0) {
+            (void)::kill(child.pid, SIGKILL);
+        }
+        pollfd fd{out_fd, POLLIN, 0};
+        const int ready = ::poll(&fd, 1, 20);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        const ssize_t n = ::read(out_fd, buffer, sizeof buffer);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        out.append(buffer, static_cast<std::size_t>(n));
+    }
+    child.stdout_read.reset();
     const auto waited = ovl::sys::wait(child.pid);
+    result.out = std::move(out);
+    if (command_cancel_requested()) {
+        result.code = -1;
+        result.error = "context canceled";
+        return result;
+    }
     result.code = waited ? *waited : -1;
     return result;
 }
@@ -3979,7 +4027,13 @@ std::optional<Failure> workspace_release_go(const std::string &name, const std::
                                field("ExecMainStatus") + "): " + workspace_log_tail(name, 2000),
                            1};
         }
+        if (command_cancel_requested()) {
+            return Failure{"context canceled", 1};
+        }
         (void)::poll(nullptr, 0, 20);
+        if (command_cancel_requested()) {
+            return Failure{"context canceled", 1};
+        }
     }
 }
 
@@ -4006,7 +4060,13 @@ std::optional<Failure> workspace_wait_ready(const std::string &name, const std::
                                field("ExecMainStatus") + "): " + workspace_log_tail(name, 2000),
                            1};
         }
+        if (command_cancel_requested()) {
+            return Failure{"context canceled", 1};
+        }
         (void)::poll(nullptr, 0, 50);
+        if (command_cancel_requested()) {
+            return Failure{"context canceled", 1};
+        }
     }
 }
 
@@ -4166,60 +4226,51 @@ std::optional<Failure> workspace_reserve(const ws::WorkspaceRecord &rec, const s
     return workspace_wait_ready(rec.name, unit, pid, ready);
 }
 
-int workspace_up(const std::string &file, const std::string &name, const std::string &bwrap_flag) {
+std::optional<Failure> workspace_up(const std::string &file, const std::string &name, const std::string &bwrap_flag) {
     if (!name_ok(name, 48)) {
-        report_workspace_error("workspace: container name " + ws::go_quote(name) +
-                                   " must match ^[a-z0-9][a-z0-9-]{0,47}$",
-                               1);
-        return 1;
+        return Failure{"workspace: container name " + ws::go_quote(name) +
+                           " must match ^[a-z0-9][a-z0-9-]{0,47}$",
+                       1};
     }
     const std::string bwrap = workspace_bwrap_bin(bwrap_flag);
     ContainerLoad container = load_workspace_container(file);
     if (!container.error.empty()) {
-        report_workspace_error(container.error, 1);
-        return 1;
+        return Failure{container.error, 1};
     }
     for (ws::WorkspaceCache &cache : container.caches) {
         auto sock = ws::workspace_cache_socket(cache.cache, file);
         if (!sock) {
-            report_workspace_error(io_error_text(sock.error()), 1);
-            return 1;
+            return Failure{io_error_text(sock.error()), 1};
         }
         cache.socket = *sock;
     }
     if (const auto refusal = workspace_check_native(bwrap, container.native, name); refusal) {
-        report_workspace_error(refusal->message, refusal->exit_code);
-        return refusal->exit_code;
+        return *refusal;
     }
     const std::string unit = "overlayfs-workspace-" + name + ".service";
     const StateDirResult state = workspace_command_state_dir();
     if (!state.error.empty()) {
-        report_workspace_error(state.error, 1);
-        return 1;
+        return Failure{state.error, 1};
     }
     WorkspaceLock lock;
     if (const auto refusal = lock_workspace(name, state.dir, lock); refusal) {
-        report_workspace_error(refusal->message, refusal->exit_code);
-        return refusal->exit_code;
+        return *refusal;
     }
     const auto loaded = ws::load_workspace_record(name);
     if (!loaded) {
-        report_workspace_error(workspace_record_read_error(name, state.dir, loaded.error()), 1);
-        return 1;
+        return Failure{workspace_record_read_error(name, state.dir, loaded.error()), 1};
     }
     const std::optional<ws::WorkspaceRecord> old = *loaded;
     const UnitShowResult unit_state = workspace_unit_show(unit);
     if (!unit_state.error.empty()) {
-        report_workspace_error(unit_state.error, 1);
-        return 1;
+        return Failure{unit_state.error, 1};
     }
     const auto field = [&](const std::string &key) -> std::string {
         const auto it = unit_state.fields.find(key);
         return it == unit_state.fields.end() ? std::string() : it->second;
     };
     if (workspace_unit_active(field("ActiveState"))) {
-        report_workspace_error("workspace: container " + name + " is already up (unit " + unit + ")", 1);
-        return 1;
+        return Failure{"workspace: container " + name + " is already up (unit " + unit + ")", 1};
     }
     (void)workspace_systemctl({"reset-failed", unit});
 
@@ -4244,13 +4295,11 @@ int workspace_up(const std::string &file, const std::string &name, const std::st
     rec.control_socket = workspace_control_path();
     UpAttempt attempt;
     if (const auto failure = workspace_reserve(rec, unit, bwrap, attempt); failure) {
-        const Failure unwound = workspace_unwind(name, unit, old, attempt, *failure);
-        report_workspace_error(unwound.message, unwound.exit_code);
-        return unwound.exit_code;
+        return workspace_unwind(name, unit, old, attempt, *failure);
     }
     const std::string line = "container " + name + " is up (unit " + unit + ")\n";
     (void)write_stdout_all(line);
-    return 0;
+    return std::nullopt;
 }
 
 int workspace_up_name_command(const std::vector<std::string> &args) {
@@ -4274,7 +4323,31 @@ int workspace_up_name_command(const std::vector<std::string> &args) {
         report_workspace_error("workspace up needs -f FILE and --name NAME", 2);
         return workspace_error_exit;
     }
-    return workspace_up(file, name, flags.StringValue("bwrap"));
+    // Go's Main runs the whole program under signal.NotifyContext(SIGINT,
+    // SIGTERM) (main.go:113); a stop signal cancels ctx and main reports the
+    // error as the level=INFO "cancelled" line (main.go:128-132).
+    struct sigaction cancel_action {};
+    cancel_action.sa_handler = bridge_cancel_handler;
+    cancel_action.sa_flags = SA_RESTART;
+    sigemptyset(&cancel_action.sa_mask);
+    struct sigaction old_int {}, old_term {};
+    bridge_cancel_requested = 0;
+    (void)::sigaction(SIGINT, &cancel_action, &old_int);
+    (void)::sigaction(SIGTERM, &cancel_action, &old_term);
+    command_cancel_installed = true;
+    const std::optional<Failure> failure = workspace_up(file, name, flags.StringValue("bwrap"));
+    command_cancel_installed = false;
+    (void)::sigaction(SIGINT, &old_int, nullptr);
+    (void)::sigaction(SIGTERM, &old_term, nullptr);
+    if (failure) {
+        if (bridge_cancel_requested != 0) {
+            report_workspace_cancelled(failure->message);
+            return 1;
+        }
+        report_workspace_error(failure->message, failure->exit_code);
+        return failure->exit_code;
+    }
+    return 0;
 }
 
 int workspace_frontend(ws::control::Call &request) {
