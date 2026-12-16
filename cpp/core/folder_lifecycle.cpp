@@ -289,7 +289,7 @@ std::expected<void, IoError> chain_lowers(LifecycleWorld &world, std::string_vie
     return {};
 }
 
-std::expected<void, IoError> prepare_dirs(const FolderRecord &record) {
+std::expected<void, IoError> folder_dirs_impl(const FolderRecord &record) {
     for (const std::string &dir : {join_path(record.store, "upper"), join_path(record.store, "work"),
                                    join_path(record.store, "trash")}) {
         if (auto made = mkdir_mode(dir, 0700, true); !made) {
@@ -330,6 +330,17 @@ std::expected<void, IoError> prepare_dirs(const FolderRecord &record) {
     return {};
 }
 
+std::expected<void, IoError> prepare_dirs(const FolderRecord &record) {
+    for (const std::string &dir : {join_path(record.store, "upper"), join_path(record.store, "work"),
+                                   join_path(record.store, "trash")}) {
+        if (auto made = mkdir_mode(dir, 0700, true); !made) return made;
+        if (::chmod(dir.c_str(), 0700) != 0) {
+            return std::unexpected(fail(errno, "folder_lifecycle: chmod " + dir + " failed (" + std::strerror(errno) + ")"));
+        }
+    }
+    return folder_dirs_impl(record);
+}
+
 std::expected<void, IoError> sweep_request_views(const FolderRecord &record) {
     const std::string view = git_view_path(record);
     if (view.empty()) {
@@ -353,6 +364,10 @@ std::expected<void, IoError> sweep_request_views(const FolderRecord &record) {
 }
 
 } // namespace
+
+std::expected<void, IoError> folder_dirs(const FolderRecord &record) {
+    return folder_dirs_impl(record);
+}
 
 bool folder_id_ok(std::string_view id) {
     if (id.empty() || id.size() > 48) {

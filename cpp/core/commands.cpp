@@ -4335,18 +4335,51 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
                                        "; not mounting\n");
             return kExitFailure;
         }
-        FolderMountRequest request;
-        request.id = record->id; request.store = record->store; request.lowers = record->lowers;
-        request.mountpoint = record->mount; request.owner_uid = static_cast<int>(record->owner_uid);
-        request.owner_gid = static_cast<int>(record->owner_gid); request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
-        request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes); request.build_dirs = record->build_dirs;
-        if (record->git) request.git_repo = record->git->repo;
-        const auto argv = folder_mount_argv(fuse, request);
+        if (auto dirs = folder_dirs(*record); !dirs) {
+            write_fd(STDERR_FILENO, dirs.error().to_string() + "\n");
+            return kExitFailure;
+        }
+        std::vector<std::string> argv;
+        if (git_mount) {
+            if (!record->git) {
+                write_fd(STDERR_FILENO, "folder-mount: folder " + record->id + " has no repository\n");
+                return kExitFailure;
+            }
+            if (auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks); !sanitized) {
+                write_fd(STDERR_FILENO, sanitized.error().to_string() + "\n");
+                return kExitFailure;
+            }
+            const std::string work = record->store + "/git-work";
+            if (auto emptied = empty_dir(work); !emptied) {
+                write_fd(STDERR_FILENO, emptied.error().to_string() + "\n");
+                return kExitFailure;
+            }
+            std::string options = "lowerdir=" + record->store + "/git-lower,upperdir=" + record->git->repo + ",workdir=" + work;
+            options += ",allow_other,squash_to_uid=" + std::to_string(record->owner_uid);
+            options += ",squash_to_gid=" + std::to_string(record->owner_gid);
+            options += ",lockfile=" + record->store + "/git-lock,protect=";
+            const auto protect = folder_git_protect();
+            for (std::size_t i = 0; i < protect.size(); ++i) options += (i == 0 ? "" : ":") + protect[i];
+            options += ",max_upper_bytes=" + std::to_string(record->max_upper_bytes);
+            argv = {fuse, "-o", std::move(options), record->git->repo_mount};
+        } else {
+            if (auto emptied = empty_dir(record->store + "/work"); !emptied) {
+                write_fd(STDERR_FILENO, emptied.error().to_string() + "\n");
+                return kExitFailure;
+            }
+            FolderMountRequest request;
+            request.id = record->id; request.store = record->store; request.lowers = record->lowers;
+            request.mountpoint = record->mount; request.owner_uid = static_cast<int>(record->owner_uid);
+            request.owner_gid = static_cast<int>(record->owner_gid); request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
+            request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes); request.build_dirs = record->build_dirs;
+            if (record->git) request.git_repo = record->git->repo;
+            argv = folder_mount_argv(fuse, request);
+        }
         std::vector<char *> raw; raw.reserve(argv.size() + 1);
         for (const std::string &word : argv) raw.push_back(const_cast<char *>(word.c_str()));
         raw.push_back(nullptr);
-        ::execv(fuse.c_str(), raw.data());
-        write_fd(STDERR_FILENO, "folder-mount: exec " + fuse + ": " + std::strerror(errno) + "\n");
+        ::execve(fuse.c_str(), raw.data(), environ);
+        write_fd(STDERR_FILENO, std::strerror(errno) + std::string("\n"));
         return kExitFailure;
     }
     if (!record->pending) {

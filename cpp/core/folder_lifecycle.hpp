@@ -59,6 +59,10 @@ std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecor
 /// file (ruling R6, 93f37aa). An overlay record with git null is accepted.
 std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::string_view id);
 
+/// folderDirs (folder.go): recreate unit-owned mount directories before either
+/// tree or repository mount.
+std::expected<void, IoError> folder_dirs(const FolderRecord &record);
+
 /// newID's read (ops.go). A short or failed read is an error naming
 /// crypto/rand, never a token of zero bytes.
 std::expected<std::string, IoError> random_hex(std::size_t bytes, std::string_view source = "/dev/urandom");
