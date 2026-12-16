@@ -245,9 +245,14 @@ int main(int argc, char **argv) {
             return ws::check_quota_mount_main(args);
         }
         if (mode == "pause" || mode == "resume" || mode == "generation" || mode == "project" ||
-            mode == "check-state" || mode == "journal-points" || mode == "init" || !mode.starts_with('-')) {
+            mode == "check-state" || mode == "journal-points" || mode == "init" ||
+            (mode != "daemon" && !mode.starts_with('-'))) {
             // Go main's FlagSet default prints Main's usage for an unknown
             // command before it can be mistaken for a control-server option.
+            // daemon is not one of them: main.go:441 runs it through daemon(),
+            // which the control server below serves (main.go:304 admits it in
+            // the FlagSet switch), and a Go handover execs the successor with
+            // the predecessor's own argv, `daemon -config FILE`.
             return ws::commands::dispatch_main(argc, argv);
         }
     }
@@ -260,6 +265,9 @@ int main(int argc, char **argv) {
     int option_start = daemon ? 2 : 1;
     std::string daemon_config;
     if (daemon) {
+        // main.go's serviceUmask for daemon (main.go:249-255), before anything
+        // the daemon creates.
+        (void)::umask(0027);
         for (int i = option_start; i < argc; ++i) {
             const std::string arg = argv[i];
             if ((arg == "-config" || arg == "--config") && i + 1 < argc) {
