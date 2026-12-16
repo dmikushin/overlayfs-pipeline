@@ -3949,6 +3949,9 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     }
     const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
+    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
+        return fail_with(*socket_error);
+    }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
     remove_cfg.state = cfg.state;
