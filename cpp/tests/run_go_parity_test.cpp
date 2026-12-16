@@ -113,6 +113,15 @@ struct Process {
         ::kill(pid, SIGTERM);
         (void)wait();
     }
+
+    bool wait_stderr(std::string_view needle) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ws::test::read_file(err).find(needle) != std::string::npos) return true;
+            ::usleep(1000);
+        }
+        return false;
+    }
 };
 
 std::string normalize(std::string text) {
@@ -256,6 +265,41 @@ struct Fixture {
         return path;
     }
 
+    void set_config_string(std::string_view key, std::string_view value) {
+        for (const std::string *path : {&go_config, &cpp_config}) {
+            std::ifstream input(*path);
+            std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            const size_t end = text.find_last_not_of(" \t\r\n");
+            ASSERT_NE(end, std::string::npos);
+            ASSERT_EQ(text[end], '}');
+            text.erase(end);
+            text += ",\"" + std::string(key) + "\":\"" + std::string(value) + "\"}";
+            std::ofstream output(*path, std::ios::trunc);
+            ASSERT_TRUE(output.good());
+            output << text;
+        }
+    }
+
+    void set_checkpoint_depth(int depth) {
+        for (const std::string *path : {&go_config, &cpp_config}) {
+            std::ifstream input(*path);
+            std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            const std::regex field("\\\"checkpoint_depth\\\":[0-9]+");
+            if (std::regex_search(text, field)) {
+                text = std::regex_replace(text, field, "\"checkpoint_depth\":" + std::to_string(depth));
+            } else {
+                const size_t end = text.find_last_not_of(" \t\r\n");
+                ASSERT_NE(end, std::string::npos);
+                ASSERT_EQ(text[end], '}');
+                text.erase(end);
+                text += ",\"checkpoint_depth\":" + std::to_string(depth) + "}";
+            }
+            std::ofstream output(*path, std::ios::trunc);
+            ASSERT_TRUE(output.good());
+            output << text;
+        }
+    }
+
     void set_min_free_bytes(uint64_t bytes) {
         for (const std::string *path : {&go_config, &cpp_config}) {
             std::ifstream input(*path);
@@ -317,7 +361,7 @@ TEST(RunGoParity, RefusesPausedBuild) {
     EXPECT_EQ(normalize(cpp.err), normalize(go.err));
 }
 void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, int expected_exit,
-                      const std::string &expected_file = {}) {
+                      const std::string &expected_file = {}, bool compare_records = true) {
     Process go_serve, cpp_serve;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
     const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go");
@@ -327,9 +371,11 @@ void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, in
     ASSERT_EQ(go.code, expected_exit) << go.err;
     EXPECT_EQ(cpp.code, go.code);
     EXPECT_EQ(cpp.out, go.out);
-    EXPECT_EQ(normalize(cpp.err), normalize(go.err));
-    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
-              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+    if (compare_records) {
+        EXPECT_EQ(normalize(cpp.err), normalize(go.err));
+        EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
+                  normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+    }
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
     if (!expected_file.empty()) {
         EXPECT_EQ(committed_file(fixture.dir("cpp/backend"), "written", "result"), expected_file);
@@ -355,6 +401,58 @@ TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     assert_equal_run(fixture, {"-commit", "failed", "--", "sh", "-ec", "exit 23"}, 23);
+}
+
+TEST(RunGoParity, SigtermDuringBuild) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    std::string worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    Process go_serve, cpp_serve, go_run, cpp_run;
+    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
+    const std::vector<std::string> args{"run", "-config", fixture.go_config, "-commit", "term", "--", "sh", "-c", "sleep 30"};
+    ASSERT_TRUE(go_run.start(WS_GO_WORKSPACED, args, fixture.dir("go"), fixture.environment));
+    auto cpp_args = args;
+    cpp_args[2] = fixture.cpp_config;
+    ASSERT_TRUE(cpp_run.start(WS_CONTROL, cpp_args, fixture.dir("cpp"), fixture.environment));
+    ASSERT_TRUE(go_run.wait_stderr("build prepared"));
+    ASSERT_TRUE(cpp_run.wait_stderr("build prepared"));
+    ASSERT_EQ(::kill(go_run.pid, SIGTERM), 0);
+    ASSERT_EQ(::kill(cpp_run.pid, SIGTERM), 0);
+    EXPECT_EQ(cpp_run.wait(), go_run.wait());
+    go_serve.stop();
+    cpp_serve.stop();
+    EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
+}
+
+TEST(RunGoParity, CommandKilledBySignal) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    std::string worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    assert_equal_run(fixture, {"-commit", "signal", "--", "sh", "-c", "kill -TERM $$"}, 1, {}, false);
+}
+
+TEST(RunGoParity, CheckpointCompactsAtConfiguredDepth) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    std::string worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    fixture.set_config_string("fuse_overlayfs", WS_FUSE_BIN);
+    fixture.set_checkpoint_depth(2);
+    assert_equal_run(fixture, {"-commit", "one", "--", "/bin/true"}, 0, {}, false);
+    assert_equal_run(fixture, {"-generation", "one", "-commit", "two", "--", "/bin/true"}, 0, {}, false);
+    assert_equal_run(fixture, {"-generation", "two", "-commit", "three", "--", "/bin/true"}, 0, {}, false);
+    const auto cpp = snapshots(fixture.dir("cpp/backend"));
+    const auto go = snapshots(fixture.dir("go/backend"));
+    EXPECT_EQ(cpp, go);
+    EXPECT_NE(std::find(cpp.begin(), cpp.end(), "flat-two:Committed:"), cpp.end());
 }
 
 TEST(RunGoParity, LowSpaceWaitsForBackgroundSweep) {
