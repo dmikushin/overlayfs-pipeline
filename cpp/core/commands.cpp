@@ -38,6 +38,7 @@
 
 #include "core/audit.hpp"
 #include "core/archive_snapshot.hpp"
+#include "core/control_client.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -4074,6 +4075,23 @@ int dispatch_main(int argc, char **argv) {
     const bool workspace_command = command == "status" || command == "list" || command == "head" ||
                                    command == "config" || command == "explain" || command == "sweep";
     const bool has_config = early_flags.values.count("config") != 0 || !sysx::get_env(kConfigEnv).empty();
+    if ((command == "ps" || command == "logs") && !has_config) {
+        control::Call request;
+        request.program = control::Program::Workspaced;
+        request.argv.push_back(command);
+        request.argv.insert(request.argv.end(), args.begin(), args.end());
+        const control::Outcome outcome = control::call(request);
+        if (outcome.usage) {
+            write_fd(STDERR_FILENO, outcome.error + "\n");
+            return kExitUsage;
+        }
+        if (!outcome.replied) {
+            g_last_error = outcome.error;
+            log_failure(command, g_last_error, kExitFailure);
+            return kExitFailure;
+        }
+        return outcome.exit_code;
+    }
     if (workspace_command && !has_config) {
         const std::string error = command + " is the workspace program's command: run `workspace " + command +
                                   "` as yourself, or set the service's config (workspaced " + command +

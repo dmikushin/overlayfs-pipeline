@@ -47,7 +47,8 @@ Result invoke(const std::vector<std::string> &words, const std::string &dir, con
         ::close(out);
         ::close(err);
         ::unsetenv("BUILD_SNAPSHOTTER_CONFIG");
-        ::setenv("BUILD_SNAPSHOTTER_CONTROL", "/nonexistent/dispatch-matrix.sock", 1);
+        const std::string missing_control = (std::filesystem::path(dir).parent_path() / "missing-control.sock").string();
+        ::setenv("BUILD_SNAPSHOTTER_CONTROL", missing_control.c_str(), 1);
         if (!config.empty()) {
             ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
         }
