@@ -4091,6 +4091,10 @@ int dispatch_main(int argc, char **argv) {
     if (!read_only) {
         g_log_cfg = &*cfg;
     }
+    // check-state reports format compatibility without creating an audit record.
+    if (command == "check-state") {
+        g_log_cfg = nullptr;
+    }
     // main.go enables the audit sink before dispatch for any -full-argv
     // request, so even an argument or service-only-file refusal is recorded.
     if (command == "logs" || command == "explain") {
