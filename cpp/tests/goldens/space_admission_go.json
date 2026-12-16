@@ -1,0 +1,720 @@
+{
+ "kind": [
+  {
+   "argv": [
+    "folder",
+    "-op",
+    "create",
+    "-project",
+    "alpha",
+    "-id",
+    "f1"
+   ],
+   "kind": "folder"
+  },
+  {
+   "argv": [
+    "folder",
+    "-json",
+    "-op",
+    "create",
+    "-project",
+    "alpha",
+    "-id",
+    "f1"
+   ],
+   "kind": "folder"
+  },
+  {
+   "argv": [
+    "folder",
+    "-op",
+    "create",
+    "-json"
+   ],
+   "kind": "folder"
+  },
+  {
+   "argv": [
+    "folder",
+    "--op",
+    "create"
+   ],
+   "kind": "folder"
+  },
+  {
+   "argv": [
+    "folder",
+    "-project",
+    "alpha",
+    "-op",
+    "create"
+   ],
+   "kind": "folder"
+  },
+  {
+   "argv": [
+    "folder",
+    "-op",
+    "create",
+    "--"
+   ],
+   "kind": "folder"
+  },
+  {
+   "argv": [
+    "folder",
+    "-json",
+    "-json",
+    "-op",
+    "create"
+   ],
+   "kind": "folder"
+  },
+  {
+   "argv": [
+    "folder",
+    "-op",
+    "release",
+    "-project",
+    "alpha",
+    "-id",
+    "f1"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "folder",
+    "-op",
+    "ls",
+    "-project",
+    "alpha"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "folder",
+    "-op",
+    "tick"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "folder",
+    "--",
+    "-op",
+    "create"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "folder",
+    "-op",
+    "create=1"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "folder"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "folder",
+    "-op"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "up",
+    "-kind",
+    "git"
+   ],
+   "kind": ""
+  },
+  {
+   "argv": [
+    "status",
+    "-json"
+   ],
+   "kind": ""
+  }
+ ],
+ "scenarios": [
+  {
+   "name": "low-quota-folder-cap-refused",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 14680064,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 52428800,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 100663296,
+    "warm": 0,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f1",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": false,
+     "error": "admission refused (space): folder of project alpha reserves 100663296 bytes (folder cap); filesystem (user quota 67108864 bytes, 52428800 used) of /fake/store: free 14680064 of 1048576000 bytes, booked 100663296 over 1 jobs (a folder's cap each), E=3355443, LOW=6710886: free - booked - E = -89338675 \u003c= LOW; largest consumers: /fake/filler 900 bytes",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [
+      "garbage"
+     ],
+     "live": 0,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "low-quota-warm-tree-capped-refused",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 6291456,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 60817408,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 314572800,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f2",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": false,
+     "error": "admission refused (space): folder of project alpha reserves 262144000 bytes (warm tree, capped at 25% of MemTotal); filesystem (user quota 67108864 bytes, 60817408 used) of /fake/store: free 6291456 of 1048576000 bytes, booked 262144000 over 1 jobs (a folder's cap each), E=3355443, LOW=6710886: free - booked - E = -259207987 \u003c= LOW; largest consumers: /fake/filler 900 bytes",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [
+      "garbage"
+     ],
+     "live": 0,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "low-quota-default-refused",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 7340032,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 59768832,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 134217728,
+    "folder_cap": null,
+    "warm": 15728640,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f3",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": false,
+     "error": "admission refused (space): folder of project alpha reserves 134217728 bytes (default); filesystem (user quota 67108864 bytes, 59768832 used) of /fake/store: free 7340032 of 1048576000 bytes, booked 134217728 over 1 jobs (a folder's cap each), E=3355443, LOW=6710886: free - booked - E = -130233139 \u003c= LOW; largest consumers: /fake/filler 900 bytes",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [
+      "garbage"
+     ],
+     "live": 0,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "low-quota-folder-create-admitted",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 31457280,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 35651584,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 8388608,
+    "warm": 0,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f4",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 8388608,
+     "basis": "folder cap",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "low-quota-failed-create-releases",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 31457280,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 35651584,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 12582912,
+    "warm": 0,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f5",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "folder_created",
+     "kind": "",
+     "project": "",
+     "key": "",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f6",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 12582912,
+     "basis": "folder cap",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "folder_created",
+     "admitted": false,
+     "error": "",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 0,
+     "queue": 0
+    },
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 12582912,
+     "basis": "folder cap",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "low-quota-admit-after-reclaim",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 6291456,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 60817408,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 8388608,
+    "warm": 0,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 20971520
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f7",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 8388608,
+     "basis": "folder cap",
+     "steps_run": [
+      "garbage"
+     ],
+     "live": 1,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "fuse-mount-limit-refused-at-once",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 629145600,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 10,
+     "fuse_mount_max": 11
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 1048576,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f8",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f9",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 1048576,
+     "basis": "folder cap",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "admit",
+     "admitted": false,
+     "error": "admission refused (FUSE mounts): folder of project alpha reserves 1048576 bytes (folder cap); FUSE mount limit: 10 FUSE mounts are mounted and 2 folder creates are admitted or queued (this one included), mount_max=11 in /etc/fuse.conf; raise mount_max",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "memory-short-refused",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 943718400,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 41943040,
+     "mem_source": "cgroup",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 1048576,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f10",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": false,
+     "error": "admission refused (memory): folder of project alpha reserves 1048576 bytes (folder cap); memory short: headroom 41943040 bytes (cgroup), booked 1048576 over 1 jobs, E=52428800, LOW=104857600: headroom - booked - E = -11534336 \u003c= LOW",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [
+      "garbage"
+     ],
+     "live": 0,
+     "queue": 0
+    }
+   ]
+  }
+ ]
+}

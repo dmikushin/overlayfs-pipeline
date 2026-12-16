@@ -7,9 +7,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <mutex>
 
 #include "core/audit.hpp"
 
@@ -28,6 +31,54 @@ std::string join_paths(const std::vector<std::string> &paths) {
 }
 
 std::string u64(uint64_t v) { return std::to_string(v); }
+
+/// requestSchemas[COMMAND].bools of daemon.go: the schema flags that take no
+/// value in a checked request (flagPairs reads them as "true").
+bool request_schema_bool(std::string_view command, std::string_view name) {
+    if (command == "folder") {
+        return name == "json";
+    }
+    if (command == "down") {
+        return name == "purge";
+    }
+    if (command == "logs" || command == "explain") {
+        return name == "full-argv";
+    }
+    if (command == "status") {
+        return name == "json";
+    }
+    if (command == "list") {
+        return name == "usage";
+    }
+    return false;
+}
+
+/// reservation of spaceloop.go:269 with the ledger's hooks.
+std::pair<uint64_t, std::string> ledger_reservation(const SpaceLedgerHooks &hooks, const std::string &kind,
+                                                    const std::string &project) {
+    if (kind == "folder" && hooks.folder_cap) {
+        return {std::max(hooks.folder_cap(project), uint64_t{1}), "folder cap"};
+    }
+    // The default is a floor, never undercut, and the warm tree's size is the
+    // cap beside it (B3).
+    const uint64_t floor = hooks.default_reserve;
+    uint64_t reserve = std::max(floor, uint64_t{1});
+    std::string basis = "default";
+    if (hooks.warm) {
+        const uint64_t warm = hooks.warm(kind, project);
+        if (warm > floor) {
+            reserve = warm;
+            basis = "warm tree";
+        }
+    }
+    if (hooks.ceiling) {
+        const auto [cap, why] = hooks.ceiling(kind, project);
+        if (cap != 0 && reserve > cap) {
+            return {cap, basis + ", capped at " + why};
+        }
+    }
+    return {reserve, basis};
+}
 
 /// Go's %0.0f of the PSI limit (a constant): 20.0 prints "20".
 std::string psi_limit_text() {
@@ -471,6 +522,263 @@ std::expected<void, IoError> publish_space_view(std::string_view state_path,
     }
     return atomic_write(state_path,
                         space_view_bytes(state, at, delegation, reclaim_running, reclaim_episodes));
+}
+
+std::map<std::string, std::string> flag_pairs(const std::vector<std::string> &argv) {
+    // flagPairs of spaceloop.go:245: leading "-flag value" pairs up to "--";
+    // a schema bool takes no value and reads "true".
+    std::map<std::string, std::string> out;
+    if (argv.empty()) {
+        return out;
+    }
+    const std::string &command = argv[0];
+    const std::size_t end = argv.size();
+    for (std::size_t i = 1; i < end && argv[i] != "--";) {
+        std::string name = argv[i];
+        while (!name.empty() && name.front() == '-') {
+            name.erase(0, 1);
+        }
+        if (request_schema_bool(command, name)) {
+            out[name] = "true";
+            ++i;
+            continue;
+        }
+        if (i + 1 >= end) {
+            break;
+        }
+        out[name] = argv[i + 1];
+        i += 2;
+    }
+    return out;
+}
+
+std::string admission_kind(const std::vector<std::string> &argv) {
+    if (argv.empty() || argv[0] != "folder") {
+        return {};
+    }
+    const auto flags = flag_pairs(argv);
+    const auto op = flags.find("op");
+    if (op != flags.end() && op->second == "create") {
+        return "folder";
+    }
+    return {};
+}
+
+SpaceLedger::SpaceLedger(SpaceLedgerHooks hooks) : hooks_(std::move(hooks)) {
+    state_.default_reserve = hooks_.default_reserve;
+}
+
+void SpaceLedger::dequeue_locked(uint64_t id) {
+    state_.queue.erase(
+        std::remove_if(state_.queue.begin(), state_.queue.end(),
+                       [id](const SpaceJob &job) { return job.id == id; }),
+        state_.queue.end());
+}
+
+bool SpaceLedger::rate_ok_locked(std::chrono::steady_clock::time_point now) const {
+    if (!throttled_) {
+        return true;
+    }
+    int recent = 0;
+    for (const auto &at : admitted_at_) {
+        if (now - at < kReclaimPeriod) {
+            ++recent;
+        }
+    }
+    return recent < kResumePerPeriod;
+}
+
+bool SpaceLedger::short_locked(const SpaceSample &sample) const { return state_.short_now(sample); }
+
+std::expected<SpaceJob, std::string> SpaceLedger::admit(const CancelContext *ctx, const std::string &kind,
+                                                         const std::string &project, const std::string &key) {
+    auto [reserve, basis] = ledger_reservation(hooks_, kind, project);
+    const uint64_t dev = hooks_.dev_of ? hooks_.dev_of(kind, project) : 0;
+    std::unique_lock lock(mu_);
+    const uint64_t id = ++next_id_;
+    SpaceJob job;
+    job.id = id;
+    job.kind = kind;
+    job.project = project;
+    job.key = key;
+    job.reserve = reserve;
+    job.basis = basis;
+    job.dev = dev;
+    state_.queue.push_back(job);
+    const uint64_t queued_after = episode_starts_;
+    const auto deadline = std::chrono::steady_clock::now() + kRecoveryDeadline;
+    for (;;) {
+        const SpaceSample sample = hooks_.measure ? hooks_.measure() : SpaceSample{};
+        state_.sample = sample;
+        const auto now = std::chrono::steady_clock::now();
+        const FitDecision decision = state_.fits(sample, job);
+        if (decision.ok && !state_.queue.empty() && state_.queue.front().id == job.id &&
+            rate_ok_locked(now)) {
+            dequeue_locked(job.id);
+            state_.live.push_back(job);
+            if (throttled_) {
+                admitted_at_.push_back(now);
+            }
+            if (state_.queue.empty()) {
+                throttled_ = false;
+                admitted_at_.clear();
+            }
+            cond_.notify_all();
+            lock.unlock();
+            publish();
+            return job;
+        }
+        // Refused at once when reclaim has nothing left (an episode started
+        // after this job queued ran every step), else at T, or with the client.
+        const bool final = decision.why.starts_with("FUSE mount limit");
+        if (!decision.ok && (final || exhausted_seq_ > queued_after || now > deadline ||
+                             (ctx != nullptr && ctx->done()))) {
+            dequeue_locked(job.id);
+            cond_.notify_all();
+            lock.unlock();
+            std::string consumers;
+            if (decision.short_fs != nullptr && hooks_.consumers) {
+                consumers = "; largest consumers: " +
+                            hooks_.consumers(*decision.short_fs,
+                                             decision.why.starts_with("inode exhaustion"));
+            }
+            std::string what = "space";
+            if (final) {
+                what = "FUSE mounts";
+            } else if (decision.why.starts_with("memory short")) {
+                what = "memory";
+            }
+            return std::unexpected("admission refused (" + what + "): " + kind + " of project " + project +
+                                   " reserves " + u64(reserve) + " bytes (" + basis + "); " + decision.why +
+                                   consumers);
+        }
+        if (!decision.ok) {
+            kicked_ = true;
+            kick_cv_.notify_all();
+        }
+        cond_.wait_for(lock, std::chrono::milliseconds(250));
+    }
+}
+
+void SpaceLedger::folder_created(const SpaceJob &job, bool ok) {
+    {
+        std::lock_guard lock(mu_);
+        if (ok) {
+            for (SpaceJob &live : state_.live) {
+                if (live.id == job.id) {
+                    live.created = true;
+                    break;
+                }
+            }
+        } else {
+            state_.live.erase(
+                std::remove_if(state_.live.begin(), state_.live.end(),
+                               [&job](const SpaceJob &live) { return live.id == job.id; }),
+                state_.live.end());
+        }
+        cond_.notify_all();
+    }
+    publish();
+}
+
+bool SpaceLedger::observe(const SpaceSample &sample) {
+    std::lock_guard lock(mu_);
+    state_.sample = sample;
+    cond_.notify_all();
+    return short_locked(sample);
+}
+
+void SpaceLedger::kick() {
+    {
+        std::lock_guard lock(mu_);
+        kicked_ = true;
+    }
+    kick_cv_.notify_all();
+}
+
+bool SpaceLedger::wait_kick(const std::atomic<bool> *stop) {
+    std::unique_lock lock(mu_);
+    for (;;) {
+        if (kicked_) {
+            kicked_ = false;
+            return true;
+        }
+        if (stop != nullptr && stop->load()) {
+            return false;
+        }
+        kick_cv_.wait_for(lock, std::chrono::milliseconds(100));
+    }
+}
+
+void SpaceLedger::episode(const CancelContext *ctx) {
+    {
+        std::lock_guard lock(mu_);
+        if (running_) {
+            return;
+        }
+        running_ = true;
+        ++episode_starts_;
+    }
+    bool reached = false;
+    for (const ReclaimStep &step : hooks_.steps) {
+        const SpaceSample sample = hooks_.measure ? hooks_.measure() : SpaceSample{};
+        {
+            std::lock_guard lock(mu_);
+            state_.sample = sample;
+            reached = state_.healthy(sample);
+        }
+        if (reached || (ctx != nullptr && ctx->done())) {
+            break;
+        }
+        if (step.run) {
+            (void)step.run(ctx);
+        }
+        if (hooks_.measure) {
+            (void)hooks_.measure();
+        }
+    }
+    const SpaceSample sample = hooks_.measure ? hooks_.measure() : SpaceSample{};
+    std::unique_lock lock(mu_);
+    state_.sample = sample;
+    reached = reached || state_.healthy(sample);
+    running_ = false;
+    ++episodes_;
+    if (!reached) {
+        exhausted_seq_ = episode_starts_;
+        exhausted_at_ = std::chrono::steady_clock::now();
+    } else if (!state_.queue.empty()) {
+        throttled_ = true;
+        admitted_at_.clear();
+    }
+    cond_.notify_all();
+}
+
+void SpaceLedger::publish() {
+    if (hooks_.state_path.empty()) {
+        return;
+    }
+    std::string view;
+    {
+        std::lock_guard lock(mu_);
+        view = space_view_bytes(state_, state_.sample.at, hooks_.delegation, running_, episodes_);
+    }
+    if (auto wrote = atomic_write(hooks_.state_path, view); !wrote) {
+        std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+    }
+}
+
+SpaceLedgerSnapshot SpaceLedger::snapshot() const {
+    std::lock_guard lock(mu_);
+    SpaceLedgerSnapshot out;
+    out.state = state_;
+    out.next_id = next_id_;
+    out.episode_starts = episode_starts_;
+    out.episodes = episodes_;
+    out.exhausted_seq = exhausted_seq_;
+    out.throttled = throttled_;
+    out.running = running_;
+    out.admitted_at = admitted_at_.size();
+    return out;
 }
 
 } // namespace ws

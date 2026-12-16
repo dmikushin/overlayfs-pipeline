@@ -22,14 +22,21 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "core/cancel_context.hpp"
 #include "core/json_go.hpp"
 
 namespace ws {
@@ -37,11 +44,13 @@ namespace ws {
 /// fuseConfPath (spaceloop.go:815), named by the mount_max sentence.
 inline constexpr std::string_view kFuseConfPath = "/etc/fuse.conf";
 
-// ENGINE-GOALS.md "Constants" (spaceloop.go:45-54). The durations and the
-// resume rate belong to the loop and are not here.
+// ENGINE-GOALS.md "Constants" (spaceloop.go:45-54).
 inline constexpr uint64_t kLowBytesCap = uint64_t{16} << 30;
 inline constexpr uint64_t kLowInodesCap = 1'000'000;
 inline constexpr double kPsiMemoryShort = 20.0; // PSI memory some avg10, percent
+inline constexpr std::chrono::seconds kReclaimPeriod{30};             // P
+inline constexpr std::chrono::seconds kRecoveryDeadline{2 * 30};      // T = 2*P
+inline constexpr int kResumePerPeriod = 4;                            // k
 
 inline constexpr uint64_t kMib = uint64_t{1} << 20;
 
@@ -139,10 +148,19 @@ struct FitDecision {
     const FsView *short_fs = nullptr; // points into the sample
 };
 
+/// admissionKind (spaceloop.go:230): maps a checked client request ARGV to the
+/// job kind B3 admits, "folder" for `folder -op create` and "" for every
+/// other request.
+std::string admission_kind(const std::vector<std::string> &argv);
+
+/// flagPairs (spaceloop.go:245): the leading flags of a checked request ARGV
+/// up to "--" as name -> value pairs. A flag whose name is a schema bool
+/// (requestSchemas[ARGV[0]].bools) takes no value and reads "true".
+std::map<std::string, std::string> flag_pairs(const std::vector<std::string> &argv);
+
 /// The ledger's state the decision functions read: the live and queued jobs
-/// of spaceLedger (spaceloop.go:181). The goroutine plumbing (mu, cond,
-/// trigger, running, throttle) and the hooks (measure, warm, devOf, steps,
-/// consumers) are not part of this port.
+/// of spaceLedger (spaceloop.go:181). The mutex, condition and trigger live in
+/// SpaceLedger below.
 struct SpaceLedgerState {
     SpaceSample sample;
     std::vector<SpaceJob> live;  // Go: map[uint64]*spaceJob, unordered
@@ -211,5 +229,103 @@ std::expected<void, IoError> publish_space_view(std::string_view state_path,
                                                 const SpaceLedgerState &state, std::string_view at,
                                                 std::string_view delegation, bool reclaim_running,
                                                 uint64_t reclaim_episodes);
+
+/// One step of Go's reclaim episode (spaceloop.go:175): a name and a run
+/// function returning the Go error text, "" when nil.
+struct ReclaimStep {
+    std::string name;
+    std::function<std::string(const CancelContext *)> run;
+};
+
+/// Hooks startSpaceLoop installs on Go's spaceLedger (spaceloop.go:181-218).
+/// An unset std::function is Go's nil hook.
+struct SpaceLedgerHooks {
+    std::function<SpaceSample()> measure; // l.measure: sampleSpace
+    std::function<uint64_t(std::string_view kind, const std::string &project)> dev_of; // l.devOf
+    std::function<uint64_t(std::string_view kind, const std::string &project)> warm;   // l.warm
+    /// l.folderCap: a folder's booking, its project's upper cap.
+    std::function<uint64_t(const std::string &project)> folder_cap;
+    /// l.ceiling: cap of a reservation and what sets it; first == 0: none.
+    std::function<std::pair<uint64_t, std::string>(std::string_view kind, const std::string &project)> ceiling;
+    /// l.consumers: largest consumers of a filesystem, for refusals.
+    std::function<std::string(const FsView &view, bool by_inodes)> consumers;
+    std::vector<ReclaimStep> steps; // l.steps
+    uint64_t default_reserve = 0;   // l.defaultReserve
+    std::string state_path;         // l.statePath (space.json)
+    std::string delegation = "ok";  // l.delegation
+};
+
+/// A copy of the runtime ledger's state, for tests and later loop integration.
+struct SpaceLedgerSnapshot {
+    SpaceLedgerState state;
+    uint64_t next_id = 0;
+    uint64_t episode_starts = 0;
+    uint64_t episodes = 0;
+    uint64_t exhausted_seq = 0;
+    bool throttled = false;
+    bool running = false;
+    std::size_t admitted_at = 0;
+};
+
+/// Go's spaceLedger runtime (spaceloop.go:181-226): the mutex-protected live
+/// and queued jobs, the admission wait loop, the reclaim episode kernel and
+/// the trigger signal admit kicks. Hooks carry the sampler and the policy of
+/// startSpaceLoop, so tests drive it without a host filesystem.
+class SpaceLedger {
+  public:
+    explicit SpaceLedger(SpaceLedgerHooks hooks);
+
+    SpaceLedger(const SpaceLedger &) = delete;
+    SpaceLedger &operator=(const SpaceLedger &) = delete;
+
+    /// admit (spaceloop.go:436): queues a job and returns once it is admitted,
+    /// or the Go refusal text naming the measured numbers and consumers. CTX
+    /// may be null (Go's background context).
+    std::expected<SpaceJob, std::string> admit(const CancelContext *ctx, const std::string &kind,
+                                               const std::string &project, const std::string &key);
+
+    /// folderCreated (spaceloop.go:500): a created folder stays booked for
+    /// its lifetime; a failed create releases its booking.
+    void folder_created(const SpaceJob &job, bool ok);
+
+    /// observe (spaceloop.go:631): record SAMPLE, wake waiters, return short(s).
+    bool observe(const SpaceSample &sample);
+
+    /// kick (spaceloop.go:413): non-blocking trigger for the loop.
+    void kick();
+
+    /// wait_kick waits for one kick, returning false when STOP is set (STOP
+    /// may be null).
+    bool wait_kick(const std::atomic<bool> *stop);
+
+    /// episode (spaceloop.go:640): runs the reclaim steps in order until HIGH
+    /// holds. No-op while another episode runs.
+    void episode(const CancelContext *ctx);
+
+    /// publish (spaceloop.go:617): write the view to hooks.state_path.
+    void publish();
+
+    SpaceLedgerSnapshot snapshot() const;
+
+  private:
+    void dequeue_locked(uint64_t id);
+    bool rate_ok_locked(std::chrono::steady_clock::time_point now) const;
+    bool short_locked(const SpaceSample &sample) const;
+
+    SpaceLedgerHooks hooks_;
+    mutable std::mutex mu_;
+    std::condition_variable cond_;
+    std::condition_variable kick_cv_;
+    bool kicked_ = false;
+    SpaceLedgerState state_;
+    uint64_t next_id_ = 0;
+    uint64_t episode_starts_ = 0;
+    uint64_t episodes_ = 0;
+    uint64_t exhausted_seq_ = 0;
+    std::chrono::steady_clock::time_point exhausted_at_{};
+    bool throttled_ = false;
+    std::vector<std::chrono::steady_clock::time_point> admitted_at_;
+    bool running_ = false;
+};
 
 } // namespace ws
