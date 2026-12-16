@@ -1556,6 +1556,8 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<AuditSession> session;
     if (!options.log_file.empty()) {
         LogConfig log_config;
+        log_config.config_path = options.config_path;
+        log_config.config_json = serving_config->config_json;
         log_config.log_file = options.log_file;
         log_config.state_dir = options.state_dir;
         // auditbound.go gives audit-append cfg.fsTimeout(), exactly

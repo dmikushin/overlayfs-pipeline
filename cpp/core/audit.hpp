@@ -177,8 +177,13 @@ struct LogIdentity {
 };
 
 struct LogConfig {
+    /// Config.path: audit-append restores this unexported Go field after
+    /// decoding the complete Config supplied below.
+    std::string config_path;
     std::string log_file;
     std::string state_dir;
+    /// json.Marshal of the complete Go Config, not an audit-specific subset.
+    std::string config_json;
     int64_t log_max_bytes = 16LL << 20;
     int log_keep = 4;
     std::chrono::milliseconds lock_timeout{5000};

@@ -655,7 +655,7 @@ int audit_append_main() {
             return;
         }
         if (lock && ::flock(file->as_raw_fd(), LOCK_EX) != 0) {
-            error = "lock the audit log " + std::string(path) + ": " + go_errno(errno);
+            error = "lock the audit log " + std::string(path) + ": " + ovl::sys::stdfs::io_error_text(errno);
             return;
         }
         for (const json::Value &line : lines->array()) {
@@ -664,7 +664,7 @@ int audit_append_main() {
             }
             if (auto wrote = ovl::sys::stdfs::write_all(file->as_raw_fd(), line.str()); !wrote && error.empty()) {
                 error = "append to " + std::string(path) + ": write " + std::string(path) + ": " +
-                        go_errno(wrote.error());
+                        ovl::sys::stdfs::io_error_text(wrote.error());
             }
         }
         if (lock) {
@@ -1002,17 +1002,21 @@ void AuditSession::count_drop(AuditDrops &drops, int n) {
 }
 
 void audit_drop_warning(const LogConfig &config, int records, int argvs, std::string_view error) {
-    const auto bound = config.helper_bound;
-    std::string bound_text;
-    if (bound.count() % 1000 == 0) {
-        bound_text = std::to_string(bound.count() / 1000) + "s";
-    } else {
-        bound_text = std::to_string(bound.count()) + "ms";
-    }
-    std::fprintf(stderr,
-                 "time=%s level=WARN msg=\"audit record dropped\" component=workspaced op=%s records=%d argvs=%d error=\"%s\" bound=%s\n",
-                 audit_rfc3339_now().c_str(), config.state_dir.c_str(), records, argvs,
-                 std::string(error).c_str(), bound_text.c_str());
+    const auto duration_text = config.helper_bound.count() % 1000 == 0
+                                   ? std::to_string(config.helper_bound.count() / 1000) + "s"
+                                   : std::to_string(config.helper_bound.count()) + "ms";
+    const sysx::Realtime ts = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(ts.sec);
+    const int millis = ts.nsec / 1000000;
+    const std::string time = local.ok
+                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
+                                                       local.second, millis * 1000000, local.offset_seconds)
+                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
+    const std::string line = "time=" + time + " level=WARN msg=" + slog_json_string("audit record dropped") +
+                             " component=" + std::string(kProgramName) + " op=" + config.config_path +
+                             " records=" + std::to_string(records) + " argvs=" + std::to_string(argvs) +
+                             " error=" + slog_json_string(error) + " bound=" + duration_text + "\n";
+    std::fputs(line.c_str(), stderr);
 }
 
 void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
@@ -1253,17 +1257,21 @@ bool AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
     if (lost > 0) {
         records.insert(records.begin(), drop_note(lost, impl.identity.component, impl.identity.pid));
     }
-    json::Value request = json::Value::object({
-        {"config_path", json::Value::string(impl.config.state_dir)},
-        {"config", json::Value::object({{"log_file", json::Value::string(impl.config.log_file)},
-                                          {"log_max_bytes", json::Value::integer(impl.config.log_max_bytes)},
-                                          {"log_keep", json::Value::integer(impl.config.log_keep)},
-                                          {"lock_timeout_seconds", json::Value::integer(impl.config.lock_timeout.count() / 1000)}})},
-        {"records", json::Value::strings(records)}, {"argv", json::Value::strings(argvs)}});
+    // Production copies Config's original complete JSON document. Unit sinks
+    // have no Config document, so construct only their synthetic fixture here.
+    const std::string config = !impl.config.config_json.empty()
+                                   ? impl.config.config_json
+                                   : json::Value::object({{"log_file", json::Value::string(impl.config.log_file)},
+                                                          {"log_max_bytes", json::Value::integer(impl.config.log_max_bytes)},
+                                                          {"log_keep", json::Value::integer(impl.config.log_keep)},
+                                                          {"lock_timeout_seconds", json::Value::integer(impl.config.lock_timeout.count() / 1000)}})
+                                         .dump();
+    const std::string config_path = !impl.config.config_path.empty() ? impl.config.config_path : impl.config.state_dir;
+    std::string request = "{\"config_path\":" + json::Value::string(config_path).dump() + ",\"config\":" + config +
+                          ",\"records\":" + json::Value::strings(records).dump() + ",\"argv\":" +
+                          json::Value::strings(argvs).dump() + "}";
     const std::string op = "audit-append (" + impl.config.state_dir + ")";
-    const std::string name = "@overlayfs-pipeline-fs-read/" + std::to_string(::getuid()) + "/" +
-                             handover::sha256_hex(impl.config.state_dir).substr(0, 16) + "/audit-append";
-    auto ran = fsread::run_helper(op, name, {"audit-append"}, {}, request.dump(),
+    auto ran = fsread::run_helper(op, fsread::fs_read_name("audit-append", impl.config.state_dir), {"audit-append"}, {}, request,
                                   static_cast<int>(impl.config.helper_bound.count()));
     std::string error;
     if (!ran) {

@@ -3993,6 +3993,8 @@ int request_main(int argc, char **argv) {
     g_audit_session.reset();
     if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
         LogConfig audit_config;
+        audit_config.config_path = cfg->path;
+        audit_config.config_json = cfg->config_json;
         audit_config.log_file = g_log_cfg->log_file;
         audit_config.state_dir = g_log_cfg->state;
         audit_config.log_max_bytes = static_cast<int64_t>(g_log_cfg->log_max_bytes);
@@ -4413,6 +4415,7 @@ bool domain_command(std::string_view name) {
 EngineConfig engine_config(const ControlConfig &source) {
     EngineConfig cfg;
     cfg.path = source.path;
+    cfg.config_json = source.config_json;
     cfg.root = source.root;
     cfg.socket = source.socket;
     cfg.state = source.state;

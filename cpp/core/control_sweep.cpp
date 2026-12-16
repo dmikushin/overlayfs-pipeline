@@ -293,6 +293,8 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
     std::unique_ptr<AuditSession> audit;
     if (!cfg->log_file.empty()) {
         LogConfig log_config;
+        log_config.config_path = cfg->path;
+        log_config.config_json = cfg->config_json;
         log_config.log_file = cfg->log_file;
         log_config.state_dir = cfg->state;
         log_config.log_max_bytes = cfg->log_max_bytes;

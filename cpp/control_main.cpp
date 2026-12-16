@@ -67,7 +67,11 @@ int main(int argc, char **argv) {
             ::umask(0027);
             ws::Layout layout;
             layout.state = cfg->state;
-            ws::LogConfig logging{cfg->log_file, cfg->state};
+            ws::LogConfig logging;
+            logging.config_path = cfg->path;
+            logging.config_json = cfg->config_json;
+            logging.log_file = cfg->log_file;
+            logging.state_dir = cfg->state;
             auto audit = ws::AuditSession::open(logging, "serve");
             if (!audit) {
                 std::fprintf(stderr, "serve: setup logging: %s\n", audit.error().to_string().c_str());
