@@ -6196,77 +6196,278 @@ void start_restore_series(const EngineConfig &cfg, const ProjectConfig &pc, std:
             restore_workers_cv.notify_all();
         }).detach();
     } catch (const std::exception &error) {
-        // A thread that cannot start leaves the series failed, not running.
-        {
-            std::lock_guard lock(restore_workers_mutex);
-            --restore_workers_active;
-        }
-        restore_workers_cv.notify_all();
+        // Go's goroutine has no start-failure path; a worker that cannot start
+        // fails its series as a failed start does (failed, attempts kept, next
+        // set by the backoff, persisted, logged and shown), never leaving next
+        // at the zero time the gate would print as 1970-01-01T00:00:00Z.
+        RestoreState failed_state;
+        bool failed = false;
         {
             std::lock_guard lock(restore_series_mutex);
             auto state_dir = restore_series.find(state_key);
             if (state_dir != restore_series.end()) {
                 auto it = state_dir->second.find(project_name);
                 if (it != state_dir->second.end()) {
-                    it->second.running = false;
-                    it->second.run.reset();
-                    it->second.state.failed = error.what();
-                    (void)persist_restore(layout, project_name, &it->second.state);
+                    RestoreSeries &series = it->second;
+                    series.running = false;
+                    series.run.reset();
+                    series.state.failed = error.what();
+                    const int shift = std::min(std::max(series.state.attempts - 1, 0), 5);
+                    const int64_t delta = static_cast<int64_t>(cfg.reap_interval_seconds) * (1LL << shift);
+                    const sysx::Realtime now = sysx::realtime_clock();
+                    series.state.next = now.sec + delta;
+                    series.state.next_nanos = now.nsec;
+                    series.state.next_offset = local_offset_at(series.state.next);
+                    (void)persist_restore(layout, project_name, &series.state);
+                    failed_state = series.state;
+                    failed = true;
                 }
             }
+        }
+        if (failed) {
+            daemon_record_attrs(audit, Level::Error, "restore failed; retried later",
+                                {Attr::str("project", project_name), Attr::str("error", failed_state.failed),
+                                 Attr::integer("attempt", failed_state.attempts),
+                                 Attr::time("next", failed_state.next, failed_state.next_nanos,
+                                            failed_state.next_offset)});
+            (void)show_runtime_logged(layout, project_name, "restoring-failed", failed_state.failed, audit);
         }
         {
             std::lock_guard lock(run->mu);
             run->finished = true;
         }
         run->cv.notify_all();
+        {
+            std::lock_guard lock(restore_workers_mutex);
+            --restore_workers_active;
+        }
+        restore_workers_cv.notify_all();
     }
+}
+
+/// Go time.Duration.String for the non-negative durations fsguard reports: an
+/// integral number of seconds prints "Ns", a 100ms step "1.1s", under a
+/// second "400ms".
+std::string gate_duration_text(std::chrono::milliseconds duration) {
+    const long long count = duration.count();
+    if (count == 0) {
+        return "0s";
+    }
+    if (count % 1000 == 0) {
+        return std::to_string(count / 1000) + "s";
+    }
+    if (count < 1000) {
+        return std::to_string(count) + "ms";
+    }
+    const long long whole = count / 1000;
+    const long long tenths = (count % 1000) / 100;
+    if (tenths == 0) {
+        return std::to_string(whole) + "s";
+    }
+    return std::to_string(whole) + "." + std::to_string(tenths) + "s";
+}
+
+template <typename T>
+struct BoundedGateResult {
+    T value{};
+    std::string error;
+    bool unresponsive = false;
+    bool ok() const { return error.empty(); }
+};
+
+/// Go's fsguard boundedFS: run FN on its own thread and wait at most TIMEOUT;
+/// concurrent callers of one OP share the in-flight call, so a hung filesystem
+/// operation holds one thread however many requests arrive and every caller
+/// past the bound gets the fsguard refusal naming OP and the time waited.
+/// The call's thread outlives the waiter (an abandoned call is not cancelled);
+/// FN must therefore capture by value or through lifetime-safe handles.
+template <typename T>
+BoundedGateResult<T> bounded_fs(const std::string &op, std::chrono::milliseconds timeout,
+                                const std::function<std::pair<T, std::string>()> &fn) {
+    struct Slot {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+        T value{};
+        std::string error;
+    };
+    static std::mutex map_mu;
+    static std::map<std::string, std::shared_ptr<Slot>> in_flight;
+    std::shared_ptr<Slot> slot;
+    bool owner = false;
+    {
+        std::lock_guard lock(map_mu);
+        auto it = in_flight.find(op);
+        if (it != in_flight.end()) {
+            slot = it->second;
+        } else {
+            slot = std::make_shared<Slot>();
+            in_flight.emplace(op, slot);
+            owner = true;
+        }
+    }
+    if (owner) {
+        std::thread([slot, op, fn]() {
+            auto result = fn();
+            {
+                std::lock_guard lock(map_mu);
+                auto it = in_flight.find(op);
+                if (it != in_flight.end() && it->second == slot) {
+                    in_flight.erase(it);
+                }
+            }
+            {
+                std::lock_guard lock(slot->mu);
+                slot->value = std::move(result.first);
+                slot->error = std::move(result.second);
+                slot->done = true;
+            }
+            slot->cv.notify_all();
+        }).detach();
+    }
+    BoundedGateResult<T> out;
+    std::unique_lock lock(slot->mu);
+    const auto deadline = slot->started + timeout;
+    if (!slot->cv.wait_until(lock, deadline, [&] { return slot->done; })) {
+        if (slot->done) {
+            out.value = slot->value;
+            out.error = slot->error;
+            return out;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - slot->started)
+                                 .count();
+        const long long rounded = ((elapsed + 50) / 100) * 100;
+        out.unresponsive = true;
+        out.error = "filesystem unresponsive: " + op + " has not returned for " +
+                    gate_duration_text(std::chrono::milliseconds(rounded)) + " (bound " +
+                    gate_duration_text(timeout) + ")";
+        return out;
+    }
+    out.value = slot->value;
+    out.error = slot->error;
+    return out;
 }
 
 } // namespace
 
-std::string runtime_gate(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit) {
+std::string runtime_gate(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit,
+                         const CancelContext *ctx) {
     const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
     adopt_restore_series(layout, audit);
     if (const std::string reason = gate_reason(layout, name); !reason.empty()) {
         return reason;
     }
-    ProjectConfig pc = project_config_of(cfg);
-    auto project = load_project(pc, name);
-    if (!project || project->down || project->file.path.empty()) {
+    const std::string project_name(name);
+    const ProjectConfig pc = project_config_of(cfg);
+    const auto fs_timeout = std::chrono::milliseconds(1000 * cfg.request_timeout_seconds);
+    const auto hung = [&project_name](const std::string &error) {
+        return "runtime gate of project " + project_name + ": " + error + "; nothing was built";
+    };
+    // Go's boundedFS("load project "+name+" (its record and file in "+cfg.Projects+")").
+    struct LoadedProject {
+        bool ok = false;
+        ProjectRecord record;
+    };
+    const auto loaded = bounded_fs<LoadedProject>(
+        "load project " + project_name + " (its record and file in " + cfg.projects + ")", fs_timeout,
+        [pc, project_name]() -> std::pair<LoadedProject, std::string> {
+            auto project = load_project(pc, project_name);
+            if (!project) {
+                return {LoadedProject{}, project.error().to_string()};
+            }
+            return {LoadedProject{true, std::move(*project)}, std::string()};
+        });
+    if (loaded.unresponsive) {
+        return "runtime gate of project " + project_name + ": " + loaded.error + "; nothing was built";
+    }
+    if (!loaded.ok() || !loaded.value.ok || loaded.value.record.down || loaded.value.record.file.path.empty()) {
         return ""; // the request itself reports these
     }
-    auto missing = missing_runtime(pc, *project);
+    const ProjectRecord project = loaded.value.record;
+    auto missing = missing_runtime(pc, project, ctx);
+    if (!missing && ctx != nullptr && ctx->done()) {
+        return "runtime gate of project " + project_name + ": " + missing.error().to_string() +
+               "; it did not finish within " + std::to_string(cfg.request_timeout_seconds) +
+               "s (request_timeout_seconds); nothing was built";
+    }
+    // Go's show closure: every state write is bounded and shares its in-flight
+    // call per project.
+    const auto show = [&](const std::string &state, const std::string &detail) {
+        return bounded_fs<std::string>(
+            "record the runtime state of project " + project_name + " in " + cfg.state, fs_timeout,
+            [layout, project_name, state, detail, audit]() -> std::pair<std::string, std::string> {
+                return {show_runtime_logged(layout, project_name, state, detail, audit), std::string()};
+            });
+    };
     if (!missing) {
-        (void)show_runtime_logged(layout, name, "state unknown", missing.error().to_string(), audit);
-        return "project " + std::string(name) + ": its runtime cannot be checked (" + missing.error().to_string() +
+        const auto shown = show("state unknown", missing.error().to_string());
+        if (shown.unresponsive) {
+            return hung(shown.error);
+        }
+        return "project " + project_name + ": its runtime cannot be checked (" + missing.error().to_string() +
                "); nothing was built";
     }
     if (missing->missing.empty()) {
         return "";
     }
-    if (project->file.restart != "unless-stopped") {
-        const std::string since = show_runtime_logged(
-            layout, name, "down (runtime missing)", missing->missing + "; restart policy is no", audit);
-        return "project " + std::string(name) + " is down: " + missing->missing + " missing since " + since +
+    if (project.file.restart != "unless-stopped") {
+        const auto shown = show("down (runtime missing)", missing->missing + "; restart policy is no");
+        if (shown.unresponsive) {
+            return hung(shown.error);
+        }
+        return "project " + project_name + " is down: " + missing->missing + " missing since " + shown.value +
                "; the service recorded it";
     }
     if (!missing->generation_missing) {
-        auto lock = take_project_up_lock(layout, name, "restoring");
-        if (!lock) {
-            return "project " + std::string(name) + ": its runtime lacks " + missing->missing +
-                   " and its up lock is held (an up or a restore of it runs): " + lock.error().to_string() +
-                   "; retry when it is done";
+        const std::string missing_text = missing->missing;
+        const std::string project_path = project.file.path;
+        const auto recreated = bounded_fs<std::string>(
+            "recreate the runtime directories of project " + project_name, fs_timeout,
+            [layout, project_name, missing_text, project_path]() -> std::pair<std::string, std::string> {
+                auto lock = take_project_up_lock(layout, project_name, "restoring");
+                if (!lock) {
+                    return {"project " + project_name + ": its runtime lacks " + missing_text +
+                                " and its up lock is held (an up or a restore of it runs): " +
+                                lock.error().to_string() + "; retry when it is done",
+                            ""};
+                }
+                if (auto prepared = prepare_project_path(project_path); !prepared) {
+                    return {"project " + project_name + ": recreating " + project_path + ": " +
+                                prepared.error().to_string(),
+                            ""};
+                }
+                return {"", ""};
+            });
+        if (recreated.unresponsive) {
+            return hung(recreated.error);
         }
-        if (auto prepared = prepare_project_path(project->file.path); !prepared) {
-            return "project " + std::string(name) + ": recreating " + project->file.path + ": " +
-                   prepared.error().to_string();
+        if (!recreated.error.empty()) {
+            return hung(recreated.error);
+        }
+        if (!recreated.value.empty()) {
+            return recreated.value;
         }
         daemon_record(audit, Level::Warn, "project runtime directories recreated (restart policy)",
-                      {{"project", std::string(name)}, {"missing", missing->missing}});
+                      {{"project", project_name}, {"missing", missing->missing}});
         return "";
     }
-    start_restore_series(cfg, pc, name, missing->missing, audit);
+    const std::string missing_text = missing->missing;
+    const EngineConfig worker_cfg = cfg;
+    const ProjectConfig worker_pc = pc;
+    const auto started = bounded_fs<int>(
+        "start the restore of project " + project_name, fs_timeout,
+        [worker_cfg, worker_pc, project_name, missing_text, audit]() -> std::pair<int, std::string> {
+            start_restore_series(worker_cfg, worker_pc, project_name, missing_text, audit);
+            return {0, std::string()};
+        });
+    if (started.unresponsive) {
+        return hung(started.error);
+    }
+    if (!started.error.empty()) {
+        return hung(started.error);
+    }
     return gate_reason(layout, name);
 }
 

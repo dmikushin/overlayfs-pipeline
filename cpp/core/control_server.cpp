@@ -1279,8 +1279,16 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             commands::EngineConfig gate_cfg = *loaded_config;
             const std::string gate_name = gated_name;
             const std::vector<std::string> gate_argv = read.request.argv;
-            std::thread gate_thread([gate, gate_cfg = std::move(gate_cfg), gate_name, daemon_audit]() mutable {
-                std::string reason = commands::runtime_gate(gate_cfg, gate_name, daemon_audit);
+            // Go's gateCtx: a context.WithTimeout bounded by
+            // request_timeout_seconds, cancelled when the client hangs up or
+            // the select ends. runtime_gate and missingRuntime see it.
+            const auto gate_deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(options.request_timeout_seconds);
+            std::atomic<bool> gate_cancelled{false};
+            const ws::CancelContext gate_ctx{&gate_cancelled, gate_deadline, true};
+            std::thread gate_thread([gate, gate_cfg = std::move(gate_cfg), gate_name, daemon_audit,
+                                     gate_ctx]() mutable {
+                std::string reason = commands::runtime_gate(gate_cfg, gate_name, daemon_audit, &gate_ctx);
                 {
                     std::lock_guard lock(gate->mu);
                     gate->reason = std::move(reason);
@@ -1293,8 +1301,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             bool abandoned = false;
             {
                 std::unique_lock lock(gate->mu);
-                const auto deadline =
-                    std::chrono::steady_clock::now() + std::chrono::seconds(options.request_timeout_seconds);
+                const auto deadline = gate_deadline;
                 for (;;) {
                     if (gate->done) {
                         reason = gate->reason;
@@ -1320,6 +1327,9 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
                     gate->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(50)));
                 }
             }
+            // Go's cancel() after the select: the gate's own context ends
+            // with the request, including on the client's hang-up.
+            gate_cancelled.store(true);
             if (hung_during_gate) {
                 log.warn("client hung up during its runtime gate",
                          {Attr::argv("argv", gate_argv), Attr::str("project", gate_name)});

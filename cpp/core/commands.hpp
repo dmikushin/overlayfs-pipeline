@@ -30,6 +30,7 @@
 
 namespace ws {
 class AuditRecordSink;
+struct CancelContext;
 struct ControlConfig;
 class SnapshotStore;
 struct Attr;
@@ -228,8 +229,11 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, ws::Sna
 std::string gated_project(const std::vector<std::string> &argv);
 
 /// Go's runtimeGate: what refuses a gated request to NAME now ("") or "". The
-/// restored series is started when the project's generation is missing.
-std::string runtime_gate(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit);
+/// restored series is started when the project's generation is missing. CTX
+/// is Go's gateCtx: its deadline (request_timeout_seconds) and the client's
+/// hang-up bound the project load, missingRuntime and the state writes.
+std::string runtime_gate(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit,
+                         const CancelContext *ctx = nullptr);
 
 /// Go's takeOverRestore / releaseTakeOver: an operator's up for NAME cancels
 /// and waits for a running restore of it; no restore of it starts until

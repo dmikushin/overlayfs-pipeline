@@ -6,8 +6,11 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <mutex>
+#include <poll.h>
+#include <signal.h>
 #include <thread>
 #include <utility>
 
@@ -15,6 +18,7 @@
 #include "core/lock.hpp"
 #include "core/modules.hpp"
 #include "core/path_util.hpp"
+#include "core/runtime_state.hpp"
 #include "core/sysx.hpp"
 #include "sys/io.hpp"
 #include "sys/process.hpp"
@@ -86,7 +90,14 @@ struct GitResult {
 // for index-pack. Stdin is STREAM; the write end is closed after it, so
 // index-pack sees EOF.
 GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
-                  const std::vector<std::pair<std::string, std::string>> &env, bool merge_stderr = false) {
+                  const std::vector<std::pair<std::string, std::string>> &env, bool merge_stderr = false,
+                  const CancelContext *ctx = nullptr) {
+    if (ctx != nullptr && ctx->done()) {
+        GitResult cancelled;
+        cancelled.code = -1;
+        cancelled.err = ctx->error();
+        return cancelled;
+    }
     {
         std::lock_guard<std::mutex> lock(g_argv_mu);
         if (g_argv_on) {
@@ -142,6 +153,21 @@ GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
         }
     }
     child.stdin_write.reset();
+    std::atomic<bool> git_finished{false};
+    std::thread cancel_watcher;
+    if (ctx != nullptr) {
+        const auto child_pid = child.pid;
+        cancel_watcher = std::thread([&, child_pid] {
+            while (!git_finished.load()) {
+                if (ctx->done()) {
+                    ::kill(-child_pid, SIGKILL);
+                    ::kill(child_pid, SIGKILL);
+                    return;
+                }
+                ::poll(nullptr, 0, 20);
+            }
+        });
+    }
     out_reader.join();
     if (err_reader.joinable()) {
         err_reader.join();
@@ -150,6 +176,10 @@ GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
     (void)err_errno;
 
     auto waited = ovl::sys::wait(child.pid);
+    git_finished.store(true);
+    if (cancel_watcher.joinable()) {
+        cancel_watcher.join();
+    }
     GitResult result;
     result.out = std::move(out);
     result.err = std::move(err);
@@ -162,12 +192,16 @@ GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
     return result;
 }
 
-std::expected<std::string, IoError> git_in(const std::string &dir, const std::vector<std::string> &args) {
+std::expected<std::string, IoError> git_in(const std::string &dir, const std::vector<std::string> &args,
+                                           const CancelContext *ctx = nullptr) {
     std::vector<std::string> full;
     full.push_back("-C");
     full.push_back(dir);
     full.insert(full.end(), args.begin(), args.end());
-    GitResult ran = git_run(full, {}, {});
+    GitResult ran = git_run(full, {}, {}, false, ctx);
+    if (ctx != nullptr && ctx->done()) {
+        return std::unexpected(IoError{EINTR, ctx->error()});
+    }
     if (ran.code != 0) {
         return std::unexpected(IoError{
             EIO, "git -C " + dir + " " + join_args(args) + ": " + exit_text(ran.code) + ": " +
@@ -445,13 +479,15 @@ fast_forward_git_source(const GitSourceProject &project, std::string_view object
 }
 
 GitCaptured git_capture(const std::vector<std::string> &args, std::string_view stream,
-                        const std::vector<std::pair<std::string, std::string>> &env, bool merge_stderr) {
-    GitResult ran = git_run(args, stream, env, merge_stderr);
+                        const std::vector<std::pair<std::string, std::string>> &env, bool merge_stderr,
+                        const CancelContext *ctx) {
+    GitResult ran = git_run(args, stream, env, merge_stderr, ctx);
     return GitCaptured{ran.code, std::move(ran.out), std::move(ran.err)};
 }
 
-std::expected<std::string, IoError> git_in_dir(const std::string &dir, const std::vector<std::string> &args) {
-    return git_in(dir, args);
+std::expected<std::string, IoError> git_in_dir(const std::string &dir, const std::vector<std::string> &args,
+                                               const CancelContext *ctx) {
+    return git_in(dir, args, ctx);
 }
 
 std::expected<void, IoError> git_must(const std::vector<std::string> &args) {

@@ -127,7 +127,12 @@ struct MissingRuntime {
     std::string missing;
     bool generation_missing = false;
 };
-std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project);
+struct CancelContext;
+/// The optional CTX is Go's context.Context: cancelled (or past its deadline)
+/// it stops the store walk and the generation's git commands and returns
+/// Go's context error wrapped as missingRuntime wraps them.
+std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project,
+                                                       const CancelContext *ctx = nullptr);
 
 /// Go's git_source.go preparePath (project.cpp's prepare_path): create the
 /// build path 0700 without following a symlink. Exposed for the runtime

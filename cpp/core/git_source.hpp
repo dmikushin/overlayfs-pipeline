@@ -75,14 +75,20 @@ struct GitCaptured {
     std::string err;
 };
 
+struct CancelContext;
+
 /// sessionCommand("git", ARGS...). Records argv when git_argv_record is on.
 /// MERGE_STDERR preserves stdout/stderr write order like exec.Cmd.CombinedOutput.
+/// CTX, when non-null, is Go's exec.CommandContext: a done context kills the
+/// child's session and the result carries ctx->error().
 GitCaptured git_capture(const std::vector<std::string> &args, std::string_view stream = {},
-                        const std::vector<std::pair<std::string, std::string>> &env = {}, bool merge_stderr = false);
+                        const std::vector<std::pair<std::string, std::string>> &env = {}, bool merge_stderr = false,
+                        const CancelContext *ctx = nullptr);
 
 /// gitIn: git -C DIR ARGS, stdout with trailing newlines removed. The error
 /// text is Go's "git -C DIR ARGS: exit status N: STDERR".
-std::expected<std::string, IoError> git_in_dir(const std::string &dir, const std::vector<std::string> &args);
+std::expected<std::string, IoError> git_in_dir(const std::string &dir, const std::vector<std::string> &args,
+                                               const CancelContext *ctx = nullptr);
 
 /// A git argv that must exit 0. The error text is "ARGS: exit status N: OUTPUT"
 /// so a caller can prefix "receive submodules: git ".
