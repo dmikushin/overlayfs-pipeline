@@ -981,22 +981,18 @@ TEST(AgentServer, UnreadSlotHeldThroughPackDeliveryMatchesGo) {
     EXPECT_EQ(cpp_first_norm, go_first_norm) << "first request's delivery reply";
 }
 
-bool fd_accepted_by(pid_t daemon_pid, int fd) {
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) {
-        return false;
-    }
-    const std::string needle = "socket:[" + std::to_string(st.st_ino) + "]";
+int socket_fd_count(pid_t daemon_pid) {
+    int count = 0;
     std::error_code ec;
     const std::string dir = "/proc/" + std::to_string(daemon_pid) + "/fd";
     for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
         char target[256]{};
         const ssize_t n = ::readlink(entry.path().c_str(), target, sizeof target - 1);
-        if (n > 0 && std::string(target, static_cast<std::size_t>(n)) == needle) {
-            return true;
+        if (n > 0 && std::string(target, static_cast<std::size_t>(n)).starts_with("socket:[")) {
+            ++count;
         }
     }
-    return false;
+    return count;
 }
 
 TEST(AgentServer, SweepDeadRequestViewsMatchesGo) {
@@ -1100,12 +1096,15 @@ TEST(AgentServer, DaemonConfigAdmissionCapsMatchGo) {
     for (Daemon *daemon : {&go, &cpp}) {
         // Two connections whose requests are not read fill
         // max_clients_per_uid=2; the third is refused at accept.
+        const int before = socket_fd_count(daemon->pid);
         const int hold1 = open_agent_connection(daemon->control_sock());
-        const int hold2 = open_agent_connection(daemon->control_sock());
         ASSERT_GE(hold1, 0);
+        ASSERT_TRUE(wait_until([&] { return socket_fd_count(daemon->pid) >= before + 1; }, 5000ms))
+            << daemon->root << " first connection not accepted";
+        const int hold2 = open_agent_connection(daemon->control_sock());
         ASSERT_GE(hold2, 0);
-        ASSERT_TRUE(wait_until([&] { return fd_accepted_by(daemon->pid, hold1) && fd_accepted_by(daemon->pid, hold2); },
-                               5000ms));
+        ASSERT_TRUE(wait_until([&] { return socket_fd_count(daemon->pid) >= before + 2; }, 5000ms))
+            << daemon->root << " second connection not accepted";
         const int third = open_agent_connection(daemon->control_sock());
         ASSERT_GE(third, 0);
         const std::string reply = read_reply_line(third);
