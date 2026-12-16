@@ -5758,6 +5758,10 @@ int dispatch_main(int argc, char **argv) {
                         world.folders_dir = cfg->folders;
                         world.shadow_root = cfg->shadow_root;
                         world.default_worktree_reservation_bytes = cfg->default_worktree_reservation_bytes;
+                        world.plugin_socket = cfg->socket;
+                        world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds == 0
+                                                            ? 10
+                                                            : cfg->readonly_plugin_timeout_seconds;
                         auto plan = ws::folder_create_plan(world, *loaded, folder_caller(), created);
                         if (!plan) {
                             if (plan.error().classification == IoError::Classification::Usage) {
@@ -5765,6 +5769,19 @@ int dispatch_main(int argc, char **argv) {
                             }
                             return fail_with(plan.error().text.empty() ? plan.error().to_string() : plan.error().text);
                         }
+                        // folder.go:692-725: the create journal, the store and
+                        // the snapshot dial. The body after the dial is the
+                        // next slice.
+                        auto started = ws::folder_create_start(world, *plan);
+                        if (!started) {
+                            return fail_with(started.error().text.empty() ? started.error().to_string()
+                                                                         : started.error().text);
+                        }
+                        // Not implemented yet: leave nothing of the started
+                        // create behind, as the dial-failure cleanup does.
+                        std::error_code ignored;
+                        std::filesystem::remove_all(started->record.store, ignored);
+                        (void)ws::remove_folder_create_journal(layout, created);
                         return fail_with("folder create not implemented");
                     }();
                 }

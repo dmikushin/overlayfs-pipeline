@@ -513,6 +513,42 @@ state/format_version 1
 state/locks/
 state/locks/folder-x
 
+[create-no-socket]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="plugin socket <fx>/socket is missing or not a socket (is `serve` running?): stat <fx>/socket: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="plugin socket <fx>/socket is missing or not a socket (is `serve` running?): stat <fx>/socket: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"plugin socket <fx>/socket is missing or not a socket (is `serve` running?): stat <fx>/socket: no such file or directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-x
+
+[create-store-exists]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder x: create its store <fx>/root/folders/x: mkdir <fx>/root/folders/x: file exists" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder x: create its store <fx>/root/folders/x: mkdir <fx>/root/folders/x: file exists" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder x: create its store <fx>/root/folders/x: mkdir <fx>/root/folders/x: file exists","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-x
+
 [recover-sock]
 exit=1
 stdout=''

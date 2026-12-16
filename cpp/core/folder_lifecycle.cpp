@@ -1928,6 +1928,71 @@ std::expected<FolderCreatePlan, IoError> folder_create_plan(const LifecycleWorld
     return plan;
 }
 
+std::expected<FolderCreateStarted, IoError> folder_create_start(LifecycleWorld &world,
+                                                                const FolderCreatePlan &plan) {
+    FolderRecord record;
+    record.id = plan.id;
+    record.project = plan.project;
+    record.owner_uid = plan.owner_uid;
+    record.owner_gid = plan.owner_gid;
+    record.kind = plan.kind;
+    record.store = plan.store;
+    record.parent = plan.parent;
+    record.path_in_container = plan.path_in_container;
+    record.mount = plan.mount;
+    record.max_upper_bytes = static_cast<std::int64_t>(plan.max_upper_bytes);
+    record.trash_max_bytes = static_cast<std::int64_t>(plan.trash_max_bytes);
+    record.created = utc_now();
+    record.build_dirs = plan.build_dirs;
+    record.ignored_work = plan.ignored_work;
+    // Go's record at journal time has a nil Lowers slice; encoding/json
+    // writes null, not an empty array.
+    record.lowers_null = true;
+    record.views = plan.views;
+    record.view = plan.view;
+    if (plan.kind == "git") {
+        FolderGit git;
+        git.repo = plan.repo;
+        git.empty_hooks = plan.empty_hooks;
+        git.canonical = plan.canonical;
+        git.repo_parent = join_path(plan.folders_dir, plan.id + ".repo");
+        git.repo_mount = join_path(git.repo_parent, plan.id + ".git");
+        record.git = std::move(git);
+    }
+    // folder.go:696-701: the create journal exists before anything of the
+    // folder does.
+    if (auto made = ensure_dir(folder_state_dir(world.layout), 0700); !made) {
+        return std::unexpected(made.error());
+    }
+    if (auto wrote = write_folder_create_journal(world.layout, record); !wrote) {
+        return std::unexpected(wrote.error());
+    }
+    WS_KILL_POINT("folder-create-journaled");
+    // folder.go:704-710: the store directory.
+    const std::string store_parent = std::filesystem::path(record.store).parent_path().string();
+    if (auto made = ensure_dir(store_parent, 0700); !made) {
+        return std::unexpected(made.error());
+    }
+    if (::mkdir(record.store.c_str(), 0700) != 0) {
+        const int err = errno;
+        (void)remove_file(folder_create_path(world.layout, record.id));
+        return std::unexpected(fail(err, "folder " + record.id + ": create its store " + record.store +
+                                            ": mkdir " + record.store + ": " + go_errno_text(err)));
+    }
+    // folder.go:711-716: dial the snapshotter; a failure removes the store and
+    // the journal before returning the dial error.
+    auto store = RecoveryStore::open(world);
+    if (!store) {
+        (void)remove_tree(record.store);
+        (void)remove_file(folder_create_path(world.layout, record.id));
+        return std::unexpected(store.error());
+    }
+    FolderCreateStarted started;
+    started.record = std::move(record);
+    started.store = std::move(*store);
+    return started;
+}
+
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec) {
     if (spec.path_in_container.empty()) {
         return std::unexpected(fail(EINVAL, "project " + spec.project +

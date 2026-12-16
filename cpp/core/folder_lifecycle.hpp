@@ -312,6 +312,21 @@ std::expected<FolderCreatePlan, IoError> folder_create_plan(const LifecycleWorld
                                                             const ProjectRecord &project, int uid,
                                                             std::string_view id);
 
+/// The record a started create has journaled and the snapshot store dialed
+/// for it (folder.go:692-725). The store guard keeps world.snaps set until it
+/// goes.
+struct FolderCreateStarted {
+    FolderRecord record;
+    std::unique_ptr<RecoveryStore> store;
+};
+
+/// folderCreate's create journal, store directory and snapshot dial. On a
+/// store mkdir failure the journal is removed; on a dial failure the store
+/// and the journal are removed, as Go does (folder.go:704-716). A kill leaves
+/// the create journal for recover_create.
+std::expected<FolderCreateStarted, IoError> folder_create_start(LifecycleWorld &world,
+                                                                const FolderCreatePlan &plan);
+
 /// folderCreate. On a returned error the create is undone. A kill leaves the
 /// create journal; recover_create finishes the undo.
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec);

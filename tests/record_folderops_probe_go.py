@@ -69,6 +69,10 @@ def trash_regular_file(fx, state, rec):
     (fx / "store" / "trash").write_text("x")
 
 
+def create_store_exists_extra(fx, state, rec):
+    (fx / "root" / "folders" / "x").mkdir(parents=True)
+
+
 def snapshot(fx):
     out = []
     for p in sorted((fx / "state").rglob("*")):
@@ -210,6 +214,8 @@ CASES = [
     ("create-lock-busy", ["-op", "create", "-project", "p", "-id", "leased"], {}, {}, "folder-leased", False),
     ("create-bad-kind", ["-op", "create", "-project", "p", "-id", "x"], {}, {"project_kind": "cache"}, None, False),
     ("create-bad-work-rule", ["-op", "create", "-project", "p", "-id", "x"], {}, {"project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  ignored_work:\n    - \"a,b\"\n"}, None, False),
+    ("create-no-socket", ["-op", "create", "-project", "p", "-id", "x"], {}, {}, None, False),
+    ("create-store-exists", ["-op", "create", "-project", "p", "-id", "x"], {}, {"extra": create_store_exists_extra}, None, False),
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),
