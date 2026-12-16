@@ -8,6 +8,7 @@
 #include "core/control_server.hpp"
 
 #include "core/audit.hpp"
+#include "core/cancel_context.hpp"
 #include "core/request_updown.hpp"
 
 #include "core/child_env.hpp"
@@ -1284,10 +1285,12 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             // the select ends. runtime_gate and missingRuntime see it.
             const auto gate_deadline =
                 std::chrono::steady_clock::now() + std::chrono::seconds(options.request_timeout_seconds);
-            std::atomic<bool> gate_cancelled{false};
-            const ws::CancelContext gate_ctx{&gate_cancelled, gate_deadline, true};
+            // Shared so a detached gate thread keeps the flag alive after the
+            // handler returns (Go's cancel func belongs to the context).
+            auto gate_cancelled = std::make_shared<std::atomic<bool>>(false);
+            const ws::CancelContext gate_ctx{gate_cancelled.get(), gate_deadline, true};
             std::thread gate_thread([gate, gate_cfg = std::move(gate_cfg), gate_name, daemon_audit,
-                                     gate_ctx]() mutable {
+                                     gate_ctx, gate_cancelled]() mutable {
                 std::string reason = commands::runtime_gate(gate_cfg, gate_name, daemon_audit, &gate_ctx);
                 {
                     std::lock_guard lock(gate->mu);
@@ -1329,7 +1332,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
             // Go's cancel() after the select: the gate's own context ends
             // with the request, including on the client's hang-up.
-            gate_cancelled.store(true);
+            gate_cancelled->store(true);
             if (hung_during_gate) {
                 log.warn("client hung up during its runtime gate",
                          {Attr::argv("argv", gate_argv), Attr::str("project", gate_name)});

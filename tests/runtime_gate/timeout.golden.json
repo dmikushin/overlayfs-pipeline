@@ -111,5 +111,9 @@
   ],
   "restore_record_local": "{\"since\":\"2026-12-16T12:41:27.96494401+01:00\",\"failed\":\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \",\"attempts\":1,\"next\":\"2026-12-16T13:41:30.971961766+01:00\"}\n",
   "restore_record_utc": "{\"since\":\"2026-12-08T10:00:00Z\",\"failed\":\"generation missing\",\"attempts\":2,\"next\":\"2026-12-08T11:00:00Z\"}\n"
+ },
+ "hung_project_load": {
+  "exit": 75,
+  "error": "runtime gate of project hungload: filesystem unresponsive: load project hungload (its record and file in <root>/p/projects) has not returned for <duration> (bound 1s); nothing was built"
  }
 }

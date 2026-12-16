@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/cancel_context.hpp"
 #include "core/archive_snapshot.hpp"
 #include "core/archive_transient.hpp"
 #include "core/control_client.hpp"

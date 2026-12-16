@@ -23,6 +23,7 @@
 // pids and ids; environment PATH/HOME values and the peer uid.
 
 #include "core/audit.hpp"
+#include "core/commands.hpp"
 #include "core/folder_restore_state.hpp"
 #include "core/git_source.hpp"
 #include "core/json_go.hpp"
@@ -48,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -1281,9 +1283,6 @@ TEST(RuntimeGate, TimeoutFixtureMatchesGoGolden) {
     ::tzset();
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
-    const std::string go_bin = dir.path() + "/workspaced-go";
-    ASSERT_TRUE(go_build(go_bin, dir.path() + "/go-build.log"))
-        << read_bytes(dir.path() + "/go-build.log");
 
     const std::string golden_text = read_bytes(std::string(WS_REPO) + "/tests/runtime_gate/timeout.golden.json");
     ASSERT_FALSE(golden_text.empty());
@@ -1295,13 +1294,6 @@ TEST(RuntimeGate, TimeoutFixtureMatchesGoGolden) {
 
     ws::test::TestStarted started;
     std::string failure;
-    TimeoutSummary go_summary;
-    ASSERT_TRUE(run_timeout_fixture(dir.path() + "/g", go_bin, started, go_summary, failure))
-        << "go: " << failure;
-    failure.clear();
-    compare_timeouts("go-vs-golden", golden, go_summary, nullptr);
-    compare_formats(*formats, nullptr);
-
     TimeoutSummary cpp_summary;
     ASSERT_TRUE(run_timeout_fixture(dir.path() + "/c", WS_CONTROL, started, cpp_summary, failure))
         << "cpp: " << failure;
@@ -1309,8 +1301,44 @@ TEST(RuntimeGate, TimeoutFixtureMatchesGoGolden) {
     compare_timeouts("golden-vs-cpp", golden, cpp_summary, &cases);
     CaseCounter format_cases;
     compare_formats(*formats, &format_cases);
-    std::fprintf(stderr, "RuntimeGateTimeout: golden rows equal=%zu/%zu formats=%zu/%zu\n", cases.equal,
-                 cases.total, format_cases.equal, format_cases.total);
+    // A hung project load (the record is a FIFO nobody writes): boundedFS
+    // refuses the gate after request_timeout_seconds with Go's message.
+    const auto *hung = golden_value->field("hung_project_load");
+    ASSERT_NE(hung, nullptr);
+    const std::string hung_root = dir.path() + "/hung";
+    mkdirs(hung_root + "/p/projects");
+    mkdirs(hung_root + "/src");
+    ws::commands::EngineConfig hung_cfg;
+    hung_cfg.root = hung_root + "/p/root";
+    hung_cfg.state = hung_root + "/p/state";
+    hung_cfg.projects = hung_root + "/p/projects";
+    hung_cfg.socket = hung_root + "/p/s/plugin.sock";
+    hung_cfg.control = hung_root + "/p/s/control.sock";
+    hung_cfg.log_file = hung_root + "/p/audit.jsonl";
+    hung_cfg.project_paths = {hung_root + "/src"};
+    hung_cfg.request_timeout_seconds = 1;
+    hung_cfg.reap_interval_seconds = 3600;
+    hung_cfg.lock_timeout_seconds = 1;
+    const std::string fifo = hung_cfg.projects + "/hungload.json";
+    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+    std::string hung_got = ws::commands::runtime_gate(hung_cfg, "hungload", nullptr);
+    {
+        const int fd = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            const char byte = 'x';
+            (void)::write(fd, &byte, 1);
+            ::close(fd);
+        }
+        ::usleep(50000);
+    }
+    hung_got = replace_all(hung_got, hung_root, "<root>");
+    hung_got = regex_sub(hung_got, R"(has not returned for [^ ]+)", [](const std::smatch &) {
+        return std::string("has not returned for <duration>");
+    });
+    cases.text("hung_project_load.error", json_string_field(*hung, "error"), hung_got);
+    std::fprintf(stderr, "RuntimeGateTimeout: golden rows equal=%zu/%zu formats=%zu/%zu total=%zu/%zu\n",
+                 cases.equal, cases.total, format_cases.equal, format_cases.total, cases.equal + format_cases.equal,
+                 cases.total + format_cases.total);
     EXPECT_EQ(cases.equal, cases.total);
     EXPECT_EQ(format_cases.equal, format_cases.total);
 }

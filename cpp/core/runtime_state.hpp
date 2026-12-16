@@ -10,7 +10,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <expected>
 #include <string>
@@ -69,31 +68,5 @@ std::string rfc3339_nano_at(int64_t unix_sec, int32_t nanosecond, int32_t offset
 /// UTC with exactly three fractional digits (milliseconds, truncated) and the
 /// same zone spelling as rfc3339_nano_at ("2006-01-02T15:04:05.000Z07:00").
 std::string rfc3339_millis_at(int64_t unix_sec, int32_t nanosecond, int32_t offset_seconds);
-
-/// Go's context.Context for the runtime gate: the request_timeout_seconds
-/// deadline and the cancellation of the client's hang-up. error() is Go's
-/// ctx.Err() text ("context deadline exceeded" / "context canceled"), empty
-/// while active; a nil CANCELLED pointer means no hang-up source.
-struct CancelContext {
-    std::atomic<bool> *cancelled = nullptr;
-    std::chrono::steady_clock::time_point deadline{};
-    bool has_deadline = false;
-
-    bool done() const {
-        if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
-            return true;
-        }
-        return cancelled != nullptr && cancelled->load();
-    }
-    std::string error() const {
-        if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
-            return "context deadline exceeded";
-        }
-        if (cancelled != nullptr && cancelled->load()) {
-            return "context canceled";
-        }
-        return {};
-    }
-};
 
 } // namespace ws

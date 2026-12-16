@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 
+#include "core/cancel_context.hpp"
 #include "core/control_protocol.hpp"
 #include "core/git_source.hpp"
 #include "core/json_go.hpp"
@@ -24,7 +25,6 @@
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
 #include "core/project_claim.hpp"
-#include "core/runtime_state.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"

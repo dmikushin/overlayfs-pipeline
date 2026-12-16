@@ -208,6 +208,58 @@ def main():
         stop(d, log)
     restore_state2 = (p / "state" / "restore" / "missing.json").read_text()
 
+    # A hung project load: the record is a FIFO nobody writes. Go's
+    # boundedFS refuses the gate after request_timeout_seconds with the op
+    # and the time waited instead of hanging.
+    hroot = fixture_base / "hung"
+    hp = hroot / "p"
+    (hp / "s").mkdir(parents=True)
+    (hp / "projects").mkdir(parents=True)
+    (hp / "tag").mkdir()
+    htag = hp / "tag"
+    subprocess.run([str(binary), "init", "-config", str(hp / "config.json"), "-root", str(hp / "root"),
+                    "-socket", str(hp / "s/plugin.sock"), "-state", str(hp / "state"), "-view", str(hp / "view"),
+                    "-projects", str(hp / "projects"), "-project-path", str(hroot / "src"),
+                    "-control", str(hp / "s/control.sock"), "-log-file", str(hp / "audit.jsonl"),
+                    "-user-quota", "off", "-min-free-bytes", "0", "-request-timeout", "1",
+                    "-cleanup-timeout", "1", "-readonly-plugin-timeout", "20", "-restore-timeout", "30",
+                    "-reap-interval", "3600", "-maintenance-interval", "3600", "-maintenance-min-interval", "3600",
+                    "-max-clients", "4", "-max-clients-per-uid", "4", "-read-only-clients", "1"], env=env, check=True)
+    (hroot / "src").mkdir()
+    hung_record = hp / "projects" / "hungload.json"
+    hlog_path = hp / "daemon.log"
+    hlog = open(hlog_path, "wb")
+    hd = subprocess.Popen([str(binary), "daemon", "-config", str(hp / "config.json")], stdout=hlog, stderr=hlog, env=env)
+    try:
+        hsock = hp / "s" / "control.sock"
+        for _ in range(400):
+            if hsock.exists():
+                try:
+                    if request(hsock, ["status"], htag).get("exit") == 0:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.05)
+        os.mkfifo(hung_record)
+        hrep = request(hsock, ["folder", "-op", "create", "-project", "hungload"], htag)
+    finally:
+        hd.send_signal(signal.SIGTERM)
+        try:
+            hd.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            hd.kill()
+            hd.wait()
+        hlog.close()
+        try:
+            fd = os.open(str(hung_record), os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, b"x")
+            os.close(fd)
+        except OSError:
+            pass
+    hung_error = norm_text(hrep.get("error", ""), hroot, binary)
+    hung_error = re.sub(r"has not returned for [^ ]+", "has not returned for <duration>", hung_error)
+    hung_project_load = {"exit": hrep.get("exit"), "error": hung_error}
+
     keys = ["restor", "resumed", "store lost", "up takes over"]
 
     def lines_of(path, offset=0):
@@ -262,6 +314,7 @@ def main():
         "audit": lines_of(audit_path, audit_mark),
         "time_forms": time_forms,
         "formats": formats,
+        "hung_project_load": hung_project_load,
     }
     text = json.dumps(summary, indent=1) + "\n"
     if verify:

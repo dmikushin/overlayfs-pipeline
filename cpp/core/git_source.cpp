@@ -14,11 +14,11 @@
 #include <thread>
 #include <utility>
 
+#include "core/cancel_context.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/modules.hpp"
 #include "core/path_util.hpp"
-#include "core/runtime_state.hpp"
 #include "core/sysx.hpp"
 #include "sys/io.hpp"
 #include "sys/process.hpp"
