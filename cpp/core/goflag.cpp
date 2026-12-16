@@ -71,6 +71,36 @@ bool parse_signed(std::string_view text, int bits, int64_t &out, std::string &wh
     return true;
 }
 
+bool parse_duration(std::string_view text, int64_t &out, std::string &why) {
+    // time.ParseDuration accepts a signed sequence of decimal number+unit terms.
+    if (text.empty()) { why = "time: invalid duration " + go_quote(text); return false; }
+    bool neg = false;
+    if (text.front() == '+' || text.front() == '-') { neg = text.front() == '-'; text.remove_prefix(1); }
+    if (text == "0") { out = 0; return true; }
+    __int128 total = 0;
+    while (!text.empty()) {
+        std::size_t n = 0;
+        bool dot = false;
+        while (n < text.size() && ((text[n] >= '0' && text[n] <= '9') || (!dot && text[n] == '.'))) { dot = dot || text[n] == '.'; ++n; }
+        if (n == 0 || n == text.size()) { why = "time: invalid duration " + go_quote(neg ? "-" + std::string(text) : std::string(text)); return false; }
+        std::string_view number = text.substr(0, n); text.remove_prefix(n);
+        int64_t scale = 0;
+        if (text.starts_with("ns")) scale = 1, text.remove_prefix(2);
+        else if (text.starts_with("us")) scale = 1000, text.remove_prefix(2);
+        else if (text.starts_with("ms")) scale = 1000000, text.remove_prefix(2);
+        else if (text.starts_with("s")) scale = 1000000000, text.remove_prefix(1);
+        else if (text.starts_with("m")) scale = 60000000000LL, text.remove_prefix(1);
+        else if (text.starts_with("h")) scale = 3600000000000LL, text.remove_prefix(1);
+        else { why = "time: unknown unit " + go_quote(std::string(text)) + " in duration " + go_quote(std::string(number) + std::string(text)); return false; }
+        const auto dot_at = number.find('.');
+        uint64_t whole = 0, fraction = 0; bool range = false;
+        if (dot_at != std::string_view::npos) { if (!parse_uint(number.substr(0, dot_at).empty() ? "0" : number.substr(0, dot_at), 10, range) || !parse_uint(number.substr(dot_at + 1).empty() ? "0" : number.substr(dot_at + 1), 10, range)) { why = "time: invalid duration"; return false; } whole = *parse_uint(number.substr(0, dot_at).empty() ? "0" : number.substr(0, dot_at), 10, range); fraction = *parse_uint(number.substr(dot_at + 1).empty() ? "0" : number.substr(dot_at + 1), 10, range); uint64_t divisor = 1; for (std::size_t j = dot_at + 1; j < number.size(); ++j) divisor *= 10; total += __int128(whole) * scale + (__int128(fraction) * scale) / divisor; }
+        else { auto parsed = parse_uint(number, 10, range); if (!parsed) { why = "time: invalid duration"; return false; } total += __int128(*parsed) * scale; }
+        if (total > __int128(INT64_MAX) + neg) { why = "time: invalid duration " + go_quote(std::string(number)); return false; }
+    }
+    out = neg ? -static_cast<int64_t>(total) : static_cast<int64_t>(total); return true;
+}
+
 std::string duration_text(int64_t ns) {
     if (ns == 0) return "0s";
     const bool neg = ns < 0;
@@ -122,6 +152,10 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
             bool range = false; const auto number = parse_uint(value, 0, range);
             if (!number) { error_ = "invalid value " + go_quote(value) + " for flag -" + name + ": " + (range ? "value out of range" : "parse error"); return false; }
             values_[name] = std::to_string(*number);
+        } else if (flag->type == Type::Duration) {
+            int64_t duration = 0;
+            if (!parse_duration(value, duration, why)) { error_ = "invalid value " + go_quote(value) + " for flag -" + name + ": " + why; return false; }
+            values_[name] = duration_text(duration);
         } else { values_[name] = value; }
     }
     return true;
@@ -129,6 +163,7 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
 std::string FlagSet::StringValue(std::string_view n) const { auto it=values_.find(std::string(n)); return it==values_.end()?"":it->second; }
 int64_t FlagSet::Int64Value(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end()) return fallback; int64_t v; std::string why; return parse_signed(it->second,64,v,why)?v:fallback; }
 uint64_t FlagSet::UintValue(std::string_view n, uint64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; bool range; auto v=parse_uint(it->second,10,range);return v?*v:fallback; }
+int64_t FlagSet::DurationValue(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; int64_t v; std::string why; return parse_duration(it->second,v,why)?v:fallback; }
 bool FlagSet::BoolValue(std::string_view n, bool fallback) const { auto v=parse_bool(StringValue(n));return v?*v:fallback; }
 std::string FlagSet::PrintDefaults() const { std::vector<const Flag*> sorted; for(auto const &f:flags_) sorted.push_back(&f); std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a->name<b->name;}); std::string out="Usage of "+name_+":\n"; for(const Flag *f:sorted) { out+="  -"+f->name; if(f->name.size()>1) { if(f->type==Type::String) out+=" string"; else if(f->type==Type::Int) out+=" int"; else if(f->type==Type::Int64) out+=" int"; else if(f->type==Type::Uint) out+=" uint"; else if(f->type==Type::Duration) out+=" duration"; } out+="\n    \t"+f->usage; const auto value=values_.at(f->name); const bool zero=(f->type==Type::Bool&&value=="false") || (f->type==Type::String&&value.empty()) || ((f->type==Type::Int||f->type==Type::Int64||f->type==Type::Uint||f->type==Type::Duration)&&value=="0"); if(!zero) out+=" (default "+value+")"; out+='\n'; } return out; }
 } // namespace ws::goflag

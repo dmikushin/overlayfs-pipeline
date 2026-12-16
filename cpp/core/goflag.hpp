@@ -42,6 +42,7 @@ public:
     std::string StringValue(std::string_view name) const;
     int64_t Int64Value(std::string_view name, int64_t fallback = 0) const;
     uint64_t UintValue(std::string_view name, uint64_t fallback = 0) const;
+    int64_t DurationValue(std::string_view name, int64_t fallback = 0) const;
     bool BoolValue(std::string_view name, bool fallback = false) const;
     std::string PrintDefaults() const;
 
