@@ -7,6 +7,7 @@
 
 #include "core/control_client.hpp"
 #include "core/git_source.hpp"
+#include "core/modules.hpp"
 #include "core/path_util.hpp"
 #include "core/workspace_cache.hpp"
 
@@ -353,8 +354,10 @@ bool workspace_frontend(ws::control::Call &request) {
                 std::string error;
                 const int objects = packed.code == 0 ? spool_bytes(packed.out, "objects", error) : -1;
                 if (packed.code != 0) error = "client: prepare objects: exit status " + std::to_string(packed.code);
-                static constexpr std::array<char, 1024> empty_tar{};
-                const int modules = objects >= 0 ? spool_bytes({empty_tar.data(), empty_tar.size()}, "modules", error) : -1;
+                const auto packed_modules = objects >= 0 ? ws::module_packs(source_dir, *tip, "")
+                                                         : std::expected<std::string, ws::IoError>(std::unexpected(ws::IoError{EINVAL, error}));
+                const int modules = packed_modules ? spool_bytes(*packed_modules, "modules", error) : -1;
+                if (!packed_modules) error = packed_modules.error().to_string();
                 if (objects < 0 || modules < 0) {
                     if (objects >= 0) ::close(objects);
                     ::close(fd);

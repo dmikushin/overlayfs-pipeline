@@ -43,6 +43,11 @@ std::string mirror_path(const GitSourceProject &project, std::string_view mod_pa
 /// lists 160000 entries, and the submodule name falls back to the path.
 std::expected<std::vector<Gitlink>, IoError> gitlinks(const std::string &dir, std::string_view commit);
 
+/// modulePacks. Collects the recursive submodule packs as Go archive/tar bytes.
+/// OLD is empty for up --source, or the prior main-line commit for a landing.
+std::expected<std::string, IoError> module_packs(const std::string &repo_dir, std::string_view commit,
+                                                 std::string_view old);
+
 /// receiveModules. STREAM is the tar the client wrote (archive/tar, one
 /// <path>.pack per submodule, PAX record OVERLAY.commit). The kill point
 /// modules-ref-created fires after that commit's pin ref is created, once per
