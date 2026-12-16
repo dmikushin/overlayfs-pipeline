@@ -131,6 +131,18 @@ TEST(PluginDial, GoGoldenCloseBeforeOrDuringReplyIsEOF) {
     }
 }
 
+TEST(PluginDial, GoGoldenLongReadinessReplyIsNotTruncated) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string socket = dir.path() + "/plugin.sock";
+    ClosingPlugin closing(socket, std::string(4000, 'x') + "\n");
+    for (int i = 0; i < 100 && ::access(socket.c_str(), F_OK) != 0; ++i) ::usleep(1000);
+    ASSERT_EQ(::access(socket.c_str(), F_OK), 0);
+    auto result = ws::dial_snapshot_plugin(socket, 1);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), golden("long-reply", socket));
+}
+
 TEST(PluginDial, GoGoldenSilentPluginTimesOut) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());

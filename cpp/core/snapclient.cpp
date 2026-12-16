@@ -32,7 +32,8 @@ std::string connect_error(const std::string &path, int error) {
 }
 
 std::string socket_status(std::string_view operation, const std::string &path, int error) {
-    return std::string(operation) + " unix " + path + ": " + go_errno_text(error);
+    return "connect to plugin " + path + ": " + std::string(operation) + " unix @->" + path + ": " +
+           std::string(operation) + ": " + go_errno_text(error);
 }
 
 bool wait_fd(int fd, short events, std::chrono::steady_clock::time_point deadline) {
@@ -93,14 +94,14 @@ std::expected<void, std::string> dial_snapshot_plugin(const std::string &socket,
         return std::unexpected(connect_error(socket, error));
     }
     constexpr std::string_view probe = "stat\n";
-    if (::write(fd, probe.data(), probe.size()) != static_cast<ssize_t>(probe.size())) {
+    if (::send(fd, probe.data(), probe.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(probe.size())) {
         const int error = errno;
         ::close(fd);
         return std::unexpected(socket_status("write", socket, error));
     }
     std::string reply;
     char byte = 0;
-    while (reply.size() < 1024) {
+    for (;;) {
         if (!wait_fd(fd, POLLIN, deadline)) {
             ::close(fd);
             return std::unexpected("plugin unresponsive: Stat timed out after " + std::to_string(seconds) + " s");

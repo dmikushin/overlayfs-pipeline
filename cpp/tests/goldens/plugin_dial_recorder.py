@@ -70,6 +70,17 @@ def main():
         records[name] = run(args.workspaced, config, 'list', root)
         listener.close()
         socket_path.unlink()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path)); listener.listen()
+    def long_reply():
+        connection, _ = listener.accept()
+        connection.recv(4096)
+        connection.sendall(b'x' * 4000 + b'\n')
+        connection.close()
+    threading.Thread(target=long_reply, daemon=True).start()
+    records['long-reply'] = run(args.workspaced, config, 'list', root)
+    listener.close()
+    socket_path.unlink()
     pathlib.Path(args.output).write_text(json.dumps(records, indent=2, sort_keys=True) + '\n')
 
 
