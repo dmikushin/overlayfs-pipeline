@@ -5617,7 +5617,10 @@ std::string show_runtime_logged(const Layout &layout, std::string_view name, std
     const auto now = at ? *at : std::chrono::system_clock::now();
     const auto old = read_runtime_state(layout, name);
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-    std::string since = restore_time_rfc3339(ns / 1000000000LL, static_cast<int32_t>(ns % 1000000000LL));
+    // Go's showRuntime uses time.Now().UTC().Format(time.RFC3339): UTC, to
+    // the second (storeloss.go:627). restore_time_rfc3339 is the persisted
+    // series' RFC3339Nano-in-zone text and would carry the local offset.
+    std::string since = utc_rfc3339_seconds(ns / 1000000000LL, static_cast<int32_t>(ns % 1000000000LL));
     if (old && old->state == state && !old->time.empty()) {
         since = old->time;
     }
@@ -5691,15 +5694,18 @@ std::string gate_reason_locked(const Layout &layout, std::string_view name) {
         return "";
     }
     const RestoreSeries &s = series->second;
+    // Go's gateReason formats s.since/s.next with .UTC().Format(time.RFC3339):
+    // UTC, to the second. The persisted series carries RFC3339Nano in its
+    // zone (restore_time_rfc3339), which is not this text.
     if (s.running) {
         return "project " + std::string(name) + ": restoring since " +
-               restore_time_rfc3339(s.state.since, s.state.since_nanos) +
+               utc_rfc3339_seconds(s.state.since, s.state.since_nanos) +
                " (its runtime was missing; restart policy); retry when it is done";
     }
     if (!s.state.failed.empty()) {
         return "project " + std::string(name) + ": restoring-failed since " +
-               restore_time_rfc3339(s.state.since, s.state.since_nanos) + ": " + s.state.failed +
-               "; the daemon retries from " + restore_time_rfc3339(s.state.next, s.state.next_nanos) +
+               utc_rfc3339_seconds(s.state.since, s.state.since_nanos) + ": " + s.state.failed +
+               "; the daemon retries from " + utc_rfc3339_seconds(s.state.next, s.state.next_nanos) +
                "; the service recorded it";
     }
     return "";
@@ -6063,29 +6069,17 @@ RestoreSupervision supervise_restore(const EngineConfig &cfg, std::string_view n
     return result;
 }
 
+/// The machine's zone offset at UNIX_SEC (Go's time.Local for a live
+/// time.Now(): the offset the zone has at that instant).
+int32_t local_offset_at(int64_t unix_sec) {
+    const sysx::LocalTime lt = sysx::local_time(unix_sec);
+    return lt.ok ? static_cast<int32_t>(lt.offset_seconds) : 0;
+}
+
 std::string restore_text_time(int64_t sec, int32_t nanos) {
-    // slog.TextHandler's time.Time value: time.RFC3339Milli in the value's
+    // slog.TextHandler's time.Time value: RFC3339Milli in the value's
     // location (the daemon runs in the machine's zone).
-    const sysx::LocalTime lt = sysx::local_time(sec);
-    if (!lt.ok) {
-        return restore_time_rfc3339(sec, nanos);
-    }
-    char buffer[64];
-    const int millis = nanos / 1000000;
-    const int written = std::snprintf(buffer, sizeof buffer, "%04d-%02d-%02dT%02d:%02d:%02d.%03d", lt.year, lt.month,
-                                      lt.day, lt.hour, lt.minute, lt.second, millis);
-    std::string out(buffer, written > 0 ? static_cast<std::size_t>(written) : 0u);
-    if (lt.offset_seconds == 0) {
-        out.push_back('Z');
-    } else {
-        const int offset = lt.offset_seconds;
-        const char sign = offset < 0 ? '-' : '+';
-        const int magnitude = offset < 0 ? -offset : offset;
-        char zone[16];
-        std::snprintf(zone, sizeof zone, "%c%02d:%02d", sign, magnitude / 3600, (magnitude % 3600) / 60);
-        out += zone;
-    }
-    return out;
+    return rfc3339_millis_at(sec, nanos, local_offset_at(sec));
 }
 
 /// Go's startRestore: persists the series, shows "restoring", logs, and runs
@@ -6107,6 +6101,9 @@ void start_restore_series(const EngineConfig &cfg, const ProjectConfig &pc, std:
             RestoreState fresh;
             fresh.since = now.sec;
             fresh.since_nanos = now.nsec;
+            // Go's time.Now() is in time.Local: the persisted RFC3339Nano
+            // text carries this offset at that instant.
+            fresh.since_offset = local_offset_at(now.sec);
             it = state_dir.emplace(project_name, RestoreSeries{fresh, false, nullptr}).first;
         }
         RestoreSeries &series = it->second;
@@ -6159,6 +6156,7 @@ void start_restore_series(const EngineConfig &cfg, const ProjectConfig &pc, std:
                             const sysx::Realtime now = sysx::realtime_clock();
                             series.state.next = now.sec + delta;
                             series.state.next_nanos = now.nsec;
+                            series.state.next_offset = local_offset_at(series.state.next);
                             (void)persist_restore(worker_layout, project_name, &series.state);
                             failed_state = series.state;
                             failed = true;
