@@ -2030,7 +2030,17 @@ void log_info(std::string_view message, const std::vector<std::pair<std::string,
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
     std::vector<Attr> audit_attrs;
     audit_attrs.reserve(attrs.size());
-    for (const auto &[key, value] : attrs) audit_attrs.push_back(Attr::str(key, value));
+    for (const auto &[key, value] : attrs) {
+        if (key == "holder_pid" || key == "holder_uid" || key == "by_pid") {
+            int64_t number = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
+                audit_attrs.push_back(Attr::integer(key, number));
+                continue;
+            }
+        }
+        audit_attrs.push_back(Attr::str(key, value));
+    }
     const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
     const std::string line = audit_json_record(identity, Level::Info, message, audit_attrs);
     auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
