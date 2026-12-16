@@ -3324,6 +3324,17 @@ std::string flag_usage(std::string_view command) {
         return "Usage of restore-runtime:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -project string\n    \tproject name\n";
     }
+    if (command == "folder") {
+        return "Usage of folder:\n  -base string\n    \tfull commit id\n"
+               "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -id string\n    \tfolder id\n"
+               "  -json\n    \tprint one JSON object\n"
+               "  -label string\n    \tholder label (lease)\n"
+               "  -objects-fd int\n    \tdescriptor carrying a pack with the base's objects (create) (default -1)\n"
+               "  -op string\n    \tcreate, release, ls or rechain\n"
+               "  -pid int\n    \tholder process (lease, unlease)\n"
+               "  -project string\n    \tproject (create)\n";
+    }
     return {};
 }
 
@@ -4341,7 +4352,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "lease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                if (!held) code = fail_with("folder: " + held.error().text);
+                if (!held) code = fail_with(held.error().text);
                 else {
                     auto record = load_folder_record(layout, id->second);
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
@@ -4383,7 +4394,23 @@ int dispatch_main(int argc, char **argv) {
                                     auto saved = save_folder(layout, *record);
                                     if (!saved) code = fail_with("folder: " + saved.error().text);
                                     else {
-                                        write_fd(STDOUT_FILENO, "leased " + id->second + " by " + folder_lease_holder(*record->lease) + "\n");
+                                        if (folder.bools.contains("json") && folder.bools.at("json")) {
+                                            std::vector<std::pair<std::string, json::Value>> lease_fields;
+                                            lease_fields.emplace_back("at", json::Value::string(record->lease->at));
+                                            lease_fields.emplace_back("idle_seconds", json::Value::integer(300));
+                                            lease_fields.emplace_back("label", json::Value::string(record->lease->label));
+                                            lease_fields.emplace_back("live", json::Value::boolean(true));
+                                            lease_fields.emplace_back("pid", json::Value::integer(record->lease->pid));
+                                            lease_fields.emplace_back("renewed", json::Value::string(std::to_string(record->lease->renewed)));
+                                            lease_fields.emplace_back("start", json::Value::integer(record->lease->start));
+                                            lease_fields.emplace_back("uid", json::Value::integer(record->lease->uid));
+                                            std::vector<std::pair<std::string, json::Value>> fields;
+                                            fields.emplace_back("id", json::Value::string(id->second));
+                                            fields.emplace_back("lease", json::Value::object(std::move(lease_fields)));
+                                            write_fd(STDOUT_FILENO, json::Value::object(std::move(fields)).dump() + "\n");
+                                        } else {
+                                            write_fd(STDOUT_FILENO, "leased " + id->second + " by " + folder_lease_holder(*record->lease) + "\n");
+                                        }
                                         code = 0;
                                     }
                                 }
@@ -4394,7 +4421,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "rechain") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                if (!held) code = fail_with("folder: " + held.error().text);
+                if (!held) code = fail_with(held.error().text);
                 else {
                     auto record = load_folder_record(layout, id->second);
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
@@ -4450,7 +4477,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "unlease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                if (!held) code = fail_with("folder: " + held.error().text);
+                if (!held) code = fail_with(held.error().text);
                 else {
                     auto record = load_folder_record(layout, id->second);
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");

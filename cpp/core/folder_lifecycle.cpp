@@ -19,6 +19,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -241,7 +243,15 @@ std::expected<FolderLock, IoError> lock_named(const Layout &layout, const std::s
     }
     auto fd = lock_verified(path, LockMode::Exclusive, timeout, what);
     if (!fd) {
-        return std::unexpected(fd.error());
+        IoError error = fd.error();
+        if (error.text.empty()) {
+            std::string errno_text = std::strerror(error.errno_value);
+            std::transform(errno_text.begin(), errno_text.end(), errno_text.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            error.text = "open " + std::string(what) + " " + path + ": open " + path + ": " + errno_text;
+        }
+        return std::unexpected(std::move(error));
     }
     return FolderLock{std::move(*fd)};
 }
