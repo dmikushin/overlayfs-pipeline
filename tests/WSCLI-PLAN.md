@@ -92,9 +92,11 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     Go-recorded.** `folderClient` cases are in item 5 and `clientUp`, including
     its descriptors, is in item 12; neither falls back to the generic relay.
 22. **`client()` argv rewrites and generic relay** — **Ported and
-    Go-recorded.** The recorder proves positive and refusal cases for `down`,
-    `config`, and `logs`, including lowercase 12-hex logs request ids; all
-    recorded request bytes are equal to Go.
+    Go-recorded.** The recorder proves positive and refusal cases for
+    `config` and `service-logs` (the `down`/`logs` words are excluded local
+    front-end commands, item 17/19; under `--program workspace` they are
+    refused before any rewrite, as Go also refuses `client("down")` from
+    `workspaceCommand`); all recorded request bytes are equal to Go.
 
 ## Port order
 

@@ -434,6 +434,13 @@ bool workspace_frontend(ws::control::Call &request) {
             report_workspace_error("workspace up container route is excluded from this control-client slice", 2);
             return false;
         }
+    } else if (command == "agent" || command == "git" || command == "overlay" || command == "run-container" ||
+               command == "ps" || command == "down" || command == "rm" || command == "logs") {
+        // Local container front-end words (tests/WSCLI-PLAN.md items 9-11, 14, 16-19)
+        // are excluded from this control-client slice; say so rather than claim
+        // the word does not exist.
+        report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);
+        return false;
     } else if (command != "cache" && command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
         report_workspace_error("unknown workspace command " + ws::go_quote(command), 2);
         return false;
