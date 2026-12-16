@@ -15,6 +15,7 @@
 
 #include "core/killpoint.hpp"
 #include "core/path_util.hpp"
+#include "core/tar_writer.hpp"
 #include "sys/stdfs.hpp"
 #include "util.hpp"
 
@@ -336,6 +337,47 @@ std::expected<std::vector<Gitlink>, IoError> gitlinks(const std::string &dir, st
         out.remove_prefix(nul + 1);
     }
     return links;
+}
+
+std::expected<std::string, IoError> module_packs(const std::string &repo_dir, std::string_view commit, std::string_view old) {
+    auto git_dir = git_in_dir(repo_dir, {"rev-parse", "--path-format=absolute", "--git-common-dir"});
+    if (!git_dir) {
+        return std::unexpected(git_dir.error());
+    }
+    std::vector<TarWriteEntry> entries;
+    std::function<std::expected<void, IoError>(const std::string &, std::string_view, std::string_view, std::string_view)> collect;
+    collect = [&](const std::string &dir, std::string_view at, std::string_view before_commit,
+                  std::string_view prefix) -> std::expected<void, IoError> {
+        auto links = gitlinks(dir, at);
+        if (!links) return std::unexpected(links.error());
+        std::map<std::string, std::string> before;
+        if (!before_commit.empty()) {
+            if (auto previous = gitlinks(dir, before_commit); previous) {
+                for (const Gitlink &link : *previous) before[link.path] = link.commit;
+            }
+        }
+        for (const Gitlink &link : *links) {
+            const std::string previous = before[link.path];
+            if (!before_commit.empty() && previous == link.commit) continue;
+            const std::string module_dir = dir + "/modules/" + link.name;
+            if (!ovl::sys::stdfs::path_exists(module_dir)) continue;
+            if (!git_in_dir(module_dir, {"cat-file", "-e", link.commit + "^{commit}"})) continue;
+            const GitCaptured packed = git_capture({"-C", module_dir, "pack-objects", "--stdout", "--revs", "-q"}, link.commit + "\n");
+            if (packed.code != 0) {
+                return std::unexpected(IoError{EINVAL, "client: pack submodule " + std::string(prefix) + link.path +
+                                                        " at " + link.commit + ": exit status " + std::to_string(packed.code)});
+            }
+            TarWriteEntry entry;
+            entry.name = std::string(prefix) + link.path + ".pack";
+            entry.body = packed.out;
+            entry.pax["OVERLAY.commit"] = link.commit;
+            entries.push_back(std::move(entry));
+            if (auto nested = collect(module_dir, link.commit, previous, std::string(prefix) + link.path + "/"); !nested) return nested;
+        }
+        return {};
+    };
+    if (auto result = collect(*git_dir, commit, old, ""); !result) return std::unexpected(result.error());
+    return tar_write(entries);
 }
 
 std::expected<void, IoError> receive_modules(const GitSourceProject &project, std::string_view stream) {

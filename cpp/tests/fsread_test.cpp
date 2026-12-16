@@ -2,14 +2,19 @@
 
 #include "support.hpp"
 
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <fstream>
+#include <regex>
 #include <string>
 
 #ifndef WS_CONTROL
 #error "WS_CONTROL must name wscore_control"
+#endif
+#ifndef WS_REPO
+#error "WS_REPO must name repository root"
 #endif
 
 namespace {
@@ -20,7 +25,7 @@ struct Reply {
     std::string err;
 };
 
-Reply helper(const std::string &request) {
+Reply helper(const std::string &request, const std::string &program = WS_CONTROL) {
     int input[2] = {-1, -1};
     int output[2] = {-1, -1};
     int errors[2] = {-1, -1};
@@ -31,7 +36,7 @@ Reply helper(const std::string &request) {
         ::dup2(output[1], STDOUT_FILENO);
         ::dup2(errors[1], STDERR_FILENO);
         ::close(input[0]); ::close(input[1]); ::close(output[0]); ::close(output[1]); ::close(errors[0]); ::close(errors[1]);
-        char *const argv[] = {const_cast<char *>(WS_CONTROL), const_cast<char *>("fs-read"), nullptr};
+        char *const argv[] = {const_cast<char *>(program.c_str()), const_cast<char *>("fs-read"), nullptr};
         ::execv(argv[0], argv);
         ::_exit(127);
     }
@@ -47,6 +52,64 @@ Reply helper(const std::string &request) {
     ::waitpid(pid, &status, 0);
     reply.exit = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return reply;
+}
+
+// The release id as Go's identity.go prints it: 12 hex, with "+dirty" when
+// the tree is modified. A committed golden was recorded on a clean tree, so
+// both sides replace the id (and its optional suffix) with "<release>".
+std::string normalize_release(const std::string &text) {
+    return std::regex_replace(text, std::regex("[0-9a-f]{12}(?:\\+dirty)?"), "<release>");
+}
+
+// The JSON token of the reply's "error" member, quotes included, so the live
+// Go and C++ messages compare byte for byte, release id and +dirty included.
+std::string error_json(const std::string &reply) {
+    const std::string key = "\"error\":";
+    const std::size_t at = reply.find(key);
+    if (at == std::string::npos) return {};
+    const std::size_t start = at + key.size();
+    if (start >= reply.size() || reply[start] != '"') return {};
+    for (std::size_t i = start + 1; i < reply.size(); ++i) {
+        if (reply[i] == '\\') {
+            ++i;
+            continue;
+        }
+        if (reply[i] == '"') return reply.substr(start, i - start + 1);
+    }
+    return {};
+}
+
+// Build this tree's Go workspaced in DIR; the live Go reply is the oracle for
+// the release text the C++ helper prints (Go's vcs.modified stamps +dirty on
+// the same tree state).
+std::string build_go(const ws::test::TempDir &dir) {
+    const std::string binary = dir("workspaced");
+    const std::string log = dir("go-build.log");
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        const int fd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0 || ::dup2(fd, STDOUT_FILENO) < 0 || ::dup2(fd, STDERR_FILENO) < 0 || ::chdir(WS_REPO) != 0) {
+            ::_exit(127);
+        }
+        ::close(fd);
+        ::setenv("GO111MODULE", "on", 1);
+#if defined(WS_TESTHOOKS)
+        char *const argv[] = {const_cast<char *>("go"), const_cast<char *>("build"), const_cast<char *>("-tags"),
+                              const_cast<char *>("testhooks"), const_cast<char *>("-o"),
+                              const_cast<char *>(binary.c_str()), const_cast<char *>("./cmd/workspaced"), nullptr};
+#else
+        char *const argv[] = {const_cast<char *>("go"), const_cast<char *>("build"), const_cast<char *>("-o"),
+                              const_cast<char *>(binary.c_str()), const_cast<char *>("./cmd/workspaced"), nullptr};
+#endif
+        ::execv("/usr/bin/go", argv);
+        ::_exit(127);
+    }
+    int status = 0;
+    if (pid == -1 || ::waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        ADD_FAILURE() << "go build ./cmd/workspaced failed:\n" << ws::test::read_file(log);
+        return {};
+    }
+    return binary;
 }
 
 TEST(FsRead, ConfigReplyMatchesGoRecordedBytes) {
@@ -163,20 +226,38 @@ TEST(FsRead, HelperRequestFailureCorpus) {
     const std::string state = dir("state");
     ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
     std::ofstream(state + "/format_version", std::ios::binary) << "99999999999\n";
-    const Reply huge_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
+    const std::string huge_request = "{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n";
+    const Reply huge_format = helper(huge_request);
     ASSERT_EQ(huge_format.exit, 0) << huge_format.err;
-    EXPECT_NE(huge_format.out.find("{\"value\":99999999999,\"error\":\"state format 99999999999 is not supported by this release ("), std::string::npos);
-    EXPECT_NE(huge_format.out.find("reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 99999999999\",\"refusal\":true}\n"), std::string::npos);
+    const std::string huge_golden =
+        "{\"value\":99999999999,\"error\":\"state format 99999999999 is not supported by this release (<release> reads "
+        "format 1 and migrates older ones at the daemon's start): activate a release that supports format "
+        "99999999999\",\"refusal\":true,\"recorded\":true}\n";
+    EXPECT_EQ(normalize_release(huge_format.out), normalize_release(huge_golden));
+
+    // The golden above was recorded on a clean tree and carries no release id;
+    // the live release text, +dirty included, is pinned against live Go built
+    // from this same tree.
+    const std::string go_binary = build_go(dir);
+    ASSERT_FALSE(go_binary.empty());
+    const Reply go_huge_format = helper(huge_request, go_binary);
+    ASSERT_EQ(go_huge_format.exit, 0) << go_huge_format.err;
+    EXPECT_EQ(go_huge_format.err, "");
+    const std::string cpp_error = error_json(huge_format.out);
+    const std::string go_error = error_json(go_huge_format.out);
+    ASSERT_FALSE(cpp_error.empty()) << huge_format.out;
+    ASSERT_FALSE(go_error.empty()) << go_huge_format.out;
+    EXPECT_EQ(cpp_error, go_error);
 
     std::ofstream(state + "/format_version", std::ios::binary | std::ios::trunc) << "\xC2\xA0" "1\n";
     const Reply nbsp_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
     ASSERT_EQ(nbsp_format.exit, 0) << nbsp_format.err;
-    EXPECT_EQ(nbsp_format.out, "{\"value\":1}\n");
+    EXPECT_EQ(nbsp_format.out, "{\"value\":1,\"recorded\":true}\n");
 
     std::ofstream(state + "/format_version", std::ios::binary | std::ios::trunc) << "\xE2\x80\xA8" "1\n";
     const Reply line_separator_format = helper("{\"group\":\"format\",\"config_path\":\"x\",\"config\":{\"state\":\"" + state + "\"}}\n");
     ASSERT_EQ(line_separator_format.exit, 0) << line_separator_format.err;
-    EXPECT_EQ(line_separator_format.out, "{\"value\":1}\n");
+    EXPECT_EQ(line_separator_format.out, "{\"value\":1,\"recorded\":true}\n");
 }
 
 } // namespace

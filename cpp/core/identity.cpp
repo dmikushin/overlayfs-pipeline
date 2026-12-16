@@ -52,7 +52,7 @@ Fail wrap(const IoError &err, std::string prefix) {
 /// release does not read is answered with, FOUND already as the sentence
 /// quotes it. Its class is refusal, which exitCode gives 75.
 IoError unsupported_format(const std::string &found) {
-    return IoError{ETIMEDOUT, "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
+    return IoError{ETIMEDOUT, "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
                                  " reads format " + std::to_string(kStateFormatVersion) +
                                  " and migrates older ones at the daemon's start): activate a release that "
                                  "supports format " +
@@ -190,7 +190,7 @@ std::expected<int, std::string> read_state_format(const Layout &layout) {
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
     if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value < 1) {
         return std::unexpected("state format \"" + text + "\" is not supported by this release (" +
-                               release_id(WS_RELEASE_COMMIT) + " reads format " + std::to_string(kStateFormatVersion) +
+                               release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) + " reads format " + std::to_string(kStateFormatVersion) +
                                " and migrates older ones at the daemon's start): activate a release that supports format \"" +
                                text + "\"");
     }
@@ -204,13 +204,13 @@ std::expected<void, std::string> migrate_state(const Layout &layout) {
     }
     if (*version > kStateFormatVersion) {
         return std::unexpected("state format " + std::to_string(*version) + " is not supported by this release (" +
-                               release_id(WS_RELEASE_COMMIT) + " reads format " + std::to_string(kStateFormatVersion) +
+                               release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) + " reads format " + std::to_string(kStateFormatVersion) +
                                " and migrates older ones at the daemon's start): activate a release that supports format " +
                                std::to_string(*version));
     }
     if (*version < kStateFormatVersion) {
         return std::unexpected("state format " + std::to_string(*version) + " is not supported by this release (" +
-                               release_id(WS_RELEASE_COMMIT) + " reads format " + std::to_string(kStateFormatVersion) +
+                               release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) + " reads format " + std::to_string(kStateFormatVersion) +
                                " and migrates older ones at the daemon's start): activate a release that supports format " +
                                std::to_string(*version));
     }
