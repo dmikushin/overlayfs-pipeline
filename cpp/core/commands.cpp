@@ -3933,6 +3933,44 @@ int dispatch_main(int argc, char **argv) {
                                                 {"exit", std::to_string(kExitUsage)}}));
         return kExitUsage;
     }
+    // main.go's flagBefore runs before FlagSet.Parse: every client command
+    // therefore routes without letting this service reject a client-only flag.
+    const auto config_before = [&] {
+        for (const std::string &arg : args) {
+            if (arg == "--") break;
+            const std::size_t bare_at = arg.find_first_not_of('-');
+            const std::string_view bare = bare_at == std::string::npos ? std::string_view{} : std::string_view(arg).substr(bare_at);
+            if (bare_at != 0 && (bare == "config" || bare.starts_with("config="))) return true;
+        }
+        return false;
+    };
+    const bool client_command = command == "up" || command == "down" || command == "ps" || command == "config" ||
+                                command == "logs" || command == "explain" || command == "project" || command == "status" ||
+                                command == "list" || command == "head" || command == "sweep" || command == "folder";
+    if (client_command && sysx::get_env(kConfigEnv).empty() && !config_before()) {
+        if (command == "ps" || command == "logs") {
+            control::Call request;
+            request.program = control::Program::Workspaced;
+            request.argv.push_back(command);
+            request.argv.insert(request.argv.end(), args.begin(), args.end());
+            const control::Outcome outcome = control::call(request);
+            if (outcome.usage) {
+                write_fd(STDERR_FILENO, outcome.error + "\n");
+                return kExitUsage;
+            }
+            if (!outcome.replied) {
+                g_last_error = outcome.error;
+                log_failure(command, g_last_error, kExitFailure);
+                return kExitFailure;
+            }
+            return outcome.exit_code;
+        }
+        const std::string error = command + " is the workspace program's command: run `workspace " + command +
+                                  "` as yourself, or set the service's config (workspaced " + command +
+                                  " -config FILE) to run it here as the service user";
+        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
     RequestFlagSet early_flags;
@@ -3983,27 +4021,6 @@ int dispatch_main(int argc, char **argv) {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
-    // Go's flagBefore trims every leading dash up to "--", before FlagSet
-    // parsing decides whether another spelling is valid.
-    bool project_config_before = false;
-    if (command == "project") {
-        for (const std::string &arg : args) {
-            if (arg == "--") break;
-            const std::size_t bare_at = arg.find_first_not_of('-');
-            const std::string_view bare = bare_at == std::string::npos ? std::string_view{} : std::string_view(arg).substr(bare_at);
-            if (bare_at != 0 && (bare == "config" || bare.starts_with("config="))) {
-                project_config_before = true;
-                break;
-            }
-        }
-    }
-    const bool project_client_route = command == "project" && sysx::get_env(kConfigEnv).empty() && !project_config_before;
-    if (project_client_route) {
-        const std::string error = "project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
-                                  "(workspaced project -config FILE) to run it here as the service user";
-        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
-        return kExitUsage;
-    }
     if (!early_usage.empty() && early_flags.help) {
         write_fd(STDERR_FILENO, early_usage);
         return 0;
@@ -4019,33 +4036,6 @@ int dispatch_main(int argc, char **argv) {
         return kExitUsage;
     }
     const RequestFlagSet &remove_flags = early_flags;
-    const bool workspace_command = command == "status" || command == "list" || command == "head" ||
-                                   command == "config" || command == "explain" || command == "sweep";
-    const bool has_config = early_flags.values.count("config") != 0 || !sysx::get_env(kConfigEnv).empty();
-    if ((command == "ps" || command == "logs") && !has_config) {
-        control::Call request;
-        request.program = control::Program::Workspaced;
-        request.argv.push_back(command);
-        request.argv.insert(request.argv.end(), args.begin(), args.end());
-        const control::Outcome outcome = control::call(request);
-        if (outcome.usage) {
-            write_fd(STDERR_FILENO, outcome.error + "\n");
-            return kExitUsage;
-        }
-        if (!outcome.replied) {
-            g_last_error = outcome.error;
-            log_failure(command, g_last_error, kExitFailure);
-            return kExitFailure;
-        }
-        return outcome.exit_code;
-    }
-    if (workspace_command && !has_config) {
-        const std::string error = command + " is the workspace program's command: run `workspace " + command +
-                                  "` as yourself, or set the service's config (workspaced " + command +
-                                  " -config FILE) to run it here as the service user";
-        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
-        return kExitUsage;
-    }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
