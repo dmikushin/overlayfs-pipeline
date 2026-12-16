@@ -767,7 +767,7 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
 
 std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view only) {
     const std::string dir = folder_state_dir(world.layout);
-    std::vector<std::string> errors;
+    std::vector<IoError> errors;
     auto take = [&](std::string_view suffix, auto &&recover, std::string_view kind) {
         for (const std::string &id : list_suffix(dir, suffix)) {
             if (!only.empty() && id != only) continue;
@@ -785,7 +785,11 @@ std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std:
                 }
                 continue;
             }
-            if (auto ran = recover(id); !ran) errors.push_back("folder " + id + ": " + ran.error().to_string());
+            if (auto ran = recover(id); !ran) {
+                IoError error = ran.error();
+                error.text = "folder " + id + ": " + error.to_string();
+                errors.push_back(std::move(error));
+            }
         }
     };
     take(".create", [&](const std::string &id) { return recover_create(world, id); }, "create");
@@ -799,8 +803,15 @@ std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std:
     }, "rechain");
     if (!errors.empty()) {
         std::string joined;
-        for (const auto &error : errors) { if (!joined.empty()) joined += "\n"; joined += error; }
-        return std::unexpected(fail(EIO, joined));
+        bool usage = false;
+        for (const auto &error : errors) {
+            if (!joined.empty()) joined += "\n";
+            joined += error.to_string();
+            if (error.classification == IoError::Classification::Usage) usage = true;
+        }
+        IoError combined = fail(errors.front().errno_value == 0 ? EIO : errors.front().errno_value, std::move(joined));
+        if (usage) combined.classification = IoError::Classification::Usage;
+        return std::unexpected(std::move(combined));
     }
     return {};
 }

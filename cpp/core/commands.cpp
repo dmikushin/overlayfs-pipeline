@@ -4930,7 +4930,12 @@ int dispatch_main(int argc, char **argv) {
                     };
                     auto recovered = recover_folder_journals(world, id->second);
                     if (!recovered) {
-                        code = fail_with(recovered.error().to_string());
+                        const IoError &error = recovered.error();
+                        if (error.classification == IoError::Classification::Usage) {
+                            code = command_usage_error("folder", error.to_string());
+                        } else {
+                            code = fail_with(error.to_string());
+                        }
                     } else {
                         code = 0;
                     }
