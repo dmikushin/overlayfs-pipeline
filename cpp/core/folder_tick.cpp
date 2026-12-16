@@ -233,7 +233,7 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
             entry.text["reap"] = "kept: leased by " + holder;
             // folderTickAfter's lease line: no project and no owner_uid, which
             // folderReap's lines carry.
-            audit_reap_kept(world.audit, record, idle, hours_for_record, "leased by " + holder, false);
+            audit_reap_kept(world, record, idle, hours_for_record, "leased by " + holder, false);
         }
     } else if (hours_for_record > 0 && idle >= hours_for_record) {
         auto reaped = folder_reap(world, record, idle, hours_for_record, world.audit);

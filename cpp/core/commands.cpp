@@ -2019,6 +2019,51 @@ void log_info(std::string_view message, std::string_view snapshot) {
     log_info(message, {{"snapshot", std::string(snapshot)}});
 }
 
+// Go's logger record with typed attributes: the stderr line has TextHandler's
+// text for each attribute (a float64 is encoding/json's text), and the audit
+// session records the typed Attr values as Go's slog JSONHandler does.
+void log_record_attrs(Level level, std::string_view message, const std::vector<Attr> &attrs) {
+    const int pid = sysx::get_pid();
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.reserve(fields.size() + attrs.size());
+    for (const Attr &attr : attrs) {
+        switch (attr.kind) {
+        case Attr::Kind::String:
+            fields.emplace_back(attr.key, attr.text);
+            break;
+        case Attr::Kind::Int:
+        case Attr::Kind::Duration:
+            fields.emplace_back(attr.key, std::to_string(attr.i));
+            break;
+        case Attr::Kind::Uint:
+            fields.emplace_back(attr.key, std::to_string(attr.u));
+            break;
+        case Attr::Kind::Float:
+            fields.emplace_back(attr.key, json_float_text(attr.f));
+            break;
+        case Attr::Kind::Bool:
+            fields.emplace_back(attr.key, attr.b ? "true" : "false");
+            break;
+        case Attr::Kind::Time:
+            fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
+            break;
+        case Attr::Kind::List:
+        case Attr::Kind::Json:
+            fields.emplace_back(attr.key, attr.text);
+            break;
+        }
+    }
+    const std::string_view level_text = level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR"
+                                     : level == Level::Debug ? "DEBUG" : "INFO";
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, level_text));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty() || !g_audit_session) return;
+    g_audit_session->record(level, message, attrs);
+    g_audit_session->flush();
+}
+
 void log_info_number(std::string_view message, std::string_view key, int64_t value) {
     const int pid = sysx::get_pid();
     write_fd(STDERR_FILENO, slog_text_line(message,
@@ -5715,6 +5760,9 @@ int dispatch_main(int argc, char **argv) {
                                          const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "ERROR");
                     };
+                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
+                        log_record_attrs(level, message, attrs);
+                    };
                     world.recover_rechain = [&](std::string_view recover_id) -> std::expected<void, IoError> {
                         auto record = load_folder_record(layout, recover_id);
                         if (!record) return std::unexpected(record.error());
@@ -5783,6 +5831,9 @@ int dispatch_main(int argc, char **argv) {
                     world.error_log = [](std::string_view message,
                                          const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "ERROR");
+                    };
+                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
+                        log_record_attrs(level, message, attrs);
                     };
                     world.take_shadow = [&world](FolderRecord &record) -> std::expected<void, IoError> {
                         auto took = take_folder_shadow(world, record);
@@ -5857,6 +5908,10 @@ int dispatch_main(int argc, char **argv) {
                                 world.error_log = [](std::string_view message,
                                                      const std::vector<std::pair<std::string, std::string>> &attrs) {
                                     log_info(message, attrs, "ERROR");
+                                };
+                                world.record_log = [](Level level, std::string_view message,
+                                                      const std::vector<Attr> &attrs) {
+                                    log_record_attrs(level, message, attrs);
                                 };
                                 auto took = take_folder_shadow(world, *record);
                                 if (!took) {

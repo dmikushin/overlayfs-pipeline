@@ -169,6 +169,11 @@ struct LifecycleWorld {
     std::function<void(std::string_view message,
                        const std::vector<std::pair<std::string, std::string>> &attrs)>
         error_log;
+    /// Go's logger record with typed attributes (folderTickAfter's lease keep,
+    /// folderReap's lines, folderRestoreLost's ERROR): the command writes the
+    /// stderr line and the audit record from these, so numeric attributes stay
+    /// numbers in the audit log. When unset, the audit sink receives them.
+    std::function<void(Level level, std::string_view message, const std::vector<Attr> &attrs)> record_log;
     /// folderTickAfter's loadProject and folderIdleReapHours. Unset keeps the
     /// hours argument the caller passed (unit tests inject a clock); set, the
     /// record's project provides the hours and its load error is the folder's.
@@ -219,6 +224,14 @@ void folder_warn_record(LifecycleWorld &world, std::string_view message,
 /// the audit sink when the world has them.
 void folder_error_record(LifecycleWorld &world, std::string_view message,
                          const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// Go's logger record with typed attributes: record_log when the command set
+/// it, the audit sink alone otherwise (a test's recorder).
+void folder_record_attrs(LifecycleWorld &world, Level level, std::string_view message, std::vector<Attr> attrs);
+
+/// folderRestoreLost's ERROR record when no usable shadow exists: the folder
+/// is marked lost and is not recreated.
+void folder_lost_record(LifecycleWorld &world, const FolderRecord &record, std::string_view why);
 
 /// takeFolderShadow (folder_shadow.go): runs the folder's shadow job (pending
 /// shadow, base the published commit), records git.shadow, git.waiting or

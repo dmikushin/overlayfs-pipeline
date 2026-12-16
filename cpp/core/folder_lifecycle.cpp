@@ -1440,6 +1440,23 @@ void folder_error_record(LifecycleWorld &world, std::string_view message,
     }
 }
 
+void folder_record_attrs(LifecycleWorld &world, Level level, std::string_view message, std::vector<Attr> attrs) {
+    if (world.record_log) {
+        world.record_log(level, message, attrs);
+        return;
+    }
+    if (world.audit) {
+        world.audit->record(level, message, std::move(attrs));
+    }
+}
+
+void folder_lost_record(LifecycleWorld &world, const FolderRecord &record, std::string_view why) {
+    folder_record_attrs(world, Level::Error, "folder lost with the store: no usable shadow, not recreated",
+                        {Attr::str("folder", record.id), Attr::str("project", record.project),
+                         Attr::integer("owner_uid", record.owner_uid), Attr::str("store", std::string(why)),
+                         Attr::str("reason", record.lost ? record.lost->reason : std::string())});
+}
+
 std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id) {
     const std::string path = folder_create_path(world.layout, id);
     auto bytes = read_exact(path);
