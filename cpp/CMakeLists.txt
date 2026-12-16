@@ -376,12 +376,21 @@ if(NOT WS_RELEASE_COMMIT)
                 "printed no commit; pass -DWS_RELEASE_COMMIT=<12 hex>")
     endif()
 endif()
+# Go's debug.ReadBuildInfo appends +dirty when the source tree had changes at
+# build time. Derive the same immutable build input while configuring.
+execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." status --porcelain
+    OUTPUT_VARIABLE _ws_status OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(_ws_status STREQUAL "")
+    set(WS_RELEASE_DIRTY 0)
+else()
+    set(WS_RELEASE_DIRTY 1)
+endif()
 # The library names the release where Go's own words carry it (the state
 # format refusal: "<commit> reads format 1", identity.go:74-78), so the request
 # child needs the same stamp the tests assert against.
-target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
-target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
-target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
+target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
+target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
+target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 add_test(NAME WorkspaceCache.Golden
