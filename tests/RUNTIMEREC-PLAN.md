@@ -1,0 +1,31 @@
+# Runtime recovery port plan
+
+Baseline: `main` at `24ad3b3a` (grep performed 2026-12-16). This plan
+covers the runtime-recovery rows only. Expected behaviour comes from the Go
+implementation named below; no substitute mechanism is permitted.
+
+## Go functions and C++ baseline
+
+| Go function / call site | C++ status on main, found by grep | Planned action and evidence |
+|---|---|---|
+| `checkRuntimes`, `internal/engine/storeloss.go:644-686`; calls from `internal/engine/daemon.go:754-758,830-841` | PARTIAL: `cpp/core/commands.cpp:5035-5192`, wired by `cpp/core/commands.cpp:5235-5255`. It checks leases, adoption, fsync, project state, missing runtime, persisted restore records and display state, but stops at the restore-runner boundary at lines 5178-5180. | Retain the existing Go-ordered loop; make its restart branch run the Go-equivalent supervisor. Existing direct fixture: `CheckRuntimes.ProjectLoopShowsPresentAndMissingRuntimeAsGo`, `cpp/tests/daemon_recovery_test.cpp:726-789`. |
+| `startRestore`, `internal/engine/storeloss.go:716-770` | PARTIAL: in-memory `RestoreSeries`, `start_restore_series` at `cpp/core/commands.cpp:4970-5031`, invoked at 5158-5180. It has no cancellation context, takeover state, worker, backoff result or folder-pass kick. | Port series ownership, per-project worker and its success/failure/backoff transitions before adding takeover. Record Go for deterministic state/error cases; host-only: actual seed/runtime restoration requiring mounts or systemd units. |
+| `superviseRestore`, `internal/engine/storeloss.go:786-818` | NOT-PORTED: no `supervise_restore`/`superviseRestore` grep hit in `cpp/core`; current `checkRuntimes` explicitly stops before it at `cpp/core/commands.cpp:5178-5180`. | Reuse landed `request-supervisor` and `restore-runtime` command primitives, executing the control binary under a per-project supervisor with Go's parent-death, session, timeout, output-tail and busy-line behaviour. Test exact Go result recording; host-only: namespace and systemd-unit/mount effects. |
+| `restoreRuntime`, `internal/engine/storeloss.go:827-841` | NOT-PORTED: `restore-runtime` occurs only in usage text at `cpp/core/commands.cpp:1990`; no command dispatch implementation exists. | Add its Go argv validation, call the landed restore project primitive, emit the exact busy/failure stdout terminal line and exit code. Differential Go test via `GO111MODULE=on go test -overlay`; no `internal/` edit. |
+| `restoreProject`, `internal/engine/storeloss.go:847-` | PARTIAL prerequisite: reusable restore/project primitives landed by `swarm/RESTORERT`, but no `restore-runtime` command or supervisor caller is present in this main tree. | Reuse rather than duplicate landed primitives; prove fixture result equals a Go recording. Host-only: actual systemd units/mounts named by the Go fixture. |
+| `gateReason`, `internal/engine/storeloss.go:604-621` | NOT-PORTED: no `gate_reason`, `gateReason`, `runtime_gate` or `RuntimeGate` implementation grep hit in `cpp/core`; `cpp/core/runtime_state.hpp:3-9` explicitly says display only, never a gate. | Add the in-memory runtime gate at request admission with Go's restoring and restoring-failed text, and prove it against Go recordings. |
+| `takeOverRestore`, `internal/engine/storeloss.go:583-596` | NOT-PORTED: no takeover implementation grep hit in `cpp/core`; `cpp/core/control_server.cpp:1048-1075` runs only `request::precheck_up`. | Before spawning a valid `up`, mark only its project taken over, cancel and join a running restore, then allow that `up` to take the project lock. Add a Go-recorded concurrency test. |
+| `releaseTakeOver`, `internal/engine/storeloss.go:598-602` | NOT-PORTED: no release/takeover implementation grep hit in `cpp/core`. | RAII-release the per-project takeover after the request handling scope, matching Go's deferred release even on child failure. Exercise success and failure in the same Go-recorded fixture. |
+| `strictMountOwners`, `internal/engine/daemon.go:1629-1654`; call at `daemon.go:1231-1248` | PARTIAL: `request::precheck_up`, `cpp/core/request_updown.hpp:51-60`, called at `cpp/core/control_server.cpp:1048-1075`, bounds and replaces the stream but does not parse declared mounts or check their ancestor ownership. | Port Go's daemon-side project parse and ownership walk while retaining the child's parse-error responsibility and descriptor replacement. Host-only: mount/ownership fixture whose expected result requires real mount topology. |
+| ledger admission of `up`, `internal/engine/daemon.go:1250-1266` | PARTIAL: generic client admission at `cpp/core/control_server.cpp:1085-1099`; no Go `admissionKind`/space-job ledger admission is in this up path. | Port Go's `admissionKind` and space-ledger lifetime ordering for up. Test exact Go refusal/admission recording without test-only hooks. |
+| `recheckAfterUp`, `internal/engine/storeloss.go:688-714`; call at `internal/engine/daemon.go:1365-1371` | NOT-PORTED: after request exit, `cpp/core/control_server.cpp:1183-1194` logs, replies, flushes and triggers reaper only. | Before reply for successful up, remove completed failed restore state if the runtime is now complete, persist removal, and show `up` with Go's detail. Prove with Go recording. |
+
+## Commit order
+
+1. Implement `restore-runtime` dispatch and its direct Go-equal results.
+2. Implement `superviseRestore` plus `startRestore` worker transitions, cancellation and backoff.
+3. Implement runtime gate and `recheckAfterUp` at request completion.
+4. Implement `strictMountOwners`, takeover/release and the up ledger admission in Go's request order.
+5. Run `cpp/run-tests.sh -R 'Runtime|Restore|RequestUpDown|DaemonRecovery|StoreLoss|Up'` in release and testhooks configurations after each applicable commit, with `OVERLAYFS_PIPELINE_SCRATCH=/home/marcusmae/scratch/overlayfs-pipeline` and no `TMPDIR` override.
+
+Host-only cases will be named exactly when their Go fixture establishes a required systemd unit or mount; none has been invented in this plan.
