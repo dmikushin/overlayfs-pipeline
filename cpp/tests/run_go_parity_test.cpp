@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -51,6 +52,7 @@ std::string config(const ws::test::TempDir& d) {
 
 struct Process {
     pid_t pid = -1;
+    int start_errno = 0;
     std::string out;
     std::string err;
 
@@ -63,10 +65,14 @@ struct Process {
         out = dir + "/out";
         err = dir + "/err";
         const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+        if (ofd < 0) {
+            start_errno = errno;
+            return false;
+        }
         const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
-        if (ofd < 0 || efd < 0) {
-            if (ofd >= 0) ::close(ofd);
-            if (efd >= 0) ::close(efd);
+        if (efd < 0) {
+            start_errno = errno;
+            ::close(ofd);
             return false;
         }
         const pid_t parent = ::getpid();
@@ -84,7 +90,11 @@ struct Process {
             ::_exit(127);
         }
         ::close(ofd); ::close(efd);
-        return pid > 0;
+        if (pid < 0) {
+            start_errno = errno;
+            return false;
+        }
+        return true;
     }
 
     int wait() {
@@ -135,16 +145,26 @@ std::string committed_file(const std::string &root, const std::string &key, cons
     return ws::test::read_file((*mounts)[0].source + "/" + name);
 }
 
-bool mount_worker_available(const ws::test::TempDir &dir, std::string *error) {
+enum class WorkerProbe { Available, NamespaceRefused, LaunchFailed };
+
+WorkerProbe mount_worker_available(const ws::test::TempDir &dir, std::string *error) {
     const std::string target = dir.walk("worker");
+    const std::string probe_dir = dir.walk("probe");
+    if (target.empty() || probe_dir.empty()) {
+        *error = "mount-worker probe: create fixture directories failed";
+        return WorkerProbe::LaunchFailed;
+    }
     Process probe;
-    if (!probe.start(WS_CONTROL, {"mount-worker", target, "[]", "null", "/bin/true"}, dir("probe"))) {
-        *error = "cannot start mount-worker probe";
-        return false;
+    if (!probe.start(WS_CONTROL, {"mount-worker", target, "[]", "null", "/bin/true"}, probe_dir)) {
+        *error = "mount-worker probe: start: " + std::string(std::strerror(probe.start_errno));
+        return WorkerProbe::LaunchFailed;
     }
     const int code = probe.wait();
-    *error = ws::test::read_file(dir("probe/err"));
-    return code == 0;
+    *error = ws::test::read_file(probe.err);
+    if (code == 0) return WorkerProbe::Available;
+    if (error->starts_with("mount worker: make mounts private: ")) return WorkerProbe::NamespaceRefused;
+    *error = "mount-worker probe exit " + std::to_string(code) + ": " + *error;
+    return WorkerProbe::LaunchFailed;
 }
 
 struct Fixture {
@@ -251,7 +271,9 @@ TEST(RunGoParity, SuccessCommitsWrittenFile) {
     Fixture fixture;
     ASSERT_TRUE(fixture.start());
     std::string worker_error;
-    if (!mount_worker_available(fixture.dir, &worker_error)) GTEST_SKIP() << worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     assert_equal_run(fixture, {"-commit", "written", "--", "/bin/sh", "-c", "printf committed > result"}, 0, "committed");
 }
 
@@ -259,7 +281,9 @@ TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
     Fixture fixture;
     ASSERT_TRUE(fixture.start());
     std::string worker_error;
-    if (!mount_worker_available(fixture.dir, &worker_error)) GTEST_SKIP() << worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     assert_equal_run(fixture, {"-commit", "failed", "--", "/bin/sh", "-c", "exit 23"}, 23);
 }
 
@@ -268,7 +292,9 @@ TEST(RunGoParity, KillPointRecoversActiveSnapshot) {
     Fixture fixture;
     ASSERT_TRUE(fixture.start());
     std::string worker_error;
-    if (!mount_worker_available(fixture.dir, &worker_error)) GTEST_SKIP() << worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     const std::vector<std::string> args{"-commit", "killed", "--", "/bin/sh", "-c", "printf partial > result"};
     const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go", false,
                                   {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", "vfolder-ran"}});
