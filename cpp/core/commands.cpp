@@ -2716,7 +2716,7 @@ bool schema_value(std::string_view name) {
 
 /// parseFlags (argv.go): the leading flags of a request's arguments into
 /// name -> value; a boolean flag's entry is empty.
-std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+std::map<std::string, std::string> parse_request_flags_impl(const std::vector<std::string> &args) {
     std::map<std::string, std::string> out;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
@@ -4137,6 +4137,10 @@ std::expected<void, IoError> folder_list_cmd(const EngineConfig &cfg, const Layo
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
 /// first positional argument, and lets a defined flag be set repeatedly.
 } // namespace
+
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+    return parse_request_flags_impl(args);
+}
 
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                             const std::vector<std::string> &bools) {
@@ -6403,29 +6407,92 @@ std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_vie
     return pids;
 }
 
+std::mutex g_folder_job_cancel_mu;
+std::condition_variable g_folder_job_cancel_cv;
+// Set by the canceller once end_folder_job_children found no child left (its
+// signalled pids reaped out of /proc); the job's own path waits for it so the
+// process never exits under its children.
+bool g_folder_job_children_ended = false;
+// Set by the job's own path once it owns the cancelled record and its exit;
+// the canceller then leaves the exit to it instead of exiting with 128+signal.
+bool g_folder_job_exiting_cancelled = false;
+
+// starttime of PID from /proc/PID/stat, to tell a signalled child from a later
+// process that reuses its number. A zombie still has its stat, so a pid that
+// died but is not reaped yet is still found.
+std::optional<std::string> process_start_time(pid_t pid) {
+    const auto data = ovl::sys::stdfs::read("/proc/" + std::to_string(pid) + "/stat");
+    if (!data) return std::nullopt;
+    const std::string text(data->begin(), data->end());
+    const std::size_t close = text.rfind(')');
+    if (close == std::string::npos) return std::nullopt;
+    const std::vector<std::string> fields = strings_fields(text.substr(close + 1));
+    // fields[0] is state (field 3); starttime is field 22.
+    if (fields.size() < 20) return std::nullopt;
+    return fields[19];
+}
+
 std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string_view id) {
     int signal = SIGTERM;
     auto deadline = std::chrono::steady_clock::now() + kFolderJobGrace;
+    // Pids already signalled, with their start times. A killed child that is
+    // reparented leaves folder_job_children's descendant walk, and a killed
+    // child stays in /proc while it is a zombie; both are still this job's to
+    // end, so they stay in the list until their /proc entry is gone.
+    std::map<pid_t, std::string> known;
     for (;;) {
         std::vector<pid_t> pids = folder_job_children(cfg, id);
+        for (auto it = known.begin(); it != known.end();) {
+            const auto now_start = process_start_time(it->first);
+            if (!now_start || *now_start != it->second) {
+                // Gone, or its number now names another process: forget it.
+                it = known.erase(it);
+                continue;
+            }
+            if (std::find(pids.begin(), pids.end(), it->first) == pids.end()) {
+                pids.push_back(it->first);
+            }
+            ++it;
+        }
         if (pids.empty()) return {};
         if (std::chrono::steady_clock::now() > deadline) {
             if (signal == SIGKILL) return pids;
             signal = SIGKILL;
             deadline = std::chrono::steady_clock::now() + kFolderJobKillWait;
         }
-        for (pid_t pid : pids) (void)::kill(pid, signal);
+        for (pid_t pid : pids) {
+            if (known.find(pid) == known.end()) {
+                if (const auto start = process_start_time(pid)) known.emplace(pid, *start);
+            }
+            (void)::kill(pid, signal);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     }
 }
 
-[[noreturn]] void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
+void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
     // Go's cancelFolderJobOnSignal does not return to the interrupted job. It
     // ends the children then exits, preserving the job's on-disk interruption.
     // The main path sees the cancelled context through this flag and owns the
     // cancelled slog record when it finishes first.
     g_folder_job_cancel_signal = signal;
     const std::vector<pid_t> left = end_folder_job_children(cfg, id);
+    {
+        std::lock_guard lock(g_folder_job_cancel_mu);
+        g_folder_job_children_ended = true;
+    }
+    g_folder_job_cancel_cv.notify_all();
+    // A job whose own path is on its way out with the cancelled record (Go's
+    // "when it finishes first") writes that record and exits itself; exiting
+    // here would cut that record short. A job whose path never reaches
+    // job_failure (stuck where the signal found it) exits here with
+    // 128+signal as Go's cancelFolderJobOnSignal does.
+    {
+        std::unique_lock lock(g_folder_job_cancel_mu);
+        g_folder_job_cancel_cv.wait_for(lock, std::chrono::milliseconds{200},
+                                        [] { return g_folder_job_exiting_cancelled; });
+        if (g_folder_job_exiting_cancelled) return;
+    }
     std::string message = "folder-job " + std::string(id) + ": cancelled by " +
                           std::string(signal == SIGTERM ? "SIGTERM" : "SIGINT");
     if (!left.empty()) {
@@ -6565,6 +6632,17 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         }
         const std::string after = error.to_string();
         if (g_folder_job_cancel_signal != 0) {
+            {
+                std::unique_lock lock(g_folder_job_cancel_mu);
+                g_folder_job_exiting_cancelled = true;
+                g_folder_job_cancel_cv.notify_all();
+                // The SIGTERM/SIGINT canceller may still be ending the job's
+                // children: the job's process must not exit under it, or a
+                // killed child is still in /proc as a zombie (and one not yet
+                // signalled would outlive the job). Go's cancelled job has
+                // ended its children before the record is written.
+                g_folder_job_cancel_cv.wait(lock, [] { return g_folder_job_children_ended; });
+            }
             write_fd(STDERR_FILENO, slog_text_line("cancelled",
                                                    {{"component", std::string(kProgramName)}, {"after", after},
                                                     {"exit", std::to_string(code)}}, "INFO"));

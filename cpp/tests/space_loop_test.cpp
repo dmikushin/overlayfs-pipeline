@@ -52,13 +52,15 @@ void write_text(const std::string &path, const std::string &text) {
     out << text;
 }
 
-std::string folder_record(const std::string &id, const std::string &project, uint64_t cap) {
+std::string folder_record(const std::string &id, const std::string &project, uint64_t cap,
+                          bool with_git = true) {
     return "{\"id\":\"" + id + "\",\"project\":\"" + project + "\",\"owner_uid\":1000,\"owner_gid\":1000,"
            "\"generation\":\"alpha.3.git-" + std::string(40, 'a') +
            "\",\"lowers\":[],\"view\":\"\",\"views\":1,\"mount\":\"/home/marcusmae/f/" + id +
            "\",\"parent\":\"\",\"path_in_container\":\"/w\",\"store\":\"/home/marcusmae/f/store/" + id +
            "\",\"max_upper_bytes\":" + std::to_string(cap) + ",\"trash_max_bytes\":0,"
-           "\"created\":\"2026-12-16T00:00:00Z\",\"git\":{\"repo\":\"r\",\"base\":\"b\"}}\n";
+           "\"created\":\"2026-12-16T00:00:00Z\",\"git\":" +
+           (with_git ? "{\"repo\":\"r\",\"base\":\"b\"}" : "null") + "}\n";
 }
 
 // The fixture, laid out as probe/w9f/w9f_probe.py lays it out: a store, its
@@ -166,6 +168,52 @@ TEST(SpaceLoop, StartBooksTheFoldersThatLoad) {
     EXPECT_TRUE(state.ledger.queue.empty());
 }
 
+TEST(SpaceLoop, FolderPassSyncRemovesBookingsWhenNoRecordsRemain) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    ASSERT_EQ(state.ledger.live.size(), 2u);
+    ASSERT_EQ(::unlink((f.root + "/state/folders/f1.json").c_str()), 0);
+    ASSERT_EQ(::unlink((f.root + "/state/folders/f2.json").c_str()), 0);
+    ws::SpaceLoopRunner runner(std::move(state), f.inputs, f.sampler, "");
+    runner.sync_folders();
+    EXPECT_EQ(runner.live_jobs(), 0u);
+}
+
+// Go's syncFolders broadcasts and publishes after every folder pass
+// (spaceloop.go syncFolders ends in l.cond.Broadcast(); l.mu.Unlock();
+// l.publish()), so a booking a reaped folder dropped is in the status view
+// at once rather than after the next 5 s sample.
+TEST(SpaceLoop, FolderPassSyncPublishesTheViewImmediately) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    const std::string path = f.root + "/state/space.json";
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    auto before = ws::space_loop_once(state, f.inputs, f.sampler, path);
+    ASSERT_TRUE(before.has_value());
+    ASSERT_EQ(ws::parse_space_view(before->view)->field("jobs")->array().size(), 2u);
+    ASSERT_EQ(::unlink((f.root + "/state/folders/f1.json").c_str()), 0);
+    ws::SpaceLoopRunner runner(std::move(state), f.inputs, f.sampler, path);
+    runner.sync_folders();
+    const std::string published = read_text(path);
+    EXPECT_NE(published, before->view) << "sync_folders published a new view without another sample";
+    auto parsed = ws::parse_space_view(published);
+    ASSERT_TRUE(parsed.has_value()) << published;
+    EXPECT_EQ(parsed->field("at")->str(), before->sample.at);
+    const ws::json::Value &jobs = *parsed->field("jobs");
+    ASSERT_TRUE(jobs.is_array());
+    // f1's booking is gone; f2 keeps its booking and gains the shadow
+    // repository booking Go's syncFolders adds for a git folder whose shadow
+    // no booking covers yet (its record names "repo":"r").
+    ASSERT_EQ(jobs.array().size(), 2u);
+    bool saw_shadow_booking = false;
+    for (const auto &job : jobs.array()) {
+        EXPECT_EQ(job.field("Key")->str(), "f2");
+        if (job.field("Basis")->str() == "folder shadow cap") saw_shadow_booking = true;
+    }
+    EXPECT_TRUE(saw_shadow_booking);
+}
+
 TEST(SpaceLoop, StartSaysWhyTheLeafIsNotCapped) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
@@ -252,6 +300,14 @@ TEST(SpaceLoop, OneIterationWithFoldersBooked) {
 TEST(SpaceLoop, PublishedViewRoundTripsThroughStatus) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
+    // The daemon runs its folder pass at start and sync_folders publishes a
+    // view after it (Go spaceloop.go syncFolders). A git record would gain
+    // its shadow booking there, so the file read after the status reply
+    // could be a newer document than the reply carried; these records carry
+    // no git object, so that publish leaves the document byte-identical.
+    // The sync publish itself is SpaceLoop.FolderPassSyncPublishesTheViewImmediately.
+    write_text(f.root + "/state/folders/f1.json", folder_record("f1", "alpha", uint64_t{1} << 30, false));
+    write_text(f.root + "/state/folders/f2.json", folder_record("f2", "alpha", 0, false));
     SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
     auto once = ws::space_loop_once(state, f.inputs, f.sampler, f.root + "/state/space.json");
     ASSERT_TRUE(once.has_value());

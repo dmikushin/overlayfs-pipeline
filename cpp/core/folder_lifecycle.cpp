@@ -41,6 +41,10 @@
 
 #include "sys/stdfs.hpp"
 
+namespace ws {
+std::string go_errno_text(int error);
+}
+
 namespace {
 
 // Go's Main signal.NotifyContext for a folder command: the handler records

@@ -297,6 +297,9 @@ struct RequestFlagSet {
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                            const std::vector<std::string> &bools);
 
+/// argv.go parseFlags: leading request flags, stopping at the first positional.
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args);
+
 /// The one command dispatch for direct operators and daemon request children.
 /// It selects the Go FlagSet before loading configuration, then performs the
 /// one shared state-format gate before entering a command body.

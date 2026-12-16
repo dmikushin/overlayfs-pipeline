@@ -6,6 +6,7 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/folder_pass.hpp"
 
 #include "core/audit.hpp"
 #include "core/cancel_context.hpp"
@@ -51,6 +52,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <charconv>
 #include <cctype>
 #include <climits>
@@ -59,6 +61,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <filesystem>
 #include <functional>
@@ -68,6 +71,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -842,6 +846,86 @@ struct Spawned {
     std::string error;
 };
 
+// folder_lease.go folderHostProcs: a request child runs in its own PID
+// namespace, so the daemon reads the processes a folder request may name (the
+// -pid arguments and every recorded lease's holder) and passes "pid:start:uid".
+std::optional<std::pair<std::uint64_t, uid_t>> host_proc_identity(pid_t pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::ifstream status("/proc/" + std::to_string(pid) + "/status");
+    if (!stat || !status) {
+        return std::nullopt;
+    }
+    const std::string data((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
+    const auto paren = data.rfind(')');
+    if (paren == std::string::npos) {
+        return std::nullopt;
+    }
+    std::istringstream fields(data.substr(paren + 1));
+    std::string field;
+    for (int index = 0; index < 20; ++index) {
+        if (!(fields >> field)) return std::nullopt;
+    }
+    std::uint64_t start = 0;
+    try {
+        start = std::stoull(field);
+    } catch (const std::exception &) {
+        return std::nullopt;
+    }
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("Uid:", 0) == 0) {
+            std::istringstream uid_fields(line.substr(4));
+            uid_t uid = 0;
+            if (uid_fields >> uid) return std::pair{start, uid};
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string folder_host_procs(const std::string &state_dir, const std::vector<std::string> &argv) {
+    std::vector<pid_t> pids;
+    for (std::size_t i = 0; i + 1 < argv.size(); ++i) {
+        if (argv[i] != "-pid") continue;
+        pid_t value = 0;
+        const auto parsed = std::from_chars(argv[i + 1].data(), argv[i + 1].data() + argv[i + 1].size(), value);
+        if (parsed.ec == std::errc{} && parsed.ptr == argv[i + 1].data() + argv[i + 1].size()) {
+            pids.push_back(value);
+        }
+    }
+    if (!state_dir.empty()) {
+        const std::string dir = join_path(state_dir, "folders");
+        std::vector<std::string> files;
+        std::error_code ec;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.ends_with(".json")) files.push_back(entry.path().string());
+        }
+        std::sort(files.begin(), files.end());
+        for (const std::string &file : files) {
+            std::ifstream stream(file);
+            if (!stream) continue;
+            const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+            const auto parsed = json::parse(text);
+            if (!parsed || !parsed->is_object()) continue;
+            const json::Value *lease = parsed->field("lease");
+            if (lease == nullptr || !lease->is_object()) continue;
+            const json::Value *pid = lease->field("pid");
+            if (pid != nullptr && pid->kind() == json::Value::Kind::Int) {
+                pids.push_back(static_cast<pid_t>(pid->integer()));
+            }
+        }
+    }
+    std::string out;
+    for (const pid_t pid : pids) {
+        const auto identity = host_proc_identity(pid);
+        if (!identity) continue;
+        if (!out.empty()) out.push_back(',');
+        out += std::to_string(pid) + ":" + std::to_string(identity->first) + ":" + std::to_string(identity->second);
+    }
+    return out;
+}
+
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds, int stub_exit) {
     std::vector<std::string> argv;
@@ -896,6 +980,15 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         set(kRequestQuietEnv, "1");
     }
     set("BUILD_SNAPSHOTTER_CONFIG", options.config_path);
+    if (!request.argv.empty() && request.argv[0] == "folder") {
+        std::string state_dir = options.state_dir;
+        if (state_dir.empty() && !options.config_path.empty()) {
+            if (const auto cfg = commands::load_config(options.config_path)) {
+                state_dir = cfg->state;
+            }
+        }
+        set("BUILD_SNAPSHOTTER_HOST_PROCS", folder_host_procs(state_dir, request.argv));
+    }
     // The child is the request's first process, so setupLogging's topOfRequest
     // must see no inherited marker. A test binary can itself inherit either
     // marker; retaining it suppresses this request's Go banner and error log.
@@ -1121,8 +1214,8 @@ std::string request_option_value(const std::vector<std::string> &argv, std::stri
 }
 
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
-                       const StartGate &start_gate, SnapshotReaper *reaper, AuditRecordSink *daemon_audit,
-                       const commands::EngineConfig *serving,
+                       const StartGate &start_gate, SnapshotReaper *reaper, FolderPass *folder_pass,
+                       AuditRecordSink *daemon_audit, const commands::EngineConfig *serving,
                        const std::function<void()> &sync_agent_channels) {
     RequestAudit *sink = nullptr;
     {
@@ -1514,6 +1607,12 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // daemon.go triggers the shared reaper after the request process ends.
     if (reaper != nullptr) {
         reaper->trigger();
+    }
+    if (folder_pass != nullptr && code == 0 && !read.request.argv.empty() && read.request.argv[0] == "folder") {
+        const auto flags = commands::parse_request_flags(
+            std::vector<std::string>(read.request.argv.begin() + 1, read.request.argv.end()));
+        const auto op = flags.find("op");
+        if ((op == flags.end() ? std::string() : op->second) != "ls") folder_pass->kick();
     }
     replied.store(true);
 }
@@ -3551,6 +3650,7 @@ int serve(const ServerOptions &options) {
     std::shared_ptr<AgentChannels> agent_channels;
     std::mutex agent_channels_mu;
     bool agent_channels_started = false;
+    std::unique_ptr<FolderPass> folder_pass;
     // One PluginRun owns one server thread. Its stop bit is monotonic and the
     // mutex serializes assignment and its sole join between the starter and an
     // attempt's readiness-failure path.
@@ -3873,6 +3973,16 @@ int serve(const ServerOptions &options) {
                         std::lock_guard lock(agent_channels_mu);
                         agent_channels = std::move(channels);
                     }
+                    folder_pass = std::make_unique<FolderPass>(options.stub_path, options.config_path, serving_config->state,
+                        [&daemon_invocation](const std::string &message, const std::string &error, const std::string &output) {
+                            std::vector<std::pair<std::string, std::string>> fields{
+                                {"component", std::string(kProgramName)}, {"op", "daemon"},
+                                {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())},
+                                {"error", error}, {"output", output}};
+                            std::fputs(slog_text_line(message, fields, "WARN").c_str(), stderr);
+                        },
+                        [&space_loop] { space_loop->sync_folders(); });
+                    folder_pass->start();
                     start_gate.open();
                     const std::string listening_line = ws::slog_text_line(
                         "daemon listening", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
@@ -4268,7 +4378,7 @@ int serve(const ServerOptions &options) {
                 std::lock_guard lock(threads_mu);
                 threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
                     handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get(),
-                                      session.get(), serving_config ? &*serving_config : nullptr,
+                                      folder_pass.get(), session.get(), serving_config ? &*serving_config : nullptr,
                                       sync_agent_channels);
                     // Removed from the stop list before close, so stop() cannot
                     // shut down an fd number a new connection already holds.
@@ -4360,6 +4470,10 @@ int serve(const ServerOptions &options) {
         (void)reaper.release();
     }
     recovery.reset();
+    if (folder_pass != nullptr) {
+        folder_pass->abandon();
+        (void)folder_pass.release();
+    }
     // Go's daemon context ends the restore goroutines before its audit session
     // closes; cancel and wait for every restore worker here.
     commands::stop_restore_workers();
