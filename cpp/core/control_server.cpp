@@ -1602,6 +1602,9 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<SnapshotReaper> reaper;
     std::thread plugin_server;
     std::atomic<bool> plugin_stop{false};
+    std::atomic<bool> plugin_stopped{false};
+    std::mutex plugin_failure_mu;
+    std::string plugin_failure;
     std::atomic<bool> start_stop{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
@@ -1634,7 +1637,8 @@ int serve(const ServerOptions &options) {
                     }
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
-                    std::thread([config, attempt, &plugin_server, &plugin_stop, &daemon_invocation] {
+                    std::thread([config, attempt, &plugin_server, &plugin_stop, &plugin_stopped, &plugin_failure_mu,
+                                 &plugin_failure, &start_wait, &daemon_invocation] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1655,8 +1659,10 @@ int serve(const ServerOptions &options) {
                                     failure = "plugin server: " + listener.error();
                                 } else {
                                     plugin_stop.store(false);
+                                    plugin_stopped.store(false);
                                     plugin_server = std::thread([config, listener = std::move(*listener), &plugin_stop,
-                                                                 &daemon_invocation] () mutable {
+                                                                 &plugin_stopped, &plugin_failure_mu, &plugin_failure,
+                                                                 &start_wait, &daemon_invocation] () mutable {
                                         const auto log = [&daemon_invocation](ws::Level level, std::string_view message,
                                                                               const std::vector<std::pair<std::string, std::string>> &attrs) {
                                             std::vector<std::pair<std::string, std::string>> fields{
@@ -1675,8 +1681,14 @@ int serve(const ServerOptions &options) {
                                         };
                                         // The daemon owns the listener before this attempt can pass its Stat gate.
                                         // The standalone `serve` path keeps using the same serve_plugin composition.
-                                        (void)ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
-                                                                  [&plugin_stop] { return plugin_stop.load(); }, maintenance, log);
+                                        auto served = ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
+                                                                          [&plugin_stop] { return plugin_stop.load(); }, maintenance, log);
+                                        if (!plugin_stop.load()) {
+                                            std::lock_guard lock(plugin_failure_mu);
+                                            plugin_failure = "plugin server stopped: " + (served ? std::string("<nil>") : served.error());
+                                            plugin_stopped.store(true);
+                                            start_wait.notify_all();
+                                        }
                                     });
                                     auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
                                     if (!ready) {
@@ -1797,7 +1809,21 @@ int serve(const ServerOptions &options) {
                             ::close(ready);
                         }
                     }
-                    return;
+                    // A later plugin exit closes Go's gate and resumes start
+                    // attempts. Its thread owns the error because it owns serveOn.
+                    std::unique_lock lock(start_wait_mu);
+                    start_wait.wait(lock, [&] { return start_stop.load() || plugin_stopped.load(); });
+                    if (start_stop.load()) {
+                        return;
+                    }
+                    lock.unlock();
+                    if (plugin_server.joinable()) {
+                        plugin_server.join();
+                    }
+                    {
+                        std::lock_guard failure_lock(plugin_failure_mu);
+                        failure = plugin_failure;
+                    }
                 }
                 start_gate.arm(std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
                                "; every request is refused until a start attempt succeeds (retried every " +
