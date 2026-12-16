@@ -54,8 +54,10 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    agent socket client, not the control socket.  This slice excludes that
    transport, and routing it to the control recorder would invent a Go-absent
    mechanism.
-10. **`git`** — Go calls `workspaceGitMain`.  This slice excludes git
-    subcommands: **out of scope**.
+10. **`git`** — **SKIPPED: local git subcommands need workspace state and
+    source import, not a control-client route.** Go calls `workspaceGitMain`;
+    this slice records only front-end control transport and excludes git
+    subcommands.
 11. **`overlay`** — Go calls `workspaceOverlayMain`.  This slice excludes
     overlay subcommands: **out of scope**.
 12. **`up` with no `-name` before `--`** — Go sends `up` and its tail through
