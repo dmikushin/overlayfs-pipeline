@@ -465,7 +465,7 @@ TEST(RunGoParity, IsolationViewMatchesGo) {
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
     const std::string script =
         "printf 'root\\n'; LC_ALL=C ls -1 / | LC_ALL=C sort; "
-        "printf 'proc-count\\n'; LC_ALL=C ls -1 /proc | wc -l; "
+        "printf 'proc-count\\n'; (set -- /proc/[0-9]*; echo $#); "
         "printf 'state\\n'; state=$(LC_ALL=C ls -1a \"$1\" 2>state.err) || true; printf 'state-err=%s\\n' \"$(cat state.err)\"; printf '%s\\n' \"$state\" | LC_ALL=C sort; printf 'state-end\\n'; "
         "printf 'cwd\\n'; pwd; printf 'env\\n'; env | LC_ALL=C sort; "
         // The cover is locked in the build's nested user namespace (main.go
