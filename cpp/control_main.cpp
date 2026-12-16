@@ -139,9 +139,6 @@ int main(int argc, char **argv) {
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
         }
-        if (mode == "--request") {
-            return ws::commands::dispatch_main(argc, argv);
-        }
         if (mode == "mount-worker") {
             return ws::mount_worker_main(argc - 2, argv + 2);
         }
@@ -161,17 +158,7 @@ int main(int argc, char **argv) {
         const bool daemon_request = std::getenv("BUILD_SNAPSHOTTER_REQUEST") != nullptr;
         if (ws::commands::domain_command(mode) || mode == "folder" ||
             (mode == "project" && daemon_request) || ws::request::handles(mode)) {
-            // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
-            // command and every following word intact while adapting only the
-            // request_main entry marker; in particular, -config is part of the
-            // request child's Go command shape, not a server-only option.
-            std::vector<char *> request;
-            request.reserve(static_cast<std::size_t>(argc) + 1);
-            request.push_back(argv[0]);
-            request.push_back(const_cast<char *>("--request"));
-            request.insert(request.end(), argv + 1, argv + argc);
-            request.push_back(nullptr);
-            return ws::commands::request_main(argc + 1, request.data());
+            return ws::commands::dispatch_main(argc, argv);
         }
         // main.go's dispatch of the operator commands. Each word after the
         // command belongs to that command's flag set; journal-points and init
@@ -190,13 +177,7 @@ int main(int argc, char **argv) {
             mode == "check-state" || mode == "journal-points" || mode == "init" || !mode.starts_with('-')) {
             // Go main's FlagSet default prints Main's usage for an unknown
             // command before it can be mistaken for a control-server option.
-            std::vector<char *> request;
-            request.reserve(static_cast<std::size_t>(argc) + 1);
-            request.push_back(argv[0]);
-            request.push_back(const_cast<char *>("--request"));
-            request.insert(request.end(), argv + 1, argv + argc);
-            request.push_back(nullptr);
-            return ws::commands::dispatch_main(argc + 1, request.data());
+            return ws::commands::dispatch_main(argc, argv);
         }
     }
     ws::control::ServerOptions options;

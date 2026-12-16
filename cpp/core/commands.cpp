@@ -3993,18 +3993,17 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 
 } // namespace
 
-// The one dispatch for both direct operator invocations and control-server
-// request children. The executable normalizes a direct invocation to the same
-// --request COMMAND shape before reaching here, so parsing, config selection,
-// logging, and command routing cannot diverge by entry point.
+// The one dispatch for direct invocations and control-server request children.
+// Both enter with Go's COMMAND [ARGS...] shape; no private marker changes what
+// a command's FlagSet sees.
 int dispatch_main(int argc, char **argv) {
-    if (argc < 3 || std::string_view(argv[1]) != "--request") {
-        write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
-        return 2;
+    if (argc < 2) {
+        write_fd(STDERR_FILENO, usage_text());
+        return kExitUsage;
     }
-    const std::string command = argv[2];
+    const std::string command = argv[1];
     std::vector<std::string> args;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = 2; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
     // Operator parsing, configuration loading, logging and the single shared
@@ -4017,7 +4016,8 @@ int dispatch_main(int argc, char **argv) {
     const bool known_command = command == "status" || command == "ps" || command == "list" || command == "head" ||
                                command == "config" || command == "logs" || command == "explain" || command == "pin" ||
                                command == "folder" || command == "sweep" || command == "remove" || command == "archive" ||
-                               command == "restore" || ws::request::handles(command);
+                               command == "restore" || command == "run" || command == "restore-runtime" ||
+                               ws::request::handles(command);
     if (!known_command) {
         const std::string error = "unknown command \"" + command + "\"";
         write_fd(STDERR_FILENO, usage_text());

@@ -238,10 +238,6 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
 /// one shared state-format gate before entering a command body.
 int dispatch_main(int argc, char **argv);
 
-/// Compatibility entry for the server's `--request <command> [flags...]` form.
-/// Both this and a direct invocation delegate to dispatch_main.
-int request_main(int argc, char **argv);
-
 /// The config loader's refusal as this program states it: one slog text record
 /// at level=ERROR with the WHOLE sentence (Go's loader error reaches
 /// main.go:134's logger.Error unclipped), the program as "component" and
