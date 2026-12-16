@@ -2,6 +2,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace ws {
@@ -11,7 +12,7 @@ namespace ws {
 /// coalesced kick. The folder command body remains owned by the folder slice.
 class FolderPass {
 public:
-    using Log = std::function<void(const std::string &, const std::string &)>;
+    using Log = std::function<void(const std::string &, const std::string &, const std::string &)>;
 
     FolderPass(std::string self, std::string config, std::string state, Log log);
     ~FolderPass();
@@ -21,6 +22,7 @@ public:
     void start();
     void kick();
     void stop();
+    void abandon();
 
 private:
     void run();

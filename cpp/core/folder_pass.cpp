@@ -7,13 +7,18 @@
 
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -26,6 +31,14 @@ std::vector<std::string> current_env() {
     return values;
 }
 
+std::string errno_text(int value) { return std::string(std::strerror(value)); }
+
+std::string signal_text(int signal) {
+    std::string text = ::strsignal(signal);
+    if (!text.empty()) text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
+    return "signal: " + text;
+}
+
 } // namespace
 
 struct FolderPass::State {
@@ -33,6 +46,7 @@ struct FolderPass::State {
     std::condition_variable wake;
     bool stopped = false;
     bool kicked = false;
+    pid_t child = -1;
     std::thread thread;
 };
 
@@ -54,9 +68,23 @@ void FolderPass::stop() {
     {
         std::lock_guard lock(state_impl_->mu);
         state_impl_->stopped = true;
+        if (state_impl_->child > 0) (void)::kill(state_impl_->child, SIGTERM);
         state_impl_->wake.notify_one();
     }
     if (state_impl_->thread.joinable()) state_impl_->thread.join();
+}
+
+void FolderPass::abandon() {
+    if (!state_impl_) return;
+    {
+        std::lock_guard lock(state_impl_->mu);
+        state_impl_->stopped = true;
+        if (state_impl_->child > 0) (void)::kill(state_impl_->child, SIGTERM);
+        state_impl_->wake.notify_one();
+    }
+    // daemon.go cancels its context and returns without waiting for this
+    // goroutine. The owner deliberately releases this object after abandon().
+    if (state_impl_->thread.joinable()) state_impl_->thread.detach();
 }
 
 void FolderPass::one_pass() {
@@ -68,13 +96,24 @@ void FolderPass::one_pass() {
     }
     if (!records) return;
     int pipefd[2] = {-1, -1};
-    if (::pipe2(pipefd, O_CLOEXEC) != 0) return;
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+        log_("folder pass failed; retried next period", "pipe2: " + errno_text(errno), "");
+        return;
+    }
     const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int failure = errno;
+        ::close(pipefd[0]); ::close(pipefd[1]);
+        log_("folder pass failed; retried next period", "fork: " + errno_text(failure), "");
+        return;
+    }
     if (pid == 0) {
+        (void)::setsid();
+        const int nullfd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (nullfd >= 0) { (void)::dup2(nullfd, STDIN_FILENO); if (nullfd != STDIN_FILENO) ::close(nullfd); }
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::dup2(pipefd[1], STDERR_FILENO);
-        ::close(pipefd[0]);
-        ::close(pipefd[1]);
+        ::close(pipefd[0]); ::close(pipefd[1]);
         std::vector<std::string> env = scrub_env(current_env());
         std::vector<char *> argv{self_.data(), const_cast<char *>("folder"), const_cast<char *>("-config"), config_.data(),
                                  const_cast<char *>("-op"), const_cast<char *>("tick"), nullptr};
@@ -82,28 +121,64 @@ void FolderPass::one_pass() {
         for (std::string &value : env) envp.push_back(value.data());
         envp.push_back(nullptr);
         ::execve(argv[0], argv.data(), envp.data());
+        ::dprintf(STDERR_FILENO, "fork/exec %s: %s\n", argv[0], std::strerror(errno));
         ::_exit(127);
+    }
+    {
+        std::lock_guard lock(state_impl_->mu);
+        if (state_impl_->stopped) (void)::kill(pid, SIGTERM);
+        state_impl_->child = pid;
     }
     ::close(pipefd[1]);
     std::string output;
     std::array<char, 4096> buffer{};
-    for (ssize_t read; (read = ::read(pipefd[0], buffer.data(), buffer.size())) > 0;) output.append(buffer.data(), static_cast<size_t>(read));
+    std::optional<std::chrono::steady_clock::time_point> cancelled;
+    for (;;) {
+        pollfd pfd{pipefd[0], POLLIN | POLLHUP, 0};
+        const int ready = ::poll(&pfd, 1, 100);
+        if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+            const ssize_t got = ::read(pipefd[0], buffer.data(), buffer.size());
+            if (got > 0) { output.append(buffer.data(), static_cast<size_t>(got)); continue; }
+            break;
+        }
+        if (ready < 0 && errno != EINTR) break;
+        std::lock_guard lock(state_impl_->mu);
+        if (state_impl_->stopped) {
+            (void)::kill(pid, SIGTERM);
+            if (!cancelled) cancelled = std::chrono::steady_clock::now();
+            // roundCancel sets WaitDelay to folderJobCancelBound + 10 s:
+            // SIGKILL the command leader after exactly that 15-second bound.
+            if (std::chrono::steady_clock::now() - *cancelled >= std::chrono::seconds(15)) (void)::kill(pid, SIGKILL);
+        }
+    }
     ::close(pipefd[0]);
     int status = 0;
-    if (pid < 0 || ::waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    {
+        std::lock_guard lock(state_impl_->mu);
+        if (state_impl_->child == pid) state_impl_->child = -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         while (!output.empty() && (output.back() == '\n' || output.back() == '\r')) output.pop_back();
         if (output.size() > 2000) output.erase(0, output.size() - 2000);
-        log_("folder pass failed; retried next period", output);
+        std::string error = WIFSIGNALED(status) ? signal_text(WTERMSIG(status)) : "exit status " + std::to_string(WEXITSTATUS(status));
+        log_("folder pass failed; retried next period", error, output);
     }
 }
 
 void FolderPass::run() {
+    auto next_tick = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     for (;;) {
         one_pass();
         std::unique_lock lock(state_impl_->mu);
-        state_impl_->wake.wait_for(lock, std::chrono::seconds(60), [this] { return state_impl_->stopped || state_impl_->kicked; });
         if (state_impl_->stopped) return;
+        state_impl_->wake.wait_until(lock, next_tick, [this] { return state_impl_->stopped || state_impl_->kicked; });
+        if (state_impl_->stopped) return;
+        const bool was_kicked = state_impl_->kicked;
         state_impl_->kicked = false;
+        if (!was_kicked) {
+            do { next_tick += std::chrono::seconds(60); } while (next_tick <= std::chrono::steady_clock::now());
+        }
     }
 }
 

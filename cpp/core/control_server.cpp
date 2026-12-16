@@ -1754,11 +1754,11 @@ int serve(const ServerOptions &options) {
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
                     folder_pass = std::make_unique<FolderPass>(options.stub_path, options.config_path, serving_config->state,
-                        [&daemon_invocation](const std::string &message, const std::string &output) {
+                        [&daemon_invocation](const std::string &message, const std::string &error, const std::string &output) {
                             std::vector<std::pair<std::string, std::string>> fields{
                                 {"component", std::string(kProgramName)}, {"op", "daemon"},
                                 {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())},
-                                {"error", "exit status 1"}, {"output", output}};
+                                {"error", error}, {"output", output}};
                             std::fputs(slog_text_line(message, fields, "WARN").c_str(), stderr);
                         });
                     folder_pass->start();
@@ -2017,6 +2017,10 @@ int serve(const ServerOptions &options) {
         (void)reaper.release();
     }
     recovery.reset();
+    if (folder_pass != nullptr) {
+        folder_pass->abandon();
+        (void)folder_pass.release();
+    }
     if (rc == 0) {
         log_stopped(daemon_invocation);
     } else {

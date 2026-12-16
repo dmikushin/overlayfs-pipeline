@@ -26,8 +26,8 @@ TEST(FolderPass, StartsWithTheGoTickArgvAndCoalescesKicks) {
     ASSERT_EQ(::chmod(dir("tick").c_str(), 0700), 0);
     std::vector<std::string> logs;
     ws::FolderPass pass(dir("tick"), dir("config.yaml"), dir("state"),
-                        [&logs](const std::string &message, const std::string &output) {
-                            logs.push_back(message + "|" + output);
+                        [&logs](const std::string &message, const std::string &error, const std::string &output) {
+                            logs.push_back(message + "|" + error + "|" + output);
                         });
     pass.start();
     for (int i = 0; i < 100 && logs.empty(); ++i) ::usleep(1000);
@@ -37,13 +37,35 @@ TEST(FolderPass, StartsWithTheGoTickArgvAndCoalescesKicks) {
     for (int i = 0; i < 100 && logs.size() < 2; ++i) ::usleep(1000);
     pass.stop();
     EXPECT_EQ(logs.size(), 2U);
-    EXPECT_EQ(logs[0], "folder pass failed; retried next period|failure line");
+    EXPECT_EQ(logs[0], "folder pass failed; retried next period|exit status 1|failure line");
     std::ifstream recorded(dir("argv"));
     std::vector<std::string> lines;
     for (std::string line; std::getline(recorded, line);) lines.push_back(line);
     ASSERT_EQ(lines.size(), 2U);
     EXPECT_EQ(lines[0], "folder -config " + dir("config.yaml") + " -op tick");
     EXPECT_EQ(lines[1], lines[0]);
+}
+
+TEST(FolderPass, StopTerminatesTheTickChildAndReportsGoSignalText) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    ASSERT_EQ(::mkdir(dir("state").c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(dir("state/folders").c_str(), 0700), 0);
+    std::ofstream(dir("state/folders/f.json")) << "{}\n";
+    std::ofstream script(dir("tick"));
+    script << "#!/bin/sh\nexec sleep 60\n";
+    script.close();
+    ASSERT_EQ(::chmod(dir("tick").c_str(), 0700), 0);
+    std::vector<std::string> logs;
+    ws::FolderPass pass(dir("tick"), dir("config.yaml"), dir("state"),
+                        [&logs](const std::string &message, const std::string &error, const std::string &output) {
+                            logs.push_back(message + "|" + error + "|" + output);
+                        });
+    pass.start();
+    ::usleep(20000);
+    pass.stop();
+    ASSERT_EQ(logs.size(), 1U);
+    EXPECT_EQ(logs[0], "folder pass failed; retried next period|signal: terminated|");
 }
 
 TEST(FolderPass, GoStartPassGoldenRecordsScrubbedTickChild) {
@@ -68,7 +90,7 @@ TEST(FolderPass, DoesNotStartTheChildWithoutAFolderRecord) {
     }
     ASSERT_EQ(::chmod(dir("tick").c_str(), 0700), 0);
     ws::FolderPass pass(dir("tick"), dir("config.yaml"), dir("state"),
-                        [](const std::string &, const std::string &) {});
+                        [](const std::string &, const std::string &, const std::string &) {});
     pass.start();
     ::usleep(20000);
     pass.stop();
