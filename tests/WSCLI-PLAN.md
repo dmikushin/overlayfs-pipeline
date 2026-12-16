@@ -58,8 +58,10 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     source import, not a control-client route.** Go calls `workspaceGitMain`;
     this slice records only front-end control transport and excludes git
     subcommands.
-11. **`overlay`** — Go calls `workspaceOverlayMain`.  This slice excludes
-    overlay subcommands: **out of scope**.
+11. **`overlay`** — **SKIPPED: local overlay subcommands create and transmit
+    a tar source descriptor.** Go calls `workspaceOverlayMain`; this slice does
+    not add container/base creation beyond the existing tar writer and therefore
+    excludes overlay subcommands.
 12. **`up` with no `-name` before `--`** — Go sends `up` and its tail through
     `client`, whose special `clientUp` behavior is a separate route.  C++ has
     no front-end dispatch: **not ported**.  Record exact bytes before porting.
