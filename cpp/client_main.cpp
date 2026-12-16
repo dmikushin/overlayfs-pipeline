@@ -205,6 +205,7 @@ bool workspace_frontend(ws::control::Call &request) {
 
 int main(int argc, char **argv) {
     ws::control::Call request;
+    bool explicit_workspace_program = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--") {
@@ -221,6 +222,7 @@ int main(int argc, char **argv) {
             const std::string name = need(i, argc, argv, "--program");
             if (name == "workspace") {
                 request.program = ws::control::Program::Workspace;
+                explicit_workspace_program = true;
             } else if (name == "workspaced") {
                 request.program = ws::control::Program::Workspaced;
             } else {
@@ -256,7 +258,10 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (request.program == ws::control::Program::Workspace) {
+    if (!explicit_workspace_program) {
+        rewrite_client_argv(request.argv);
+    }
+    if (explicit_workspace_program) {
         if (request.argv.empty()) {
             std::fputs(kWorkspaceUsage.data(), stderr);
             report_workspace_error("no workspace command given", 2);
