@@ -1993,6 +1993,12 @@ void log_cancelled(int exit_code) {
                                             {"pid", std::to_string(pid)}, {"after", g_last_error},
                                             {"exit", std::to_string(exit_code)}},
                                            "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    if (g_audit_session) {
+        g_audit_session->record(Level::Info, "cancelled",
+                                {Attr::str("after", g_last_error), Attr::integer("exit", exit_code)});
+        g_audit_session->flush();
+    }
 }
 
 void log_error(int exit_code) {
