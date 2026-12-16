@@ -8,6 +8,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/syscall.h>
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <string>
@@ -5114,7 +5116,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, Snapsho
     }
 }
 
-void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit, const std::atomic_bool *cancelled) {
     Layout layout;
     layout.root = cfg.root;
     layout.state = cfg.state;
@@ -5142,8 +5144,116 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
         // restoreProject refused (commands.hpp).
         pass.set_hook("finishUps", [](const Layout &) {});
     }
-    // sweepMountPoints, sweepGitLocks and recoverFolders have no C++
-    // counterpart; they stay the constructor's no-ops (commands.hpp).
+    pass.set_hook("recoverFolders", [&cfg, cancelled](const Layout &l) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(l.state) / "folders";
+        if (!std::filesystem::exists(dir, ec) || ec) {
+            return;
+        }
+        // Go's recoverFolders starts a child only when an interrupted folder
+        // journal exists; unrelated folder-state files do not trigger recovery.
+        bool pending = false;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) {
+                return;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.ends_with(".rechain") || name.ends_with(".create") || name.ends_with(".remove") || name.ends_with(".restore")) {
+                pending = true;
+                break;
+            }
+        }
+        if (!pending) {
+            return;
+        }
+        std::error_code self_ec;
+        const std::string self = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+        if (self_ec) {
+            return;
+        }
+        const std::vector<std::string> argv = {"folder", "-config", cfg.path, "-op", "recover"};
+        auto spawned = sysx::spawn_piped_session(self, argv, {}, "", true);
+        if (!spawned) {
+            std::fputs(slog_text("folder recovery failed; retried next pass",
+                                 {{"error", "fork/exec " + self + ": " + go_errno_text(spawned.error())}, {"output", ""}}, "WARN").c_str(), stderr);
+            return;
+        }
+        ovl::sys::Spawned child = std::move(*spawned);
+        child.stdin_write.reset();
+        std::vector<unsigned char> output;
+        const int output_fd = child.stdout_read.as_raw_fd();
+        bool term_sent = false;
+        std::optional<std::chrono::steady_clock::time_point> cancel_at;
+        int status = 0;
+        for (;;) {
+            const auto waited = ::waitpid(child.pid, &status, WNOHANG);
+            if (waited == child.pid) {
+                break;
+            }
+            if (waited < 0 && errno != EINTR) {
+                status = -1;
+                break;
+            }
+            if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!term_sent) {
+                    (void)::kill(child.pid, SIGTERM);
+                    term_sent = true;
+                    cancel_at = now;
+                } else if (now - *cancel_at >= std::chrono::seconds{15}) {
+                    (void)::kill(child.pid, SIGKILL);
+                }
+            }
+            struct pollfd pfd { output_fd, POLLIN | POLLHUP, 0 };
+            const int polled = ::poll(&pfd, 1, 10);
+            if (polled > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                std::array<unsigned char, 4096> bytes {};
+                const ssize_t n = ::read(output_fd, bytes.data(), bytes.size());
+                if (n > 0) {
+                    output.insert(output.end(), bytes.begin(), bytes.begin() + n);
+                }
+            }
+        }
+        // exec.Cmd.CombinedOutput waits for pipe readers after the direct child
+        // exits; WaitDelay starts at that exit, so an inherited pipe cannot
+        // keep this recovery round blocked indefinitely.
+        const auto pipe_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+        bool pipe_eof = false;
+        while (!pipe_eof && std::chrono::steady_clock::now() < pipe_deadline) {
+            struct pollfd pfd { output_fd, POLLIN | POLLHUP, 0 };
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(pipe_deadline - std::chrono::steady_clock::now());
+            const int polled = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(0, remaining.count())));
+            if (polled <= 0 || !(pfd.revents & (POLLIN | POLLHUP))) {
+                continue;
+            }
+            std::array<unsigned char, 4096> bytes {};
+            const ssize_t n = ::read(output_fd, bytes.data(), bytes.size());
+            if (n > 0) {
+                output.insert(output.end(), bytes.begin(), bytes.begin() + n);
+            } else if (n == 0) {
+                pipe_eof = true;
+            }
+        }
+        if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            const std::string text = trim_space(std::string(reinterpret_cast<const char *>(output.data()), output.size()));
+            std::string error;
+            if (status == -1) {
+                error = "wait folder: " + go_errno_text(errno);
+            } else if (WIFSIGNALED(status)) {
+                std::string signal = WTERMSIG(status) == SIGKILL ? "killed" : ::strsignal(WTERMSIG(status));
+                std::transform(signal.begin(), signal.end(), signal.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                error = "signal: " + signal;
+#ifdef WCOREDUMP
+                if (WCOREDUMP(status)) {
+                    error += " (core dumped)";
+                }
+#endif
+            } else {
+                error = "exit status " + std::to_string(WEXITSTATUS(status));
+            }
+            std::fputs(slog_text("folder recovery failed; retried next pass", {{"error", error}, {"output", text}}, "WARN").c_str(), stderr);
+        }
+    });
     pass.run();
 }
 
@@ -5174,7 +5284,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
             // Go's maintenance ticker calls checkRuntimes first, then the
             // separately-started recoveryPass ticker. Both use reap_interval.
             run_check_runtimes(cfg_, audit_, store_);
-            run_recovery_pass(cfg_, audit_, needs_audit_);
+            run_recovery_pass(cfg_, audit_, needs_audit_, &cancelled_);
             lock.lock();
             if (done) {
                 break;
@@ -5184,6 +5294,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
 }
 
 void RecoveryRunner::stop() {
+    cancelled_.store(true, std::memory_order_relaxed);
     {
         std::lock_guard lock(mu_);
         stop_ = true;
