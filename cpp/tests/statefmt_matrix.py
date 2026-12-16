@@ -23,16 +23,21 @@ REQUESTS = [["status"], ["sweep"], ["up"]]
 CASES = ("future", "unreadable", "hung", "absent", "current")
 
 
-def norm_text(text, root):
-    text = text.replace(root, "<fixture>")
+def norm_text(text, root, exact):
+    if root:
+        text = text.replace(root, "<fixture>")
     text = re.sub(r"time=[^ ]+", "time=<time>", text)
     text = re.sub(r"pid=[^ ]+", "pid=<pid>", text)
     text = re.sub(r"(?:invocation|request)=[^ ]+", lambda m: m.group(0).split("=")[0] + "=<id>", text)
-    text = re.sub(r"[0-9a-f]{12}", "<release>", text)
+    if not exact:
+        # A committed golden was recorded on a clean tree; the live release
+        # id carries "+dirty" when the tree is modified (identity.go:42-44).
+        # Normalise the id and its optional suffix on both sides.
+        text = re.sub(r"[0-9a-f]{12}(?:\+dirty)?", "<release>", text)
     text = re.sub(r"pids [0-9,]+", "pids <pids>", text)
     text = re.sub(r"has not returned for [0-9.]+s", "has not returned for <elapsed>", text)
     text = re.sub(r'"ref":"[0-9a-f]+"', '"ref":"<ref>"', text)
-    text = re.sub(r"argv\\.ref=[0-9a-f]+", "argv.ref=<ref>", text)
+    text = re.sub(r"argv\.ref=[0-9a-f]+", "argv.ref=<ref>", text)
     return text
 
 
@@ -51,13 +56,13 @@ def audit_lines(text):
     return [scrub(json.loads(line)) for line in text.splitlines() if line]
 
 
-def norm(value, root):
+def norm(value, root, exact):
     if isinstance(value, str):
-        return norm_text(value, root)
+        return norm_text(value, root, exact)
     if isinstance(value, list):
-        return [norm(item, root) for item in value]
+        return [norm(item, root, exact) for item in value]
     if isinstance(value, dict):
-        return {key: norm(item, root) for key, item in value.items()}
+        return {key: norm(item, root, exact) for key, item in value.items()}
     return value
 
 
@@ -233,8 +238,12 @@ def run_all(go, cpp, base, kind):
         root = os.path.join(base, kind, case)
         os.makedirs(root)
         fixture(go, root, case)
-        result[case] = norm(run_daemon(program, kind, root, case), root)
+        result[case] = run_daemon(program, kind, root, case)
     return result
+
+
+def norm_matrix(result, base, kind, exact):
+    return {case: norm(result[case], os.path.join(base, kind, case), exact) for case in CASES}
 
 
 def main():
@@ -256,29 +265,35 @@ def main():
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if built.returncode:
             raise RuntimeError("Go build failed:\n" + built.stdout)
-        go_result = run_all(go, args.control, work, "go")
+        go_raw = run_all(go, args.control, work, "go")
+        go_golden = norm_matrix(go_raw, work, "go", False)
         if args.record:
             with open(args.golden, "w") as f:
-                json.dump(go_result, f, indent=2, sort_keys=True)
+                json.dump(go_golden, f, indent=2, sort_keys=True)
                 f.write("\n")
         else:
             with open(args.golden) as f:
                 expected = json.load(f)
-            if go_result != expected:
+            expected = norm_matrix(expected, work, "go", False)
+            if go_golden != expected:
                 for case in CASES:
-                    if go_result.get(case) != expected.get(case):
+                    if go_golden.get(case) != expected.get(case):
                         raise RuntimeError("Go matrix differs from committed golden in " + case +
                                            "\nGOLDEN=" + json.dumps(expected.get(case), indent=2, sort_keys=True) +
-                                           "\nGO=" + json.dumps(go_result.get(case), indent=2, sort_keys=True))
+                                           "\nGO=" + json.dumps(go_golden.get(case), indent=2, sort_keys=True))
                 raise RuntimeError("Go matrix differs from committed golden")
-        cpp_result = run_all(go, args.control, work, "cpp")
-        if cpp_result != go_result:
+        cpp_raw = run_all(go, args.control, work, "cpp")
+        # Live Go and live C++ run on the same tree, so their releases must
+        # agree exactly, "+dirty" included; only the volatile fields are masked.
+        go_exact = norm_matrix(go_raw, work, "go", True)
+        cpp_exact = norm_matrix(cpp_raw, work, "cpp", True)
+        if cpp_exact != go_exact:
             for case in CASES:
-                if cpp_result[case] != go_result[case]:
-                    raise RuntimeError("C++ matrix differs from Go golden in " + case +
-                                       "\nGO=" + json.dumps(go_result[case], indent=2, sort_keys=True) +
-                                       "\nCXX=" + json.dumps(cpp_result[case], indent=2, sort_keys=True))
-            raise RuntimeError("C++ matrix differs from Go golden")
+                if cpp_exact[case] != go_exact[case]:
+                    raise RuntimeError("C++ matrix differs from live Go in " + case +
+                                       "\nGO=" + json.dumps(go_exact[case], indent=2, sort_keys=True) +
+                                       "\nCXX=" + json.dumps(cpp_exact[case], indent=2, sort_keys=True))
+            raise RuntimeError("C++ matrix differs from live Go")
         print("StateFormat.GoCppMatrix cases=5 equal=5 diff=0")
     finally:
         if args.keep:
