@@ -55,7 +55,10 @@ bool request_id(const std::string &arg) {
     return true;
 }
 
+int workspace_error_exit = 2;
+
 void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
+    workspace_error_exit = exit_code;
     const std::string invocation = ws::control::new_request_id();
     std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", std::string(op)},
         {"request", invocation}, {"invocation", invocation}, {"pid", std::to_string(::getpid())},
@@ -296,26 +299,33 @@ bool workspace_frontend(ws::control::Call &request) {
             std::string dir;
             for (std::size_t i = 0; i < args.size(); ++i) {
                 const std::string &arg = args[i];
+                if (arg == "-h" || arg == "--help") {
+                    std::fprintf(stderr, "Usage of up:\n  -dir string\n    \tdirectory for the project file's relative paths (default: the working directory)\n  -f string\n    \tproject file (default \"overlayfs-pipeline.yml\")\n  -source string\n    \trepository whose HEAD becomes the source of a new project, or fast-forwards an existing one\n");
+                    report_workspace_error("flag: help requested", 2, "up");
+                    return false;
+                }
                 auto take = [&](std::string_view flag, std::string &value) {
-                    if (arg == flag && i + 1 < args.size()) {
-                        value = args[++i];
-                        return true;
-                    }
+                    const std::string long_flag = "-" + std::string(flag);
+                    if ((arg == flag || arg == long_flag) && i + 1 < args.size()) { value = args[++i]; return true; }
                     const std::string equals = std::string(flag) + "=";
-                    if (arg.starts_with(equals)) {
-                        value = arg.substr(equals.size());
-                        return true;
-                    }
+                    const std::string long_equals = long_flag + "=";
+                    if (arg.starts_with(equals)) { value = arg.substr(equals.size()); return true; }
+                    if (arg.starts_with(long_equals)) { value = arg.substr(long_equals.size()); return true; }
                     return false;
                 };
-                (void)(take("-f", file) || take("-source", source) || take("-dir", dir));
+                if (take("-f", file) || take("-source", source) || take("-dir", dir)) continue;
+                if (arg.starts_with('-')) {
+                    const std::string message = "flag provided but not defined: " + arg;
+                    std::fprintf(stderr, "%s\nUsage of up:\n  -dir string\n    \tdirectory for the project file's relative paths (default: the working directory)\n  -f string\n    \tproject file (default \"overlayfs-pipeline.yml\")\n  -source string\n    \trepository whose HEAD becomes the source of a new project, or fast-forwards an existing one\n", message.c_str());
+                    report_workspace_error(message, 2, "up"); return false;
+                }
             }
             const auto local = [&](const std::string &path) {
                 return !dir.empty() && !path.starts_with('/') ? dir + "/" + path : path;
             };
             const int fd = ::open(local(file).c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0) {
-                report_workspace_error("client: read project file: " + std::string(std::strerror(errno)), 1);
+                report_workspace_error("client: read project file: open " + local(file) + ": " + ws::go_errno_text(errno), 1, "up");
                 return false;
             }
             request.argv = {"up", "-file-fd", "3"};
@@ -326,7 +336,7 @@ bool workspace_frontend(ws::control::Call &request) {
                 if (!tip) {
                     ::close(fd);
                     request.extra_fds.clear();
-                    report_workspace_error(tip.error().to_string(), 1);
+                    report_workspace_error("git rev-parse --verify HEAD^{commit}: exit status 128", 128, "up");
                     return false;
                 }
                 const ws::GitCaptured packed = ws::git_capture({"-C", source_dir, "pack-objects", "--stdout", "--revs", "--thin", "-q"}, *tip + "\n");
@@ -432,7 +442,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (explicit_workspace_program && !workspace_frontend(request)) {
-            return 2;
+            return workspace_error_exit;
         }
     }
     if (request.program == ws::control::Program::Workspace && !request.argv.empty() && request.argv[0] == "cache") {
