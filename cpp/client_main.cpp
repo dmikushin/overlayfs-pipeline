@@ -1700,7 +1700,10 @@ int workspace_ps_command(const std::vector<std::string> &args) {
             return 1;
         }
         if (!loaded->has_value()) {
-            report_workspace_error("runtime error: invalid memory address or nil pointer dereference", 2);
+            // Go's workspacePs dereferences the nil record here and panics
+            // (tests/GO-DEFECTS.md). R22: refuse with Go's panic exit code and
+            // a short factual message naming the missing record.
+            report_workspace_error("workspace: container " + name + ": record is missing", 2);
             return 2;
         }
         const ws::WorkspaceRecord &rec = loaded->value();
