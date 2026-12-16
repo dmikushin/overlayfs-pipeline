@@ -10,6 +10,7 @@
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
 #include "core/identity.hpp"
+#include "core/mount_worker.hpp"
 #include "core/quota.hpp"
 #include "core/path_util.hpp"
 #include "core/request_updown.hpp"
@@ -140,6 +141,9 @@ int main(int argc, char **argv) {
         }
         if (mode == "--request") {
             return ws::commands::request_main(argc, argv);
+        }
+        if (mode == "mount-worker") {
+            return ws::mount_worker_main(argc - 2, argv + 2);
         }
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
