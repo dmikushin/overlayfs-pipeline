@@ -348,18 +348,30 @@ TEST(FolderRechain, MergeTreeUnnamedFallbackMatchesGoRecording) {
     const char *prior = ::getenv("PATH");
     const std::string old_path = prior == nullptr ? "" : prior;
     ASSERT_EQ(::setenv("PATH", (bin + ":" + old_path).c_str(), 1), 0);
+    std::ifstream golden(std::string(WS_REPO) + "/tests/rechain/merge_fallback.golden");
+    ASSERT_TRUE(golden) << "Go recorder output is tracked";
+    std::vector<std::string> expected;
+    for (std::string line; std::getline(golden, line);) expected.push_back(line);
+    ASSERT_EQ(expected.size(), 3u);
     const std::string tree = git(fixture.root + "/p/canon", {"rev-parse", fixture.base + "^{tree}"});
     ASSERT_EQ(::setenv("FSREAD_TREE", tree.c_str(), 1), 0);
-    for (const auto &[which, expected] : std::vector<std::pair<std::string, std::string>>{
-             {"none", "folder f: merge-tree conflict output has no paths: stdout=\"" + tree + "\\n\" stderr=\"unnamed conflict\\n\""},
-             {"lsfail", "folder f: git ls-tree -r -z " + tree + ": exit status 7: ls failed"},
+    for (const auto &[which, golden_line] : std::vector<std::pair<std::string, std::string>>{
+             {"none", expected[1]}, {"lsfail", expected[2]},
          }) {
         ASSERT_EQ(::setenv("FSREAD_CASE", which.c_str(), 1), 0);
         const auto ran = ws::run_rechain(fixture.record, WS_FUSE_BIN, "rechain", fixture.record.git->canonical + "/objects",
                                          fixture.record.lowers, fixture.record.lowers, fixture.base);
         EXPECT_FALSE(ran) << which;
         if (!ran) {
-            EXPECT_EQ(ran.error().text, expected) << which;
+            std::string expected_error = golden_line.substr(4); // strip Go recorder's ERR prefix
+            if (which == "none") {
+                const std::string needle = "stdout=\"tree\\n\"";
+                expected_error.replace(expected_error.find(needle), needle.size(), "stdout=\"" + tree + "\\n\"");
+            } else {
+                const std::string needle = "-z tree:";
+                expected_error.replace(expected_error.find(needle), needle.size(), "-z " + tree + ":");
+            }
+            EXPECT_EQ(ran.error().text, expected_error) << which;
         }
     }
     ASSERT_EQ(::setenv("FSREAD_CASE", "marker", 1), 0);
@@ -368,6 +380,7 @@ TEST(FolderRechain, MergeTreeUnnamedFallbackMatchesGoRecording) {
     (void)ws::unmount_quiet(fixture.root + "/scratch/view");
     (void)ws::unmount_quiet(fixture.root + "/scratch/mnt");
     ASSERT_TRUE(marker) << (marker ? "" : marker.error().to_string());
+    EXPECT_EQ(expected[0], "tree|marked|<nil>");
     EXPECT_NE(marker->json.find("marked"), std::string::npos);
     ASSERT_EQ(::setenv("PATH", old_path.c_str(), 1), 0);
     ASSERT_EQ(::unsetenv("FSREAD_TREE"), 0);
