@@ -1527,8 +1527,9 @@ int serve(const ServerOptions &options) {
                     if (accept_errno == EMFILE || accept_errno == ENFILE) {
                         const auto now = std::chrono::steady_clock::now();
                         if (now - last_descriptor_log >= std::chrono::seconds(1)) {
+                            // Go's OpError around Accept4's syscall error.
                             const std::string error =
-                                "accept unix " + options.socket_path + ": " + go_errno_text(accept_errno);
+                                "accept unix " + options.socket_path + ": accept4: " + go_errno_text(accept_errno);
                             refusal_log(Level::Warn, "out of descriptors; answering with the reserved one",
                                         {Attr::str("error", error)});
                             last_descriptor_log = now;
