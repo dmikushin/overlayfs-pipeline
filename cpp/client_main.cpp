@@ -2412,7 +2412,7 @@ BridgeResult workspace_lease_now(const std::string &folder, const std::string &l
     idle_out = 0;
     if (!parsed->is_object()) {
         return bridge_error(
-            "workspace: folder " + folder + ": the lease reply: json: cannot unmarshal " + json_type_name(*parsed) +
+            "workspace: folder " + folder + ": the lease reply: json: cannot unmarshal " + json_unmarshal_kind(*parsed) +
             " into Go value of type struct { Lease struct { Idle float64 \"json:\\\"idle_seconds\\\"\" } "
             "\"json:\\\"lease\\\"\" }");
     }
@@ -2532,7 +2532,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
         return {};
     }
     if (!parsed->is_object()) {
-        return bridge_error("json: cannot unmarshal " + json_type_name(*parsed) +
+        return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*parsed) +
                             " into Go value of type struct { Folders []*engine.workspaceRunView "
                             "\"json:\\\"folders\\\"\" }");
     }
@@ -2541,7 +2541,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
         return {};
     }
     if (!list->is_array()) {
-        return bridge_error("json: cannot unmarshal " + json_type_name(*list) +
+        return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*list) +
                             " into Go struct field .folders of type []*engine.workspaceRunView");
     }
     const std::vector<ws::json::Value> &items = list->array();
@@ -2551,7 +2551,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
             continue;
         }
         if (!item.is_object()) {
-            return bridge_error("json: cannot unmarshal " + json_type_name(item) +
+            return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(item) +
                                 " into Go value of type engine.workspaceRunView");
         }
         RunView view;
@@ -2563,7 +2563,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
                 continue;
             }
             if (value->kind() != ws::json::Value::Kind::String) {
-                return bridge_error("json: cannot unmarshal " + json_type_name(*value) +
+                return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*value) +
                                     " into Go struct field " + prefix + key + " of type string");
             }
             *target = value->str();
@@ -2603,7 +2603,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
                     continue;
                 }
                 if (value->kind() != ws::json::Value::Kind::String) {
-                    return bridge_error("json: cannot unmarshal " + json_type_name(*value) + " into Go struct field " +
+                    return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*value) + " into Go struct field " +
                                         prefix + "git_store." + key + " of type string");
                 }
                 *target = value->str();
@@ -2643,9 +2643,9 @@ ws::json::Value sorted_json_object(const ws::json::Value &value) {
 }
 
 // workspaceRunDocument (workspace_bridge.go:266-330,342-376): the recorded
-// native document with the Workspace mounts appended. Part 1 builds the
-// options for the attachments, the git worktree's repository bind and the
-// read-only /git-store objects; the cache socket binds are a later step.
+// native document with the Workspace mounts appended: each attachment's bind,
+// the git worktree's repository bind and /git-store objects, and each cache's
+// read-only socket bind.
 BridgeResult workspace_run_document(const ws::WorkspaceRecord &rec, const std::string &name, std::string &out) {
     ws::json::Value doc = ws::json::Value::object({});
     if (!rec.native.empty()) {
@@ -2746,6 +2746,23 @@ BridgeResult workspace_run_document(const ws::WorkspaceRecord &rec, const std::s
             {{"ro-bind", ws::json::Value::array(
                              {ws::json::Value::string(ws::clean_path(ws::join_path(view.git_source, "objects"))),
                               ws::json::Value::string(objects)})}}));
+        options_present = true;
+    }
+
+    // Every cache's socket is bound read-only at its target; only the socket
+    // itself: the service's directory and data stay outside the container.
+    for (const ws::WorkspaceCache &cache : rec.caches) {
+        const auto sock = ws::workspace_cache_socket(cache.cache, "bridge " + name);
+        if (!sock) {
+            return bridge_error(sock.error().text.empty() ? sock.error().to_string() : sock.error().text);
+        }
+        if (*sock != cache.socket) {
+            return bridge_error("workspace: bridge " + name + ": cache " + cache.cache +
+                                " now names another socket than at up");
+        }
+        options.push_back(ws::json::Value::object(
+            {{"ro-bind", ws::json::Value::array({ws::json::Value::string(cache.socket),
+                                                  ws::json::Value::string(cache.target)})}}));
         options_present = true;
     }
 

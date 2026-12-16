@@ -12,5 +12,10 @@ namespace ws {
 std::expected<std::string, IoError> workspace_cache_path(std::string_view name);
 std::expected<std::string, IoError> workspace_cache_create(std::string_view name, std::string_view socket);
 std::expected<std::string, IoError> workspace_cache_rm(std::string_view name);
+/// workspaceCacheSocket (workspace.go:285-313): the socket recorded for cache
+/// NAME, which must still be the inode `cache create` recorded, at a path that
+/// resolves to itself, and no control socket. WHERE prefixes its refusals
+/// ("bridge NAME" for the container bridge).
+std::expected<std::string, IoError> workspace_cache_socket(std::string_view name, std::string_view where);
 
 } // namespace ws

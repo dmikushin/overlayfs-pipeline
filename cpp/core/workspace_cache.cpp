@@ -40,13 +40,18 @@ std::expected<std::string, IoError> eval_symlinks(std::string_view path) {
     return resolved;
 }
 
-std::expected<struct stat, IoError> cache_socket_stat(std::string_view socket) {
+// workspaceStatSocket (workspace.go:254-280): SOCK stat'd as a Unix socket and
+// refused when it is a control socket (by resolved path, or by device and
+// inode: a symlink, bind mount or hard link is another path to the same
+// socket). WHERE prefixes each refusal.
+std::expected<struct stat, IoError> cache_socket_stat(std::string_view socket, std::string_view where) {
+    const std::string prefix = "workspace: " + std::string(where) + ": ";
     struct stat st {};
     if (::stat(std::string(socket).c_str(), &st) != 0) {
-        return std::unexpected(IoError{errno, "workspace: cache create: socket " + std::string(socket) +
+        return std::unexpected(IoError{errno, prefix + "socket " + std::string(socket) +
                                                  " is unavailable: " + go_errno_text(errno)});
     }
-    if (!S_ISSOCK(st.st_mode)) return std::unexpected(IoError{0, "workspace: cache create: " + std::string(socket) + " is not a Unix socket"});
+    if (!S_ISSOCK(st.st_mode)) return std::unexpected(IoError{0, prefix + std::string(socket) + " is not a Unix socket"});
     auto real = eval_symlinks(socket);
     const std::string configured = sysx::get_env("BUILD_SNAPSHOTTER_CONTROL");
     for (std::string_view control : {std::string_view(configured), control::kLiveSocket}) {
@@ -55,10 +60,77 @@ std::expected<struct stat, IoError> cache_socket_stat(std::string_view socket) {
         bool same = real && other && *real == *other;
         struct stat control_st {};
         if (!same && ::stat(std::string(control).c_str(), &control_st) == 0) same = st.st_dev == control_st.st_dev && st.st_ino == control_st.st_ino;
-        if (same) return std::unexpected(IoError{0, "workspace: cache create: " + std::string(socket) +
+        if (same) return std::unexpected(IoError{0, prefix + std::string(socket) +
             " is the storage service's control socket " + std::string(control) + "; a cache must be a separate service's socket"});
     }
     return st;
+}
+
+std::string json_kind_name(const json::Value &value) {
+    switch (value.kind()) {
+    case json::Value::Kind::Null: return "null";
+    case json::Value::Kind::Bool: return "bool";
+    case json::Value::Kind::Int: return "number";
+    case json::Value::Kind::String: return "string";
+    case json::Value::Kind::Array: return "array";
+    case json::Value::Kind::Object: return "object";
+    }
+    return "null";
+}
+
+bool json_u64_value(const json::Value &value, uint64_t &out) {
+    if (value.kind() != json::Value::Kind::Int) return false;
+    const std::string &text = value.number_text();
+    if (text.empty() || text.front() == '-' || text.find_first_of(".eE") != std::string::npos) return false;
+    errno = 0;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(text.c_str(), &end, 10);
+    if (errno != 0 || end == nullptr || *end != '\0') return false;
+    out = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+struct CacheRecordFields {
+    std::string name;
+    std::string socket;
+    uint64_t inode[2] = {0, 0};
+};
+
+// The workspaceCacheRecord decode of workspaceCacheSocket (workspace.go:90-94,
+// 297-300): encoding/json's field rules, unknown keys ignored.
+std::expected<CacheRecordFields, std::string> decode_cache_record(const std::string &data) {
+    auto parsed = json::parse(data);
+    if (!parsed) return std::unexpected(parsed.error());
+    CacheRecordFields rec;
+    if (parsed->is_null()) return rec;
+    if (!parsed->is_object()) {
+        return std::unexpected("json: cannot unmarshal " + json_kind_name(*parsed) +
+                               " into Go value of type engine.workspaceCacheRecord");
+    }
+    for (const auto &[key, target] : {std::pair{"name", &rec.name}, std::pair{"socket", &rec.socket}}) {
+        const json::Value *value = parsed->field(key);
+        if (value == nullptr || value->is_null()) continue;
+        if (value->kind() != json::Value::Kind::String) {
+            return std::unexpected("json: cannot unmarshal " + json_kind_name(*value) +
+                                   " into Go struct field workspaceCacheRecord." + key + " of type string");
+        }
+        *target = value->str();
+    }
+    if (const json::Value *inode = parsed->field("inode"); inode != nullptr && !inode->is_null()) {
+        if (!inode->is_array()) {
+            return std::unexpected("json: cannot unmarshal " + json_kind_name(*inode) +
+                                   " into Go struct field workspaceCacheRecord.inode of type [2]uint64");
+        }
+        const std::vector<json::Value> &items = inode->array();
+        for (std::size_t index = 0; index < items.size() && index < 2; ++index) {
+            if (items[index].is_null()) continue;
+            if (!json_u64_value(items[index], rec.inode[index])) {
+                return std::unexpected("json: cannot unmarshal " + json_kind_name(items[index]) +
+                                       " into Go struct field workspaceCacheRecord.inode of type uint64");
+            }
+        }
+    }
+    return rec;
 }
 
 } // namespace
@@ -81,7 +153,7 @@ std::expected<std::string, IoError> workspace_cache_create(std::string_view name
     if (!folder_id_ok(name)) return std::unexpected(IoError{0, "workspace: cache name " + go_quote(name) + " must match " + std::string(kFolderIdPattern)});
     auto path = workspace_cache_path(name);
     if (!path) return std::unexpected(path.error());
-    auto st = cache_socket_stat(socket);
+    auto st = cache_socket_stat(socket, "cache create");
     if (!st) return std::unexpected(st.error());
     auto resolved = eval_symlinks(socket);
     if (!resolved) return std::unexpected(resolved.error());
@@ -107,6 +179,47 @@ std::expected<std::string, IoError> workspace_cache_rm(std::string_view name) {
         return std::unexpected(IoError{errno, go_path_error("remove", *path, errno)});
     }
     return "cache " + std::string(name) + " removed\n";
+}
+
+std::expected<std::string, IoError> workspace_cache_socket(std::string_view name, std::string_view where) {
+    auto path = workspace_cache_path(name);
+    if (!path) return std::unexpected(path.error());
+    const std::string prefix = "workspace: " + std::string(where) + ": cache " + std::string(name);
+    const int fd = ::open(path->c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return std::unexpected(IoError{errno, prefix + " does not exist (workspace cache create)"});
+        }
+        return std::unexpected(IoError{errno, go_path_error("open", *path, errno)});
+    }
+    std::string data;
+    char buffer[4096];
+    for (;;) {
+        const ssize_t n = ::read(fd, buffer, sizeof buffer);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            (void)::close(fd);
+            return std::unexpected(IoError{err, go_path_error("read", *path, err)});
+        }
+        if (n == 0) break;
+        data.append(buffer, static_cast<std::size_t>(n));
+    }
+    (void)::close(fd);
+    auto record = decode_cache_record(data);
+    if (!record) {
+        return std::unexpected(IoError{0, prefix + ": parse " + *path + ": " + record.error()});
+    }
+    auto st = cache_socket_stat(record->socket, std::string(where) + ": cache " + std::string(name));
+    if (!st) return std::unexpected(st.error());
+    auto resolved = eval_symlinks(record->socket);
+    const std::string target = resolved ? *resolved : record->socket;
+    if (target != record->socket || static_cast<uint64_t>(st->st_dev) != record->inode[0] ||
+        static_cast<uint64_t>(st->st_ino) != record->inode[1]) {
+        return std::unexpected(IoError{0, prefix + ": " + record->socket +
+            " is no longer the socket recorded by cache create; create the cache again"});
+    }
+    return record->socket;
 }
 
 } // namespace ws

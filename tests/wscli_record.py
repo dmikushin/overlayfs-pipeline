@@ -411,6 +411,23 @@ CASES = [
     ("rc-lease-refused", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-lease-bad-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-lease-unlease-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 11 (tests/WSCRC-PLAN.md): the full run document: overlay and
+    # multiple git attachments, the git worktree selection and its refusals,
+    # the cache socket ro-binds and caches' refusals, and the folder ls reply
+    # refusals.
+    ("rc-overlay-only", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-git-beside-overlay", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-multi-git", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-worktree-none", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-mount", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-unleased", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-repo-mount", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-overlap", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cache-bind", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cache-missing", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cache-changed", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ls-bad-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ls-non-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -564,14 +581,14 @@ def write_rc_record(case_root, uid=None, native=None, attachments=None, caches=N
         stream.write("\n")
 
 
-def rc_setup(has_record=True, uid=None, native=None, attachments=None, go_marker=True,
+def rc_setup(has_record=True, uid=None, native=None, attachments=None, caches=None, go_marker=True,
              bwrap_exit=0, control_socket=None, wait_marker=False, extra=None):
     def setup(case_root, root, repo):
         marker_path = os.path.join(case_root, "tmp", "renewed") if wait_marker else None
         install_bwrap(case_root, bwrap_exit, marker_path)
         if has_record:
             write_rc_record(case_root, uid=uid, native=native, attachments=attachments,
-                            control_socket=control_socket)
+                            caches=caches, control_socket=control_socket)
         if go_marker:
             runtime = os.path.join(case_root, "run", "overlayfs-workspace")
             os.makedirs(runtime, exist_ok=True)
@@ -603,6 +620,54 @@ def rc_script():
 def rc_control_setup(case_root, root, repo):
     rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
              control_socket=os.path.join(root, "rc-control-socket.sock"))(case_root, root, repo)
+
+
+def rc_view(fid, mount, lease=None, repo=None, repo_mount=None, git_store=None):
+    view = {"id": fid, "mount": mount,
+            "lease": {"pid": "@PEER_PID@", "live": True} if lease is None else lease}
+    if repo is not None:
+        view["repo"] = repo
+    if repo_mount is not None:
+        view["repo_mount"] = repo_mount
+    if git_store is not None:
+        view["git_store"] = git_store
+    return view
+
+
+def rc_views_script(views, ls_stdout=None, unlease_stdout=""):
+    return [
+        {"prefix": ["folder", "-op", "lease"],
+         "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+        {"argv": ["folder", "-op", "ls", "-json"],
+         "stdout": json.dumps({"folders": views}) if ls_stdout is None else ls_stdout},
+        {"prefix": ["folder", "-op", "unlease"], "stdout": unlease_stdout},
+    ]
+
+
+RC_STORE = {"source": "/srv/canon", "target": "/git-store"}
+RC_CACHE = [{"cache": "k", "target": "/c"}]
+
+
+def rc_cache_socket(case_root, inode_delta=0):
+    path = os.path.join(case_root, "cache.sock")
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind(path)
+    sock.close()
+    st = os.stat(path)
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "caches")
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "k.json"), "w", encoding="utf-8") as stream:
+        json.dump({"name": "k", "socket": path, "inode": [st.st_dev, st.st_ino + inode_delta]}, stream)
+        stream.write("\n")
+
+
+def rc_cache_setup(inode_delta=0):
+    def setup(case_root, root, repo):
+        socket_path = os.path.join(case_root, "cache.sock")
+        rc_setup(native={"options": [{"proc": ["/proc"]}]}, attachments=[],
+                 caches=[{"cache": "k", "target": "/c", "socket": socket_path}])(case_root, root, repo)
+        rc_cache_socket(case_root, inode_delta)
+    return setup
 
 
 def logs_setup(units=(), records=(), log=None, log_name="c1", extra=None):
@@ -1419,6 +1484,60 @@ CASE_CONFIG = {
             {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
             {"prefix": ["folder", "-op", "unlease"], "drop": True},
         ]},
+    "rc-overlay-only": {
+        "setup": rc_setup(native={"options": [{"proc": ["/proc"]}]},
+                          attachments=[{"kind": "overlay", "git": "o", "target": "/o", "folder": "folder-1"}]),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/o")])},
+    "rc-git-beside-overlay": {
+        "setup": rc_setup(native={"options": [{"proc": ["/proc"]}]},
+                          attachments=[{"kind": "git", "git": "g", "target": "/a", "folder": "folder-1"},
+                                       {"kind": "overlay", "git": "o", "target": "/o", "folder": "folder-2"}]),
+        "script": rc_views_script([
+            rc_view("folder-1", "/mnt/g", repo="/srv/store/root", repo_mount="/srv/store", git_store=RC_STORE),
+            rc_view("folder-2", "/mnt/o")])},
+    "rc-multi-git": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/b"]}]},
+                          attachments=[{"git": "g1", "target": "/a", "folder": "folder-1"},
+                                       {"git": "g2", "target": "/b", "folder": "folder-2"}]),
+        "script": rc_views_script([
+            rc_view("folder-1", "/mnt/g1", repo="/srv/canon/r1.git", repo_mount="/mnt/r1", git_store=RC_STORE),
+            rc_view("folder-2", "/mnt/g2", repo="/srv/canon/r2.git", repo_mount="/mnt/r2", git_store=RC_STORE)])},
+    "rc-worktree-none": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/elsewhere"]}]},
+                          attachments=[{"git": "g1", "target": "/a", "folder": "folder-1"},
+                                       {"git": "g2", "target": "/b", "folder": "folder-2"}]),
+        "script": rc_views_script([
+            rc_view("folder-1", "/mnt/g1", repo="/srv/canon/r1.git", repo_mount="/mnt/r1", git_store=RC_STORE),
+            rc_view("folder-2", "/mnt/g2", repo="/srv/canon/r2.git", repo_mount="/mnt/r2", git_store=RC_STORE)])},
+    "rc-no-mount": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "")])},
+    "rc-unleased": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/upper", lease={"pid": 1, "live": False})])},
+    "rc-no-repo-mount": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/upper", repo="/srv/canon/repo.git",
+                                           repo_mount="", git_store=RC_STORE)])},
+    "rc-overlap": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/upper", repo="/work/sub",
+                                           repo_mount="/mnt/repo", git_store=RC_STORE)])},
+    "rc-cache-bind": {
+        "setup": rc_cache_setup(),
+        "script": rc_views_script([])},
+    "rc-cache-missing": {
+        "setup": rc_setup(native={"options": [{"proc": ["/proc"]}]}, attachments=[], caches=RC_CACHE),
+        "script": rc_views_script([])},
+    "rc-cache-changed": {
+        "setup": rc_cache_setup(inode_delta=1),
+        "script": rc_views_script([])},
+    "rc-ls-bad-json": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout="{")},
+    "rc-ls-non-json": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout="[]")},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
