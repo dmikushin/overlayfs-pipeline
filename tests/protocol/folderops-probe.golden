@@ -393,6 +393,90 @@ state/folders/
 state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
 state/format_version 1
 
+[create-pathless]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="project p declares no path: a folder stands on its source snapshots" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="project p declares no path: a folder stands on its source snapshots" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"project p declares no path: a folder stands on its source snapshots","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[create-missing-project]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="project missing does not exist on this service" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="project missing does not exist on this service" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"project missing does not exist on this service","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[create-bad-id]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder id \\"Bad_Name\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder id \\"Bad_Name\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder id \\"Bad_Name\\" must match ^[a-z0-9][a-z0-9-]{0,47}$","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[create-exists]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased exists" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder leased exists" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased exists","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[create-lock-busy]
+exit=75
+stdout=''
+stderr='time=<t> level=ERROR msg="lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 1s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
 [recover-sock]
 exit=1
 stdout=''

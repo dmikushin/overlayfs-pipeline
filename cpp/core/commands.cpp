@@ -5711,34 +5711,46 @@ int dispatch_main(int argc, char **argv) {
                 code = command_usage_error("folder", "folder lease " + (id == folder.values.end() ? "" : id->second) + " needs -pid");
             } else if (op->second == "create") {
                 const std::string project = folder.values.contains("project") ? folder.values.at("project") : "";
-                {
-                    // folderCreate loads the project before it chooses or validates
-                    // the folder id, so a broken project wins over a bad id.
-                    auto loaded = ws::load_project(project_config_of(*cfg), project);
-                    if (!loaded && !ws::project_name_ok(project)) {
-                        // loadProject returns its name-rule refusal as usageError.
-                        code = command_usage_error("folder", loaded.error().text);
-                    } else if (!loaded) {
-                        code = fail_with(loaded.error().text);
-                    } else if (loaded->file.path.empty()) {
-                        code = command_usage_error("folder", "project " + project +
-                                                             " declares no path: a folder stands on its source snapshots");
-                    } else if (id->second.empty()) {
-                        // Go generates <project>-<8 hex> here; the create body is a later slice.
-                        code = fail_with("folder create not implemented");
-                    } else if (!folder_id_ok(id->second)) {
-                        code = command_usage_error("folder", "folder id \"" + id->second + "\" must match ^[a-z0-9][a-z0-9-]{0,47}$");
-                    } else {
-                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-                    struct stat info {};
-                    if (::stat(folder_record_file(layout, id->second).c_str(), &info) == 0) {
-                        code = command_usage_error("folder", "folder " + id->second + " exists");
-                    } else if (errno != ENOENT) {
-                        code = fail_with("folder: stat " + folder_record_file(layout, id->second) + ": " + std::strerror(errno));
-                    } else {
-                        code = fail_with("folder create not implemented");
-                    }
-                    }
+                // folderCreate loads the project before it chooses or validates
+                // the folder id, so a broken project wins over a bad id.
+                auto loaded = ws::load_project(project_config_of(*cfg), project);
+                if (!loaded && !ws::project_name_ok(project)) {
+                    // loadProject returns its name-rule refusal as usageError.
+                    code = command_usage_error("folder", loaded.error().text);
+                } else if (!loaded) {
+                    code = fail_with(loaded.error().text);
+                } else if (loaded->file.path.empty()) {
+                    code = command_usage_error("folder", "project " + project +
+                                                         " declares no path: a folder stands on its source snapshots");
+                } else {
+                    // folder.go:645-661: id choice and rule, linger, the folder
+                    // lock, then the existing-record refusal. Everything after
+                    // the lock is the next slice.
+                    code = [&]() -> int {
+                        std::string created = id->second;
+                        if (created.empty()) {
+                            auto token = ws::random_hex(4);
+                            if (!token) return fail_with(token.error().text);
+                            created = project + "-" + *token;
+                        }
+                        if (!folder_id_ok(created)) {
+                            return command_usage_error("folder", "folder id \"" + created +
+                                                                    "\" must match ^[a-z0-9][a-z0-9-]{0,47}$");
+                        }
+                        if (auto lingered = ws::check_linger(); !lingered) {
+                            return fail_with(lingered.error().text);
+                        }
+                        const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                        auto held = lock_folder(layout, created, std::chrono::seconds{cfg->lock_timeout_seconds});
+                        if (!held) return folder_lock_failure(held.error());
+                        struct stat info {};
+                        // Go's os.Stat checks only err == nil: any other stat
+                        // error is treated as no record and create continues.
+                        if (::stat(folder_record_file(layout, created).c_str(), &info) == 0) {
+                            return command_usage_error("folder", "folder " + created + " exists");
+                        }
+                        return fail_with("folder create not implemented");
+                    }();
                 }
             } else if (op->second == "lease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};

@@ -1593,24 +1593,29 @@ std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std:
     return {};
 }
 
-namespace {
-
 std::expected<void, IoError> check_linger() {
     const uid_t uid = ::geteuid();
+    errno = 0;
     const passwd *pw = ::getpwuid(uid);
     if (pw == nullptr || pw->pw_name == nullptr) {
-        return std::unexpected(fail(errno == 0 ? ENOENT : errno, "folder: look up the service user (uid " +
-                                                                      std::to_string(uid) + ") failed"));
+        return std::unexpected(fail(errno == 0 ? ENOENT : errno,
+                                    "folder: look up the service user (uid " + std::to_string(uid) +
+                                        "): user: unknown userid " + std::to_string(uid)));
     }
     const std::string path = std::string("/var/lib/systemd/linger/") + pw->pw_name;
-    if (!exists_stat(path)) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        const int err = errno;
         return std::unexpected(fail(
-            ENOENT, "folder: the service user " + std::string(pw->pw_name) +
-                        " does not linger: its systemd user manager, which runs the folder units, stops with its last session; the operator runs `loginctl enable-linger " +
-                        pw->pw_name + "` (deploy/provision.sh does)"));
+            err, "folder: the service user " + std::string(pw->pw_name) + " does not linger (stat " + path + ": " +
+                     go_errno_text(err) +
+                     "): its systemd user manager, which runs the folder units, stops with its last session; the operator runs `loginctl enable-linger " +
+                     pw->pw_name + "` (deploy/provision.sh does)"));
     }
     return {};
 }
+
+namespace {
 
 FolderMountRequest mount_request_of(const FolderRecord &record) {
     FolderMountRequest request;

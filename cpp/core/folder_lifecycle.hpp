@@ -45,6 +45,11 @@ inline constexpr std::string_view kFolderIdPattern = "^[a-z0-9][a-z0-9-]{0,47}$"
 /// folder.go folderID. Empty is false.
 bool folder_id_ok(std::string_view id);
 
+/// checkLinger (folder.go:954): the service user's systemd user manager must
+/// linger, or the folder units stop with its last session. The refusal is
+/// Go's text, including os.Stat's error for the linger file.
+std::expected<void, IoError> check_linger();
+
 std::string folder_record_file(const Layout &layout, std::string_view id);
 std::string folder_lock_path(const Layout &layout, std::string_view id);
 std::string folder_job_lock_path(const Layout &layout, std::string_view id);
