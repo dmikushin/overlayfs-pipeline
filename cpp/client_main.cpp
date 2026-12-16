@@ -189,6 +189,10 @@ bool workspace_frontend(ws::control::Call &request) {
                     file = args[i + 1];
                     break;
                 }
+                if (args[i].starts_with("-f=")) {
+                    file = args[i].substr(3);
+                    break;
+                }
             }
             const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0) {

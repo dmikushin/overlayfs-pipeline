@@ -124,5 +124,11 @@
     "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\"]}\n",
     "stderr": "",
     "stdout": ""
+  },
+  "up-file-equals": {
+    "exit": 0,
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\"]}\n",
+    "stderr": "",
+    "stdout": ""
   }
 }

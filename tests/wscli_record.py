@@ -39,6 +39,7 @@ CASES = [
     ("folder-release", ["folder", "release", "folder-123"]),
     ("folder-status", ["folder", "status", "folder-123"]),
     ("up-file", ["up", "-f", "project.yml"]),
+    ("up-file-equals", ["up", "-f=project.yml"]),
 ]
 
 
