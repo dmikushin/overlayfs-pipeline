@@ -91,6 +91,10 @@ struct EngineConfig {
     int64_t readonly_plugin_timeout_seconds = 0;
     int maintenance_interval_seconds = 0;
     int sweep_timeout_seconds = 0;
+    /// restore_timeout_seconds (Go's Config RestoreTimeoutSeconds, 0: 1800):
+    /// seconds one project's restore (its seed) may run after a store loss
+    /// before it is killed and retried later.
+    int64_t restore_timeout_seconds = 0;
     std::vector<std::string> protect;
     int max_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
@@ -210,6 +214,38 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
 /// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
 /// Go's auditLogger; the daemon log is written to stderr alongside it.
 void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, ws::SnapshotStore *store = nullptr);
+
+// --- the runtime gate (storeloss.go runtimeGate / gateReason / startRestore) --
+//
+// R7: a project's restore series lives in the daemon; a gated request to a
+// project whose restore runs or failed is refused with 75 before anything of
+// it runs. A missing generation starts a restore (`restore-runtime` under a
+// request supervisor) when the project's restart policy restores it. These
+// carry Go's state machine; restore-runtime's own body is a later slice.
+
+/// Go's gatedRequest + flagValue: the project a gated request names (the
+/// `-project` of a `generation` request or of `folder -op create`), or "".
+std::string gated_project(const std::vector<std::string> &argv);
+
+/// Go's runtimeGate: what refuses a gated request to NAME now ("") or "". The
+/// restored series is started when the project's generation is missing.
+std::string runtime_gate(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit);
+
+/// Go's takeOverRestore / releaseTakeOver: an operator's up for NAME cancels
+/// and waits for a running restore of it; no restore of it starts until
+/// release_take_over.
+void take_over_restore(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit);
+void release_take_over(const EngineConfig &cfg, std::string_view name);
+
+/// Go's recheckAfterUp: after a successful up, a failed restore series whose
+/// runtime is now complete is forgotten and shown "up" "brought back by up".
+void recheck_after_up(const EngineConfig &cfg, AuditRecordSink *audit);
+
+/// Go's restorer.self: the executable the daemon runs its restore under.
+void set_restore_self(std::string_view self);
+/// Cancel and wait for every restore worker at daemon shutdown (Go's ctx ends
+/// the restores before the audit session closes).
+void stop_restore_workers();
 
 /// The pass the daemon runs: at the start attempt and every reap interval,
 /// until PANIC returns (the server's stop pipe). It runs one pass at once,

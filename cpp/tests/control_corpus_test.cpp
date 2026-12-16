@@ -7,6 +7,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_server.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
 
@@ -1086,8 +1087,8 @@ TEST(RequestUpDown, StrictMountOwnersMatchesGoRecordedProjectAndCopy) {
         char copied[64]{};
         ASSERT_EQ(::read(fds[3], copied, sizeof copied), static_cast<ssize_t>(body.size()));
         ::close(fds[3]);
-        got += "body=" + ws::control::go_quote(body) + " project=" + ws::control::go_quote(checked.project) +
-               " copied=" + ws::control::go_quote(std::string_view(copied, body.size())) + "\n";
+        got += "body=" + ws::go_quote(body) + " project=" + ws::go_quote(checked.project) +
+               " copied=" + ws::go_quote(std::string_view(copied, body.size())) + "\n";
     }
     EXPECT_EQ(got, expected);
 }

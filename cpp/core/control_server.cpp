@@ -52,6 +52,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <algorithm>
 #include <future>
 #include <map>
 #include <mutex>
@@ -973,7 +974,8 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
 }
 
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
-                       const StartGate &start_gate, SnapshotReaper *reaper) {
+                       const StartGate &start_gate, SnapshotReaper *reaper, AuditRecordSink *daemon_audit,
+                       const commands::EngineConfig *serving) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -1078,35 +1080,6 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         reply_refused(kExitUsage, why, {});
         return;
     }
-    // daemon.go:1228-1249: the daemon owns an up's first project-file read,
-    // so oversize, idle and I/O refusals are reply errors and the child has no
-    // client stderr. It replaces fd 3 with a seekable identical copy; YAML
-    // errors deliberately remain for the child to report.
-    if (!options.config_path.empty()) {
-        auto config = commands::load_config(options.config_path);
-        if (config) {
-            const request::UpPrecheck precheck = request::precheck_up(*config, read.request.argv, read.fds);
-            if (!precheck.error.empty()) {
-                // Go reports this daemon-side refusal through the request's
-                // client logger before its reply, so reproduce the banner and
-                // final slog record rather than returning silently.
-                const std::string invocation = control::new_request_id();
-                if (!read.request.quiet) {
-                    const std::string banner = std::string(kProgramName) + ": request " + request_id +
-                                               " (explain: " + std::string(kProgramName) + " explain " + request_id + ")\n";
-                    (void)::write(read.fds[2], banner.data(), banner.size());
-                }
-                const std::string record = "time=" + ws::utc_rfc3339(ws::sysx::realtime_clock().sec) +
-                                           " level=ERROR msg=" + ws::go_quote(precheck.error) +
-                                           " component=" + std::string(kProgramName) + " op=up request=" + request_id +
-                                           " invocation=" + invocation + " pid=" + std::to_string(ws::sysx::get_pid()) +
-                                           " exit=" + std::to_string(precheck.exit) + "\n";
-                (void)::write(read.fds[2], record.data(), record.size());
-                reply_refused(precheck.exit, precheck.error, {});
-                return;
-            }
-        }
-    }
     // The document this daemon was given does not load (Go's config loader
     // refuses it in every request). The request still runs, as it does in Go:
     // the child reads the document, finds it refused, writes the loader's
@@ -1130,37 +1103,38 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         slot.release();
         reply(std::move(body));
     };
-    Spawned child = spawn_request(options, peer, request_id, read.request, read.fds, kStubExit);
-    close_fds(read.fds);
-    if (child.pid < 0) {
-        // The child never started, so no "client request started" record.
-        reply_admitted(Reply{kExitFailure, child.error, {}, {}});
-        return;
-    }
-    // daemon.go:1279. The message is: one process now serves the request.
-    log.info("client request started",
-             {Attr::argv("argv", read.request.argv), Attr::integer("child", child.pid)});
+    // daemon.go runRequest: the client sends nothing after its request, so it
+    // is watched from here on; its hang-up also ends a request still in its
+    // runtime gate. One watcher and one killer serve the whole request.
     int hangup[2] = {-1, -1};
     if (::pipe2(hangup, O_CLOEXEC) != 0) {
-        signal_group(child.pid, SIGKILL);
-        int status = 0;
-        ::waitpid(child.pid, &status, 0);
-        untrack_child(child.pid);
         reply_admitted(Reply{kExitFailure, "pipe: " + go_errno_text(errno), {}, {}});
         return;
     }
+    std::atomic<bool> replied{false};
+    std::atomic<bool> client_hung{false};
+    std::atomic<int> child_pid{-1};
+    struct GateNotify {
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+    auto gate_notify = std::make_shared<GateNotify>();
     std::thread killer([&] {
         char byte = 0;
         const ssize_t n = ::read(hangup[0], &byte, 1);
         // 'h' is the client's hang-up. 'd' is the handler, after waitpid, so a
         // child that already exited is not signalled.
         if (n > 0 && byte == 'h') {
-            terminate_group(child.pid, options.cleanup_timeout_seconds);
+            client_hung.store(true);
+            gate_notify->cv.notify_all();
+            const int pid = child_pid.load();
+            if (pid > 0) {
+                terminate_group(pid, options.cleanup_timeout_seconds);
+            }
         }
     });
     // The watcher stops only when the reply closes the connection, so joining
     // it is the sign that the client has had the whole reply.
-    std::atomic<bool> replied{false};
     std::thread watcher([&] {
         char byte = 0;
         for (;;) {
@@ -1178,6 +1152,167 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
         }
     });
+    struct IoJoin {
+        int *hangup;
+        std::atomic<bool> *replied;
+        std::thread *watcher;
+        std::thread *killer;
+        int fd;
+        ~IoJoin() {
+            const char done = 'd';
+            const ssize_t woke = ::write(hangup[1], &done, 1);
+            (void)woke;
+            if (watcher->joinable()) {
+                replied->store(true);
+                ::shutdown(fd, SHUT_RDWR);
+                watcher->join();
+            }
+            if (killer->joinable()) {
+                killer->join();
+            }
+            ::close(hangup[0]);
+            ::close(hangup[1]);
+        }
+    } io_join{hangup, &replied, &watcher, &killer, fd};
+    // Go's daemon serves from the document it loaded at its start
+    // (daemon.go's cfg); the request child reloads the path itself.
+    const commands::EngineConfig *loaded_config = serving;
+    // R7: while a project's lost store is being re-seeded (or its re-seed
+    // failed), every gated request to it (generation, folder -op create) is
+    // refused here, before anything of it runs (daemon.go runRequest).
+    if (loaded_config && !read.request.argv.empty()) {
+        const std::string gated_name = commands::gated_project(read.request.argv);
+        if (!gated_name.empty()) {
+            struct GateState {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool done = false;
+                std::string reason;
+            };
+            auto gate = std::make_shared<GateState>();
+            commands::EngineConfig gate_cfg = *loaded_config;
+            const std::string gate_name = gated_name;
+            const std::vector<std::string> gate_argv = read.request.argv;
+            std::thread gate_thread([gate, gate_cfg = std::move(gate_cfg), gate_name, daemon_audit]() mutable {
+                std::string reason = commands::runtime_gate(gate_cfg, gate_name, daemon_audit);
+                {
+                    std::lock_guard lock(gate->mu);
+                    gate->reason = std::move(reason);
+                    gate->done = true;
+                }
+                gate->cv.notify_all();
+            });
+            std::string reason;
+            bool hung_during_gate = false;
+            bool abandoned = false;
+            {
+                std::unique_lock lock(gate->mu);
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(options.request_timeout_seconds);
+                for (;;) {
+                    if (gate->done) {
+                        reason = gate->reason;
+                        break;
+                    }
+                    if (client_hung.load()) {
+                        hung_during_gate = true;
+                        break;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) {
+                        gate->cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return gate->done; });
+                        if (gate->done) {
+                            reason = gate->reason;
+                        } else {
+                            reason = "runtime gate of project " + gate_name + " did not finish within " +
+                                     std::to_string(options.request_timeout_seconds) +
+                                     "s (request_timeout_seconds); nothing was built";
+                            abandoned = true;
+                        }
+                        break;
+                    }
+                    gate->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(50)));
+                }
+            }
+            if (hung_during_gate) {
+                log.warn("client hung up during its runtime gate",
+                         {Attr::argv("argv", gate_argv), Attr::str("project", gate_name)});
+                gate_thread.detach();
+                return;
+            }
+            if (abandoned) {
+                log.warn("runtime gate abandoned at its deadline",
+                         {Attr::argv("argv", gate_argv), Attr::str("project", gate_name)});
+                gate_thread.detach();
+            } else {
+                gate_thread.join();
+            }
+            if (!reason.empty()) {
+                log.warn("client request refused: store lost",
+                         {Attr::argv("argv", gate_argv), Attr::str("project", gate_name)});
+                reply_refused(kExitTempfail, reason, {});
+                return;
+            }
+        }
+    }
+    std::optional<commands::EngineConfig> takeover_cfg;
+    std::string takeover_name;
+    struct TakeOverRelease {
+        std::optional<commands::EngineConfig> *cfg;
+        std::string *name;
+        ~TakeOverRelease() {
+            if (cfg != nullptr && cfg->has_value() && name != nullptr && !name->empty()) {
+                commands::release_take_over(**cfg, *name);
+            }
+        }
+    } takeover_release{&takeover_cfg, &takeover_name};
+    // daemon.go:1228-1249: the daemon owns an up's first project-file read,
+    // so oversize, idle and I/O refusals are reply errors and the child has no
+    // client stderr. It replaces fd 3 with a seekable identical copy; YAML
+    // errors deliberately remain for the child to report.
+    if (loaded_config) {
+        const request::UpPrecheck precheck = request::precheck_up(*loaded_config, read.request.argv, read.fds);
+        if (!precheck.error.empty()) {
+            // Go reports this daemon-side refusal through the request's
+            // client logger before its reply, so reproduce the banner and
+            // final slog record rather than returning silently.
+            const std::string invocation = control::new_request_id();
+            if (!read.request.quiet) {
+                const std::string banner = std::string(kProgramName) + ": request " + request_id +
+                                           " (explain: " + std::string(kProgramName) + " explain " + request_id + ")\n";
+                (void)::write(read.fds[2], banner.data(), banner.size());
+            }
+            const std::string record = "time=" + ws::utc_rfc3339(ws::sysx::realtime_clock().sec) +
+                                       " level=ERROR msg=" + ws::go_quote(precheck.error) +
+                                       " component=" + std::string(kProgramName) + " op=up request=" + request_id +
+                                       " invocation=" + invocation + " pid=" + std::to_string(ws::sysx::get_pid()) +
+                                       " exit=" + std::to_string(precheck.exit) + "\n";
+            (void)::write(read.fds[2], record.data(), record.size());
+            reply_refused(precheck.exit, precheck.error, {});
+            return;
+        }
+        // R7: an operator's up takes over the project's restore.
+        if (!read.request.argv.empty() && read.request.argv[0] == "up" && read.fds.size() > 3 &&
+            !precheck.project.empty()) {
+            commands::take_over_restore(*loaded_config, precheck.project, daemon_audit);
+            takeover_cfg = *loaded_config;
+            takeover_name = precheck.project;
+        }
+    }
+    Spawned child = spawn_request(options, peer, request_id, read.request, read.fds, kStubExit);
+    close_fds(read.fds);
+    if (child.pid < 0) {
+        // The child never started, so no "client request started" record.
+        reply_admitted(Reply{kExitFailure, child.error, {}, {}});
+        return;
+    }
+    child_pid.store(child.pid);
+    if (client_hung.load()) {
+        terminate_group(child.pid, options.cleanup_timeout_seconds);
+    }
+    // daemon.go:1279. The message is: one process now serves the request.
+    log.info("client request started",
+             {Attr::argv("argv", read.request.argv), Attr::integer("child", child.pid)});
     // daemon.go reads one 16-byte report, rather than to EOF: this command
     // status is the request completion boundary even while PID 1 reaps its
     // namespace's remaining descendants.
@@ -1208,11 +1343,11 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
                   Attr::integer("exit", code), Attr::integer("bound_s", options.request_timeout_seconds)});
         reap_supervisor_later(child.pid);
     }
-    // Wake the killer if the client is still connected, so it does not sit in read.
-    const char done = 'd';
-    const ssize_t woke = ::write(hangup[1], &done, 1);
-    (void)woke;
-    killer.join();
+    if (loaded_config && !read.request.argv.empty() && read.request.argv[0] == "up" && code == 0) {
+        // An operator's up may have re-seeded a project whose automatic
+        // re-seed failed: its gate goes once its generation exists (R7).
+        commands::recheck_after_up(*loaded_config, daemon_audit);
+    }
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
               Attr::str("supervisor_signal", supervisor_signal)});
@@ -1226,12 +1361,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     if (reaper != nullptr) {
         reaper->trigger();
     }
-    // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
     replied.store(true);
-    ::shutdown(fd, SHUT_RDWR);
-    watcher.join();
-    ::close(hangup[0]);
-    ::close(hangup[1]);
 }
 
 int listen_socket(const std::string &path, std::string &error) {
@@ -1352,6 +1482,15 @@ int serve(const ServerOptions &options) {
     g_stop_pipe.store(pipes[1], std::memory_order_release);
     const std::string daemon_invocation = new_short_id();
     set_daemon_log_identity(daemon_invocation, sysx::get_pid());
+    {
+        // Go's os.Executable: the executable restores are started under
+        // (restorer.self, set by daemon.go startAttempt).
+        char self_buf[4096];
+        const ssize_t n = ::readlink("/proc/self/exe", self_buf, sizeof self_buf - 1);
+        if (n > 0) {
+            commands::set_restore_self(std::string_view(self_buf, static_cast<std::size_t>(n)));
+        }
+    }
     struct ClearDaemonLogIdentity {
         ~ClearDaemonLogIdentity() { clear_daemon_log_identity(); }
     } clear_daemon_log_identity;
@@ -2289,7 +2428,8 @@ int serve(const ServerOptions &options) {
             try {
                 std::lock_guard lock(threads_mu);
                 threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                    handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get());
+                    handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get(),
+                                      session.get(), serving_config ? &*serving_config : nullptr);
                     // Removed from the stop list before close, so stop() cannot
                     // shut down an fd number a new connection already holds.
                     {
@@ -2375,6 +2515,9 @@ int serve(const ServerOptions &options) {
         (void)reaper.release();
     }
     recovery.reset();
+    // Go's daemon context ends the restore goroutines before its audit session
+    // closes; cancel and wait for every restore worker here.
+    commands::stop_restore_workers();
     if (rc == 0) {
         log_stopped(daemon_invocation);
     } else {

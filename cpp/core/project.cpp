@@ -1443,4 +1443,11 @@ std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, st
     return out;
 }
 
+std::expected<void, IoError> prepare_project_path(std::string_view path) { return prepare_path(path); }
+
+std::expected<UpLockHold, IoError> take_project_up_lock(const Layout &layout, std::string_view name,
+                                                        std::string_view what) {
+    return project_up_lock(layout, name, what);
+}
+
 } // namespace ws
