@@ -1489,6 +1489,11 @@ int serve(const ServerOptions &options) {
                 std::atomic<int> count = 0;
             };
             const auto refusing = std::make_shared<RefuseState>();
+            // daemon.go's reserved descriptor: freed to accept, answer and
+            // close one connection while the process is out of descriptors,
+            // so the refusing daemon keeps answering.
+            int spare_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            auto last_descriptor_log = std::chrono::steady_clock::time_point{};
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
                 if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
@@ -1517,39 +1522,65 @@ int serve(const ServerOptions &options) {
                     continue;
                 }
                 const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-                if (fd >= 0) {
-                    // refuseAll writes before reading, but Go runs this work
-                    // per accepted connection. An idle peer therefore holds
-                    // only its own worker, never the accept loop.
-                    int held = refusing->count.load();
-                    while (held < serving_config->max_clients &&
-                           !refusing->count.compare_exchange_weak(held, held + 1)) {
-                    }
-                    if (held >= serving_config->max_clients) {
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
-                        ::close(fd);
-                        continue;
-                    }
-                    const ServerOptions refusal_options = options;
-                    std::thread([refusing, reason, refusal_options, fd, refusal_log, refusal_sink] {
-                        const int flags = ::fcntl(fd, F_GETFL);
-                        if (flags >= 0) {
-                            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                if (fd < 0) {
+                    const int accept_errno = errno;
+                    if (accept_errno == EMFILE || accept_errno == ENFILE) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_descriptor_log >= std::chrono::seconds(1)) {
+                            const std::string error =
+                                "accept unix " + options.socket_path + ": " + go_errno_text(accept_errno);
+                            refusal_log(Level::Warn, "out of descriptors; answering with the reserved one",
+                                        {Attr::str("error", error)});
+                            last_descriptor_log = now;
                         }
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
-                        ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
-                        close_fds(read.fds);
-                        const std::string ref = new_short_id();
-                        refusal_sink->request_command_line("argv", read.request.argv, ref, refusal_sink->identity().invocation);
-                        refusal_log(Level::Warn, "client request refused: state format",
-                                    {Attr::json("argv", redacted_argv_json(read.request.argv, ref, true))});
-                        // daemon.go:640-647 closes the connection and frees its
-                        // slot at once once the request was read and logged.
-                        ::close(fd);
-                        --refusing->count;
-                    }).detach();
+                        if (spare_fd >= 0) {
+                            ::close(spare_fd);
+                            spare_fd = -1;
+                            if (const int reserved = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+                                reserved >= 0) {
+                                write_reply(reserved, Reply{kExitTempfail, reason, {}, {}}, 1);
+                                ::close(reserved);
+                            }
+                            spare_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                            continue;
+                        }
+                    }
+                    // Go sleeps 10 ms on any other accept failure before retrying.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
                 }
+                // refuseAll writes before reading, but Go runs this work
+                // per accepted connection. An idle peer therefore holds
+                // only its own worker, never the accept loop.
+                int held = refusing->count.load();
+                while (held < serving_config->max_clients &&
+                       !refusing->count.compare_exchange_weak(held, held + 1)) {
+                }
+                if (held >= serving_config->max_clients) {
+                    write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                    ::close(fd);
+                    continue;
+                }
+                const ServerOptions refusal_options = options;
+                std::thread([refusing, reason, refusal_options, fd, refusal_log, refusal_sink] {
+                    const int flags = ::fcntl(fd, F_GETFL);
+                    if (flags >= 0) {
+                        ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                    }
+                    write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                    ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
+                    close_fds(read.fds);
+                    const std::string ref = new_short_id();
+                    refusal_sink->request_command_line("argv", read.request.argv, ref, refusal_sink->identity().invocation);
+                    refusal_log(Level::Warn, "client request refused: state format",
+                                {Attr::json("argv", redacted_argv_json(read.request.argv, ref, true))});
+                    // daemon.go:640-647 closes the connection and frees its
+                    // slot at once once the request was read and logged.
+                    ::close(fd);
+                    --refusing->count;
+                }).detach();
             }
+            ::close(spare_fd);
             ::close(listen_fd);
             ::close(pipes[0]);
             ::close(pipes[1]);
