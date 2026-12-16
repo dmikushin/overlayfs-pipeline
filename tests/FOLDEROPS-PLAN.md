@@ -34,6 +34,22 @@ fixture.
 | `shadow` | service-only `folderShadowCommand`; takes/records a folder shadow | `core/folder_shadow.*`, `LifecycleWorld::take_shadow` | Expose only to daemon pass/job caller. Host git and mount fixture required for full success. |
 | `tick` | service-only `folderTick`; visits records, shadows/reaps/restores and prints JSON reports | `folder_tick`, `folder_tick_one`, `reaper.*` | Add daemon folder-pass runner only after command dispatch exists; pure record ticks testable, shadow/reap/mount cases host-only. |
 
+## Reachability inventory
+
+`folderCommand` has these branches after parse/admission: `create`, `release`,
+`lease`, `unlease`, `rechain`, `recover`, `shadow`, `tick`, `status`,
+`undelete`, and the default `ls`. The following paths can run on the ordinary
+fixture because they return before a systemd/FUSE action: all parse, missing
+record, ownership and id/path refusals; lease acquire, holder-liveness and
+live-holder conflicts; unlease no-lease, wrong-holder and successful record
+removal; release live-lease refusal; create validation, duplicate id, missing
+project and pathless-project refusals; and empty recovery. `status` and `ls`
+construct `folderView`, whose unit-state query needs the user manager even for
+an otherwise pure record. Rechain reaches the snapshot store after admission;
+undelete stops a unit before its job; successful create/release and non-empty
+recovery need their corresponding mount/job/snapshot state. `shadow` and
+`tick` dispatch to the shadow/reaper machinery.
+
 ## Cross-cutting order
 
 1. Replace the current C++ `request_main` `folder` branch, which accepts only
