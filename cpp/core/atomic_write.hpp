@@ -30,6 +30,10 @@ struct IoError {
     /// failure the os.PathError form "<op> <path>: <errno text>" that Go's
     /// writeAtomic returns.
     std::string text;
+    /// The positive exit status of a child whose *exec.ExitError Go's error
+    /// chain carries (main.go exitCode:197-198), so a folder job exits with it
+    /// instead of exitFailure. 0 means no child exit status was carried.
+    int exit_code = 0;
     /// The log records the failing operation had already made when it gave up,
     /// in the order it made them (the sweep's; gc_sweep.hpp: Go's sweep logs
     /// from inside and only then returns its error). Empty for every failure

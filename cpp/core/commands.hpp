@@ -84,6 +84,9 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    int checkpoint_depth = 0;
+    int maintenance_every = 0;
+    int maintenance_min_interval_seconds = 0;
     /// readonly_plugin_timeout_seconds (0: Go's 10-second default).
     int64_t readonly_plugin_timeout_seconds = 0;
     int maintenance_interval_seconds = 0;
