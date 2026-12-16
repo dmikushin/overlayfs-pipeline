@@ -2744,8 +2744,12 @@ private:
     }
 
     void run_forwarded(const std::string &id, const Peer &peer, const std::string &request_id, const RequestLog &log,
-                       const std::vector<std::string> &argv, bool quiet, std::vector<int> files, int conn,
-                       const std::function<void(Reply)> &reply) {
+                       const std::vector<std::string> &argv, bool quiet, std::vector<int> files,
+                       Admission::Hold unread, int conn, const std::function<void(Reply)> &reply) {
+        // Go's runRequest releases the unread hold here, after agentTranslate
+        // held it through the whole translation and pack delivery (defer
+        // unread in folder_agent.go:229).
+        unread.release();
         Admission::Hold slot = admission_.admit(peer.uid, argv.empty() ? false : read_only_command(argv[0]));
         if (!slot.why.empty()) {
             log.warn("client request refused", {Attr::argv("argv", argv), Attr::str("reason", slot.why)});
@@ -2893,7 +2897,6 @@ private:
         set_timeout(conn, SO_RCVTIMEO, options_.request_timeout_seconds);
         ReadResult read = read_request(conn, agent_socket_path(*folder), options_.request_timeout_seconds);
         set_timeout(conn, SO_RCVTIMEO, 0);
-        unread.release();
         req = read.request;
         request_parsed = read.parsed;
         std::vector<int> files = std::move(read.fds);
@@ -2955,7 +2958,8 @@ private:
         log.info("agent request forwarded",
                  {Attr::argv("argv", req.argv), Attr::argv("forwarded", translated),
                   Attr::boolean("pack", client_pack >= 0)});
-        run_forwarded(id, *cred, request_id, log, translated, req.quiet, std::move(files), conn, reply);
+        run_forwarded(id, *cred, request_id, log, translated, req.quiet, std::move(files), std::move(unread), conn,
+                      reply);
     }
 
     const ServerOptions &options_;

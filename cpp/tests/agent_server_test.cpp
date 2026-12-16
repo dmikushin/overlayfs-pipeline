@@ -850,6 +850,137 @@ TEST(AgentServer, DescriptorCountRefusalMatchesGo) {
     compare("sync-three-fds", "{\"argv\":[\"sync\"]}\n", 3, "got 3");
 }
 
+int open_agent_connection(const std::string &socket_path) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, socket_path.data(), socket_path.size());
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool send_request_with_fds(int fd, const std::string &payload, const std::vector<int> &fds) {
+    iovec iov {const_cast<char *>(payload.data()), payload.size()};
+    std::vector<char> control;
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (!fds.empty()) {
+        control.resize(CMSG_SPACE(sizeof(int) * fds.size()));
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+        std::memcpy(CMSG_DATA(c), fds.data(), sizeof(int) * fds.size());
+    }
+    return ::sendmsg(fd, &msg, MSG_NOSIGNAL) > 0;
+}
+
+std::string read_reply_line(int fd) {
+    std::string reply;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        reply.append(buf, static_cast<std::size_t>(n));
+        if (reply.find('\n') != std::string::npos) {
+            break;
+        }
+    }
+    return reply;
+}
+
+TEST(AgentServer, UnreadSlotHeldThroughPackDeliveryMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+    const std::string scripts = make_dir(dir("scripts"));
+    ASSERT_FALSE(scripts.empty());
+    write_fake_systemd(scripts);
+
+    Daemon go{dir("go"), workspaced, scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
+    ASSERT_FALSE(prepare_side(go.root, workspaced, scripts).empty());
+    ASSERT_FALSE(prepare_side(cpp.root, workspaced, scripts).empty());
+    for (const Daemon *daemon : {&go, &cpp}) {
+        const std::string config_path = daemon->root + "/config.json";
+        auto parsed = ws::json::parse(ws::test::read_file(config_path));
+        ASSERT_TRUE(parsed && parsed->is_object());
+        auto fields = parsed->object();
+        for (auto &field : fields) {
+            if (field.first == "max_clients_per_uid") {
+                field.second = Value::integer(1);
+            }
+        }
+        write_file(config_path, Value::object(std::move(fields)).dump() + "\n");
+    }
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+
+    std::string go_second;
+    std::string cpp_second;
+    std::string go_first;
+    std::string cpp_first;
+    for (Daemon *daemon : {&go, &cpp}) {
+        // A sync whose pack pipe never ends: the daemon sits in the delivery,
+        // and Go's defer unread() keeps the owner's unread slot held.
+        int pack_pipe[2];
+        ASSERT_EQ(::pipe2(pack_pipe, O_CLOEXEC), 0);
+        const int fd = open_agent_connection(daemon->agent_sock("fpack"));
+        ASSERT_GE(fd, 0);
+        std::vector<int> fds{::open("/dev/null", O_RDWR), ::open("/dev/null", O_RDWR),
+                             ::open("/dev/null", O_RDWR), pack_pipe[0]};
+        ASSERT_TRUE(send_request_with_fds(fd, "{\"argv\":[\"sync\"]}\n", fds));
+        for (const int f : fds) {
+            ::close(f);
+        }
+        ::usleep(500000);
+        const std::string second =
+            raw_request(daemon->agent_sock("f1"), "{\"argv\":[\"status\"],\"quiet\":true}\n", 3);
+        ::close(pack_pipe[1]);
+        const std::string first = read_reply_line(fd);
+        ::close(fd);
+        if (daemon == &go) {
+            go_second = second;
+            go_first = first;
+        } else {
+            cpp_second = second;
+            cpp_first = first;
+        }
+    }
+    const std::string go_second_norm = normalize_output(go_second, go.root);
+    const std::string cpp_second_norm = normalize_output(cpp_second, cpp.root);
+    EXPECT_EQ(cpp_second_norm, go_second_norm) << "second request while the delivery holds the slot";
+    EXPECT_NE(go_second_norm.find("max_clients_per_uid=1"), std::string::npos) << go_second_norm;
+    const std::string go_first_norm = normalize_output(go_first, go.root);
+    const std::string cpp_first_norm = normalize_output(cpp_first, cpp.root);
+    EXPECT_EQ(cpp_first_norm, go_first_norm) << "first request's delivery reply";
+}
+
 TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
