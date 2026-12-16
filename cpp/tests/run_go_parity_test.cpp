@@ -422,8 +422,13 @@ TEST(RunGoParity, SigtermDuringBuild) {
     ASSERT_EQ(::kill(go_run.pid, SIGTERM), 0);
     ASSERT_EQ(::kill(cpp_run.pid, SIGTERM), 0);
     EXPECT_EQ(cpp_run.wait(), go_run.wait());
+    const std::string go_err = go_run.err.empty() ? std::string{} : ws::test::read_file(go_run.err);
+    const std::string cpp_err = cpp_run.err.empty() ? std::string{} : ws::test::read_file(cpp_run.err);
     go_serve.stop();
     cpp_serve.stop();
+    EXPECT_EQ(normalize(cpp_err), normalize(go_err));
+    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
+              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
 }
 
@@ -434,7 +439,7 @@ TEST(RunGoParity, CommandKilledBySignal) {
     const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
-    assert_equal_run(fixture, {"-commit", "signal", "--", "sh", "-c", "kill -TERM $$"}, 1, {}, false);
+    assert_equal_run(fixture, {"-commit", "signal", "--", "sh", "-c", "kill -TERM $$"}, 1);
 }
 
 TEST(RunGoParity, CheckpointCompactsAtConfiguredDepth) {
@@ -446,9 +451,9 @@ TEST(RunGoParity, CheckpointCompactsAtConfiguredDepth) {
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     fixture.set_config_string("fuse_overlayfs", WS_FUSE_BIN);
     fixture.set_checkpoint_depth(2);
-    assert_equal_run(fixture, {"-commit", "one", "--", "/bin/true"}, 0, {}, false);
-    assert_equal_run(fixture, {"-generation", "one", "-commit", "two", "--", "/bin/true"}, 0, {}, false);
-    assert_equal_run(fixture, {"-generation", "two", "-commit", "three", "--", "/bin/true"}, 0, {}, false);
+    assert_equal_run(fixture, {"-commit", "one", "--", "/bin/true"}, 0);
+    assert_equal_run(fixture, {"-generation", "one", "-commit", "two", "--", "/bin/true"}, 0);
+    assert_equal_run(fixture, {"-generation", "two", "-commit", "three", "--", "/bin/true"}, 0);
     const auto cpp = snapshots(fixture.dir("cpp/backend"));
     const auto go = snapshots(fixture.dir("go/backend"));
     EXPECT_EQ(cpp, go);
@@ -468,16 +473,9 @@ TEST(RunGoParity, LowSpaceWaitsForBackgroundSweep) {
     ASSERT_EQ(go.code, 75) << go.err;
     EXPECT_EQ(cpp.code, go.code);
     EXPECT_EQ(cpp.out, go.out);
-    for (const Result *result : {&go, &cpp}) {
-        EXPECT_NE(result->err.find("admission waits for the background sweep (low space)"), std::string::npos);
-        EXPECT_NE(result->err.find("admission waited for the background sweep"), std::string::npos);
-        EXPECT_NE(result->err.find("snapshot store holds 0 bytes"), std::string::npos);
-        EXPECT_NE(result->err.find("background sweep finished after"), std::string::npos);
-    }
-    const std::string go_audit = normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl")));
-    const std::string cpp_audit = normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl")));
-    EXPECT_NE(go_audit.find("\"bound_s\":5"), std::string::npos);
-    EXPECT_NE(cpp_audit.find("\"bound_s\":5"), std::string::npos);
+    EXPECT_EQ(normalize(cpp.err), normalize(go.err));
+    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
+              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
     EXPECT_TRUE(std::filesystem::exists(fixture.dir("go/state/maintenance.ran")));
     EXPECT_TRUE(std::filesystem::exists(fixture.dir("cpp/state/maintenance.ran")));
 }

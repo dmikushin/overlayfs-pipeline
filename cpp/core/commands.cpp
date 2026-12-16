@@ -1985,6 +1985,27 @@ void log_info_number(std::string_view message, std::string_view key, int64_t val
     if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
 }
 
+void log_info_compacted(std::string_view parent, int layers, std::string_view checkpoint, uint64_t bytes_bound) {
+    const int pid = sysx::get_pid();
+    const std::vector<std::pair<std::string, std::string>> attrs = {
+        {"parent", std::string(parent)}, {"layers", std::to_string(layers)},
+        {"checkpoint", std::string(checkpoint)}, {"bytes_bound", std::to_string(bytes_bound)},
+    };
+    write_fd(STDERR_FILENO, slog_text_line("compacted",
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, attrs[0], attrs[1], attrs[2], attrs[3]}, "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Info, "compacted",
+                                               {Attr::str("parent", attrs[0].second), Attr::integer("layers", layers),
+                                                Attr::str("checkpoint", attrs[2].second), Attr::uinteger("bytes_bound", bytes_bound)});
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
 void log_cancelled(int exit_code) {
     const int pid = sysx::get_pid();
     write_fd(STDERR_FILENO, slog_text_line("cancelled",
@@ -3777,9 +3798,10 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                 const auto bound = std::min(std::chrono::seconds(5), std::chrono::seconds(cfg.lock_timeout_seconds));
                 log_info_number("admission waits for the background sweep (low space)", "bound_s", bound.count());
                 if (wait_maintenance(cfg, asked, std::chrono::duration_cast<std::chrono::milliseconds>(bound))) {
+                    const auto elapsed = std::chrono::system_clock::now() - asked;
                     waited = "background sweep finished after " +
                              go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::system_clock::now() - asked));
+                                 elapsed + std::chrono::microseconds(500)));
                 } else {
                     waited = "background sweep not finished within " +
                              go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(bound)) +
@@ -3818,8 +3840,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                               std::chrono::seconds(cfg.lock_timeout_seconds));
         if (!checkpoint) return fail_with(checkpoint.error().text);
         if (checkpoint->compacted) {
-            log_info("compacted", {{"parent", resolved->parent}, {"layers", std::to_string(checkpoint->layers)},
-                                   {"checkpoint", checkpoint->name}, {"bytes_bound", std::to_string(checkpoint->bytes_bound)}});
+            log_info_compacted(resolved->parent, checkpoint->layers, checkpoint->name, checkpoint->bytes_bound);
         }
         maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
                                          std::chrono::seconds(cfg.lock_timeout_seconds));
@@ -3877,15 +3898,16 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
             exit = "signal: " + signal;
         }
         g_last_error = "build command: " + exit;
-        // publication.go uses the client logger for this line; logger_warn
-        // below writes the corresponding audit record only.
+        // publication.go reports a signalled command with exit status one even
+        // though the worker preserves its signal text for the client logger.
+        const int code = status >= 128 ? kExitFailure : status;
         write_fd(STDERR_FILENO, slog_text_line("build command failed",
                                                {{"component", std::string(kProgramName)}, {"op", g_op},
                                                 {"request", g_request_id}, {"invocation", g_invocation},
                                                 {"pid", std::to_string(sysx::get_pid())}, {"build", active->id()},
                                                 {"error", exit}}, "WARN"));
         logger_warn("build command failed", {{"build", active->id()}, {"error", exit}});
-        return status;
+        return code;
     }
     maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
                                      std::chrono::seconds(cfg.lock_timeout_seconds));
@@ -4045,13 +4067,20 @@ bool snapshot_name_ok(const std::string &name) {
 std::string go_duration(std::chrono::milliseconds duration) {
     const int64_t milliseconds = duration.count();
     if (milliseconds == 0) return "0s";
-    if (milliseconds % 1000 == 0) return std::to_string(milliseconds / 1000) + "s";
-    if (milliseconds >= 1000) {
+    const int64_t seconds = milliseconds / 1000;
+    const int64_t hours = seconds / 3600;
+    const int64_t minutes = (seconds % 3600) / 60;
+    const int64_t whole_seconds = seconds % 60;
+    std::string suffix;
+    if (milliseconds % 1000 == 0) suffix = std::to_string(whole_seconds) + "s";
+    else {
         std::string fraction = std::to_string(milliseconds % 1000 + 1000).substr(1);
         while (!fraction.empty() && fraction.back() == '0') fraction.pop_back();
-        return std::to_string(milliseconds / 1000) + "." + fraction + "s";
+        suffix = std::to_string(whole_seconds) + "." + fraction + "s";
     }
-    return std::to_string(milliseconds) + "ms";
+    if (hours != 0) return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + suffix;
+    if (minutes != 0) return std::to_string(minutes) + "m" + suffix;
+    return suffix;
 }
 
 bool maintenance_interval_elapsed(const EngineConfig &cfg) {
@@ -4092,9 +4121,9 @@ std::string admission_space_account(const EngineConfig &cfg, SnapshotStore &stor
     if (::stat(join_path(cfg.state, "maintenance.stamp").c_str(), &stamp) == 0) {
         const auto modified = std::chrono::system_clock::from_time_t(stamp.st_mtim.tv_sec) +
                               std::chrono::nanoseconds(stamp.st_mtim.tv_nsec);
-        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now() - modified + std::chrono::milliseconds(500));
-        account += ", last sweep " + go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)) +
+        const auto elapsed = std::chrono::system_clock::now() - modified;
+        account += ", last sweep " + go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(
+            elapsed + std::chrono::milliseconds(500))) +
                    " ago (maintenance_min_interval_seconds=" +
                    std::to_string(cfg.maintenance_min_interval_seconds) + ")";
     }

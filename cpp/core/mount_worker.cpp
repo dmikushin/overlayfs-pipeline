@@ -265,7 +265,8 @@ int mount_worker_main(int argc, char **argv) {
     if (status != 0) {
         std::string exit = "exit status " + std::to_string(status);
         if (status >= 128) exit = signal_exit(status - 128, false);
-        std::fputs(slog_text_line(exit, {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
+        std::fputs(slog_text_line(exit, {{"component", "workspaced"},
+                                  {"exit", std::to_string(status >= 128 ? 1 : status)}}).c_str(), stderr);
     }
     return status;
 }
