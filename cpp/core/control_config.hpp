@@ -20,6 +20,8 @@ namespace ws {
 
 struct ControlConfig {
     std::string path;
+    /// Source document retained for helpers that receive the complete Config.
+    std::string config_json;
     // The four required paths (config.go:302-307) and the optional ones
     // (config.go:308-327).
     std::string root;
@@ -81,6 +83,9 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
 /// Decode JSON into Config without config.go's subsequent validate step. The
 /// fs-read helper uses this encoding/json phase for its stdin Config.
 std::expected<ControlConfig, std::string> decode_control_config(std::string_view data);
+
+/// json.Marshal of Config: field order and omitempty tags match config.go.
+std::string marshal_control_config(const ControlConfig &cfg);
 
 /// One member of a JSON document decoded by Go's encoding/json contract.
 struct JsonMember {

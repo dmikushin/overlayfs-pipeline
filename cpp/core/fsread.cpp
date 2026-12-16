@@ -80,10 +80,14 @@ std::string self_path() {
     return n > 0 ? std::string(buf.data(), static_cast<std::size_t>(n)) : std::string();
 }
 
+} // namespace
+
 std::string fs_read_name(const std::string &group, const std::string &path) {
     return "@overlayfs-pipeline-fs-read/" + std::to_string(::getuid()) + "/" +
            handover::sha256_hex(path).substr(0, 16) + "/" + group;
 }
+
+namespace {
 
 bool unix_addr(const std::string &name, sockaddr_un &addr, socklen_t &len) {
     if (name.empty() || name.size() >= sizeof addr.sun_path) return false;

@@ -32,6 +32,7 @@ namespace ws {
 class AuditRecordSink;
 struct ControlConfig;
 class SnapshotStore;
+struct Attr;
 }
 
 namespace ws::commands {
@@ -41,6 +42,8 @@ namespace ws::commands {
 /// default: init writes the default into the file.
 struct EngineConfig {
     std::string path;
+    /// Complete Config JSON sent to audit-append, as auditbound.go marshals it.
+    std::string config_json;
     std::string root;
     std::string socket;
     std::string state;
@@ -111,8 +114,9 @@ struct EngineConfig {
 bool domain_command(std::string_view name);
 
 /// State-format gate shared by all operator request children. The caller maps a
-/// format refusal to exit 75 and a state read error to exit 1.
-std::optional<std::string> state_format_error(const EngineConfig &cfg);
+/// format refusal to exit 75 and a state read error to exit 1. When found is
+/// non-null, it receives Go's reported on-disk version (zero for a read error).
+std::optional<std::string> state_format_error(const EngineConfig &cfg, int *found = nullptr);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
@@ -127,33 +131,32 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
 /// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
+/// Operator command bodies run after dispatch_main parsed flags, loaded config,
+/// established logging and applied its single state-format gate.
+int run_pause_resume(bool pause, const EngineConfig &cfg, const std::vector<std::string> &positional,
+                     const std::string &reason);
+int run_check_state(const EngineConfig &cfg, const std::vector<std::string> &positional);
+int run_project(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+int run_generation(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+
+/// dispatch_main's one logging pipeline, used by operator bodies.
+void command_failure(std::string_view message, int code);
+void command_record(std::string_view message, const std::vector<Attr> &attrs);
+
 /// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
 /// fillReserve does. A full filesystem leaves the pool short.
 void fill_reserve(const EngineConfig &cfg);
-
-/// The operator and client commands this slice added to main.go's dispatch:
-/// pause, resume, generation, project, check-state and journal-points. Each
-/// takes the words after the command name as the Go flag set takes them (the
-/// flag package's messages and `--` on stderr), and returns the process exit
-/// code. All but journal-points read the config named by -config or
-/// $BUILD_SNAPSHOTTER_CONFIG.
-int run_pause(const std::vector<std::string> &args);
-int run_resume(const std::vector<std::string> &args);
-int run_generation(const std::vector<std::string> &args);
-int run_project(const std::vector<std::string> &args);
-int run_check_state(const std::vector<std::string> &args);
-int run_journal_points(const std::vector<std::string> &args);
 
 /// `folder-mount` and `folder-job`: the two service-manager unit commands.
 /// They parse the direct invocation flags, load the folder record, and dispatch
 /// its FUSE mount or pending operation without contacting the control socket.
 int run_folder_unit(std::string_view command, const std::vector<std::string> &args,
                     std::string_view self_path);
-
 /// `init`: the flag set of config.go initPipeline with every Config default,
 /// the private directories it makes, and one JSON object written atomically.
 /// Returns the process exit code.
 int run_init(const std::vector<std::string> &args);
+int run_journal_points(const std::vector<std::string> &args);
 
 /// jobcgroup.go's daemon setup result. An empty error means the daemon joined
 /// SERVICE/daemon and memory was enabled for children.
@@ -247,9 +250,10 @@ struct RequestFlagSet {
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                            const std::vector<std::string> &bools);
 
-/// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
-/// Returns the process exit code.
-int request_main(int argc, char **argv);
+/// The one command dispatch for direct operators and daemon request children.
+/// It selects the Go FlagSet before loading configuration, then performs the
+/// one shared state-format gate before entering a command body.
+int dispatch_main(int argc, char **argv);
 
 /// The config loader's refusal as this program states it: one slog text record
 /// at level=ERROR with the WHOLE sentence (Go's loader error reaches
@@ -257,7 +261,7 @@ int request_main(int argc, char **argv);
 /// exit=1, since Go's loader logs through the package logger before dispatch
 /// runs; a sentence this program wrote itself (prefix "commands:") keeps its
 /// plain line. Called by the request child and by the server's own start.
-std::string config_refusal_text(const std::string &error);
+std::string config_refusal_text(const std::string &error, int code = 1);
 
 /// load_serving_config reads the daemon's document at PATH. The server refuses
 /// its start for any returned error or a config whose `error` is non-empty,
