@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -89,10 +90,13 @@ int workspace_error_exit = 2;
 // checked by the handshake poll and by control calls whose Go call() gets ctx.
 extern volatile sig_atomic_t bridge_cancel_requested;
 volatile sig_atomic_t bridge_cancel_requested = 0;
-bool bridge_control_cancellable = false;
+// Atomic: the main thread toggles it around the unlease in
+// workspace_release_folder while renewal threads of other leases read it in
+// bridge_control_cancelled.
+std::atomic<bool> bridge_control_cancellable{false};
 
 bool bridge_control_cancelled() {
-    return bridge_control_cancellable && bridge_cancel_requested != 0;
+    return bridge_control_cancellable.load(std::memory_order_relaxed) && bridge_cancel_requested != 0;
 }
 
 void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
@@ -2628,11 +2632,10 @@ void workspace_release_folder(BridgeLease &hold) {
     }
     // Go's release uses context.Background() for the unlease (workspace_bridge.go:221):
     // the drop still runs after the bridge's context was cancelled.
-    const bool previous = bridge_control_cancellable;
-    bridge_control_cancellable = false;
+    const bool previous = bridge_control_cancellable.exchange(false, std::memory_order_relaxed);
     const WorkspaceCallResult unlease =
         workspace_call({"folder", "-op", "unlease", "-id", hold.folder, "-pid", std::to_string(::getpid())});
-    bridge_control_cancellable = previous;
+    bridge_control_cancellable.store(previous, std::memory_order_relaxed);
     if (unlease.error) {
         write_stderr_text("workspace: folder " + hold.folder + ": unlease: " + unlease.error->message + "\n");
     }
