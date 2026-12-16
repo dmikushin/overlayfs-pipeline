@@ -324,6 +324,56 @@ TEST(FolderRechain, MaterializeWritesTheNewBase) {
     EXPECT_EQ(read_text(fixture.root + "/upper/top.c"), "t2\n");
 }
 
+// Go recording: tests use a PATH git wrapper whose merge-tree exits 1 with a
+// tree and no named paths. marker returns marked; none reaches Go's quoted
+// stdout/stderr refusal; lsfail reaches its ls-tree exit-status error.
+TEST(FolderRechain, MergeTreeUnnamedFallbackMatchesGoRecording) {
+    ws::test::TempDir dir;
+    const Shape fixture = make_shape(dir.path(), "opaque");
+    const std::string bin = dir("bin");
+    ASSERT_TRUE(fs::create_directory(bin));
+    const std::string wrapper = bin + "/git";
+    {
+        std::ofstream out(wrapper);
+        out << "#!/bin/sh\n"
+            << "case \"$*\" in\n"
+            << "*merge-tree*) printf '%s\\n' \"$FSREAD_TREE\"; printf 'unnamed conflict\\n' >&2; exit 1;;\n"
+            << "*ls-tree*) case \"$FSREAD_CASE\" in lsfail) printf 'ls failed\\n' >&2; exit 7;; marker) printf '100644 blob blobmarker\\tmarked\\000';; *) printf '100644 blob blobplain\\tplain\\000';; esac;;\n"
+            << "*cat-file*blobmarker*) printf '<<<<<<< ours\\n';;\n"
+            << "*cat-file*) printf 'ordinary\\n';;\n"
+            << "*) exec /usr/bin/git \"$@\";;\n"
+            << "esac\n";
+    }
+    ASSERT_EQ(::chmod(wrapper.c_str(), 0755), 0);
+    const char *prior = ::getenv("PATH");
+    const std::string old_path = prior == nullptr ? "" : prior;
+    ASSERT_EQ(::setenv("PATH", (bin + ":" + old_path).c_str(), 1), 0);
+    const std::string tree = git(fixture.root + "/p/canon", {"rev-parse", fixture.base + "^{tree}"});
+    ASSERT_EQ(::setenv("FSREAD_TREE", tree.c_str(), 1), 0);
+    for (const auto &[which, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"none", "folder f: merge-tree conflict output has no paths: stdout=\"" + tree + "\\n\" stderr=\"unnamed conflict\\n\""},
+             {"lsfail", "folder f: git ls-tree -r -z " + tree + ": exit status 7: ls failed"},
+         }) {
+        ASSERT_EQ(::setenv("FSREAD_CASE", which.c_str(), 1), 0);
+        const auto ran = ws::run_rechain(fixture.record, WS_FUSE_BIN, "rechain", fixture.record.git->canonical + "/objects",
+                                         fixture.record.lowers, fixture.record.lowers, fixture.base);
+        EXPECT_FALSE(ran) << which;
+        if (!ran) {
+            EXPECT_EQ(ran.error().text, expected) << which;
+        }
+    }
+    ASSERT_EQ(::setenv("FSREAD_CASE", "marker", 1), 0);
+    const auto marker = ws::run_rechain(fixture.record, WS_FUSE_BIN, "rechain", fixture.record.git->canonical + "/objects",
+                                        fixture.record.lowers, fixture.record.lowers, fixture.base);
+    (void)ws::unmount_quiet(fixture.root + "/scratch/view");
+    (void)ws::unmount_quiet(fixture.root + "/scratch/mnt");
+    ASSERT_TRUE(marker) << (marker ? "" : marker.error().to_string());
+    EXPECT_NE(marker->json.find("marked"), std::string::npos);
+    ASSERT_EQ(::setenv("PATH", old_path.c_str(), 1), 0);
+    ASSERT_EQ(::unsetenv("FSREAD_TREE"), 0);
+    ASSERT_EQ(::unsetenv("FSREAD_CASE"), 0);
+}
+
 // R13: rechain_git_capture is the call git and /usr/bin/unshare both go through
 // (folder_rechain_go.go sessionCommand at 71, 679 and 894). The program is a
 // script so the session it records is the session that call started.
