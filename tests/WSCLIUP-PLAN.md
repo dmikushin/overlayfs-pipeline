@@ -366,42 +366,58 @@ record/folder reserve and unwind.
    `check-NAME-PID.yml`) and `systemctl`; golden re-recorded from Go
    `cmd/workspace --record`. All existing 425 cases must stay byte-equal.
 
-### Part 2 — later steps (not in this slice)
+### Part 2 — steps 10-12 ported in the next WSCLIUP commit, step 13 later
+
+Measured on Go for these steps: a fresh `up` record writes `"attachments":
+null` / `"caches": null` when the container names none (Go's nil slices),
+while the file's `native` is re-indented one level inside the record and keeps
+`json.Marshal`'s HTML escapes; `removeIfExists` on a non-empty directory
+prints `workspace: removing PATH: remove PATH: directory not empty` (Go's
+`os.Remove` falls back to `rmdir` after unlink's EISDIR).
 
 10. **Handshake files, unit env and `systemd-run` argv** — Go
     `workspace_up.go:448-482,562-583,619-623`; `workspace_logs.go:25-31`.
-    C++ needs `workspaceRuntimeDir` used for `NAME.go`/`NAME.ready`/
-    `NAME.log`, `removeIfExists` (prints `workspace: removing PATH: ERRNO`
-    except ENOENT), `mkfifo 0600`, `os.Executable()` (`/proc/self/exe`), the
-    exact `systemd-run --user ...` argv and `workspaceUnitEnv`. Harness: fake
-    `systemd-run` in `case_root/bin` recording argv/env; normalize the
-    ExecStart's self path and `--up-pid PID`. Cases: `up-name-mkfifo-exists`
-    (a non-empty directory `NAME.go`), `up-name-systemd-run-missing`,
-    `up-name-systemd-run-refused`, `up-name-systemd-run-argv`.
+    C++ status: **ported** (`remove_if_exists` with Go's unlink-then-rmdir
+    operation, `workspace_log_path`, `workspace_log_tail`,
+    `workspace_unit_env`, `workspace_run_unit`, `executable_path`,
+    `HandshakeRemover`). Harness: fake `systemd-run` in `case_root/bin`
+    logging argv, optionally setting the unit's state in
+    `bin/systemctl.units` and starting the bridge stand-in; the observed
+    `systemd_run` text normalizes the binary path to `SELF` and `--up-pid` to
+    `PID`. Cases: `up-name-fifo-exists` (a non-empty directory `NAME.go`: two
+    `workspace: removing ...` lines and the mkfifo EEXIST refusal),
+    `up-name-systemd-run-missing`, `up-name-systemd-run-failed`,
+    `up-name-simple` / `up-name-record-mixed` (argv and `-E` env recorded).
 
 11. **Unit show, MainPID, leases, go-ahead and READY wait** — Go
     `workspace_up.go:484-530,589-616`.
-    C++ needs the second `workspaceUnitShow` (MainPID parse, refusal `unit %s
-    has no main process after its start (%s/%s)`), the lease calls
-    (`folder -op lease -id FOLDER -pid PID -label workspace:NAME -json`,
+    C++ status: **ported** (`workspace_release_go`, `workspace_wait_ready`,
+    the post-start `workspaceUnitShow` and MainPID check, lease requests
     wrapped `workspace: folder %s: %w. One sandbox per folder: refusing a
-    second one`), the non-blocking fifo write of `go\n`, and the READY poll
-    with its start-failure message carrying `workspaceLogTail(name, 2000)`.
-    Harness: fake `systemd-run` + fake bridge that reads `NAME.go` and writes
-    `NAME.ready`. Cases: `up-name-simple` (output `container c1 is up (unit
-    overlayfs-workspace-c1.service)`, exit 0, record bytes on disk with
-    `native`/`control_socket`/`attachments`/`caches`), `up-name-lease-refused`,
-    `up-name-no-mainpid`, `up-name-bridge-died` (log tail in the message).
+    second one`). Harness: fake `systemd-run` plus the bridge stand-in (writes
+    `NAME.ready`, opens `NAME.go` non-blocking so the go-ahead write
+    succeeds). Cases: `up-name-simple` (exit 0, `container c1 is up (unit
+    overlayfs-workspace-c1.service)`, record bytes in `observed["record"]`),
+    `up-name-record-mixed` (git + overlay attachments and a cache socket in
+    the record), `up-name-lease-refused`, `up-name-lease-partial` (first
+    lease dropped on unwind), `up-name-no-mainpid`, `up-name-start-failed-log`
+    (the lease reply switches the unit to failed and writes the log; the
+    start failure carries `workspaceLogTail`).
 
 12. **Unwind of a started unit and leases** — Go
     `workspace_up.go:535-558`.
-    C++ needs `workspaceStopUnit` + `reset-failed`, `workspaceUnleaseFree`
-    (`folder -op unlease -id FOLDER -pid <own pid>`), then created-folder
-    release and record restore/remove; cases `up-name-unwind-lease`,
-    `up-name-unwind-started`, `up-name-unwind-stop-unconfirmed`.
+    C++ status: **ported** (`workspace_unwind` stops a started unit, calls
+    `reset-failed`, unleases with the up's own pid, releases created folders,
+    restores/removes the record; a stop that cannot be confirmed returns
+    before the rest, as Go does). Cases: `up-name-lease-partial`,
+    `up-name-unwind-stop-unconfirmed` (record stays, folders are not
+    released), `up-name-no-mainpid`, `up-name-start-failed-log`.
 
 13. **Command-level and full-matrix cases** — `workspace_command.go:53-55`
     (root/effective-uid refusal already covered by grading `WSCLI-PLAN` item
     4); the `unshare -r` root refusal for the container route; `--bwrap` from
     the release `bin/bwrap` (a unit test or a copied binary with a sibling
-    `bin/bwrap`); combined `gits` + `overlays` + `caches` success case.
+    `bin/bwrap`). The combined `gits` + `overlays` + `caches` success case is
+    `up-name-record-mixed`. Not done: the root refusal via `unshare -r` and
+    the release `bin/bwrap` candidate (the test binaries have no sibling
+    `bin/bwrap`).

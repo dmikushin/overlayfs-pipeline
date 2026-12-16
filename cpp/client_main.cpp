@@ -3834,11 +3834,204 @@ struct UpAttempt {
     bool started = false;
 };
 
-// workspaceUnwind (workspace_up.go:535-558), Part 1 subset: the folders this
-// attempt created are released, then the old record is restored or the new
-// one removed. The unit stop and the lease loops arrive with Part 2.
-Failure workspace_unwind(const std::string &name, const std::optional<ws::WorkspaceRecord> &old,
+// removeIfExists (workspace_up.go:619-623): remove PATH, printing Go's
+// "workspace: removing PATH: remove PATH: ERRNO" line for any failure other
+// than an absent one.
+void remove_if_exists(const std::string &path) {
+    // os.Remove: unlink, then rmdir for a directory (EISDIR/EPERM/EACCES);
+    // the reported PathError carries the operation that failed last.
+    int err = 0;
+    if (::unlink(path.c_str()) != 0) {
+        err = errno;
+        if (err == EISDIR || err == EPERM || err == EACCES) {
+            if (::rmdir(path.c_str()) == 0) {
+                return;
+            }
+            err = errno;
+        }
+    }
+    if (err != 0 && err != ENOENT) {
+        std::fprintf(stderr, "workspace: removing %s: %s\n", path.c_str(), ws::go_path_error("remove", path, err).c_str());
+    }
+}
+
+// workspaceLogPath (workspace_logs.go:25-31): <runtime>/NAME.log.
+std::optional<Failure> workspace_log_path(const std::string &name, std::string &path) {
+    std::string mkdir_error;
+    const std::string dir = workspace_runtime_dir(&mkdir_error);
+    if (!mkdir_error.empty()) {
+        return Failure{mkdir_error, 1};
+    }
+    path = ws::join_path(dir, name + ".log");
+    return std::nullopt;
+}
+
+// workspaceLogTail (workspace_logs.go:35-48): the last LIMIT bytes of the
+// unit's log, or the sentence naming the file when it wrote nothing.
+std::string workspace_log_tail(const std::string &name, std::size_t limit) {
+    std::string path;
+    if (workspace_log_path(name, path)) {
+        return "no output";
+    }
+    auto bytes = ovl::sys::stdfs::read(path);
+    if (!bytes || bytes->empty()) {
+        return "no output (the unit wrote nothing; log " + path + ")";
+    }
+    std::string text(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+    if (text.size() > limit) {
+        text = text.substr(text.size() - limit);
+    }
+    while (!text.empty() && text.back() == '\n') {
+        text.pop_back();
+    }
+    return text;
+}
+
+// workspaceUnitEnv (workspace_up.go:562-571): the caller's environment the unit
+// and the bridge inherit, as -E pairs.
+std::vector<std::string> workspace_unit_env(const std::string &bwrap_bin) {
+    std::vector<std::string> env;
+    for (const char *key : {"BUILD_SNAPSHOTTER_CONTROL", "PATH", "HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"}) {
+        const std::string value = ws::sysx::get_env(key);
+        if (!value.empty()) {
+            env.push_back(std::string(key) + "=" + value);
+        }
+    }
+    env.push_back("BWRAP_BIN=" + bwrap_bin);
+    return env;
+}
+
+// workspaceRunUnit (workspace_up.go:573-583): the transient systemd-run --user
+// unit whose ExecStart is `workspace run-container`.
+ExecResult workspace_run_unit(const std::string &unit, const std::string &log_path,
+                              const std::vector<std::string> &env, const std::vector<std::string> &argv) {
+    std::vector<std::string> args{"--user", "--quiet", "--collect", "--unit=" + unit,
+                                  "-p", "Type=exec", "-p", "KillMode=mixed", "-p", "TimeoutStopSec=30",
+                                  "-p", "StandardOutput=append:" + log_path,
+                                  "-p", "StandardError=append:" + log_path};
+    for (const std::string &kv : env) {
+        args.push_back("-E");
+        args.push_back(kv);
+    }
+    args.insert(args.end(), argv.begin(), argv.end());
+    return workspace_exec("systemd-run", args);
+}
+
+// os.Executable: the /proc/self/exe target.
+std::optional<Failure> executable_path(std::string &path) {
+    std::vector<char> buffer(256);
+    for (;;) {
+        const ssize_t n = ::readlink("/proc/self/exe", buffer.data(), buffer.size());
+        if (n < 0) {
+            const int err = errno;
+            return Failure{ws::go_path_error("readlink", "/proc/self/exe", err), 1};
+        }
+        if (static_cast<std::size_t>(n) < buffer.size()) {
+            path.assign(buffer.data(), static_cast<std::size_t>(n));
+            return std::nullopt;
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+}
+
+// workspaceReleaseGo (workspace_up.go:589-616): hand the bridge its go-ahead
+// through the fifo without blocking; report the unit's failure if it died.
+std::optional<Failure> workspace_release_go(const std::string &name, const std::string &unit, int pid,
+                                            const std::string &fifo) {
+    for (;;) {
+        const int fd = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            const char go[] = "go\n";
+            ssize_t wrote = 0;
+            int write_err = 0;
+            while (wrote < 3) {
+                const ssize_t n = ::write(fd, go + wrote, static_cast<std::size_t>(3 - wrote));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    write_err = errno;
+                    break;
+                }
+                wrote += n;
+            }
+            ::close(fd);
+            if (write_err != 0) {
+                return Failure{ws::go_path_error("write", fifo, write_err), 1};
+            }
+            return std::nullopt;
+        }
+        const int err = errno;
+        if (err != ENXIO) {
+            return Failure{"workspace: container " + name + ": the handshake fifo " + fifo + ": " +
+                               ws::go_path_error("open", fifo, err),
+                           1};
+        }
+        const UnitShowResult st = workspace_unit_show(unit);
+        if (!st.error.empty()) {
+            return Failure{st.error, 1};
+        }
+        const auto field = [&](const std::string &key) -> std::string {
+            const auto it = st.fields.find(key);
+            return it == st.fields.end() ? std::string() : it->second;
+        };
+        if (field("ActiveState") != "active" || field("MainPID") != std::to_string(pid)) {
+            return Failure{"workspace: container " + name + " failed to start (unit " + unit + ": " +
+                               field("ActiveState") + "/" + field("Result") + " status " +
+                               field("ExecMainStatus") + "): " + workspace_log_tail(name, 2000),
+                           1};
+        }
+        (void)::poll(nullptr, 0, 20);
+    }
+}
+
+// workspaceWaitReady (workspace_up.go:508-530): block until the bridge reports
+// READY, giving up when the unit is no longer the one this up started.
+std::optional<Failure> workspace_wait_ready(const std::string &name, const std::string &unit, int pid,
+                                            const std::string &ready) {
+    for (;;) {
+        struct stat st {};
+        if (::stat(ready.c_str(), &st) == 0) {
+            return std::nullopt;
+        }
+        const UnitShowResult show = workspace_unit_show(unit);
+        if (!show.error.empty()) {
+            return Failure{show.error, 1};
+        }
+        const auto field = [&](const std::string &key) -> std::string {
+            const auto it = show.fields.find(key);
+            return it == show.fields.end() ? std::string() : it->second;
+        };
+        if (field("ActiveState") != "active" || field("MainPID") != std::to_string(pid)) {
+            return Failure{"workspace: container " + name + " failed to start (unit " + unit + ": " +
+                               field("ActiveState") + "/" + field("Result") + " status " +
+                               field("ExecMainStatus") + "): " + workspace_log_tail(name, 2000),
+                           1};
+        }
+        (void)::poll(nullptr, 0, 50);
+    }
+}
+
+// workspaceUnleaseFree (workspace.go:527-529): drop a lease on the caller's own
+// pid; a refusal is ignored.
+void workspace_unlease_free(const std::string &folder) {
+    (void)workspace_call({"folder", "-op", "unlease", "-id", folder, "-pid", std::to_string(::getpid())});
+}
+
+// workspaceUnwind (workspace_up.go:535-558): stop a started unit and wait for
+// it, drop the leases, release the folders this attempt created, then restore
+// the old record or remove the new one.
+Failure workspace_unwind(const std::string &name, const std::string &unit, const std::optional<ws::WorkspaceRecord> &old,
                          const UpAttempt &attempt, Failure cause) {
+    if (attempt.started) {
+        const StopUnitResult stopped = workspace_stop_unit(unit);
+        if (!stopped.error.empty()) {
+            return Failure{cause.message + "; and the unit could not be confirmed stopped: " + stopped.error,
+                           cause.exit_code};
+        }
+        (void)workspace_systemctl({"reset-failed", unit});
+    }
+    for (const std::string &folder : attempt.leased) {
+        workspace_unlease_free(folder);
+    }
     for (const std::string &folder : attempt.created) {
         (void)workspace_call({"folder", "-op", "release", "-id", folder});
     }
@@ -3857,9 +4050,21 @@ Failure workspace_unwind(const std::string &name, const std::optional<ws::Worksp
     return cause;
 }
 
-// workspaceReserve (workspace_up.go:427-446), Part 1: save the record, read
-// the folders, refuse a folder of another project, create the missing ones.
-std::optional<Failure> workspace_reserve(const ws::WorkspaceRecord &rec, UpAttempt &attempt) {
+// The reserve's deferred removals: READY first, then the fifo (Go's defer order).
+struct HandshakeRemover {
+    std::string fifo;
+    std::string ready;
+    ~HandshakeRemover() {
+        remove_if_exists(ready);
+        remove_if_exists(fifo);
+    }
+};
+
+// workspaceReserve (workspace_up.go:427-504): save the record, make the
+// folders, start the unit, lease the folders on its main process, give the
+// bridge its go-ahead and wait for READY.
+std::optional<Failure> workspace_reserve(const ws::WorkspaceRecord &rec, const std::string &unit,
+                                         const std::string &bwrap_bin, UpAttempt &attempt) {
     if (auto saved = ws::save_workspace_record(rec); !saved) {
         return Failure{io_error_text(saved.error()), 1};
     }
@@ -3885,9 +4090,80 @@ std::optional<Failure> workspace_reserve(const ws::WorkspaceRecord &rec, UpAttem
         }
         attempt.created.push_back(attachment.folder);
     }
-    // Part 2 steps 10-11: workspaceRuntimeDir, NAME.go fifo, NAME.log, the
-    // systemd-run unit with `run-container`, MainPID, leases, "go" and READY.
-    return Failure{"workspace: container " + rec.name + ": the unit start is not yet ported", 1};
+    std::string mkdir_error;
+    const std::string dir = workspace_runtime_dir(&mkdir_error);
+    if (!mkdir_error.empty()) {
+        return Failure{mkdir_error, 1};
+    }
+    const std::string fifo = ws::join_path(dir, rec.name + ".go");
+    const std::string ready = ws::join_path(dir, rec.name + ".ready");
+    remove_if_exists(ready);
+    remove_if_exists(fifo);
+    HandshakeRemover remover{fifo, ready};
+    if (::mkfifo(fifo.c_str(), 0600) != 0) {
+        const int err = errno;
+        return Failure{"workspace: container " + rec.name + ": the handshake fifo " + fifo + ": " +
+                           ws::go_errno_text(err),
+                       1};
+    }
+    std::string self;
+    if (const auto failure = executable_path(self); failure) {
+        return failure;
+    }
+    const std::vector<std::string> argv{self, "run-container", "--up-pid", std::to_string(::getpid()),
+                                        "--bwrap", bwrap_bin, rec.name};
+    std::string log_path;
+    if (const auto failure = workspace_log_path(rec.name, log_path); failure) {
+        return failure;
+    }
+    const ExecResult run = workspace_run_unit(unit, log_path, workspace_unit_env(bwrap_bin), argv);
+    if (!run.error.empty()) {
+        return Failure{"workspace: systemd-run --user " + unit + ": " + run.error, 1};
+    }
+    if (run.code != 0) {
+        return Failure{"workspace: systemd-run --user " + unit + " failed (exit " + std::to_string(run.code) +
+                           "): " + ws::trim_space(run.out),
+                       1};
+    }
+    attempt.started = true;
+    const UnitShowResult show = workspace_unit_show(unit);
+    if (!show.error.empty()) {
+        return Failure{show.error, 1};
+    }
+    const auto field = [&](const std::string &key) -> std::string {
+        const auto it = show.fields.find(key);
+        return it == show.fields.end() ? std::string() : it->second;
+    };
+    int pid = 0;
+    {
+        const std::string main_pid = field("MainPID");
+        errno = 0;
+        char *end = nullptr;
+        const long parsed = std::strtol(main_pid.c_str(), &end, 10);
+        if (!main_pid.empty() && errno == 0 && end != nullptr && *end == '\0' && parsed >= -2147483648L &&
+            parsed <= 2147483647L) {
+            pid = static_cast<int>(parsed);
+        }
+    }
+    if (pid == 0) {
+        return Failure{"workspace: unit " + unit + " has no main process after its start (" +
+                           field("ActiveState") + "/" + field("Result") + ")",
+                       1};
+    }
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        const ServiceResult lease = workspace_service(
+            {"lease", "-id", attachment.folder, "-pid", std::to_string(pid), "-label", "workspace:" + rec.name, "-json"});
+        if (lease.failure) {
+            return Failure{"workspace: folder " + attachment.folder + ": " + lease.failure->message +
+                               ". One sandbox per folder: refusing a second one",
+                           lease.failure->exit_code};
+        }
+        attempt.leased.push_back(attachment.folder);
+    }
+    if (const auto failure = workspace_release_go(rec.name, unit, pid, fifo); failure) {
+        return failure;
+    }
+    return workspace_wait_ready(rec.name, unit, pid, ready);
 }
 
 int workspace_up(const std::string &file, const std::string &name, const std::string &bwrap_flag) {
@@ -3951,16 +4227,24 @@ int workspace_up(const std::string &file, const std::string &name, const std::st
     rec.name = name;
     rec.uid = static_cast<int64_t>(::getuid());
     rec.unit = unit;
-    rec.native = container.native;
+    // saveWorkspaceRecord encodes with SetIndent("", " "): a json.RawMessage
+    // field is indented one level inside the record; the bytes keep Go's
+    // json.Marshal escaping of the compact native document.
+    {
+        const auto parsed = ws::json::parse(container.native);
+        rec.native = parsed ? parsed->dump_indent(" ", " ") : container.native;
+    }
     for (ws::WorkspaceAttachment attachment : container.attachments) {
         attachment.folder = workspace_folder_id(static_cast<int>(::getuid()), name, attachment.git);
         rec.attachments.push_back(std::move(attachment));
     }
     rec.caches = container.caches;
+    rec.attachments_null = rec.attachments.empty();
+    rec.caches_null = rec.caches.empty();
     rec.control_socket = workspace_control_path();
     UpAttempt attempt;
-    if (const auto failure = workspace_reserve(rec, attempt); failure) {
-        const Failure unwound = workspace_unwind(name, old, attempt, *failure);
+    if (const auto failure = workspace_reserve(rec, unit, bwrap, attempt); failure) {
+        const Failure unwound = workspace_unwind(name, unit, old, attempt, *failure);
         report_workspace_error(unwound.message, unwound.exit_code);
         return unwound.exit_code;
     }

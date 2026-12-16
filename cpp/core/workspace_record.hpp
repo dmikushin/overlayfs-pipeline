@@ -70,6 +70,11 @@ struct WorkspaceRecord {
     std::string native;
     std::vector<WorkspaceAttachment> attachments;
     std::vector<WorkspaceCache> caches;
+    /// Go's nil slice marshals as null. A record read back cannot tell null
+    /// from an empty vector, so a rewrite keeps writing [] (D2b); only a fresh
+    /// record (`workspace up`) sets these to write null, as Go's does.
+    bool attachments_null = false;
+    bool caches_null = false;
     std::string control_socket;
     bool operator==(const WorkspaceRecord &) const = default;
 };

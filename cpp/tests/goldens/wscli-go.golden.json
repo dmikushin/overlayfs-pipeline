@@ -9010,6 +9010,39 @@
     "stdout": "",
     "systemctl": ""
   },
+  "up-name-fifo-exists": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go/",
+      "run/overlayfs-workspace/c1.go/child",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n"
+    ],
+    "stderr": "workspace: removing CASE/run/overlayfs-workspace/c1.go: remove CASE/run/overlayfs-workspace/c1.go: directory not empty\nworkspace: removing CASE/run/overlayfs-workspace/c1.go: remove CASE/run/overlayfs-workspace/c1.go: directory not empty\ntime=TIME level=ERROR msg=\"workspace: container c1: the handshake fifo CASE/run/overlayfs-workspace/c1.go: file exists\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n"
+  },
   "up-name-file-dir": {
     "bwrap": "",
     "disk": [
@@ -9126,6 +9159,78 @@
     "stderr": "time=TIME level=ERROR msg=\"workspace: the state directory: $HOME is not defined\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": "",
     "systemctl": ""
+  },
+  "up-name-lease-partial": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"wf64ccd271934b40f7f34\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"q\",\"-id\",\"wf64ccd271934b40f7f34\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"wf64ccd271934b40f7f34\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"PID\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"wf64ccd271934b40f7f34\"]}\n"
+    ],
+    "stderr": "workspace: daemon refused folder (request r2): already leased\ntime=TIME level=ERROR msg=\"workspace: folder wf64ccd271934b40f7f34: workspace: `folder lease -id wf64ccd271934b40f7f34 -pid PID -label workspace:c1 -json` failed (exit 3): busy. One sandbox per folder: refusing a second one\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><stop><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-lease-partial.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
+  },
+  "up-name-lease-refused": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n"
+    ],
+    "stderr": "workspace: daemon refused folder (request r2): already leased\ntime=TIME level=ERROR msg=\"workspace: folder w12465d396f1c7b3c4740: workspace: `folder lease -id w12465d396f1c7b3c4740 -pid PID -label workspace:c1 -json` failed (exit 3): busy. One sandbox per folder: refusing a second one\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><stop><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-lease-refused.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
   },
   "up-name-lock-busy": {
     "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
@@ -9451,6 +9556,39 @@
     "stdout": "",
     "systemctl": ""
   },
+  "up-name-no-mainpid": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: unit overlayfs-workspace-c1.service has no main process after its start (failed/exit-code)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><stop><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-no-mainpid.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
+  },
   "up-name-positional-first": {
     "bwrap": "",
     "disk": [
@@ -9491,11 +9629,52 @@
     ],
     "exit": 1,
     "payloads": [],
+    "record": "{bad\n",
     "request": null,
     "requests": [],
     "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: invalid character 'b' looking for beginning of object key string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": "",
     "systemctl": ""
+  },
+  "up-name-record-mixed": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "cache.sock",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/caches/",
+      "state/overlayfs-pipeline/caches/redis.json",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "record": "{\n \"name\": \"c1\",\n \"uid\": 1000,\n \"unit\": \"overlayfs-workspace-c1.service\",\n \"native\": {\n  \"command\": [\n   \"/bin/true\"\n  ],\n  \"options\": [\n   {\n    \"chdir\": [\n     \"/work\"\n    ]\n   }\n  ]\n },\n \"attachments\": [\n  {\n   \"kind\": \"git\",\n   \"git\": \"p\",\n   \"target\": \"/work\",\n   \"folder\": \"w12465d396f1c7b3c4740\"\n  },\n  {\n   \"kind\": \"overlay\",\n   \"git\": \"o\",\n   \"target\": \"/over\",\n   \"folder\": \"w63304a9a3680fb572216\"\n  }\n ],\n \"caches\": [\n  {\n   \"cache\": \"redis\",\n   \"target\": \"/run/redis.sock\",\n   \"socket\": \"CASE/cache.sock\"\n  }\n ],\n \"control_socket\": \"ROOT/up-name-record-mixed.sock\"\n}\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w63304a9a3680fb572216\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"o\",\"-id\",\"w63304a9a3680fb572216\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w63304a9a3680fb572216\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "container c1 is up (unit overlayfs-workspace-c1.service)\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-record-mixed.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
   },
   "up-name-record-restored-other-uid": {
     "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
@@ -9519,6 +9698,7 @@
     ],
     "exit": 1,
     "payloads": [],
+    "record": "{\n \"name\": \"c1\",\n \"uid\": 1001,\n \"unit\": \"overlayfs-workspace-c1.service\",\n \"native\": {\n  \"command\": [\n   \"/bin/false\"\n  ]\n },\n \"attachments\": [],\n \"caches\": []\n}\n",
     "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
     "requests": [
       "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
@@ -9547,6 +9727,77 @@
     "stderr": "time=TIME level=ERROR msg=\"mkdir CASE/run: not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": "",
     "systemctl": ""
+  },
+  "up-name-simple": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "record": "{\n \"name\": \"c1\",\n \"uid\": 1000,\n \"unit\": \"overlayfs-workspace-c1.service\",\n \"native\": {\n  \"command\": [\n   \"/bin/true\"\n  ],\n  \"options\": [\n   {\n    \"ro-bind\": [\n     \"/usr\",\n     \"/usr\"\n    ]\n   },\n   {\n    \"chdir\": [\n     \"/work\"\n    ]\n   }\n  ]\n },\n \"attachments\": [\n  {\n   \"kind\": \"git\",\n   \"git\": \"p\",\n   \"target\": \"/work\",\n   \"folder\": \"w12465d396f1c7b3c4740\"\n  }\n ],\n \"caches\": null,\n \"control_socket\": \"ROOT/up-name-simple.sock\"\n}\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "container c1 is up (unit overlayfs-workspace-c1.service)\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-simple.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
+  },
+  "up-name-start-failed-log": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"PID\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1 failed to start (unit overlayfs-workspace-c1.service: failed/exit-code status 1): sandbox says boom\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><stop><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-start-failed-log.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
   },
   "up-name-state-blocked": {
     "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
@@ -9596,6 +9847,69 @@
     "stderr": "time=TIME level=ERROR msg=\"exec: \\\"systemctl\\\": executable file not found in $PATH\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": "",
     "systemctl": ""
+  },
+  "up-name-systemd-run-failed": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: systemd-run --user overlayfs-workspace-c1.service failed (exit 5): unit boot refused\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-systemd-run-failed.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
+  },
+  "up-name-systemd-run-missing": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc=",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"w12465d396f1c7b3c4740\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: systemd-run --user overlayfs-workspace-c1.service: exec: \\\"systemd-run\\\": executable file not found in $PATH\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n"
   },
   "up-name-unit-activating": {
     "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
@@ -9863,6 +10177,41 @@
     "stderr": "flag provided but not defined: -zap\nUsage of workspace up:\n  -bwrap string\n    \tthe bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)\n  -f string\n    \tthe container file\n  -name string\n    \tthe container's name\ntime=TIME level=ERROR msg=\"flag provided but not defined: -zap\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
     "stdout": "",
     "systemctl": ""
+  },
+  "up-name-unwind-stop-unconfirmed": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "bin/systemd-run.log",
+      "c1.yml",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "record": "{\n \"name\": \"c1\",\n \"uid\": 1000,\n \"unit\": \"overlayfs-workspace-c1.service\",\n \"native\": {\n  \"command\": [\n   \"/bin/true\"\n  ],\n  \"options\": [\n   {\n    \"ro-bind\": [\n     \"/usr\",\n     \"/usr\"\n    ]\n   },\n   {\n    \"chdir\": [\n     \"/work\"\n    ]\n   }\n  ]\n },\n \"attachments\": [\n  {\n   \"kind\": \"git\",\n   \"git\": \"p\",\n   \"target\": \"/work\",\n   \"folder\": \"w12465d396f1c7b3c4740\"\n  }\n ],\n \"caches\": null,\n \"control_socket\": \"ROOT/up-name-unwind-stop-unconfirmed.sock\"\n}\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"w12465d396f1c7b3c4740\",\"-pid\",\"4242\",\"-label\",\"workspace:c1\",\"-json\"]}\n"
+    ],
+    "stderr": "workspace: daemon refused folder (request r2): already leased\ntime=TIME level=ERROR msg=\"workspace: folder w12465d396f1c7b3c4740: workspace: `folder lease -id w12465d396f1c7b3c4740 -pid PID -label workspace:c1 -json` failed (exit 3): busy. One sandbox per folder: refusing a second one; and the unit could not be confirmed stopped: workspace: cannot confirm unit overlayfs-workspace-c1.service stopped (state active, pid 4242, stop exit 0: ): <nil>\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><stop><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n",
+    "systemd_run": "argv=<--user>\nargv=<--quiet>\nargv=<--collect>\nargv=<--unit=overlayfs-workspace-c1.service>\nargv=<-p>\nargv=<Type=exec>\nargv=<-p>\nargv=<KillMode=mixed>\nargv=<-p>\nargv=<TimeoutStopSec=30>\nargv=<-p>\nargv=<StandardOutput=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-p>\nargv=<StandardError=append:CASE/run/overlayfs-workspace/c1.log>\nargv=<-E>\nargv=<BUILD_SNAPSHOTTER_CONTROL=ROOT/up-name-unwind-stop-unconfirmed.sock>\nargv=<-E>\nargv=<PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin>\nargv=<-E>\nargv=<HOME=ROOT>\nargv=<-E>\nargv=<XDG_STATE_HOME=CASE/state>\nargv=<-E>\nargv=<XDG_RUNTIME_DIR=CASE/run>\nargv=<-E>\nargv=<BWRAP_BIN=CASE/bin/bwrap>\nargv=<SELF>\nargv=<run-container>\nargv=<--up-pid>\nargv=<PID>\nargv=<--bwrap>\nargv=<CASE/bin/bwrap>\nargv=<c1>\n"
   },
   "up-name-yaml-anchor": {
     "bwrap": "",
