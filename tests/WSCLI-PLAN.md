@@ -67,8 +67,10 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     no front-end dispatch: **not ported**.  Record exact bytes before porting.
 13. **`up` with `-name` before `--`** — Go calls `workspaceUpArgs` for a
     container.  This slice excludes container commands: **out of scope**.
-14. **`run-container`** — Go calls `workspaceBridgeArgs`.  This slice excludes
-    container commands: **out of scope**.
+14. **`run-container`** — **SKIPPED: container bridge requires its FIFO,
+    workspace record, leases, and bwrap runtime.** Go calls
+    `workspaceBridgeArgs`; no stand-in control socket can establish this local
+    runtime behavior, and this slice must not start containers.
 15. **`cache`** — Go parses `create` and `rm` locally.  This slice excludes
     cache subcommands.  C++ has an existing partial local implementation, but
     it is **out of scope and not accepted by this slice**.
