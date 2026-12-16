@@ -428,10 +428,11 @@ TEST(FolderLifecycle, RecordWithoutGitIsRefusedForAGitKind) {
     record.kind = "nope";
     record.git = ws::FolderGit{};
     ASSERT_TRUE(ws::save_folder(layout, record));
+    // loadFolder does not judge the kind: Go's loadFolder has no such check,
+    // and `status` prints the view of a record of another kind (e.g. cache).
     auto unknown = ws::load_folder(layout, "f1");
-    ASSERT_FALSE(unknown);
-    EXPECT_EQ(unknown.error().to_string(),
-              "folder f1: its record names kind \"nope\", and this release knows only \"git\" and \"overlay\"");
+    ASSERT_TRUE(unknown) << (unknown ? "" : unknown.error().to_string());
+    EXPECT_EQ(unknown->kind, "nope");
 }
 
 TEST(FolderLifecycle, RandomHexFailsLoudlyOnAShortRead) {

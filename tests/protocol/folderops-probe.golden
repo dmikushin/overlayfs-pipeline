@@ -138,6 +138,183 @@ state/format_version 1
 state/locks/
 state/locks/folder-leased
 
+[status-leased]
+exit=0
+stdout='{"agent_socket":"agent.sock","base":"","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":null,"conflicts":null,"created":"","generation":"","git_store":{"source":"","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","trash":null,"unit":"status-leased-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[status-trash-file]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"open <fx>/store/trash: not a directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[status-owner-mismatch-idfield]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder other belongs to uid <n>, not to the caller (uid <n>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder other belongs to uid <n>, not to the caller (uid <n>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder other belongs to uid <n>, not to the caller (uid <n>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "other", "owner_uid":<n>}
+state/format_version 1
+
+[status-unknown-kind]
+exit=0
+stdout='{"agent_socket":"agent.sock","base":"","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":null,"conflicts":null,"created":"","generation":"","git_store":{"source":"","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","trash":null,"unit":"status-unknown-kind-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "cache", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>, "zzz": 1}
+state/format_version 1
+
+[status-malformed-garbage]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: invalid character \'g\' looking for beginning of value" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: invalid character \'g\' looking for beginning of value" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: invalid character \'g\' looking for beginning of value","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json garbage
+state/format_version 1
+
+[status-malformed-type]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal string into Go struct field folderRecord.owner_uid of type int" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal string into Go struct field folderRecord.owner_uid of type int" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal string into Go struct field folderRecord.owner_uid of type int","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"id": "leased", "owner_uid": "zero", "kind": "overlay"}
+state/format_version 1
+
+[status-malformed-empty]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: unexpected end of JSON input" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: unexpected end of JSON input" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: unexpected end of JSON input","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json 
+state/format_version 1
+
+[status-malformed-top-array]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal array into Go value of type engine.folderRecord" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal array into Go value of type engine.folderRecord" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal array into Go value of type engine.folderRecord","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json []
+state/format_version 1
+
+[status-malformed-nested]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number into Go struct field folderRecord.git.repo of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number into Go struct field folderRecord.git.repo of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal number into Go struct field folderRecord.git.repo of type string","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"id":"leased","owner_uid":<n>,"kind":"overlay","git":{"repo":1}}
+state/format_version 1
+
+[status-malformed-uint64]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.max_upper_bytes of type uint64" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.max_upper_bytes of type uint64" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.max_upper_bytes of type uint64","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"id":"leased","owner_uid":<n>,"kind":"overlay","max_upper_bytes":-1}
+state/format_version 1
+
+[status-order-probe]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"open <fx>/store/trash: not a directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=status-order-probe-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active status-order-probe-folder@leased.service\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
 [op-absent]
 exit=2
 stdout=''
@@ -463,6 +640,599 @@ state/format_version 1
 state/locks/
 state/locks/folder-leased
 
+[tick-pending]
+exit=0
+stdout='{"busy":"a remove is unfinished (the recovery pass ends it)","id":"leased"}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>, "pending": {"op": "remove"}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[tick-busy]
+exit=0
+stdout='{"folders":[{"busy":"lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 0s; held by pid <n>","id":"leased"}]}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[tick-no-upper]
+exit=0
+stdout='{"id":"leased","kind":"overlay","restore":"deferred: an overlay folder has no shadow to rebuild it from yet (O4); its store went with its upper upper is gone (stat upper: no such file or directory)"}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[tick-none-json]
+exit=0
+stdout='{"folders":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[tick-no-repo]
+exit=0
+stdout='{"folders":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "git", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/root/folders/leased", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": {}, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[shadow-missing]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder missing does not exist","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-missing
+
+[shadow-no-upper]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: its upper upper is gone (stat upper: no such file or directory); the folder pass restores it from its shadow" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: its upper upper is gone (stat upper: no such file or directory); the folder pass restores it from its shadow" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: its upper upper is gone (stat upper: no such file or directory); the folder pass restores it from its shadow","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[shadow-no-repo]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased has no repository of its own (created before S3, or a kind without one); no shadow" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased has no repository of its own (created before S3, or a kind without one); no shadow" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased has no repository of its own (created before S3, or a kind without one); no shadow","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "git", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/root/folders/leased", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": {}, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[t-joblock-deferred]
+exit=75
+stdout='{"error":"folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>","id":"leased"}\n'
+stderr='time=<t> level=ERROR msg="folder leased: folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="folder leased: folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[t-pending-shadow-joblock]
+exit=75
+stdout='{"error":"folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>","id":"leased"}\n'
+stderr='time=<t> level=ERROR msg="folder leased: folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="folder leased: folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 0s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[t-lease-tiny-hours]
+exit=0
+stdout='{"folders":[{"id":"leased","idle_hours=<f>,"lease":"pid <n> (uid <n>, label \\"h\\", leased <time>)","reap":"kept: leased by pid <n> (uid <n>, label \\"h\\", leased <time>)"}]}\n'
+stderr='time=<t> level=INFO msg="folder reaper: idle folder kept" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased idle_hours=<f> idle_reap_hours=1e-07 reason="leased by pid <n> (uid <n>, label \\"h\\", leased <time>)"\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder reaper: idle folder kept","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","idle_hours=<f>,"idle_reap_hours":1e-7,"reason":"leased by pid <n> (uid <n>, label \\"h\\", leased <time>)"}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "git", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/root/folders/leased", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": {"repo": "<fx>/root/folders/leased/repo", "empty_hooks": "<fx>/root/folders/leased/hooks", "shadow": {"commit": "c0ffee", "taken": "t", "checked": "x", "stamp": 9000000000000000000, "clean": true}}, "id": "leased", "owner_uid":<n>, "lease": {"pid":<n>, "start":<n>, "uid":<n>, "label": "h", "at": "<time>", "renewed":<ns>}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[t-lost-upper-git]
+exit=0
+stdout='{"action":"lost","id":"leased","reason":"no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed","store":"its upper <fx>/root/folders/leased/upper is gone (stat <fx>/root/folders/leased/upper: no such file or directory)"}\n'
+stderr='time=<t> level=ERROR msg="folder lost with the store: no usable shadow, not recreated" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased project=p owner_uid=1000 store="its upper <fx>/root/folders/leased/upper is gone (stat <fx>/root/folders/leased/upper: no such file or directory)" reason="no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed"\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder lost with the store: no usable shadow, not recreated","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","project":"p","owner_uid":<n>,"store":"its upper <fx>/root/folders/leased/upper is gone (stat <fx>/root/folders/leased/upper: no such file or directory)","reason":"no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed"}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "lost": {
+  "at": "<time>",
+  "reason": "no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed",
+  "store": "its upper <fx>/root/folders/leased/upper is gone (stat <fx>/root/folders/leased/upper: no such file or directory)"
+ },
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[t-lost-lower]
+exit=0
+stdout='{"action":"lost","id":"leased","reason":"no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed","store":"its lower /nonexistent/lower is gone (stat /nonexistent/lower: no such file or directory)"}\n'
+stderr='time=<t> level=ERROR msg="folder lost with the store: no usable shadow, not recreated" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased project=p owner_uid=1000 store="its lower /nonexistent/lower is gone (stat /nonexistent/lower: no such file or directory)" reason="no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed"\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder lost with the store: no usable shadow, not recreated","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","project":"p","owner_uid":<n>,"store":"its lower /nonexistent/lower is gone (stat /nonexistent/lower: no such file or directory)","reason":"no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed"}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [
+  "/nonexistent/lower"
+ ],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "lost": {
+  "at": "<time>",
+  "reason": "no shadow repository <fx>/root/folders/shadows/leased.git (stat <fx>/root/folders/shadows/leased.git: no such file or directory): the folder was never shadowed",
+  "store": "its lower /nonexistent/lower is gone (stat /nonexistent/lower: no such file or directory)"
+ },
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[s-leased]
+exit=75
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "lease": {
+  "pid":<n>,
+  "start":<n>,
+  "uid":<n>,
+  "label": "h",
+  "at": "<time>",
+  "renewed":<ns>
+ },
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[s-pending]
+exit=75
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[s-dirty]
+exit=75
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[s-json]
+exit=75
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: shadow job deferred (pending, the next round retries): a previous job of the folder still runs: lock folder leased job lock (<fx>/state/locks/job-leased) not acquired within 1s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/root/folders/leased",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "git": {
+  "base": "",
+  "gen_commit": "",
+  "head": "",
+  "repo": "<fx>/root/folders/leased/repo",
+  "repo_parent": "",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/root/folders/leased/hooks",
+  "canonical": "",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+
+[s-symlink]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder repository <fx>/root/folders/leased/repo: refused <fx>/root/folders/leased/repo/evil: a symlink in the folder\'s repository; the engine refuses to run git on it; a service-side operation never follows a link the client placed (ruling F1)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder repository <fx>/root/folders/leased/repo: refused <fx>/root/folders/leased/repo/evil: a symlink in the folder\'s repository; the engine refuses to run git on it; a service-side operation never follows a link the client placed (ruling F1)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder repository <fx>/root/folders/leased/repo: refused <fx>/root/folders/leased/repo/evil: a symlink in the folder\'s repository; the engine refuses to run git on it; a service-side operation never follows a link the client placed (ruling F1)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "git", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/root/folders/leased", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": {"repo": "<fx>/root/folders/leased/repo", "empty_hooks": "<fx>/root/folders/leased/hooks"}, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[s-bad-record]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: invalid character \'g\' looking for beginning of value" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: invalid character \'g\' looking for beginning of value" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: invalid character \'g\' looking for beginning of value","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json garbage
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
 [remove-valid]
 exit=1
 stdout=''
@@ -550,7 +1320,7 @@ exit=75
 stdout=''
 stderr='time=<t> level=ERROR msg="folder leased: folder leased: the remove job (unit term-while-waiting-folder-job@leased.<attempt>.service) cancelled: terminated signal received; its unit not stopped: exit status 143: fake job stopped; the operation stays pending and the next round replays it" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=INFO msg=cancelled component=workspaced op=folder request=<id> invocation=<id> pid=<n> after="folder leased: folder leased: the remove job (unit term-while-waiting-folder-job@leased.<attempt>.service) cancelled: terminated signal received; its unit not stopped: exit status 143: fake job stopped; the operation stays pending and the next round replays it" exit=75\n'
 audit='{"time":"<t>","level":"ERROR","msg":"folder leased: folder leased: the remove job (unit term-while-waiting-folder-job@leased.<attempt>.service) cancelled: terminated signal received; its unit not stopped: exit status 143: fake job stopped; the operation stays pending and the next round replays it","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
-calls='--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/1000 -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/bin/systemctl --user stop term-while-waiting-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/1000 -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/bin/systemctl --user stop term-while-waiting-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased remove <self> folder-job -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/1000 -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/bin/systemctl --user stop term-while-waiting-folder-job@leased.<attempt>.service\n'
+calls='--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop term-while-waiting-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop term-while-waiting-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased remove <self> folder-job -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop term-while-waiting-folder-job@leased.<attempt>.service\n'
 disk:
 state/.reserve/
 state/.reserve/audit-dropped

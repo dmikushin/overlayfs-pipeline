@@ -70,6 +70,8 @@
 #include "core/folder_repo.hpp"
 #include "core/folder_restore.hpp"
 #include "core/folder_shadow.hpp"
+#include "core/folder_tick.hpp"
+#include "core/reaper.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -2017,6 +2019,59 @@ void log_info(std::string_view message, std::string_view snapshot) {
     log_info(message, {{"snapshot", std::string(snapshot)}});
 }
 
+// Go's logger record with typed attributes: the stderr line has TextHandler's
+// text for each attribute (a float64 is strconv.FormatFloat(v, 'g', -1, 64),
+// which keeps the exponent's two digits where encoding/json strips one), and
+// the audit session records the typed Attr values as Go's slog JSONHandler does.
+void log_record_attrs(Level level, std::string_view message, const std::vector<Attr> &attrs) {
+    const int pid = sysx::get_pid();
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.reserve(fields.size() + attrs.size());
+    for (const Attr &attr : attrs) {
+        switch (attr.kind) {
+        case Attr::Kind::String:
+            fields.emplace_back(attr.key, attr.text);
+            break;
+        case Attr::Kind::Int:
+        case Attr::Kind::Duration:
+            fields.emplace_back(attr.key, std::to_string(attr.i));
+            break;
+        case Attr::Kind::Uint:
+            fields.emplace_back(attr.key, std::to_string(attr.u));
+            break;
+        case Attr::Kind::Float: {
+            char buf[128];
+            const auto converted = std::to_chars(buf, buf + sizeof buf, attr.f, std::chars_format::general);
+            if (converted.ec == std::errc{}) {
+                fields.emplace_back(attr.key, std::string(buf, converted.ptr));
+            } else {
+                fields.emplace_back(attr.key, json_float_text(attr.f));
+            }
+            break;
+        }
+        case Attr::Kind::Bool:
+            fields.emplace_back(attr.key, attr.b ? "true" : "false");
+            break;
+        case Attr::Kind::Time:
+            fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
+            break;
+        case Attr::Kind::List:
+        case Attr::Kind::Json:
+            fields.emplace_back(attr.key, attr.text);
+            break;
+        }
+    }
+    const std::string_view level_text = level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR"
+                                     : level == Level::Debug ? "DEBUG" : "INFO";
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, level_text));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty() || !g_audit_session) return;
+    g_audit_session->record(level, message, attrs);
+    g_audit_session->flush();
+}
+
 void log_info_number(std::string_view message, std::string_view key, int64_t value) {
     const int pid = sysx::get_pid();
     write_fd(STDERR_FILENO, slog_text_line(message,
@@ -3829,94 +3884,6 @@ std::uint64_t folder_upper_bytes(const FolderRecord &record) {
     return total;
 }
 
-// folderStatus's trash entries (folder_agent.go:488-539): newest stamp first,
-// files of each stamp directory in filepath.WalkDir's lexical order, with
-// their sizes. Go's nil slice marshals as null, so no entries is null.
-struct StatusTrashEntry {
-    std::string stamp;
-    std::string path;
-    int64_t bytes = 0;
-};
-
-void walk_trash_status(const std::string &dir, const std::string &prefix, const std::string &stamp,
-                       std::vector<StatusTrashEntry> &out) {
-    auto entries = ovl::sys::stdfs::read_dir(dir);
-    if (!entries) {
-        return; // WalkDir's callback swallows a read error and ends this subtree
-    }
-    std::sort(entries->begin(), entries->end(),
-              [](const ovl::sys::stdfs::DirEntry &a, const ovl::sys::stdfs::DirEntry &b) { return a.name < b.name; });
-    for (const auto &entry : *entries) {
-        if (!entry.ok()) {
-            continue;
-        }
-        const std::string rel = prefix.empty() ? entry.name : prefix + "/" + entry.name;
-        if (S_ISDIR(entry.metadata->st_mode)) {
-            walk_trash_status(entry.path, rel, stamp, out);
-            continue;
-        }
-        out.push_back(StatusTrashEntry{stamp, rel, static_cast<int64_t>(entry.metadata->st_size)});
-    }
-}
-
-bool trash_stamp_after(const std::string &a, const std::string &b) {
-    const auto parse = [](std::string_view text) -> uint64_t {
-        uint64_t value = 0;
-        const auto [at, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-        return error == std::errc{} && at == text.data() + text.size() ? value : uint64_t{0};
-    };
-    const auto dash_a = a.find('-');
-    const auto dash_b = b.find('-');
-    const std::string_view an = dash_a == std::string::npos ? std::string_view(a) : std::string_view(a).substr(0, dash_a);
-    const std::string_view bn = dash_b == std::string::npos ? std::string_view(b) : std::string_view(b).substr(0, dash_b);
-    const uint64_t ai = parse(an);
-    const uint64_t bi = parse(bn);
-    if (ai != bi) return ai > bi;
-    const std::string_view as = dash_a == std::string::npos ? std::string_view() : std::string_view(a).substr(dash_a + 1);
-    const std::string_view bs = dash_b == std::string::npos ? std::string_view() : std::string_view(b).substr(dash_b + 1);
-    return parse(as) > parse(bs);
-}
-
-std::expected<std::vector<StatusTrashEntry>, IoError> folder_status_trash_entries(const FolderRecord &record) {
-    const std::string root = join_path(record.store, "trash");
-    auto stamps = ovl::sys::stdfs::read_dir(root);
-    if (!stamps) {
-        if (stamps.error() == ENOENT) {
-            return std::vector<StatusTrashEntry>{};
-        }
-        return std::unexpected(IoError(stamps.error(), go_path_error("open", root, stamps.error())));
-    }
-    std::sort(stamps->begin(), stamps->end(),
-              [](const ovl::sys::stdfs::DirEntry &a, const ovl::sys::stdfs::DirEntry &b) { return a.name < b.name; });
-    std::vector<StatusTrashEntry> out;
-    for (const auto &stamp : *stamps) {
-        if (!stamp.ok() || !S_ISDIR(stamp.metadata->st_mode)) {
-            continue;
-        }
-        walk_trash_status(stamp.path, "", stamp.name, out);
-    }
-    std::stable_sort(out.begin(), out.end(), [](const StatusTrashEntry &a, const StatusTrashEntry &b) {
-        return trash_stamp_after(a.stamp, b.stamp);
-    });
-    return out;
-}
-
-json::Value folder_status_trash_json(const std::vector<StatusTrashEntry> &entries) {
-    if (entries.empty()) {
-        return json::Value::null();
-    }
-    std::vector<json::Value> rows;
-    rows.reserve(entries.size());
-    for (const StatusTrashEntry &entry : entries) {
-        rows.push_back(json::Value::object({
-            {"stamp", json::Value::string(entry.stamp)},
-            {"path", json::Value::string(entry.path)},
-            {"bytes", json::Value::integer(entry.bytes)},
-        }));
-    }
-    return json::Value::array(std::move(rows));
-}
-
 json::Value folder_view_json(const EngineConfig &cfg, const Layout &layout, const FolderRecord &record) {
     const FolderGit empty_git{};
     const FolderGit &git = record.git ? *record.git : empty_git;
@@ -4013,6 +3980,115 @@ void folder_print_text(const EngineConfig &cfg, const Layout &layout, const Fold
                                     std::to_string(git.cleaned->bytes) + "\tbuild_dirs=" + build_dirs +
                                     "\trechain=" + git.cleaned->base + "\n");
     }
+}
+
+struct FolderTrashEntry {
+    std::string stamp;
+    std::string path;
+    int64_t bytes = 0;
+};
+
+// stampAfter (folder_agent.go): orders trash stamps <ns>-<seq> newest first.
+// strconv.ParseUint fails a key with the wrong syntax as 0 and an overflowing
+// one as its range limit.
+std::pair<std::uint64_t, std::uint64_t> folder_stamp_key(std::string_view stamp) {
+    const std::size_t dash = stamp.find('-');
+    const std::string_view ns = dash == std::string_view::npos ? stamp : stamp.substr(0, dash);
+    const std::string_view seq = dash == std::string_view::npos ? std::string_view{} : stamp.substr(dash + 1);
+    const auto parse_uint = [](std::string_view text) -> std::uint64_t {
+        if (text.empty()) return 0;
+        for (const char c : text) {
+            if (c < '0' || c > '9') return 0;
+        }
+        std::uint64_t value = 0;
+        for (const char c : text) {
+            const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+            if (value > (UINT64_MAX - digit) / 10) return UINT64_MAX;
+            value = value * 10 + digit;
+        }
+        return value;
+    };
+    return {parse_uint(ns), parse_uint(seq)};
+}
+
+// trashWalk: filepath.WalkDir(root, ...) of folderTrashEntries. Directories
+// are read in name order; every entry that is not a directory is charged its
+// lstat size, or 0 when it vanished before the lstat (as Go's d.Info()).
+void folder_trash_walk(const std::string &dir, const std::string &rel, const std::string &stamp,
+                       std::vector<FolderTrashEntry> &out) {
+    auto entries = ovl::sys::stdfs::read_dir(dir);
+    if (!entries) return;
+    std::sort(entries->begin(), entries->end(),
+              [](const auto &a, const auto &b) { return a.name < b.name; });
+    for (const auto &entry : *entries) {
+        const bool is_dir = entry.ok() && S_ISDIR(entry.metadata->st_mode);
+        const std::string child_rel = rel.empty() ? entry.name : rel + "/" + entry.name;
+        if (is_dir) {
+            folder_trash_walk(entry.path, child_rel, stamp, out);
+            continue;
+        }
+        FolderTrashEntry item;
+        item.stamp = stamp;
+        item.path = child_rel;
+        item.bytes = entry.ok() ? static_cast<int64_t>(entry.metadata->st_size) : 0;
+        out.push_back(std::move(item));
+    }
+}
+
+// trashEntries (folder_agent.go): the folder's trash, newest first:
+// <trash>/<ns>-<seq>/<path>. nil when the trash is absent or holds no file.
+std::expected<std::vector<FolderTrashEntry>, IoError> folder_trash_entries(const FolderRecord &record) {
+    const std::string trash = ws::join_path(record.store, "trash");
+    auto stamps = ovl::sys::stdfs::read_dir(trash);
+    if (!stamps) {
+        if (stamps.error() == ENOENT) return std::vector<FolderTrashEntry>{};
+        // os.ReadDir's error is the PathError of the open that fails; a
+        // regular file at the trash path reports "open <path>: not a
+        // directory" (measured against Go's own workspaced on this host).
+        return std::unexpected(IoError{stamps.error(), go_path_error("open", trash, stamps.error())});
+    }
+    std::sort(stamps->begin(), stamps->end(),
+              [](const auto &a, const auto &b) { return a.name < b.name; });
+    std::vector<FolderTrashEntry> out;
+    for (const auto &stamp : *stamps) {
+        if (!(stamp.ok() && S_ISDIR(stamp.metadata->st_mode))) continue;
+        folder_trash_walk(stamp.path, "", stamp.name, out);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const FolderTrashEntry &a, const FolderTrashEntry &b) {
+        return folder_stamp_key(a.stamp) > folder_stamp_key(b.stamp);
+    });
+    return out;
+}
+
+json::Value folder_trash_json(const std::vector<FolderTrashEntry> &entries) {
+    if (entries.empty()) return json::Value::null();
+    std::vector<json::Value> items;
+    items.reserve(entries.size());
+    for (const FolderTrashEntry &entry : entries) {
+        items.push_back(json::Value::object({
+            {"stamp", json::Value::string(entry.stamp)},
+            {"path", json::Value::string(entry.path)},
+            {"bytes", json::Value::integer(entry.bytes)},
+        }));
+    }
+    return json::Value::array(std::move(items));
+}
+
+// folderStatus (folder_agent.go): folderView plus the trash, one JSON object.
+std::expected<void, IoError> folder_status_cmd(const EngineConfig &cfg, const Layout &layout,
+                                               const FolderRecord &record) {
+    // folderStatus builds folderView (folderUnitState's hostCtl included)
+    // before trashEntries; the order is visible when the trash read fails.
+    json::Value view = folder_view_json(cfg, layout, record);
+    auto entries = folder_trash_entries(record);
+    if (!entries) return std::unexpected(entries.error());
+    std::vector<std::pair<std::string, json::Value>> fields = view.object();
+    const auto at = std::lower_bound(
+        fields.begin(), fields.end(), std::string_view("trash"),
+        [](const std::pair<std::string, json::Value> &field, std::string_view key) { return field.first < key; });
+    fields.insert(at, {"trash", folder_trash_json(*entries)});
+    write_fd(STDOUT_FILENO, json::Value::object(std::move(fields)).dump() + "\n");
+    return {};
 }
 
 std::expected<void, IoError> folder_list_cmd(const EngineConfig &cfg, const Layout &layout, int uid,
@@ -5726,7 +5802,7 @@ int dispatch_main(int argc, char **argv) {
                     else {
                         const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else {
                             const pid_t holder = *folder_pid(folder);
                             auto identity = folder_proc_identity(holder);
@@ -5797,7 +5873,7 @@ int dispatch_main(int argc, char **argv) {
                     else {
                         const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else code = fail_with("folder rechain not implemented");
                     }
                 }
@@ -5853,9 +5929,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "recover" || op->second == "shadow" || op->second == "tick") {
                 if (!sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty()) {
                     code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
-                } else if (op->second != "recover") {
-                    code = fail_with("folder " + op->second + " not implemented");
-                } else {
+                } else if (op->second == "recover") {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     LifecycleWorld world;
                     world.layout = layout;
@@ -5878,6 +5952,13 @@ int dispatch_main(int argc, char **argv) {
                     world.warn_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "WARN");
+                    };
+                    world.error_log = [](std::string_view message,
+                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "ERROR");
+                    };
+                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
+                        log_record_attrs(level, message, attrs);
                     };
                     world.recover_rechain = [&](std::string_view recover_id) -> std::expected<void, IoError> {
                         auto record = load_folder_record(layout, recover_id);
@@ -5916,6 +5997,142 @@ int dispatch_main(int argc, char **argv) {
                         }
                     } else {
                         code = 0;
+                    }
+                } else if (op->second == "tick") {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    LifecycleWorld world;
+                    world.layout = layout;
+                    world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    // Go's folderCommand leaves folderJobWait at its zero for a
+                    // tick: a running job is deferred to the next round.
+                    world.folder_job_wait = std::chrono::milliseconds{0};
+                    world.config_path = cfg->path;
+                    world.cancel = folder_cancel.get();
+                    {
+                        std::error_code self_ec;
+                        world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                    }
+                    world.project_paths = cfg->project_paths;
+                    world.fuse_bin = WS_FUSE_BIN;
+                    world.audit = g_audit_session.get();
+                    world.plugin_socket = cfg->socket;
+                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                    world.info_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs);
+                    };
+                    world.warn_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "WARN");
+                    };
+                    world.error_log = [](std::string_view message,
+                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "ERROR");
+                    };
+                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
+                        log_record_attrs(level, message, attrs);
+                    };
+                    world.take_shadow = [&world](FolderRecord &record) -> std::expected<void, IoError> {
+                        auto took = take_folder_shadow(world, record);
+                        if (!took) return std::unexpected(took.error());
+                        return {};
+                    };
+                    const ws::ProjectConfig pcfg = project_config_of(*cfg);
+                    world.idle_hours = [pcfg](std::string_view project) -> std::expected<double, IoError> {
+                        auto loaded = ws::load_project(pcfg, project);
+                        if (!loaded) return std::unexpected(loaded.error());
+                        return ws::idle_reap_hours(loaded->file.folder.idle_reap_hours);
+                    };
+                    const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                    const TickReport report = folder_tick(world, id->second, as_json, ws::idle_reap_hours(std::nullopt), 0);
+                    write_fd(STDOUT_FILENO, report.printed);
+                    if (!report.error.empty()) {
+                        if (report.error_usage) {
+                            code = command_usage_error("folder", report.error);
+                        } else if (report.error_tempfail) {
+                            code = folder_lock_failure(IoError(ETIMEDOUT, report.error));
+                        } else {
+                            code = fail_with(report.error);
+                        }
+                    } else {
+                        code = 0;
+                    }
+                } else {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
+                    if (!held) {
+                        code = folder_lock_failure(held.error());
+                    } else {
+                        auto record = load_folder(layout, id->second);
+                        if (!record) {
+                            if (record.error().classification == IoError::Classification::Usage) {
+                                code = command_usage_error("folder", record.error().to_string());
+                            } else {
+                                code = fail_with(record.error().to_string());
+                            }
+                        } else if (record->lost) {
+                            code = fail_with("folder " + id->second + " is lost (" + record->lost->reason + "); no shadow");
+                        } else {
+                            const std::string why = folder_lost_reason(*record);
+                            if (!why.empty()) {
+                                code = fail_with("folder " + id->second + ": " + why + "; the folder pass restores it from its shadow");
+                            } else {
+                                LifecycleWorld world;
+                                world.layout = layout;
+                                world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                                // Go's folderCommand sets folderJobWait = lockTimeout for
+                                // every op except recover and tick (folder.go:429-430).
+                                world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
+                                world.config_path = cfg->path;
+                                world.cancel = folder_cancel.get();
+                                {
+                                    std::error_code self_ec;
+                                    world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                                }
+                                world.project_paths = cfg->project_paths;
+                                world.fuse_bin = WS_FUSE_BIN;
+                                world.audit = g_audit_session.get();
+                                world.plugin_socket = cfg->socket;
+                                world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                                world.info_log = [](std::string_view message,
+                                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs);
+                                };
+                                world.warn_log = [](std::string_view message,
+                                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs, "WARN");
+                                };
+                                world.error_log = [](std::string_view message,
+                                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs, "ERROR");
+                                };
+                                world.record_log = [](Level level, std::string_view message,
+                                                      const std::vector<Attr> &attrs) {
+                                    log_record_attrs(level, message, attrs);
+                                };
+                                auto took = take_folder_shadow(world, *record);
+                                if (!took) {
+                                    const IoError &error = took.error();
+                                    if (error.errno_value == ETIMEDOUT) {
+                                        code = folder_lock_failure(error);
+                                    } else {
+                                        code = fail_with(error.to_string());
+                                    }
+                                } else {
+                                    const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                                    if (as_json) {
+                                        write_fd(STDOUT_FILENO, *took);
+                                    } else if (record->git && record->git->waiting) {
+                                        write_fd(STDOUT_FILENO, id->second + "\twaiting\t" + record->git->waiting->reason + "\n");
+                                    } else if (record->git && record->git->shadow) {
+                                        write_fd(STDOUT_FILENO, id->second + "\tshadow=" + record->git->shadow->commit + "\tclean=" +
+                                                                    (record->git->shadow->clean ? "true" : "false") + "\tignored_work=" +
+                                                                    std::to_string(record->git->shadow->ignored_work.size()) + "\n");
+                                    }
+                                    code = 0;
+                                }
+                            }
+                        }
                     }
                 }
             } else if (op->second == "release") {
@@ -5965,7 +6182,7 @@ int dispatch_main(int argc, char **argv) {
                         const int caller = folder_caller();
                         const pid_t holder = folder_pid(folder).value_or(0);
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else if (!record->lease) {
                             write_fd(STDOUT_FILENO, id->second + " has no lease\n");
                             code = 0;
@@ -6007,25 +6224,25 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "status") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto record = ws::load_folder(layout, id->second);
-                if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
-                else if (!record) code = fail_with(record.error().text.empty() ? record.error().to_string() : record.error().text);
-                else {
-                    const int caller = folder_caller();
-                    if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                        code = command_usage_error("folder", "folder " + id->second + " belongs to uid " +
-                                                                std::to_string(record->owner_uid) + ", not to the caller (uid " +
-                                                                std::to_string(caller) + ")");
+                if (!record) {
+                    const IoError &error = record.error();
+                    if (error.classification == IoError::Classification::Usage) {
+                        code = command_usage_error("folder", error.text);
                     } else {
-                        auto trash = folder_status_trash_entries(*record);
-                        if (!trash) {
-                            code = fail_with(trash.error().text.empty() ? trash.error().to_string() : trash.error().text);
+                        code = fail_with(error.text.empty() ? error.to_string() : error.text);
+                    }
+                } else {
+                    const int caller = folder_caller();
+                    if (caller != static_cast<int>(::geteuid()) && caller != static_cast<int>(record->owner_uid)) {
+                        code = command_usage_error("folder", "folder " + record->id + " belongs to uid " +
+                                                                std::to_string(record->owner_uid) +
+                                                                ", not to the caller (uid " + std::to_string(caller) + ")");
+                    } else {
+                        auto printed = folder_status_cmd(*cfg, layout, *record);
+                        if (!printed) {
+                            const IoError &error = printed.error();
+                            code = fail_with(error.text.empty() ? error.to_string() : error.text);
                         } else {
-                            std::vector<std::pair<std::string, json::Value>> fields =
-                                folder_view_json(*cfg, layout, *record).object();
-                            fields.emplace_back("trash", folder_status_trash_json(*trash));
-                            std::sort(fields.begin(), fields.end(),
-                                      [](const auto &a, const auto &b) { return a.first < b.first; });
-                            write_fd(STDOUT_FILENO, json::Value::object(std::move(fields)).dump() + "\n");
                             code = 0;
                         }
                     }

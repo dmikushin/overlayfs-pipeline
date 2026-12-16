@@ -165,7 +165,13 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
     if (!restored) {
         return std::unexpected(restored.error());
     }
-    return save_folder(world.layout, *record);
+    if (auto saved = save_folder(world.layout, *record); !saved) {
+        return std::unexpected(saved.error());
+    }
+    if (*restored == "lost") {
+        folder_lost_record(world, *record, why);
+    }
+    return {};
 }
 
 TickEntry from_git_tick(const FolderRecord &record, LifecycleWorld &world) {
@@ -187,6 +193,7 @@ TickEntry from_git_tick(const FolderRecord &record, LifecycleWorld &world) {
         auto took = world.take_shadow(mutable_record);
         if (!took) {
             entry.text["error"] = took.error().to_string();
+            entry.error_cause = took.error();
             return entry;
         }
         if (mutable_record.git && mutable_record.git->waiting) {
@@ -202,6 +209,9 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
                                             std::int64_t now_ns) {
     TickEntry entry = from_git_tick(record, world);
     if (entry.text.contains("error")) {
+        if (entry.error_cause) {
+            return std::unexpected(*entry.error_cause);
+        }
         return std::unexpected(IoError(EIO, entry.text["error"]));
     }
     // take_shadow may have saved a newer record. The idle stamp is read again,
@@ -210,6 +220,14 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
     if (loaded) {
         record = *loaded;
     }
+    double hours_for_record = hours;
+    if (world.idle_hours) {
+        auto resolved = world.idle_hours(record.project);
+        if (!resolved) {
+            return std::unexpected(resolved.error());
+        }
+        hours_for_record = *resolved;
+    }
     const std::int64_t stamp = folder_stamp(record);
     const double idle = idle_hours(stamp, now_ns);
     entry.has_idle = true;
@@ -217,14 +235,14 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
     const std::string holder = live_lease_holder(world, record);
     if (!holder.empty()) {
         entry.text["lease"] = holder;
-        if (hours > 0 && idle >= hours) {
+        if (hours_for_record > 0 && idle >= hours_for_record) {
             entry.text["reap"] = "kept: leased by " + holder;
             // folderTickAfter's lease line: no project and no owner_uid, which
             // folderReap's lines carry.
-            audit_reap_kept(world.audit, record, idle, hours, "leased by " + holder, false);
+            audit_reap_kept(world, record, idle, hours_for_record, "leased by " + holder, false);
         }
-    } else if (hours > 0 && idle >= hours) {
-        auto reaped = folder_reap(world, record, idle, hours, world.audit);
+    } else if (hours_for_record > 0 && idle >= hours_for_record) {
+        auto reaped = folder_reap(world, record, idle, hours_for_record, world.audit);
         if (!reaped) {
             return std::unexpected(reaped.error());
         }
@@ -242,7 +260,9 @@ std::expected<void, IoError> recover_folder_restore(LifecycleWorld &world, std::
 std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::string_view id, double hours,
                                                   std::int64_t now_ns) {
     const std::int64_t now = clock_ns(now_ns);
-    auto held = lock_folder(world.layout, id, world.lock_timeout);
+    // folderTickOne passes timeout 0: one try, a busy lock is the entry's
+    // "busy" answer and the next pass retries.
+    auto held = lock_folder(world.layout, id, std::chrono::milliseconds{0});
     if (!held) {
         TickEntry busy;
         busy.present = true;
@@ -312,6 +332,9 @@ std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::st
         if (auto saved = save_folder(world.layout, *record); !saved) {
             return std::unexpected(saved.error());
         }
+        if (*ran == "lost") {
+            folder_lost_record(world, *record, why);
+        }
         TickEntry entry;
         entry.present = true;
         entry.text["id"] = record->id;
@@ -363,6 +386,11 @@ TickReport folder_tick(LifecycleWorld &world, std::string_view only, bool as_jso
         auto entry = folder_tick_one(world, id, hours, now_ns);
         TickEntry row;
         if (!entry) {
+            if (entry.error().classification == IoError::Classification::Usage) {
+                report.error_usage = true;
+            } else if (entry.error().errno_value == ETIMEDOUT) {
+                report.error_tempfail = true;
+            }
             const std::string text = "folder " + id + ": " + entry.error().to_string();
             errors.push_back(text);
             row.present = true;
@@ -383,7 +411,10 @@ TickReport folder_tick(LifecycleWorld &world, std::string_view only, bool as_jso
         report.error += errors[i];
     }
     if (as_json) {
-        report.printed = json::Value::object({{"folders", json::Value::array(std::move(printed))}}).dump() + "\n";
+        // Go's `var out []map[string]any` stays nil when no entry was appended:
+        // encoding/json writes null, not [].
+        json::Value list = printed.empty() ? json::Value::null() : json::Value::array(std::move(printed));
+        report.printed = json::Value::object({{"folders", std::move(list)}}).dump() + "\n";
     } else {
         for (const json::Value &row : printed) {
             report.printed += row.dump();

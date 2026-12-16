@@ -2,11 +2,10 @@
 """Record Go `folder -op` lease/recovery-free cases with their state trees.
 
 Derived from the STAGEPASS review probe (probe2.py) and probe3.py. Only cases
-whose Go path starts no systemd unit and reaches no unported create/rechain/
-status/shadow/tick body are here: `ls` with a record and `status` of a record
-call folderUnitState, which runs systemd-run (folder.go hostCtl). The
-recover-sock cases bind a listening socket that never answers the readiness
-probe.
+whose Go path reaches no unported create/rechain/shadow/tick body are here.
+`status` of a record (as `ls` of one) calls folderUnitState, which runs a
+transient --user systemd-run unit (folder.go hostCtl). The recover-sock cases
+bind a listening socket that never answers the readiness probe.
 """
 import argparse, fcntl, json, os, pathlib, re, shutil, signal, socket, subprocess, time
 
@@ -23,6 +22,7 @@ def clean(text, fx, binary=None):
     text = re.sub(r"time=[^ ]+", "time=<t>", text)
     text = re.sub(r"(-folder-job@[^.]+)\.[0-9a-f]{6}\.service", r"\1.<attempt>.service", text)
     text = re.sub(r"(-folder-ctl@[^.]+)-[0-9a-f]{6}\.service", r"\1-<attempt>.service", text)
+    text = re.sub(r"/run/user/[0-9]+", "/run/user/<uid>", text)
     text = re.sub(r'"time":"[^"]+"', '"time":"<t>"', text)
     text = re.sub(r"\b(request|invocation)=[0-9a-f]+", r"\1=<id>", text)
     text = re.sub(r'"(request|invocation)":"[0-9a-f]+"', r'"\1":"<id>"', text)
@@ -33,17 +33,21 @@ def clean(text, fx, binary=None):
     text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", "<time>", text)
     text = re.sub(r'"renewed": ?[0-9]{15,}', '"renewed":<ns>', text)
     text = re.sub(r'"renewed":"[^"]+"', '"renewed":"<time>"', text)
+    text = re.sub(r'idle_hours"?[:=][0-9.eE+-]+', "idle_hours=<f>", text)
     return text
 
 
-def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=None, extra=None):
+def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=None, extra=None,
+            record=None, raw_text=None):
     state = fx / "state"; (state / "folders").mkdir(parents=True)
     (state / "format_version").write_text("1\n")
     (fx / "projects").mkdir()
     (fx / "config.json").write_text(json.dumps({"root": str(fx / "root"), "state": str(state), "view": str(fx / "view"), "projects": str(fx / "projects"), "socket": str(fx / "socket"), "control": str(fx / "control.sock"), "log_file": str(fx / "audit.jsonl"), "log_max_bytes": 1 << 20, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "readonly_plugin_timeout_seconds": 1, "max_clients": 1, "user_quota": "off", "project_paths": ["/source"]}) + "\n")
     (fx / "projects" / "p.json").write_text(json.dumps({"file": project_yaml, "epoch": 1, "down": False, "kind": "overlay"}) + "\n")
     rec = {"project": "p", "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}
-    (state / "folders" / "leased.json").write_text(json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid()} | ({"lease": lease} if lease else {})) + "\n")
+    extra_record = record(fx) if callable(record) else (record or {})
+    body = raw_text if raw_text is not None else json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid()} | ({"lease": lease} if lease else {}) | extra_record) + "\n"
+    (state / "folders" / "leased.json").write_text(body)
     if extra:
         extra(fx, state, rec)
 
@@ -58,6 +62,11 @@ def raw(name, text):
     def make(fx, state, rec):
         (state / "folders" / name).write_text(text)
     return make
+
+
+def trash_regular_file(fx, state, rec):
+    (fx / "store").mkdir(parents=True)
+    (fx / "store" / "trash").write_text("x")
 
 
 def snapshot(fx):
@@ -86,7 +95,11 @@ def run(binary, fx, cmd, env, hold=None, silent_socket=False):
     if held:
         held.close()
     audit = (fx / "audit.jsonl").read_text() if (fx / "audit.jsonl").exists() else ""
-    return f"exit={r.returncode}\nstdout={clean(r.stdout, fx, binary)!r}\nstderr={clean(r.stderr, fx, binary)!r}\naudit={clean(audit, fx, binary)!r}\ndisk:\n{clean(snapshot(fx), fx, binary)}\n"
+    calls_line = ""
+    if env.get("FAKE_LOG"):
+        log = pathlib.Path(env["FAKE_LOG"])
+        calls_line = f"calls={clean(log.read_text() if log.exists() else '', fx, binary)!r}\n"
+    return f"exit={r.returncode}\nstdout={clean(r.stdout, fx, binary)!r}\nstderr={clean(r.stderr, fx, binary)!r}\naudit={clean(audit, fx, binary)!r}\n" + calls_line + f"disk:\n{clean(snapshot(fx), fx, binary)}\n"
 
 
 def run_term(binary, fx, cmd, env, fake):
@@ -110,12 +123,82 @@ def run_term(binary, fx, cmd, env, fake):
 
 
 live = {"pid": PID, "start": START, "uid": os.geteuid(), "label": "h", "at": "2026-12-16T00:00:00Z", "renewed": time.time_ns()}
+
+
+def tick_pending_extra(fx, state, rec):
+    (state / "folders" / "leased.json").write_text(
+        json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid(), "pending": {"op": "remove"}}) + "\n")
+
+
+def shadow_no_repo_extra(fx, state, rec):
+    store = fx / "root" / "folders" / "leased"
+    (store / "upper").mkdir(parents=True)
+    (state / "folders" / "leased.json").write_text(
+        json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid(), "kind": "git",
+                          "store": str(store), "git": {}}) + "\n")
+
+
+EUID = os.geteuid()
+
+
+def gitrec(store_upper=True, repo=True, symlink=False, shadow_stamp=None, lowers=(), pending=None, lease=None,
+           lost=None, files=0, kind="git"):
+    def make(fx, state, rec):
+        store = fx / "root" / "folders" / "leased"
+        store.mkdir(parents=True, exist_ok=True)
+        if store_upper:
+            (store / "upper").mkdir(exist_ok=True)
+            for i in range(files):
+                (store / "upper" / f"f{i}").write_text("dirty\n")
+        g = {}
+        if repo:
+            r = store / "repo"
+            subprocess.run(["git", "init", "-q", str(r)], check=True)
+            if symlink:
+                os.symlink("/etc", r / "evil")
+            g = {"repo": str(r), "empty_hooks": str(store / "hooks")}
+            if shadow_stamp is not None:
+                g["shadow"] = {"commit": "c0ffee", "taken": "t", "checked": "x", "stamp": shadow_stamp,
+                               "clean": True}
+        body = rec | {"id": "leased", "owner_uid": EUID, "kind": kind, "store": str(store),
+                      "git": g if kind == "git" else None, "lowers": list(lowers)}
+        if pending:
+            body["pending"] = pending
+        if lease:
+            body["lease"] = lease
+        if lost:
+            body["lost"] = lost
+        (state / "folders" / "leased.json").write_text(json.dumps(body) + "\n")
+    return make
+
+
+def both(*fs):
+    def make(fx, state, rec):
+        for f in fs:
+            f(fx, state, rec)
+    return make
+
+
+TINY = "version: 1\nproject: p\npath: /source/p\nfolder:\n  idle_reap_hours: 0.0000001\n"
+
+
 CASES = [
     ("lease-json-renewed", ["-op", "lease", "-id", "leased", "-pid", str(PID), "-json"], {}, {}, None, False),
     ("lease-prev-dead", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {"lease": live | {"pid": 999999999}}, None, False),
     ("hostprocs-empty", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {"BUILD_SNAPSHOTTER_HOST_PROCS": ""}, {}, None, False),
     ("idle-0-never-expires", ["-op", "lease", "-id", "leased", "-pid", str(os.getppid())], {}, {"lease": live | {"renewed": 1}, "project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  lease_idle_seconds: 0\n"}, None, False),
     ("lock-busy-lease", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {}, "folder-leased", False),
+    ("status-leased", ["-op", "status", "-id", "leased"], {}, {}, None, False),
+    ("status-trash-file", ["-op", "status", "-id", "leased"], {}, {"record": lambda fx: {"store": str(fx / "store")}, "extra": trash_regular_file}, None, False),
+    ("status-owner-mismatch-idfield", ["-op", "status", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid() + 1)}, {"record": {"id": "other", "owner_uid": 4242}}, None, False),
+    ("status-unknown-kind", ["-op", "status", "-id", "leased"], {}, {"record": lambda fx: {"store": str(fx / "store"), "kind": "cache", "zzz": 1}}, None, False),
+    ("status-malformed-garbage", ["-op", "status", "-id", "leased"], {}, {"raw_text": "garbage\n"}, None, False),
+    ("status-malformed-type", ["-op", "status", "-id", "leased"], {}, {"raw_text": json.dumps({"id": "leased", "owner_uid": "zero", "kind": "overlay"}) + "\n"}, None, False),
+    ("status-malformed-empty", ["-op", "status", "-id", "leased"], {}, {"raw_text": ""}, None, False),
+    ("status-malformed-top-array", ["-op", "status", "-id", "leased"], {}, {"raw_text": "[]\n"}, None, False),
+    ("status-malformed-nested", ["-op", "status", "-id", "leased"], {}, {"raw_text": '{"id":"leased","owner_uid":1000,"kind":"overlay","git":{"repo":1}}\n'}, None, False),
+    ("status-malformed-uint64", ["-op", "status", "-id", "leased"], {}, {"raw_text": '{"id":"leased","owner_uid":1000,"kind":"overlay","max_upper_bytes":-1}\n'}, None, False),
+    ("status-order-probe", ["-op", "status", "-id", "leased"], lambda fx: {"PATH": str(fx.parent / "fakebin") + ":" + os.environ.get("PATH", ""), "FAKE_LOG": str(fx / "fake.log")}, {"record": lambda fx: {"store": str(fx / "store")}, "extra": trash_regular_file}, None, False),
     ("op-absent", ["-id", "leased"], {}, {}, None, False),
     ("unlease-dead-holder-peer", ["-op", "unlease", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid())}, {"lease": live | {"pid": 999999999}}, None, False),
     ("lease-pid-zero", ["-op", "lease", "-id", "leased", "-pid", "0"], {}, {}, None, False),
@@ -134,6 +217,26 @@ CASES = [
     ("two-bad", ["-op", "recover"], {}, {"extra": lambda fx, state, rec: (
         raw("a.remove", "garbage\n")(fx, state, rec), raw("b.restore", "{}\n")(fx, state, rec))}, None, False),
     ("busy-release", ["-op", "release", "-id", "leased"], {}, {}, "folder-leased", False),
+    ("tick-pending", ["-op", "tick"], {}, {"extra": tick_pending_extra}, None, False),
+    ("tick-busy", ["-op", "tick", "-json"], {}, {}, "folder-leased", False),
+    ("tick-no-upper", ["-op", "tick"], {}, {}, None, False),
+    ("tick-none-json", ["-op", "tick", "-id", "q", "-json"], {}, {}, None, False),
+    ("tick-no-repo", ["-op", "tick", "-json"], {}, {"extra": shadow_no_repo_extra}, None, False),
+    ("shadow-missing", ["-op", "shadow", "-id", "missing"], {}, {}, None, False),
+    ("shadow-no-upper", ["-op", "shadow", "-id", "leased"], {}, {}, None, False),
+    ("shadow-no-repo", ["-op", "shadow", "-id", "leased"], {}, {"extra": shadow_no_repo_extra}, None, False),
+    ("t-joblock-deferred", ["-op", "tick"], {}, {"extra": gitrec()}, "job-leased", False),
+    ("t-pending-shadow-joblock", ["-op", "tick"], {}, {"extra": gitrec(pending={"op": "shadow"})}, "job-leased", False),
+    ("t-lease-tiny-hours", ["-op", "tick", "-json"], {}, {"project_yaml": TINY,
+        "extra": gitrec(shadow_stamp=9000000000000000000, lease=live)}, "job-leased", False),
+    ("t-lost-upper-git", ["-op", "tick"], {}, {"extra": gitrec(store_upper=False)}, "job-leased", False),
+    ("t-lost-lower", ["-op", "tick"], {}, {"extra": gitrec(lowers=["/nonexistent/lower"])}, "job-leased", False),
+    ("s-leased", ["-op", "shadow", "-id", "leased"], {}, {"extra": gitrec(lease=live)}, "job-leased", False),
+    ("s-pending", ["-op", "shadow", "-id", "leased"], {}, {"extra": gitrec(pending={"op": "remove"})}, "job-leased", False),
+    ("s-dirty", ["-op", "shadow", "-id", "leased"], {}, {"extra": gitrec(files=3)}, "job-leased", False),
+    ("s-json", ["-op", "shadow", "-id", "leased", "-json"], {}, {"extra": gitrec()}, "job-leased", False),
+    ("s-symlink", ["-op", "shadow", "-id", "leased"], {}, {"extra": gitrec(symlink=True)}, None, False),
+    ("s-bad-record", ["-op", "shadow", "-id", "leased"], {}, {"extra": raw("leased.json", "garbage\n")}, None, False),
 ]
 
 
@@ -174,14 +277,11 @@ def main() -> int:
         ("remove-valid-fuse", ["-op", "recover"], {}, {"extra": remove_valid_fuse_extra}, None, False),
     ]
     lines = []
-    for name, cmd, env, opts, hold, silent in cases:
-        fx = out / name
-        fx.mkdir()
-        fixture(fx, **opts)
-        lines.append(f"[{name}]\n" + run(binary, fx, cmd, env, hold, silent))
     # probe7's term-while-waiting: a fake systemd-run keeps the job unit
     # running until the folder command receives SIGTERM and stops it through
     # hostCtl's folder-ctl unit. The marker removes any timing dependence.
+    # status-order-probe reuses it with FAKE_JOB_STARTED unset: its log shows
+    # folderView's hostCtl ran before trashEntries failed.
     fake = out / "fakebin"
     fake.mkdir()
     (fake / "systemd-run").write_text("""#!/bin/sh
@@ -196,6 +296,12 @@ esac
 exit 0
 """)
     os.chmod(fake / "systemd-run", 0o755)
+    for name, cmd, env, opts, hold, silent in cases:
+        fx = out / name
+        fx.mkdir()
+        fixture(fx, **opts)
+        resolved_env = env(fx) if callable(env) else env
+        lines.append(f"[{name}]\n" + run(binary, fx, cmd, resolved_env, hold, silent))
     fx = out / "term-while-waiting"
     fx.mkdir()
     fixture(fx, extra=remove_valid_extra)
