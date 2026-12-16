@@ -4492,6 +4492,7 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
     bool eof = false;
     int status = 0;
     int wait_error = 0;
+    bool wait_delay_expired = false;
     std::chrono::steady_clock::time_point exit_deadline{};
     for (;;) {
         if (!eof) {
@@ -4523,6 +4524,7 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
             if (exit_deadline.time_since_epoch().count() == 0) {
                 exit_deadline = now + std::chrono::seconds(1);
             } else if (now >= exit_deadline) {
+                wait_delay_expired = true;
                 break;
             }
         }
@@ -4539,6 +4541,15 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
         return std::unexpected(RestoreFailure{
             false, "the source checkout of " + name + " at " + at + " failed (wait: " + go_errno_text(wait_error) +
                        "): " + tail_text(trim_space(output), 400)});
+    }
+    if (wait_delay_expired && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        // Go's Cmd.Wait (os/exec awaitGoroutines): the process exited 0 but a
+        // descendant still held the I/O pipe open after WaitDelay=1s, so Wait
+        // returns exec.ErrWaitDelay instead of nil.
+        return std::unexpected(RestoreFailure{
+            false, "the source checkout of " + name + " at " + at +
+                       " failed (exec: WaitDelay expired before I/O complete): " +
+                       tail_text(trim_space(output), 400)});
     }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return {};
     return std::unexpected(RestoreFailure{
