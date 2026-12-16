@@ -673,7 +673,7 @@ std::string workspace_record_bytes(const WorkspaceRecord &rec) {
     }
     key(out, 1, "attachments");
     if (rec.attachments.empty()) {
-        out.append("[]");
+        out.append(rec.attachments_null ? "null" : "[]");
     } else {
         out.push_back('[');
         for (std::size_t i = 0; i < rec.attachments.size(); ++i) {
@@ -689,7 +689,7 @@ std::string workspace_record_bytes(const WorkspaceRecord &rec) {
     out.push_back(',');
     key(out, 1, "caches");
     if (rec.caches.empty()) {
-        out.append("[]");
+        out.append(rec.caches_null ? "null" : "[]");
     } else {
         out.push_back('[');
         for (std::size_t i = 0; i < rec.caches.size(); ++i) {

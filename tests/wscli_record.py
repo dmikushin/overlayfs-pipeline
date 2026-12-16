@@ -9,6 +9,7 @@ It never uses a socket below /run.  `--record` runs only the Go oracle;
 import argparse
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -475,6 +476,117 @@ CASES = [
     ("rc-sigterm-before-spawn", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-dup-chdir-keys", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-ls-case-insensitive", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # `workspace up -name/--name` (internal/engine/workspace_up.go, Part 1 of
+    # tests/WSCLIUP-PLAN.md): flags and usage, the container file and its
+    # native check through a fake bwrap, the container lock, the scripted
+    # systemd user manager's unit states, cache socket resolution, and the
+    # record/folder requests against the scripted control socket.
+    ("up-name-no-file", ["up", "-name", "c1"]),
+    ("up-name-empty-name", ["up", "--name=", "-f", "ROOT/c1.yml"]),
+    ("up-name-f-missing-value", ["up", "--name", "c1", "-f"]),
+    ("up-name-unknown-flag", ["up", "-zap", "-name", "c1", "-f", "ROOT/c1.yml"]),
+    ("up-name-extra-arg", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "extra"]),
+    ("up-name-positional-first", ["up", "extra", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-equals", ["up", "--name=c1", "-f=ROOT/c1.yml"]),
+    ("up-name-bad-name-upper", ["up", "-f", "ROOT/missing.yml", "--name", "C1"]),
+    ("up-name-bad-name-49", ["up", "-f", "ROOT/missing.yml", "--name", "a" * 49]),
+    ("up-name-bad-name-leading-dash", ["up", "-f", "ROOT/missing.yml", "--name=-x"]),
+    ("up-name-bad-name-slash", ["up", "-f", "ROOT/missing.yml", "--name", "a/b"]),
+    ("up-name-file-missing", ["up", "-f", "ROOT/missing.yml", "--name", "c1"]),
+    ("up-name-file-dir", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-empty", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-null", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-list", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-syntax-flow", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-syntax-tab", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-anchor", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-tag", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-merge", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-dup-key", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-volumes", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-yaml-multidoc", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-mount-not-list", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-not-map", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-bad-name", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-repeat-name", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-target-rel", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-target-root", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-target-dot", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-overlap", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-mount-overlay-rules", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-native-doc", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-check-refused", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-check-missing", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/missing-bwrap"]),
+    ("up-name-check-bare-missing", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-check-env-bwrap", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-check-path-bwrap", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-check-ok-then-ls-fails", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-runtime-blocked", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-state-blocked", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-home-missing", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-lock-busy", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-record-invalid", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-active", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-activating", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-deactivating", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-reloading", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-inactive", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-failed", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-error", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-noactive", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unit-error-notfound", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-systemctl-missing", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-ls-fails", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-ls-non-json", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-ls-bad-type", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-folder-other-project", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-folder-overlay-other-project", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-create-refused", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-create-partial", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-existing-then-refused", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-record-restored-other-uid", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-missing", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-record-bad", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-record-type", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-inode-type", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-top-list", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-socket-absent", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-not-socket", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-control-socket", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-replaced", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cache-ok", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # Part 2 step 10 (tests/WSCLIUP-PLAN.md): the handshake files, the unit's
+    # argv/env via a fake systemd-run, the MainPID and lease requests, the
+    # `go` fifo and READY wait, and the unwind of a started unit.
+    ("up-name-fifo-exists", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-simple", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-record-mixed", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-lease-refused", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-lease-partial", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-no-mainpid", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-systemd-run-failed", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-systemd-run-missing", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-start-failed-log", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-unwind-stop-unconfirmed", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # Step 13 and the remaining caveats: root/effective-uid refusal under
+    # `unshare -r`, the release's bin/bwrap beside the executable, the cancelled
+    # context in the release-go and READY loops, and the 2000-byte log tail.
+    ("up-name-root-userns", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-release-bwrap", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
+    ("up-name-cancel-release-go", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cancel-wait-ready", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # A stop signal while a folder control call waits for its reply: the call
+    # is cancelled (Go's callRequestReply closes the connection) and nothing
+    # after it runs, not systemd-run, not another control call.
+    ("up-name-cancel-create", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cancel-ls", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-start-failed-log-long", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # SIGTERM while the stand-in systemd-run or bwrap --check runs (review r2
+    # probe_midrun.py and probe_midrun_check.py): Go's exec.Cmd.Wait reports the
+    # killed child's own exit -1 and its output, not ctx.Err().
+    ("up-name-sigterm-midrun-exec", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-sigterm-midrun-fork", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-sigterm-mid-check", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
 ]
 
 
@@ -999,6 +1111,327 @@ def hold_record_lock(name="c1"):
 def folder_ls(folders):
     return [{"argv": ["folder", "-op", "ls", "-json"], "stdout": json.dumps({"folders": folders})}]
 
+
+# --- `workspace up -name` stand-ins and setups (tests/WSCLIUP-PLAN.md) ------
+
+UP_CONTAINER = (
+    "options:\n"
+    "  - ro-bind: [/usr, /usr]\n"
+    "  - chdir: [/work]\n"
+    "gits:\n"
+    "  - name: p\n"
+    "    target: /work\n"
+    "command: [/bin/true]\n"
+)
+UP_TWO_GITS = (
+    "gits:\n"
+    "  - name: p\n"
+    "    target: /a\n"
+    "  - name: q\n"
+    "    target: /b\n"
+    "command: [/bin/true]\n"
+)
+UP_OVERLAY_CONTAINER = (
+    "overlays:\n"
+    "  - name: o\n"
+    "    target: /o\n"
+    "command: [/bin/true]\n"
+)
+
+# The fake bwrap of up-name cases: it appends its argv and the `--check`
+# document text to bin/bwrap.log, prints the case's message on stderr and
+# exits with the case's status. No real bwrap runs.
+BWRAP_UP_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  if [ "$1" = "--check" ] && [ -f "$2" ]; then printf 'doc='; cat "$2"; fi
+} >> @LOG@
+if [ "$1" = "--check" ]; then
+  printf '%s' @MESSAGE@ >&2
+  exit @CHECK_EXIT@
+fi
+exit 0
+"""
+
+# The fake systemd-run of the up-name unit-start cases: it appends its argv to
+# bin/systemd-run.log, may set the scripted manager's unit state in
+# bin/systemctl.units, may start the bridge stand-in (writes NAME.ready and
+# opens NAME.go for reading), prints its message on stderr and exits with the
+# case's status. No real systemd-run, unit or container runs.
+SYSTEMD_RUN_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+} >> @LOG@
+unit=; log=
+for a in "$@"; do
+  case "$a" in
+  --unit=*) unit=${a#--unit=} ;;
+  StandardOutput=append:*) log=${a#StandardOutput=append:} ;;
+  esac
+done
+@ACTIONS@
+printf '%s' @MESSAGE@ >&2
+exit @EXIT@
+"""
+
+# The bridge stand-in's reader: opens NAME.go non-blocking (so up's write end
+# opens), marks itself open, and reads until "go\n" or the fifo disappears.
+SYSTEMD_RUN_READER = """import os,sys,time
+fifo,opened=sys.argv[1],sys.argv[2]
+fd=os.open(fifo,os.O_RDONLY|os.O_NONBLOCK)
+open(opened,"w").close()
+data=b""
+end=time.time()+5
+while time.time()<end:
+    try:
+        chunk=os.read(fd,64)
+    except BlockingIOError:
+        chunk=b""
+    if chunk:
+        data+=chunk
+        if data.startswith(b"go\\n"):
+            break
+    if not os.path.exists(fifo):
+        break
+    time.sleep(0.005)
+os.close(fd)
+"""
+
+
+def install_up_bwrap(case_root, check_exit=0, message=""):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    script = BWRAP_UP_FIXTURE.replace("@LOG@", shlex.quote(os.path.join(bin_dir, "bwrap.log")))
+    script = script.replace("@MESSAGE@", shlex.quote(message)).replace("@CHECK_EXIT@", str(check_exit))
+    path = os.path.join(bin_dir, "bwrap")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(path, 0o755)
+
+
+# The scripted manager of the cancellation cases: the first two `show` calls
+# answer inactive then active; the third (the loop the signal interrupts) sends
+# SIGTERM to the calling up and sleeps until Go/C++ kills it; every later show
+# reports failed. The count is kept in bin/show.count.
+CANCEL_SYSTEMCTL_FIXTURE = """#!/bin/sh
+{ for a in "$@"; do printf '<%s>' "$a"; done; printf '\\n'; } >> @LOG@
+verb=
+for a in "$@"; do
+  [ "$a" = "--user" ] && continue
+  if [ -z "$verb" ]; then verb=$a; fi
+done
+if [ "$verb" = "show" ]; then
+  count_file=@COUNT@
+  n=0
+  [ -f "$count_file" ] && n=$(cat "$count_file")
+  n=$((n + 1))
+  echo "$n" > "$count_file"
+  case $n in
+  1) printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+  2) printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+  3) kill -TERM "$PPID"; sleep 5; printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+  *) printf 'ActiveState=failed\\nSubState=dead\\nMainPID=0\\nResult=exit-code\\nExecMainStatus=1\\nLoadState=loaded\\n' ;;
+  esac
+  exit 0
+fi
+exit 0
+"""
+
+
+def install_cancel_systemctl(case_root):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    script = CANCEL_SYSTEMCTL_FIXTURE.replace("@LOG@", shlex.quote(os.path.join(bin_dir, "systemctl.log")))
+    script = script.replace("@COUNT@", shlex.quote(os.path.join(bin_dir, "show.count")))
+    path = os.path.join(bin_dir, "systemctl")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(path, 0o755)
+
+
+# The fake systemd-run of the mid-run cancel cases (review r2 probe_midrun.py):
+# it prints partial output and touches run-started, then sleeps so the stop
+# signal kills it while it still runs.  With execs=True the sleep replaces the
+# shell, closing the output pipe with the killed child; otherwise the shell's
+# sleep grandchild holds the pipe open after the shell dies.
+def install_midrun_systemd_run(case_root, execs):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    log = os.path.join(bin_dir, "systemd-run.log")
+    marker = os.path.join(case_root, "run-started")
+    body = ("#!/bin/sh\n"
+            "echo started >> " + shlex.quote(log) + "\n"
+            "echo partial-output\n"
+            ": > " + shlex.quote(marker) + "\n"
+            + ("exec sleep 2\n" if execs else
+               "sleep 2\necho after-sleep >> " + shlex.quote(log) + "\nexit 0\n"))
+    path = os.path.join(bin_dir, "systemd-run")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(body)
+    os.chmod(path, 0o755)
+
+
+# The fake bwrap --check of the mid-run cancel case (probe_midrun_check.py).
+def install_midrun_bwrap_check(case_root):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    marker = os.path.join(case_root, "check-started")
+    body = ("#!/bin/sh\n"
+            "echo check-partial\n"
+            ": > " + shlex.quote(marker) + "\n"
+            "exec sleep 2\n")
+    path = os.path.join(bin_dir, "bwrap")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(body)
+    os.chmod(path, 0o755)
+
+
+def install_systemd_run_standin(case_root, state=None, exit_code=1,
+                                message="up fixture: systemd-run must not run in this slice\n",
+                                bridge=False):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    units = os.path.join(bin_dir, "systemctl.units")
+    actions = []
+    if state is not None:
+        actions.append(
+            "tmp=" + shlex.quote(units) + ".tmp\n"
+            "while read -r u st; do\n"
+            "  if [ \"$u\" = \"$unit\" ]; then printf '%s %s\\n' \"$u\" " + shlex.quote(state) + ";"
+            " else printf '%s %s\\n' \"$u\" \"$st\"; fi\n"
+            "done < " + shlex.quote(units) + " > \"$tmp\" 2>/dev/null\n"
+            "mv \"$tmp\" " + shlex.quote(units) + " 2>/dev/null || true\n")
+    if bridge:
+        opened = os.path.join(bin_dir, "opened")
+        ready_line = "" if bridge == "reader" else "printf '4242\\n' > \"$runtime/$name.ready\"\n"
+        actions.append(
+            "runtime=$(dirname \"$log\")\n"
+            "name=$(basename \"$log\" .log)\n"
+            + ready_line +
+            "python3 -c " + shlex.quote(SYSTEMD_RUN_READER) + " \"$runtime/$name.go\" " + shlex.quote(opened) +
+            " </dev/null >/dev/null 2>&1 &\n"
+            "tries=0\n"
+            "while [ ! -f " + shlex.quote(opened) + " ] && [ \"$tries\" -lt 400 ]; do tries=$((tries + 1)); sleep 0.005; done\n"
+            "rm -f " + shlex.quote(opened) + "\n")
+    script = SYSTEMD_RUN_FIXTURE.replace("@LOG@", shlex.quote(os.path.join(bin_dir, "systemd-run.log")))
+    script = script.replace("@ACTIONS@", "".join(actions))
+    script = script.replace("@MESSAGE@", shlex.quote(message))
+    script = script.replace("@EXIT@", str(exit_code))
+    path = os.path.join(bin_dir, "systemd-run")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(path, 0o755)
+
+
+def up_folder_id(name, git, uid=None):
+    """workspaceFolderID (workspace.go:234-237) as the Go oracle computes it."""
+    caller = os.getuid() if uid is None else uid
+    return "w" + hashlib.sha256(f"{caller}\x00{name}\x00{git}".encode()).hexdigest()[:20]
+
+
+def write_up_record(case_root, uid=None, native=None, attachments=()):
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+    os.makedirs(directory, exist_ok=True)
+    record = {"name": "c1", "uid": os.getuid() if uid is None else uid,
+              "unit": "overlayfs-workspace-c1.service"}
+    if native is not None:
+        record["native"] = native
+    record["attachments"] = list(attachments)
+    record["caches"] = []
+    with open(os.path.join(directory, "c1.json"), "w", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=1)
+        stream.write("\n")
+
+
+def make_unix_socket(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind(path)
+    sock.close()
+
+
+def write_cache_record(case_root, name, socket_path, inode=None):
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "caches")
+    os.makedirs(directory, exist_ok=True)
+    if inode is None:
+        st = os.stat(socket_path)
+        inode = [st.st_dev, st.st_ino]
+    record = {"name": name, "socket": socket_path, "inode": inode}
+    with open(os.path.join(directory, name + ".json"), "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
+def write_up_cache_record(case_root, text):
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "caches")
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "redis.json"), "w", encoding="utf-8") as stream:
+        stream.write(text)
+
+
+UP_CACHE_CONTAINER = UP_CONTAINER + "caches:\n  - name: redis\n    target: /run/redis.sock\n"
+
+
+def up_setup(container=UP_CONTAINER, units=(), old_record=None, check_exit=0, message="", extra=None,
+             systemd_run=None, install_systemd_run=True):
+    def setup(case_root, root, repo):
+        install_systemctl(case_root, units)
+        install_up_bwrap(case_root, check_exit, message)
+        if install_systemd_run:
+            if isinstance(systemd_run, dict):
+                install_systemd_run_standin(case_root, state=systemd_run.get("state"),
+                                            exit_code=systemd_run.get("exit", 0),
+                                            message=systemd_run.get("message", ""),
+                                            bridge=systemd_run.get("bridge", False))
+            else:
+                install_systemd_run_standin(case_root)
+        if container is not None:
+            with open(os.path.join(case_root, "c1.yml"), "w", encoding="utf-8") as stream:
+                stream.write(container)
+        if old_record is not None:
+            write_up_record(case_root, **old_record)
+        if extra is not None:
+            extra(case_root)
+    return setup
+
+
+def up_lock_busy(case_root):
+    os.makedirs(os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces"), exist_ok=True)
+    hold_record_lock("c1")(case_root)
+
+
+def up_ls_fails_script():
+    return [{"prefix": ["folder", "-op", "ls"], "exit": 2, "stdout": "boom\n"}]
+
+
+def up_create_refused_script():
+    return [
+        {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+        {"prefix": ["folder", "-op", "create"], "exit": 3, "error": "no such project", "request": "r1"},
+    ]
+
+
+def up_cache_record_setup(text, container=UP_CACHE_CONTAINER, check_exit=0, message=""):
+    def extra(case_root):
+        write_up_cache_record(case_root, text)
+    return up_setup(container=container, check_exit=check_exit, message=message, extra=extra)
+
+
+def up_cache_socket_setup(container=UP_CACHE_CONTAINER, check_exit=0, message=""):
+    def extra(case_root):
+        sock = os.path.join(case_root, "cache.sock")
+        make_unix_socket(sock)
+        write_cache_record(case_root, "redis", sock)
+    return up_setup(container=container, check_exit=check_exit, message=message, extra=extra)
+
+
+def up_cache_control_setup(case_name):
+    def setup(case_root, root, repo):
+        def extra(local_root):
+            # The recorder listener binds root/<case-name>.sock before setup runs.
+            sock = os.path.join(root, case_name + ".sock")
+            write_cache_record(case_root, "redis", sock)
+        up_setup(container=UP_CACHE_CONTAINER, extra=extra)(case_root, root, repo)
+    return setup
 
 CASE_CONFIG = {
     "git-create-dir-file": {"setup": lambda c, r, p: make_file(c, "plainfile")},
@@ -1835,6 +2268,389 @@ CASE_CONFIG = {
         "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
         "script": rc_views_script(
             None, ls_stdout=RC_FOLDER_LS.replace('"id"', '"ID"').replace('"mount"', '"Mount"'))},
+    # `workspace up -name/--name` cases (internal/engine/workspace_up.go,
+    # Part 1 of tests/WSCLIUP-PLAN.md). Every setup installs the scripted
+    # systemctl, the fake bwrap and a systemd-run stand-in that fails loudly.
+    "up-name-no-file": {"setup": up_setup(container=None)},
+    "up-name-empty-name": {"setup": up_setup(container=None)},
+    "up-name-f-missing-value": {"setup": up_setup(container=None)},
+    "up-name-unknown-flag": {"setup": up_setup(container=None)},
+    "up-name-extra-arg": {"setup": up_setup()},
+    "up-name-positional-first": {"setup": up_setup()},
+    "up-name-equals": {"setup": up_setup(
+        container="volumes: [{name: p, target: /a}]\ncommand: [/bin/true]\n")},
+    "up-name-bad-name-upper": {"setup": up_setup(container=None)},
+    "up-name-bad-name-49": {"setup": up_setup(container=None)},
+    "up-name-bad-name-leading-dash": {"setup": up_setup(container=None)},
+    "up-name-bad-name-slash": {"setup": up_setup(container=None)},
+    "up-name-file-missing": {"setup": up_setup(container=None)},
+    "up-name-file-dir": {"setup": up_setup(container=None, extra=lambda c: make_dir(c, "c1.yml"))},
+    "up-name-yaml-empty": {"setup": up_setup(container="")},
+    "up-name-yaml-null": {"setup": up_setup(container="null\n")},
+    "up-name-yaml-list": {"setup": up_setup(container="- a\n- b\n")},
+    "up-name-yaml-syntax-flow": {"setup": up_setup(container="command: [unclosed\n")},
+    "up-name-yaml-syntax-tab": {"setup": up_setup(container="command:\n\t- /bin/true\n")},
+    "up-name-yaml-anchor": {"setup": up_setup(
+        container="options: &a [proc: [/proc]]\ncommand: [/bin/true]\n")},
+    "up-name-yaml-tag": {"setup": up_setup(container="command: [!!str /bin/true]\n")},
+    "up-name-yaml-merge": {"setup": up_setup(
+        container="base: &b {a: 1}\n<<: *b\ncommand: [/bin/true]\n")},
+    "up-name-yaml-dup-key": {"setup": up_setup(
+        container="command: [/bin/true]\ncommand: [/bin/false]\n")},
+    "up-name-yaml-volumes": {"setup": up_setup(
+        container="volumes: [{name: p, target: /a}]\ncommand: [/bin/true]\n")},
+    "up-name-yaml-multidoc": {
+        "setup": up_setup(container=UP_CONTAINER + "---\nother: [bad\n"),
+        "script": up_create_refused_script()},
+    "up-name-mount-not-list": {"setup": up_setup(container="gits: x\ncommand: [/bin/true]\n")},
+    "up-name-mount-not-map": {"setup": up_setup(container="gits: [x]\ncommand: [/bin/true]\n")},
+    "up-name-mount-bad-name": {"setup": up_setup(container="gits: [{name: P, target: /a}]\ncommand: [/bin/true]\n")},
+    "up-name-mount-repeat-name": {"setup": up_setup(
+        container="gits: [{name: p, target: /a}, {name: p, target: /b}]\ncommand: [/bin/true]\n")},
+    "up-name-mount-target-rel": {"setup": up_setup(container="gits: [{name: p, target: a}]\ncommand: [/bin/true]\n")},
+    "up-name-mount-target-root": {"setup": up_setup(container="gits: [{name: p, target: /}]\ncommand: [/bin/true]\n")},
+    "up-name-mount-target-dot": {"setup": up_setup(
+        container="gits: [{name: p, target: /a/./b}]\ncommand: [/bin/true]\n")},
+    "up-name-mount-overlap": {"setup": up_setup(
+        container="gits: [{name: p, target: /a}]\ncaches: [{name: redis, target: /a/b}]\ncommand: [/bin/true]\n")},
+    "up-name-mount-overlay-rules": {"setup": up_setup(
+        container="overlays: [{name: O, target: /a}]\ncommand: [/bin/true]\n")},
+    "up-name-native-doc": {
+        "setup": up_setup(
+            container=(
+                "zebra: last\n"
+                "options:\n"
+                "  - ro-bind: [/usr, /usr]\n"
+                "  - chdir: [/work]\n"
+                "  - setenv: [NAME, 'a <b> & \"c\"']\n"
+                "command: [/bin/true, /etc/passwd]\n"
+                "overlays:\n"
+                "  - name: o\n"
+                "    target: /o\n"
+                "gits:\n"
+                "  - name: p\n"
+                "    target: /work\n"
+                "numbers: [1, -2, 1.5, 1e3]\n"
+                "unicode: 'naïve ✓'\n"
+                "block: |\n"
+                "  line1\n"
+                "  line2\n"
+                "empty_scalar:\n"
+                "tilde: ~\n"
+                "a: {z: 1, a: 2}\n"),
+            check_exit=1, message="native refused\n")},
+    "up-name-check-refused": {
+        "setup": up_setup(check_exit=1, message="unknown key thing\nsecond line   \n\n")},
+    "up-name-check-missing": {"setup": up_setup()},
+    "up-name-check-bare-missing": {"setup": up_setup(), "env": {"BWRAP_BIN": "nosuchbwrap"}},
+    "up-name-check-env-bwrap": {
+        "setup": up_setup(check_exit=1, message="refused env\n"),
+        "env": {"BWRAP_BIN": "ROOT/bin/bwrap"}},
+    "up-name-check-path-bwrap": {"setup": up_setup(check_exit=1, message="refused path\n")},
+    "up-name-check-ok-then-ls-fails": {
+        "setup": up_setup(),
+        "script": up_ls_fails_script()},
+    "up-name-runtime-blocked": {"setup": up_setup(extra=lambda c: make_file(c, "run"))},
+    "up-name-state-blocked": {"setup": up_setup(extra=lambda c: make_file(c, "state"))},
+    "up-name-home-missing": {
+        "setup": up_setup(),
+        "env": {"XDG_STATE_HOME": None, "HOME": None}},
+    "up-name-lock-busy": {"setup": up_setup(extra=up_lock_busy)},
+    "up-name-record-invalid": {"setup": up_setup(extra=raw_record("{bad\n"))},
+    "up-name-unit-active": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "active")])},
+    "up-name-unit-activating": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "activating")])},
+    "up-name-unit-deactivating": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "deactivating")])},
+    "up-name-unit-reloading": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "reloading")])},
+    "up-name-unit-inactive": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": up_ls_fails_script()},
+    "up-name-unit-failed": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "failed")]),
+        "script": up_ls_fails_script()},
+    "up-name-unit-error": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "error")])},
+    "up-name-unit-noactive": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "noactive")])},
+    "up-name-unit-error-notfound": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "error-notfound")]),
+        "script": up_ls_fails_script()},
+    "up-name-systemctl-missing": {
+        "setup": up_setup(),
+        "env": {"PATH": "ROOT/tmp"}},
+    "up-name-ls-fails": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": up_ls_fails_script()},
+    "up-name-ls-non-json": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": [{"prefix": ["folder", "-op", "ls"], "stdout": "plain\n"}]},
+    "up-name-ls-bad-type": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": [{"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":"x"}'}]},
+    "up-name-folder-other-project": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": [{"prefix": ["folder", "-op", "ls"],
+                    "stdout": json.dumps({"folders": [{"id": up_folder_id("c1", "p"), "project": "other"}]})}]},
+    "up-name-folder-overlay-other-project": {
+        "setup": up_setup(container=UP_OVERLAY_CONTAINER,
+                          units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": [{"prefix": ["folder", "-op", "ls"],
+                    "stdout": json.dumps({"folders": [{"id": up_folder_id("c1", "o"), "project": "other"}]})}]},
+    "up-name-create-refused": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": up_create_refused_script()},
+    "up-name-create-partial": {
+        "setup": up_setup(container=UP_TWO_GITS, units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create", "-project", "p"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "create", "-project", "q"], "exit": 3, "error": "no such project",
+             "request": "r2"},
+        ]},
+    "up-name-existing-then-refused": {
+        "setup": up_setup(container=UP_TWO_GITS, units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"],
+             "stdout": json.dumps({"folders": [{"id": up_folder_id("c1", "p"), "project": "p"}]})},
+            {"prefix": ["folder", "-op", "create"], "exit": 3, "error": "no such project", "request": "r1"},
+        ]},
+    "up-name-record-restored-other-uid": {
+        "setup": up_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            old_record={"uid": os.getuid() + 1, "native": {"command": ["/bin/false"]}}),
+        "script": up_create_refused_script()},
+    "up-name-cache-missing": {
+        "setup": up_setup(container=UP_CACHE_CONTAINER)},
+    "up-name-cache-record-bad": {
+        "setup": up_cache_record_setup("{bad")},
+    "up-name-cache-record-type": {
+        "setup": up_cache_record_setup('{"name": 1}')},
+    "up-name-cache-inode-type": {
+        "setup": up_cache_record_setup('{"name": "redis", "socket": "/x", "inode": ["a", 2]}')},
+    "up-name-cache-top-list": {
+        "setup": up_cache_record_setup("[]")},
+    "up-name-cache-socket-absent": {
+        "setup": up_setup(container=UP_CACHE_CONTAINER, extra=lambda c: write_cache_record(
+            c, "redis", os.path.join(c, "absent.sock"), inode=[1, 2]))},
+    "up-name-cache-not-socket": {
+        "setup": up_setup(container=UP_CACHE_CONTAINER, extra=lambda c: write_cache_record(
+            c, "redis", os.path.join(c, "c1.yml"), inode=[1, 2]))},
+    "up-name-cache-control-socket": {
+        "setup": up_cache_control_setup("up-name-cache-control-socket")},
+    "up-name-cache-replaced": {
+        "setup": up_setup(container=UP_CACHE_CONTAINER, extra=lambda c: (
+            make_unix_socket(os.path.join(c, "cache.sock")),
+            write_cache_record(c, "redis", os.path.join(c, "cache.sock"),
+                               inode=[os.stat(os.path.join(c, "cache.sock")).st_dev,
+                                      os.stat(os.path.join(c, "cache.sock")).st_ino + 1])))},
+    "up-name-cache-ok": {
+        "setup": up_cache_socket_setup(check_exit=1, message="after cache\n")},
+    # Part 2 step 10 cases: the unit start through the fake systemd-run and the
+    # bridge stand-in. UNIT is the container's unit name.
+    "up-name-fifo-exists": {
+        "setup": up_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            extra=lambda c: (
+                os.makedirs(os.path.join(c, "run", "overlayfs-workspace", "c1.go"), exist_ok=True),
+                write_fixture_file(os.path.join(c, "run", "overlayfs-workspace", "c1.go", "child"), b"x", 0o600, 1))),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+        ]},
+    "up-name-simple": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0, "bridge": True}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    "up-name-record-mixed": {
+        "setup": up_setup(
+            container=(
+                "options:\n"
+                "  - chdir: [/work]\n"
+                "gits:\n"
+                "  - name: p\n"
+                "    target: /work\n"
+                "overlays:\n"
+                "  - name: o\n"
+                "    target: /over\n"
+                "caches:\n"
+                "  - name: redis\n"
+                "    target: /run/redis.sock\n"
+                "command: [/bin/true]\n"),
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            systemd_run={"state": "active", "exit": 0, "bridge": True},
+            extra=lambda c: (
+                make_unix_socket(os.path.join(c, "cache.sock")),
+                write_cache_record(c, "redis", os.path.join(c, "cache.sock")))),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    "up-name-lease-refused": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "exit": 3, "error": "already leased", "request": "r2",
+             "stdout": "busy\n"},
+        ]},
+    "up-name-lease-partial": {
+        "setup": up_setup(container=UP_TWO_GITS, units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease", "-id", up_folder_id("c1", "p")],
+             "stdout": '{"lease":{"idle_seconds":0}}'},
+            {"prefix": ["folder", "-op", "lease", "-id", up_folder_id("c1", "q")],
+             "exit": 3, "error": "already leased", "request": "r2", "stdout": "busy\n"},
+        ]},
+    "up-name-no-mainpid": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "failed", "exit": 0}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+        ]},
+    "up-name-systemd-run-failed": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"exit": 5, "message": "unit boot refused\n"}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+        ]},
+    "up-name-systemd-run-missing": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          install_systemd_run=False),
+        "env": {"PATH": "ROOT/bin"},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+        ]},
+    "up-name-start-failed-log": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}',
+             "write": [
+                 {"path": "@CASE@/bin/systemctl.units",
+                  "text": "overlayfs-workspace-c1.service failed\n"},
+                 {"path": "@CASE@/run/overlayfs-workspace/c1.log",
+                  "text": "sandbox says boom\n\n"},
+             ]},
+        ]},
+    "up-name-unwind-stop-unconfirmed": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "sticky", "exit": 0}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "exit": 3, "error": "already leased", "request": "r2",
+             "stdout": "busy\n"},
+        ]},
+    "up-name-root-userns": {
+        "wrap": ["unshare", "-r"],
+        "setup": up_setup()},
+    "up-name-release-bwrap": {
+        "self_copy": {"bwrap_exit": 1, "bwrap_message": "release bwrap refused\n"},
+        "setup": up_setup(check_exit=0),
+        "script": []},
+    "up-name-cancel-release-go": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0},
+                          extra=install_cancel_systemctl),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    "up-name-cancel-wait-ready": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0, "bridge": "reader"},
+                          extra=install_cancel_systemctl),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    # SIGTERM while `folder -op create` waits for its reply (the reviewer's
+    # probe_cancel_call.py): the reply is held until the signal has landed, so
+    # the up is cancelled mid-call and must not run systemd-run or release.
+    "up-name-cancel-create": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}',
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    # SIGTERM while `folder -op ls` waits for its reply: the cancelled up must
+    # not go on to create the folder.
+    "up-name-cancel-ls": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}',
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+            {"prefix": ["folder", "-op", "create"], "exit": 3, "error": "no", "request": "r1"},
+        ]},
+    "up-name-start-failed-log-long": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          systemd_run={"state": "active", "exit": 0}),
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}',
+             "write": [
+                 {"path": "@CASE@/bin/systemctl.units",
+                  "text": "overlayfs-workspace-c1.service failed\n"},
+                 {"path": "@CASE@/run/overlayfs-workspace/c1.log",
+                  "text": "A" * 1500 + "\n" + "B" * 1500 + "\n"},
+             ]},
+        ]},
+    # SIGTERM during the stand-in systemd-run (review r2 probe_midrun.py): Go
+    # reports "failed (exit -1): partial-output", not "context canceled".
+    "up-name-sigterm-midrun-exec": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          extra=lambda case_root: install_midrun_systemd_run(case_root, True)),
+        "signal": {"after": "@CASE@/run-started", "sig": signal.SIGTERM, "delay": 0.2},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    "up-name-sigterm-midrun-fork": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          extra=lambda case_root: install_midrun_systemd_run(case_root, False)),
+        "signal": {"after": "@CASE@/run-started", "sig": signal.SIGTERM, "delay": 0.2},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    # SIGTERM during the stand-in `bwrap --check` (probe_midrun_check.py): Go
+    # reports "the native configuration is refused: check-partial".
+    "up-name-sigterm-mid-check": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          extra=install_midrun_bwrap_check),
+        "signal": {"after": "@CASE@/check-started", "sig": signal.SIGTERM, "delay": 0.2},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -1966,6 +2782,7 @@ def normalize(text, root=None, case_root=None):
     if root:
         text = text.replace(root, "ROOT")
     text = re.sub(r"(/(?:git|overlay)-[^/\s]+-)[0-9]+(\.yml)", r"\1PID\2", text)
+    text = re.sub(r"(check-[a-z0-9-]+-)[^/\s<>]+(\.yml)", r"\1PID\2", text)
     text = re.sub(r"time=[^ ]+", "time=TIME", text)
     text = re.sub(r"(?:request|invocation)=[0-9a-f]+", lambda m: m.group(0).split("=")[0] + "=ID", text)
     text = re.sub(r"pid=[0-9]+", "pid=PID", text)
@@ -2064,6 +2881,31 @@ def handle_request(listener, root, case_root, script, counters=None):
                 if os.path.exists(wait_path):
                     break
                 time.sleep(0.005)
+            # The signal sender touched wait_for right after kill(2), so the
+            # signal may still be on its way to the client's cancel handler.
+            # A cancelled client closes this connection (Go's
+            # context.AfterFunc(ctx, conn.Close), daemon.go:1599-1603); waiting
+            # for that EOF keeps the reply from racing the signal and being
+            # read before the cancellation takes effect.
+            conn.setblocking(False)
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                try:
+                    if conn.recv(1, socket.MSG_PEEK) == b"":
+                        break
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    break
+                time.sleep(0.005)
+            conn.setblocking(True)
+        for action in rule.get("write", []):
+            # Side effects the stand-in manager sees before the reply lands
+            # (the scripted unit state and log the release-go failure must read).
+            write_path = action["path"].replace("@CASE@", case_root or root)
+            os.makedirs(os.path.dirname(write_path), exist_ok=True)
+            with open(write_path, "w", encoding="utf-8") as stream:
+                stream.write(action["text"])
         output = rule.get("stdout", "")
         if output:
             # The bridge checks the folder lease's pid against its own pid; the
@@ -2165,9 +3007,12 @@ def run_case(program, cpp, name, args, root, repo, env):
     rm_case = name.startswith("rm-")
     logs_case = name.startswith("logs-")
     rc_case = name.startswith("rc-")
+    # `up-name-empty-help` predates this harness (recorded with no case
+    # directory); keep its golden bytes and treat only the new cases as local.
+    up_case = name.startswith("up-name-") and name != "up-name-empty-help"
     local_case = (name.startswith("git-") or name.startswith("overlay-") or
-                  logs_case or rm_case or ps_case or down_case or agent_case or rc_case)
-    systemctl_case = logs_case or rm_case or ps_case or down_case
+                  logs_case or rm_case or ps_case or down_case or agent_case or rc_case or up_case)
+    systemctl_case = logs_case or rm_case or ps_case or down_case or up_case
     config = CASE_CONFIG.get(name, {})
     case_root = os.path.join(root, "cases", name)
     os.makedirs(case_root, exist_ok=True)
@@ -2201,6 +3046,25 @@ def run_case(program, cpp, name, args, root, repo, env):
     if cpp:
         command += ["--program", "workspace", "--"]
     command += resolved_args
+    if "self_copy" in config:
+        # A copy of the binary with its own bin/bwrap beside it, so
+        # workspaceBwrapBin's release candidate is what runs (both engines).
+        self_copy = config["self_copy"]
+        self_dir = os.path.join(case_root, "self")
+        os.makedirs(os.path.join(self_dir, "bin"), exist_ok=True)
+        target = os.path.join(self_dir, "workspace")
+        shutil.copyfile(program, target)
+        os.chmod(target, 0o755)
+        script = BWRAP_UP_FIXTURE.replace("@LOG@", shlex.quote(os.path.join(case_root, "bin", "bwrap.log")))
+        script = script.replace("@MESSAGE@", shlex.quote(self_copy.get("bwrap_message", "")))
+        script = script.replace("@CHECK_EXIT@", str(self_copy.get("bwrap_exit", 0)))
+        bwrap_path = os.path.join(self_dir, "bin", "bwrap")
+        with open(bwrap_path, "w", encoding="utf-8") as stream:
+            stream.write(script)
+        os.chmod(bwrap_path, 0o755)
+        command = [target] + (["--program", "workspace", "--"] if cpp else []) + resolved_args
+    if config.get("wrap"):
+        command = list(config["wrap"]) + command
     try:
         received = []
         agent_received = []
@@ -2363,6 +3227,27 @@ def run_case(program, cpp, name, args, root, repo, env):
                 observed["ready"] = normalize(ready_text.replace(str(process.pid), "PID"), root, case_root)
             else:
                 observed["ready"] = None
+        if up_case:
+            bwrap_log = os.path.join(case_root, "bin", "bwrap.log")
+            bwrap_text = ""
+            if os.path.exists(bwrap_log):
+                with open(bwrap_log, "rb") as stream:
+                    bwrap_text = stream.read().decode("utf-8", errors="surrogateescape")
+            observed["bwrap"] = normalize(bwrap_text, root, case_root)
+            run_log = os.path.join(case_root, "bin", "systemd-run.log")
+            if os.path.exists(run_log):
+                with open(run_log, "rb") as stream:
+                    run_text = stream.read().decode("utf-8", errors="surrogateescape")
+                # The ExecStart names the running binary itself and this up's
+                # pid; neither may differ between the Go and C++ runs.
+                run_text = run_text.replace(program, "SELF")
+                run_text = re.sub(r"(argv=<--up-pid>\nargv=<)[0-9]+(>)", r"\1PID\2", run_text)
+                observed["systemd_run"] = normalize(run_text, root, case_root)
+            record_path = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "c1.json")
+            if os.path.exists(record_path):
+                with open(record_path, "rb") as stream:
+                    observed["record"] = normalize(
+                        stream.read().decode("utf-8", errors="surrogateescape"), root, case_root)
         return observed
     finally:
         listener.close()
