@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -83,6 +84,9 @@ struct Process {
             ::dup2(ofd, STDOUT_FILENO);
             ::dup2(efd, STDERR_FILENO);
             ::close(ofd); ::close(efd);
+            // Pipeline.__init__ deliberately prevents an ambient configuration
+            // from selecting a different service fixture.
+            ::unsetenv("BUILD_SNAPSHOTTER_CONFIG");
             for (const auto &[key, value] : env) ::setenv(key.c_str(), value.c_str(), 1);
             std::vector<char *> argv{const_cast<char *>(bin)};
             for (const auto &word : words) argv.push_back(const_cast<char *>(word.c_str()));
@@ -183,38 +187,70 @@ struct Fixture {
     std::string cpp_config;
     ws::PluginServer go_plugin;
     ws::PluginServer cpp_plugin;
+    std::vector<std::pair<std::string, std::string>> environment;
 
     bool start() {
         if (dir.path().empty()) return false;
         std::filesystem::create_directories(dir("go"));
         std::filesystem::create_directories(dir("cpp"));
-        go_config = make_config("go");
-        cpp_config = make_config("cpp");
-        return true;
+        std::filesystem::create_directories(dir("cache"));
+        std::ofstream(dir("ccache.conf"));
+        // Pipeline.__init__ gives both the server and every build this private
+        // environment.  The compiler cache fields are inert for shell builds,
+        // but retaining them makes the fixture the integration fixture.
+        environment = {{"CCACHE_DIR", dir("cache")}, {"CCACHE_CONFIGPATH", dir("ccache.conf")}};
+        go_config = initialize(WS_GO_WORKSPACED, "go");
+        cpp_config = initialize(WS_CONTROL, "cpp");
+        return !go_config.empty() && !cpp_config.empty();
+    }
+
+    bool wait_serving(Process *process, const std::string &label) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (;;) {
+            if (ws::test::read_file(process->err).find("msg=serving") != std::string::npos) return true;
+            int status = 0;
+            const pid_t observed = ::waitpid(process->pid, &status, WNOHANG);
+            if (observed == process->pid) {
+                ADD_FAILURE() << label << " serve exited before msg=serving, code "
+                              << (WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status))
+                              << " stderr:\n" << ws::test::read_file(process->err);
+                process->pid = -1;
+                return false;
+            }
+            if (observed == -1) {
+                ADD_FAILURE() << "waitpid " << process->pid << ": " << std::strerror(errno);
+                return false;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                ADD_FAILURE() << label << " serve did not log msg=serving within 3 seconds; stderr:\n"
+                              << ws::test::read_file(process->err);
+                return false;
+            }
+            ::usleep(1000);
+        }
     }
 
     bool start_serves(Process *go, Process *cpp) {
-        if (!go->start(WS_GO_WORKSPACED, {"serve", "-config", go_config}, dir("go")) ||
-            !cpp->start(WS_CONTROL, {"serve", "-config", cpp_config}, dir("cpp"))) return false;
-        for (int i = 0; i < 1000; ++i) {
-            if (::access(dir("go/plugin.sock").c_str(), F_OK) == 0 &&
-                ::access(dir("cpp/plugin.sock").c_str(), F_OK) == 0) return true;
-            if (::waitpid(go->pid, nullptr, WNOHANG) == go->pid || ::waitpid(cpp->pid, nullptr, WNOHANG) == cpp->pid) return false;
-            ::usleep(2000);
-        }
-        return false;
+        // Pipeline.start waits for the serve log, rather than treating a bound
+        // socket as readiness.  The Go log is the reference protocol here.
+        if (!go->start(WS_GO_WORKSPACED, {"serve", "-config", go_config}, dir("go"), environment) ||
+            !cpp->start(WS_CONTROL, {"serve", "-config", cpp_config}, dir("cpp"), environment)) return false;
+        return wait_serving(go, "Go") && wait_serving(cpp, "C++");
     }
 
-    std::string make_config(const std::string &side) {
+    std::string initialize(const char *bin, const std::string &side) {
         const std::string base = dir(side);
-        std::filesystem::create_directories(base + "/s");
-        std::filesystem::create_directories(base + "/view");
-        const std::string path = base + "/c.json";
-        std::ofstream f(path);
-        f << "{\"root\":\"" << base << "/root\",\"socket\":\"" << base << "/plugin.sock\",\"state\":\"" << base
-          << "/state\",\"view\":\"" << base << "/view\",\"projects\":\"" << base << "/projects\",\"log_file\":\"" << base
-          << "/audit\",\"control\":\"" << base << "/s/c.sock\",\"project_paths\":[\"" << base
-          << "/src\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"log_max_bytes\":4096,\"log_keep\":1}";
+        const std::string path = base + "/pipeline.json";
+        const std::vector<std::string> flags{
+            "init", "-config", path, "-root", base + "/backend", "-socket", base + "/run/plugin.sock",
+            "-state", base + "/state", "-view", base + "/view", "-log-file", base + "/log/audit.jsonl",
+            "-min-free-bytes", "1048576", "-lock-timeout", "5", "-control", base + "/run-control/control.sock"};
+        Process init;
+        if (!init.start(bin, flags, base, environment)) return {};
+        if (init.wait() != 0) {
+            ADD_FAILURE() << side << " init failed: " << ws::test::read_file(init.err);
+            return {};
+        }
         return path;
     }
 
@@ -225,7 +261,9 @@ struct Fixture {
         args.insert(args.end(), {"run", "-config", cfg});
         args.insert(args.end(), tail.begin(), tail.end());
         Process child;
-        if (!child.start(bin, args, dir(side), env)) return {127, {}, "start failed"};
+        auto child_env = environment;
+        child_env.insert(child_env.end(), env.begin(), env.end());
+        if (!child.start(bin, args, dir(side), child_env)) return {127, {}, "start failed"};
         const int code = child.wait();
         return {code, ws::test::read_file(child.out), ws::test::read_file(child.err)};
     }
@@ -269,12 +307,12 @@ void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, in
     EXPECT_EQ(cpp.code, go.code);
     EXPECT_EQ(cpp.out, go.out);
     EXPECT_EQ(normalize(cpp.err), normalize(go.err));
-    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/audit"))),
-              normalize(ws::test::read_file(fixture.dir("go/audit"))));
-    EXPECT_EQ(snapshots(fixture.dir("cpp/root")), snapshots(fixture.dir("go/root")));
+    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
+              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+    EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
     if (!expected_file.empty()) {
-        EXPECT_EQ(committed_file(fixture.dir("cpp/root"), "written", "result"), expected_file);
-        EXPECT_EQ(committed_file(fixture.dir("go/root"), "written", "result"), expected_file);
+        EXPECT_EQ(committed_file(fixture.dir("cpp/backend"), "written", "result"), expected_file);
+        EXPECT_EQ(committed_file(fixture.dir("go/backend"), "written", "result"), expected_file);
     }
 }
 
@@ -285,7 +323,7 @@ TEST(RunGoParity, SuccessCommitsWrittenFile) {
     const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
-    assert_equal_run(fixture, {"-commit", "written", "--", "/bin/sh", "-c", "printf committed > result"}, 0, "committed");
+    assert_equal_run(fixture, {"-commit", "written", "--", "sh", "-ec", "printf committed > result"}, 0, "committed");
 }
 
 TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
@@ -295,7 +333,7 @@ TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
     const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
-    assert_equal_run(fixture, {"-commit", "failed", "--", "/bin/sh", "-c", "exit 23"}, 23);
+    assert_equal_run(fixture, {"-commit", "failed", "--", "sh", "-ec", "exit 23"}, 23);
 }
 
 #ifdef WS_TESTHOOKS
@@ -306,7 +344,7 @@ TEST(RunGoParity, KillPointRecoversActiveSnapshot) {
     const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
-    const std::vector<std::string> args{"-commit", "killed", "--", "/bin/sh", "-c", "printf partial > result"};
+    const std::vector<std::string> args{"-commit", "killed", "--", "sh", "-ec", "printf partial > result"};
     const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go", false,
                                   {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", "vfolder-ran"}});
     const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp", true,
@@ -316,9 +354,9 @@ TEST(RunGoParity, KillPointRecoversActiveSnapshot) {
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
     go_serve.stop();
     cpp_serve.stop();
-    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/audit"))),
-              normalize(ws::test::read_file(fixture.dir("go/audit"))));
-    EXPECT_EQ(snapshots(fixture.dir("cpp/root")), snapshots(fixture.dir("go/root")));
+    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
+              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+    EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
 }
 #endif
 } // namespace
