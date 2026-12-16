@@ -141,6 +141,7 @@ void FlagSet::Int(std::string n, int v, std::string u) { add(std::move(n), Type:
 void FlagSet::Int64(std::string n, int64_t v, std::string u) { add(std::move(n), Type::Int64, std::to_string(v), std::move(u)); }
 void FlagSet::Uint(std::string n, uint64_t v, std::string u) { add(std::move(n), Type::Uint, std::to_string(v), std::move(u)); }
 void FlagSet::Duration(std::string n, int64_t v, std::string u) { add(std::move(n), Type::Duration, duration_text(v), std::move(u)); }
+void FlagSet::StringList(std::string n, std::string u) { add(std::move(n), Type::StringList, "", std::move(u)); }
 const Flag *FlagSet::find(std::string_view n) const { for (const auto &f : flags_) if (f.name == n) return &f; return nullptr; }
 Flag *FlagSet::find(std::string_view n) { for (auto &f : flags_) if (f.name == n) return &f; return nullptr; }
 
@@ -191,7 +192,11 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
                     (why == "value out of range" ? "value out of range" : "parse error"), i + 1);
             }
             values_[name] = duration_text(duration);
-        } else { values_[name] = value; }
+        } else if (flag->type == Type::StringList) {
+            list_values_[name].push_back(value);
+        } else {
+            values_[name] = value;
+        }
     }
     return true;
 }
@@ -200,5 +205,6 @@ int64_t FlagSet::Int64Value(std::string_view n, int64_t fallback) const { auto i
 uint64_t FlagSet::UintValue(std::string_view n, uint64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; bool range; auto v=parse_uint(it->second,10,range);return v?*v:fallback; }
 int64_t FlagSet::DurationValue(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; int64_t v; std::string why; return parse_duration(it->second,v,why)?v:fallback; }
 bool FlagSet::BoolValue(std::string_view n, bool fallback) const { auto v=parse_bool(StringValue(n));return v?*v:fallback; }
-std::string FlagSet::PrintDefaults() const { std::vector<const Flag*> sorted; for(auto const &f:flags_) sorted.push_back(&f); std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a->name<b->name;}); std::string out="Usage of "+name_+":\n"; for(const Flag *f:sorted) { out+="  -"+f->name; if(f->name.size()>1) { if(f->type==Type::String) out+=" string"; else if(f->type==Type::Int || f->type==Type::Int64) out+=" int"; else if(f->type==Type::Uint) out+=" uint"; else if(f->type==Type::Duration) out+=" duration"; } out+="\n    \t"+f->usage; const auto &value=f->default_value; const bool zero=(f->type==Type::Bool&&value=="false") || (f->type==Type::String&&value.empty()) || ((f->type==Type::Int||f->type==Type::Int64||f->type==Type::Uint||f->type==Type::Duration)&&value=="0"); if(!zero) out+=" (default "+value+")"; out+='\n'; } return out; }
+std::vector<std::string> FlagSet::StringListValue(std::string_view n) const { auto it = list_values_.find(std::string(n)); return it == list_values_.end() ? std::vector<std::string>{} : it->second; }
+std::string FlagSet::PrintDefaults() const { std::vector<const Flag*> sorted; for(auto const &f:flags_) sorted.push_back(&f); std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a->name<b->name;}); std::string out="Usage of "+name_+":\n"; for(const Flag *f:sorted) { out+="  -"+f->name; if(f->name.size()>1) { if(f->type==Type::String) out+=" string"; else if(f->type==Type::Int || f->type==Type::Int64) out+=" int"; else if(f->type==Type::Uint) out+=" uint"; else if(f->type==Type::Duration) out+=" duration"; else if(f->type==Type::StringList) out+=" value"; } out+="\n    \t"+f->usage; const auto &value=f->default_value; const bool zero=(f->type==Type::Bool&&value=="false") || (f->type==Type::String&&value.empty()) || ((f->type==Type::Int||f->type==Type::Int64||f->type==Type::Uint||f->type==Type::Duration)&&value=="0") || f->type==Type::StringList; if(!zero) out+=" (default "+value+")"; out+='\n'; } return out; }
 } // namespace ws::goflag

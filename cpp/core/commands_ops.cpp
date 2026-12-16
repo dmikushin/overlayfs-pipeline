@@ -215,7 +215,7 @@ bool parse_go_uint(std::string_view text, uint64_t &out) {
     return true;
 }
 
-class FlagSet;
+class InitFlags;
 
 /// One flag: its name, type word, usage, default, and where its value lives.
 struct FlagSpec {
@@ -235,7 +235,7 @@ struct FlagSpec {
 
 /// Go's flag.FlagSet with this slice's flags, its parsing statements and its
 /// usage text (defaultUsage/PrintDefaults/UnquoteUsage, flag.go:568-691).
-class FlagSet {
+class InitFlags {
 public:
     std::string name;
     std::vector<FlagSpec> flags;
@@ -634,7 +634,7 @@ generation_of(const std::string &repo, const std::string &name, int64_t epoch,
 } // namespace
 
 // The shared helpers and types of commands_detail (above).
-using commands_detail::FlagSet;
+using commands_detail::InitFlags;
 using commands_detail::kExitUsage;
 using commands_detail::kExitFailure;
 using commands_detail::kExitRefused;
@@ -844,7 +844,7 @@ int run_generation(const EngineConfig &cfg, const std::vector<std::string> &posi
 
 namespace init_detail {
 
-using commands_detail::FlagSet;
+using commands_detail::InitFlags;
 using commands_detail::FlagSpec;
 
 /// The command's config as initPipeline builds it: every field of Go's Config
@@ -1163,7 +1163,7 @@ int run_init(const std::vector<std::string> &args) {
     // The unit's UMask=0027 (main.go:249-255): init makes the service's
     // directories, so their modes do not depend on the caller's umask.
     (void)::umask(0027);
-    FlagSet flags;
+    InitFlags flags;
     flags.name = "init";
     InitConfig cfg;
     std::string out;

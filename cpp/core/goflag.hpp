@@ -11,7 +11,7 @@
 namespace ws::goflag {
 
 enum class ErrorHandling { ContinueOnError };
-enum class Type { Bool, String, Int, Int64, Uint, Duration };
+enum class Type { Bool, String, Int, Int64, Uint, Duration, StringList };
 
 struct Flag {
     std::string name;
@@ -32,6 +32,7 @@ public:
     void Int64(std::string name, int64_t value, std::string usage);
     void Uint(std::string name, uint64_t value, std::string usage);
     void Duration(std::string name, int64_t nanoseconds, std::string usage);
+    void StringList(std::string name, std::string usage);
 
     /// Go FlagSet.Parse.  false means ErrHelp or a refusal; error() is empty
     /// for ErrHelp and args() always contains the unparsed suffix.
@@ -44,6 +45,7 @@ public:
     uint64_t UintValue(std::string_view name, uint64_t fallback = 0) const;
     int64_t DurationValue(std::string_view name, int64_t fallback = 0) const;
     bool BoolValue(std::string_view name, bool fallback = false) const;
+    std::vector<std::string> StringListValue(std::string_view name) const;
     std::string PrintDefaults() const;
 
 private:
@@ -53,6 +55,7 @@ private:
     std::string name_;
     std::vector<Flag> flags_;
     std::map<std::string, std::string> values_;
+    std::map<std::string, std::vector<std::string>> list_values_;
     std::vector<std::string> args_;
     std::string error_;
     bool help_ = false;

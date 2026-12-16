@@ -3946,6 +3946,40 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "project" || command == "generation") {
         early_flags = parse_flags(args, {"config", "project"}, {});
         early_usage = flag_usage(command);
+    } else if (ws::request::handles(command)) {
+        goflag::FlagSet flags(command, goflag::ErrorHandling::ContinueOnError);
+        flags.String("config", "", "pipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)");
+        if (command == "up") {
+            flags.Int("file-fd", -1, "descriptor carrying the project file (required)");
+            flags.String("kind", "", "kind of base: git (default) or overlay");
+            flags.Int("tar-fd", -1, "descriptor carrying a tar of the base's directory (up -kind overlay)");
+            flags.Int64("tar-bytes", 0, "the tar's byte count, as the client declares it (up -kind overlay)");
+            flags.String("tar-sha256", "", "the tar's sha256, as the client declares it (up -kind overlay)");
+            flags.Int("objects-fd", -1, "descriptor carrying a pack with the first published commit of a new project");
+            flags.String("tip", "", "the first published commit of a new project");
+            flags.Int("modules-fd", -1, "descriptor carrying a tar of packs of the submodule commits of the published tip");
+        } else {
+            flags.String("project", "", "project name");
+            flags.Bool("purge", false, "also delete the canonical repository and the stored file (operator only)");
+        }
+        const bool parsed = flags.Parse(args);
+        early_usage = flags.PrintDefaults();
+        early_flags.values["config"] = flags.StringValue("config");
+        early_flags.positional = flags.args();
+        early_flags.help = flags.help();
+        early_flags.error = flags.error();
+        if (parsed) {
+            early_flags.values["file-fd"] = std::to_string(flags.Int64Value("file-fd", -1));
+            early_flags.values["kind"] = flags.StringValue("kind");
+            early_flags.values["tar-fd"] = std::to_string(flags.Int64Value("tar-fd", -1));
+            early_flags.values["tar-bytes"] = std::to_string(flags.Int64Value("tar-bytes"));
+            early_flags.values["tar-sha256"] = flags.StringValue("tar-sha256");
+            early_flags.values["objects-fd"] = std::to_string(flags.Int64Value("objects-fd", -1));
+            early_flags.values["tip"] = flags.StringValue("tip");
+            early_flags.values["modules-fd"] = std::to_string(flags.Int64Value("modules-fd", -1));
+            early_flags.values["project"] = flags.StringValue("project");
+            early_flags.bools["purge"] = flags.BoolValue("purge");
+        }
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -4114,10 +4148,20 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "sweep") {
         code = cmd_sweep(*cfg, early_flags);
     } else if (ws::request::handles(command)) {
-        std::vector<std::string> updown_argv;
-        updown_argv.push_back(command);
-        updown_argv.insert(updown_argv.end(), args.begin(), args.end());
-        return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
+        request::UpDownFlags flags;
+        flags.command = command;
+        flags.positional = early_flags.positional;
+        flags.file_fd = std::stoll(early_flags.values["file-fd"]);
+        flags.kind = early_flags.values["kind"];
+        flags.tar_fd = std::stoll(early_flags.values["tar-fd"]);
+        flags.tar_bytes = std::stoll(early_flags.values["tar-bytes"]);
+        flags.tar_sha256 = early_flags.values["tar-sha256"];
+        flags.objects_fd = std::stoll(early_flags.values["objects-fd"]);
+        flags.tip = early_flags.values["tip"];
+        flags.modules_fd = std::stoll(early_flags.values["modules-fd"]);
+        flags.project = early_flags.values["project"];
+        flags.purge = early_flags.bools["purge"];
+        return ws::request::run_updown(flags, *cfg, static_cast<int>(cfg->line_max_bytes));
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     } else if (command == "archive") {
