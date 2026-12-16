@@ -4649,6 +4649,16 @@ int dispatch_main(int argc, char **argv) {
             g_last_error = "exit status " + std::to_string(code);
         }
         log_error(code);
+        // folderCommand's deferred logger emits its error while the audit sink
+        // is open. Main logs the returned error after that defer closed it, so
+        // Go writes a second stderr record but no second audit record.
+        if (command == "folder") {
+            write_fd(STDERR_FILENO, slog_text_line(g_last_error,
+                                                   {{"component", std::string(kProgramName)}, {"op", g_op},
+                                                    {"request", g_request_id}, {"invocation", g_invocation},
+                                                    {"pid", std::to_string(sysx::get_pid())},
+                                                    {"exit", std::to_string(code)}}));
+        }
     }
     return code;
 }
