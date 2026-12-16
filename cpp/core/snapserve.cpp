@@ -157,7 +157,7 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
     while (!opening->done && !stop()) {
         opening->ready.wait_for(open_lock, std::chrono::milliseconds(20));
     }
-    if (!opening->done) {
+    if (!opening->done || stop()) {
         open_lock.unlock();
         if (log) {
             log(Level::Info, "plugin server stopped before it opened the metadata store", {{"pid", std::to_string(::getpid())}});
