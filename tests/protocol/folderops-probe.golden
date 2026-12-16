@@ -186,6 +186,22 @@ state/folders/
 state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "other", "owner_uid":<n>}
 state/format_version 1
 
+[status-unknown-kind]
+exit=0
+stdout='{"agent_socket":"agent.sock","base":"","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":null,"conflicts":null,"created":"","generation":"","git_store":{"source":"","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","trash":null,"unit":"status-unknown-kind-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "cache", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>, "zzz": 1}
+state/format_version 1
+
 [op-absent]
 exit=2
 stdout=''

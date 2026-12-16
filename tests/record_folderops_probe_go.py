@@ -126,6 +126,7 @@ CASES = [
     ("status-leased", ["-op", "status", "-id", "leased"], {}, {}, None, False),
     ("status-trash-file", ["-op", "status", "-id", "leased"], {}, {"record": lambda fx: {"store": str(fx / "store")}, "extra": trash_regular_file}, None, False),
     ("status-owner-mismatch-idfield", ["-op", "status", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid() + 1)}, {"record": {"id": "other", "owner_uid": 4242}}, None, False),
+    ("status-unknown-kind", ["-op", "status", "-id", "leased"], {}, {"record": lambda fx: {"store": str(fx / "store"), "kind": "cache", "zzz": 1}}, None, False),
     ("op-absent", ["-id", "leased"], {}, {}, None, False),
     ("unlease-dead-holder-peer", ["-op", "unlease", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid())}, {"lease": live | {"pid": 999999999}}, None, False),
     ("lease-pid-zero", ["-op", "lease", "-id", "leased", "-pid", "0"], {}, {}, None, False),
