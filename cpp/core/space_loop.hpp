@@ -125,11 +125,14 @@ std::expected<SpaceLoopOnce, IoError> space_loop_once(SpaceLoopState &state, con
 /// The ticker loop (spaceLedger.loop's ticker arm; spaceloop.go:705-719): wait
 /// one kSpaceSampleInterval, run space_loop_once, repeat until STOP is set.
 /// Go's select also takes ctx.Done() and l.trigger; the stop here is the
-/// former (the daemon shutting down), and there is no kick. A failed publish
-/// is logged, as Go's publish logs its write failure, and the loop goes on.
-/// STATE and INPUTS are the caller's and outlive the loop; only the loop's
-/// thread touches STATE once start() returns, so the caller must not use it
-/// until stop() has joined.
+/// former (the daemon shutting down), and there is no kick. A short sample
+/// starts the reclaim episode in its own thread as Go's `go l.episode(ctx)`
+/// does, so the samples and the view publication go on during an episode;
+/// SpaceLedger::episode's running flag keeps two episodes from overlapping.
+/// A failed publish is logged, as Go's publish logs its write failure, and
+/// the loop goes on. STATE and INPUTS are the caller's and outlive the loop;
+/// only the loop's threads touch STATE once start() returns, so the caller
+/// must not use it until stop() has joined them.
 class SpaceLoopRunner {
   public:
     SpaceLoopRunner(SpaceLoopState state, SpaceLoopInputs inputs, Sampler sampler, std::string state_path);
@@ -139,7 +142,8 @@ class SpaceLoopRunner {
 
     /// Starts the thread; the first iteration runs one interval later.
     void start();
-    /// Asks the thread to return and joins it. An iteration in flight finishes.
+    /// Asks the threads to return and joins them: the sampler after its
+    /// iteration, the reclaim episode after its step sees context canceled.
     void stop();
     /// syncFolders (spaceloop.go): reconcile every created folder booking with
     /// the records after a daemon folder pass, including an empty record set.
@@ -172,6 +176,11 @@ class SpaceLoopRunner {
     std::atomic<bool> stop_requested_{false};
     std::unique_ptr<SpaceLedger> runtime_;
     std::thread thread_;
+    /// The reclaim episode's thread (Go's `go l.episode(ctx)`). episode_active_
+    /// mirrors l.running at the spawn site so a short tick during an episode
+    /// does not stack threads, as Go's second goroutine would return at once.
+    std::atomic<bool> episode_active_{false};
+    std::thread episode_thread_;
 };
 
 } // namespace ws

@@ -145,6 +145,9 @@ void SpaceLoopRunner::stop() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    if (episode_thread_.joinable()) {
+        episode_thread_.join();
+    }
     started_ = false;
 }
 
@@ -301,10 +304,21 @@ void SpaceLoopRunner::run() {
         if (short_now && !stop_requested_.load() && !runtime_->idle_retry_suppressed(kicked)) {
             // spaceloop.go:720-727: a short sample starts the ordered reclaim
             // episode unless the sampler's idle retry is suppressed after an
-            // exhausted episode (once per P, queue empty, not kicked).
-            CancelContext episode_ctx;
-            episode_ctx.cancelled = &stop_requested_;
-            runtime_->episode(&episode_ctx);
+            // exhausted episode (once per P, queue empty, not kicked). Go's
+            // `go l.episode(ctx)` runs it in its own goroutine so the 5 s
+            // samples and publish go on; stop() cancels the episode's ctx and
+            // joins the thread. At most one episode thread is live at a time.
+            if (!episode_active_.exchange(true)) {
+                if (episode_thread_.joinable()) {
+                    episode_thread_.join();
+                }
+                episode_thread_ = std::thread([this] {
+                    CancelContext episode_ctx;
+                    episode_ctx.cancelled = &stop_requested_;
+                    runtime_->episode(&episode_ctx);
+                    episode_active_.store(false);
+                });
+            }
         }
         lock.lock();
         const auto now = std::chrono::steady_clock::now();
