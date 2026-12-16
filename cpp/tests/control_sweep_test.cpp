@@ -314,6 +314,8 @@ TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
 TEST(ControlSweepGoValues, QuietRequestHasNoIdLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, dir);
     auto env = daemon_env();
     env.emplace_back("BUILD_SNAPSHOTTER_REQUEST_QUIET", "1");
     const ChildRun run = request_child({"sweep", "-config", config}, env);
