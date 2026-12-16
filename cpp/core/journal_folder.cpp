@@ -650,18 +650,71 @@ std::expected<FolderRechainJournal, IoError> read_folder_rechain_journal(const L
     if (!bytes) {
         return std::unexpected(bytes.error());
     }
-    auto obj = parse_object(*bytes, path);
-    if (!obj) {
-        return std::unexpected(obj.error());
+    // json.Unmarshal into folderJournal (folder.go loadJournal): the decoder's
+    // own sentences, as the remove and restore journals report them.
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(*bytes, "engine.folderJournal", members, decode_error)) {
+        return std::unexpected(IoError{EINVAL, decode_error});
+    }
+    auto parsed = json::parse(*bytes);
+    if (!parsed) {
+        return std::unexpected(IoError{EINVAL, parsed.error()});
+    }
+    if (parsed->is_null()) {
+        return FolderRechainJournal{};
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(IoError{EINVAL,
+                                       "json: cannot unmarshal value into Go value of type engine.folderJournal"});
+    }
+    const auto type_refusal = [](const std::string &kind, const std::string &text, const char *field,
+                                 const char *go_type) -> std::expected<void, IoError> {
+        const std::string what = kind == "number" && text.empty() ? kind : (kind == "number" ? "number " + text : kind);
+        return std::unexpected(
+            IoError{EINVAL, go_json_field_type_error(what, "folderJournal", field, go_type)});
+    };
+    // encoding/json walks the object in input order and stops at the first
+    // field it cannot take.
+    for (const auto &[key, member] : members) {
+        const bool is_string_field = key == "base" || key == "old_base" || key == "generation" || key == "view" ||
+                                     key == "old_view" || key == "started";
+        if (is_string_field) {
+            if (member.kind != "string" && member.kind != "null") {
+                auto refused = type_refusal(member.kind, member.text, key.c_str(), "string");
+                if (!refused) {
+                    return std::unexpected(refused.error());
+                }
+            }
+            continue;
+        }
+        if (key != "lowers" || member.kind == "null") {
+            continue;
+        }
+        if (member.kind != "array") {
+            auto refused = type_refusal(member.kind, member.text, key.c_str(), "[]string");
+            if (!refused) {
+                return std::unexpected(refused.error());
+            }
+            continue;
+        }
+        for (const JsonMember &item : member.items) {
+            if (item.kind != "string" && item.kind != "null") {
+                auto refused = type_refusal(item.kind, item.text, key.c_str(), "string");
+                if (!refused) {
+                    return std::unexpected(refused.error());
+                }
+            }
+        }
     }
     FolderRechainJournal j;
-    auto base = take_string(*obj, "base", path);
-    auto old_base = take_string(*obj, "old_base", path);
-    auto generation = take_string(*obj, "generation", path);
-    auto view = take_string(*obj, "view", path);
-    auto old_view = take_string(*obj, "old_view", path);
-    auto lowers = take_strings(*obj, "lowers", path);
-    auto started = take_string(*obj, "started", path);
+    auto base = take_string(*parsed, "base", path);
+    auto old_base = take_string(*parsed, "old_base", path);
+    auto generation = take_string(*parsed, "generation", path);
+    auto view = take_string(*parsed, "view", path);
+    auto old_view = take_string(*parsed, "old_view", path);
+    auto lowers = take_strings(*parsed, "lowers", path);
+    auto started = take_string(*parsed, "started", path);
     if (!base || !old_base || !generation || !view || !old_view || !lowers || !started) {
         return bad(path, "rechain journal");
     }

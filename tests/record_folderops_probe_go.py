@@ -15,9 +15,12 @@ PID = os.getpid()
 START = int(open(f"/proc/{PID}/stat").read().rsplit(")", 1)[1].split()[19])
 
 
-def clean(text, fx):
+def clean(text, fx, binary=None):
     text = text.replace(str(fx), "<fx>")
+    if binary is not None:
+        text = text.replace(str(binary.parent), "<bin>")
     text = re.sub(r"time=[^ ]+", "time=<t>", text)
+    text = re.sub(r"(-folder-job@[^.]+)\.[0-9a-f]{6}\.service", r"\1.<attempt>.service", text)
     text = re.sub(r'"time":"[^"]+"', '"time":"<t>"', text)
     text = re.sub(r"\b(request|invocation)=[0-9a-f]+", r"\1=<id>", text)
     text = re.sub(r'"(request|invocation)":"[0-9a-f]+"', r'"\1":"<id>"', text)
@@ -81,7 +84,7 @@ def run(binary, fx, cmd, env, hold=None, silent_socket=False):
     if held:
         held.close()
     audit = (fx / "audit.jsonl").read_text() if (fx / "audit.jsonl").exists() else ""
-    return f"exit={r.returncode}\nstdout={clean(r.stdout, fx)!r}\nstderr={clean(r.stderr, fx)!r}\naudit={clean(audit, fx)!r}\ndisk:\n{clean(snapshot(fx), fx)}\n"
+    return f"exit={r.returncode}\nstdout={clean(r.stdout, fx, binary)!r}\nstderr={clean(r.stderr, fx, binary)!r}\naudit={clean(audit, fx, binary)!r}\ndisk:\n{clean(snapshot(fx), fx, binary)}\n"
 
 
 live = {"pid": PID, "start": START, "uid": os.geteuid(), "label": "h", "at": "2026-12-16T00:00:00Z", "renewed": time.time_ns()}
@@ -104,6 +107,10 @@ CASES = [
     ("restore-no-record", ["-op", "recover"], {}, {"extra": raw("z.restore", '{"why":"w"}\n')}, None, False),
     ("recover-id-nojournal", ["-op", "recover", "-id", "leased"], {}, {}, None, False),
     ("recover-id-other", ["-op", "recover", "-id", "q"], {}, {"extra": raw("x.remove", "garbage\n")}, None, False),
+    ("rechain-garbage", ["-op", "recover"], {}, {"extra": raw("leased.rechain", "garbage\n")}, None, False),
+    ("rechain-garbage-id", ["-op", "recover", "-id", "leased"], {}, {"extra": raw("leased.rechain", "garbage\n")}, None, False),
+    ("two-bad", ["-op", "recover"], {}, {"extra": lambda fx, state, rec: (
+        raw("a.remove", "garbage\n")(fx, state, rec), raw("b.restore", "{}\n")(fx, state, rec))}, None, False),
     ("busy-release", ["-op", "release", "-id", "leased"], {}, {}, "folder-leased", False),
 ]
 
