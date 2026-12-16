@@ -423,21 +423,19 @@ TEST(ControlSweepGoValues, HelpPrintsTheUsageOnceAndExitsZero) {
     }
 }
 
-// No -config and no $BUILD_SNAPSHOTTER_CONFIG is Go's loadConfig usage
-// refusal (config.go:243), exit 2, recorded before setupLogging, so no id
-// line and no op/request/invocation/pid. (Go's dispatch has one earlier gate:
-// a client command with none named is the workspace program's, main.go:238-246.
-// This case is the operator's own `sweep` with the flag and the variable both
-// absent but the daemon's request context present, which is the config
-// loader's own refusal; the gate's sentence is not exercised here.)
+// No -config and no $BUILD_SNAPSHOTTER_CONFIG reaches main.go's earlier
+// client-command gate, which identifies sweep as the workspace program's
+// command. The gate returns exit 2 before setupLogging, so no id line or
+// op/request/invocation/pid is present.
 TEST(ControlSweepGoValues, MissingConfigIsExitTwo) {
     ws::test::TempDir dir;
     auto env = daemon_env();
     env.emplace_back("BUILD_SNAPSHOTTER_CONFIG", "");
     const ChildRun run = request_child({"sweep"}, env);
     EXPECT_EQ(run.code, 2) << run.err;
-    EXPECT_TRUE(contains(run.err, "msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create "
-                                  "one with `init`)\""))
+    EXPECT_TRUE(contains(run.err, "msg=\"sweep is the workspace program's command: run `workspace sweep` as yourself, "
+                                  "or set the service's config (workspaced sweep -config FILE) to run it here as the "
+                                  "service user\""))
         << run.err;
     EXPECT_FALSE(contains(run.err, "workspaced: request")) << run.err;
 }
