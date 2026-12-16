@@ -18,6 +18,7 @@
 
 #include <dirent.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,13 @@ void close_on_exec_above2() {
     ::closedir(fds);
 }
 
+std::string signal_exit(int signal, bool core_dumped) {
+    std::string name = ::strsignal(signal);
+    for (char &c : name) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+    if (core_dumped) name += " (core dumped)";
+    return "signal: " + name;
+}
+
 int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
     const pid_t child = ::fork();
     if (child < 0) return 1;
@@ -71,6 +79,7 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
 }
 
@@ -209,6 +218,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (child_pid != nullptr) *child_pid = -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
 }
 
@@ -253,8 +263,9 @@ int mount_worker_main(int argc, char **argv) {
         }
     }
     if (status != 0) {
-        std::fputs(slog_text_line("exit status " + std::to_string(status),
-                                  {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
+        std::string exit = "exit status " + std::to_string(status);
+        if (status >= 128) exit = signal_exit(status - 128, false);
+        std::fputs(slog_text_line(exit, {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
     }
     return status;
 }

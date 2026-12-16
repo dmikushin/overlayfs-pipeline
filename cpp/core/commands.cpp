@@ -3868,7 +3868,14 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     if (status != 0) {
-        const std::string exit = "exit status " + std::to_string(status);
+        std::string exit = "exit status " + std::to_string(status);
+        if (status >= 128) {
+            std::string signal = ::strsignal(status - 128);
+            std::transform(signal.begin(), signal.end(), signal.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            exit = "signal: " + signal;
+        }
         g_last_error = "build command: " + exit;
         // publication.go uses the client logger for this line; logger_warn
         // below writes the corresponding audit record only.
