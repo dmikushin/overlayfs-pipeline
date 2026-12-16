@@ -71,7 +71,7 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+    return 1;
 }
 
 int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const std::vector<std::string> &argv) {
@@ -207,7 +207,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+    return 1;
 }
 
 int mount_worker_main(int argc, char **argv) {

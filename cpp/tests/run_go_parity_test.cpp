@@ -293,8 +293,7 @@ TEST(RunGoParity, RefusesPausedBuild) {
     const std::vector<std::string> a{"run", "-config", c, "-commit", "name", "--", "true"};
     auto go=invoke(WS_GO_WORKSPACED,a,d("go"),false); auto cpp=invoke(WS_CONTROL,a,d("cpp"),true);
     EXPECT_EQ(cpp.code,go.code); EXPECT_EQ(cpp.out,go.out);
-    EXPECT_NE(cpp.err.find("admission paused by operator"), std::string::npos);
-    EXPECT_NE(go.err.find("admission paused by operator"), std::string::npos);
+    EXPECT_EQ(normalize(cpp.err), normalize(go.err));
 }
 void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, int expected_exit,
                       const std::string &expected_file = {}) {
@@ -351,6 +350,7 @@ TEST(RunGoParity, KillPointRecoversActiveSnapshot) {
     const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp", true,
                                    {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", "vfolder-ran"}});
     EXPECT_EQ(cpp.code, go.code);
+    EXPECT_EQ(normalize(cpp.err), normalize(go.err));
     Process go_serve, cpp_serve;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
     go_serve.stop();

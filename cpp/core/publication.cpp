@@ -302,6 +302,8 @@ std::expected<std::string, IoError> checkpoint_snapshot(const Layout &layout, Sn
                                        "commit checkpoint \"" + name + "\": " + committed.error().text});
     }
     transient->forget(transient->id() + "-root");
+    note("INFO", "compacted parent=" + std::string(parent) + " layers=" + std::to_string(source->depth) +
+                     " checkpoint=" + name + " bytes_bound=" + std::to_string(*need));
     return name;
 }
 

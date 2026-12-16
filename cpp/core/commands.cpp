@@ -3383,7 +3383,6 @@ void logger_warn(std::string_view message, const std::vector<std::pair<std::stri
         {"invocation", g_invocation}, {"pid", std::to_string(pid)},
     };
     fields.insert(fields.end(), attrs.begin(), attrs.end());
-    write_fd(STDERR_FILENO, slog_text_line(message, fields, "WARN"));
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
@@ -3691,9 +3690,14 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         if (!pin) return fail_with("pin \"" + name + "\" for the build: " + pin.error().to_string());
         pins.push_back(std::move(*pin));
     }
-    if (const std::string paused = read_trim(join_path(cfg.state, "paused")); !paused.empty()) {
-        g_last_error = "admission paused by operator: " + paused + " (run `resume` to admit builds)";
+    const std::string pause_path = join_path(cfg.state, "paused");
+    auto pause = ovl::sys::stdfs::read_to_string(pause_path);
+    if (pause) {
+        g_last_error = "admission paused by operator: " + trim_space(*pause) + " (run `resume` to admit builds)";
         return kExitTemporary;
+    }
+    if (pause.error() != ENOENT) {
+        return fail_with("admission: read pause flag: " + ovl::sys::stdfs::io_error_text(pause.error()));
     }
     auto due = count_admission(cfg.state, cfg.maintenance_every, std::chrono::seconds(cfg.lock_timeout_seconds));
     if (!due) return fail_with(due.error().text);
@@ -3761,8 +3765,16 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     WS_KILL_POINT("vfolder-ran");
     if (!forked) return fail_with(forked.error().text);
     if (status != 0) {
-        g_last_error = "build command: exit status " + std::to_string(status);
-        logger_warn("build command failed", {{"build", active->id()}, {"error", "exit status " + std::to_string(status)}});
+        const std::string exit = "exit status " + std::to_string(status);
+        g_last_error = "build command: " + exit;
+        // publication.go uses the client logger for this line; logger_warn
+        // below writes the corresponding audit record only.
+        write_fd(STDERR_FILENO, slog_text_line("build command failed",
+                                               {{"component", std::string(kProgramName)}, {"op", g_op},
+                                                {"request", g_request_id}, {"invocation", g_invocation},
+                                                {"pid", std::to_string(sysx::get_pid())}, {"build", active->id()},
+                                                {"error", exit}}, "WARN"));
+        logger_warn("build command failed", {{"build", active->id()}, {"error", exit}});
         return status;
     }
     maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
