@@ -490,7 +490,12 @@ struct RecordedRequest {
 
 RecordedRequest record_request(int listen_fd) {
     RecordedRequest recorded;
-    const int fd = ::accept(listen_fd, nullptr, nullptr);
+    pollfd ready {listen_fd, POLLIN, 0};
+    const int polled = ::poll(&ready, 1, 1000);
+    if (polled != 1 || (ready.revents & POLLIN) == 0) {
+        return recorded;
+    }
+    const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
         return recorded;
     }
@@ -529,9 +534,13 @@ RecordedRequest record_request(int listen_fd) {
         const std::size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         auto *passed = reinterpret_cast<int *>(CMSG_DATA(cmsg));
         for (std::size_t i = 0; i < count; ++i) {
-            char first[4096];
-            const ssize_t n = ::read(passed[i], first, sizeof first);
-            recorded.descriptors.emplace_back(n > 0 ? std::string(first, static_cast<std::size_t>(n)) : std::string{});
+            if (i < 3) {
+                recorded.descriptors.emplace_back();
+            } else {
+                char first[4096];
+                const ssize_t n = ::read(passed[i], first, sizeof first);
+                recorded.descriptors.emplace_back(n > 0 ? std::string(first, static_cast<std::size_t>(n)) : std::string{});
+            }
             ::close(passed[i]);
         }
     }
@@ -555,7 +564,7 @@ RequestRun record_program_request(const std::string &program, const std::vector<
     std::thread recorder([&] { request = record_request(listen_fd); });
     std::vector<std::string> full_env = env;
     full_env.push_back(std::string(ws::control::kControlEnv) + "=" + socket);
-    Captured process = run_exec(program, args, full_env, {});
+    Captured process = run_exec(program, args, full_env, dir);
     recorder.join();
     ::close(listen_fd);
     return {std::move(process), std::move(request)};
@@ -855,7 +864,8 @@ TEST(ControlClient, ClientArgvMatchesGoClient) {
         const RequestRun go = record_program_request(*c.go, c.argv, {}, dir.path());
         ASSERT_EQ(go.process.code, 0) << c.name << " " << go.process.out;
         ASSERT_TRUE(go.request.accepted) << c.name;
-        std::vector<std::string> cpp_args{"--program", "workspace", "--"};
+        std::vector<std::string> cpp_args = c.argv[0] == "up" ? std::vector<std::string>{"--program", "workspace", "--"}
+                                                            : std::vector<std::string>{"--"};
         cpp_args.insert(cpp_args.end(), c.argv.begin(), c.argv.end());
         const RequestRun cpp = record_program_request(WS_CLIENT, cpp_args, {}, dir.path());
         ASSERT_EQ(cpp.process.code, 0) << c.name << " " << cpp.process.out;
