@@ -481,7 +481,7 @@ TEST(FolderShadow, JobMatchesGoRecordedFixtures) {
     ASSERT_EQ(::system(("python3 " + script + " " + fixture_root).c_str()), 0);
     std::filesystem::copy(fixture_root, go_root, std::filesystem::copy_options::recursive);
     std::filesystem::copy(fixture_root, cpp_root, std::filesystem::copy_options::recursive);
-    const std::vector<std::string> cases = {"clean", "dirty-index", "dirty-worktree", "untracked", "ignored", "stash", "notes", "submodule", "cap-exceeded"};
+    const std::vector<std::string> cases = {"clean", "dirty-index", "dirty-worktree", "untracked", "ignored", "stash", "notes", "submodule", "cap-exceeded", "hidden-index-edit", "own-work", "stash-work", "notes-work", "submodule-dirty"};
     const auto retarget_records = [&](const std::string &target) {
         for (const std::string &name : cases) {
             const std::string path = target + "/" + name + "/folderRecord.json";
@@ -504,7 +504,7 @@ TEST(FolderShadow, JobMatchesGoRecordedFixtures) {
         const std::string cpp_path = cpp_root + "/" + name;
         const std::string command = "cd " + std::string(WS_REPO) + " && GITSTATE_FIXTURE_ROOT=" + go_root +
                                     " FOLDER_TEST_FUSE=" + std::string(kFuse) + " GO111MODULE=on go test -overlay " +
-                                    dir.path() + "/overlay.json ./internal/engine -run TestFolderShadowJobRecordDifferential/" + name + " -count=1";
+                                    dir.path() + "/overlay.json ./internal/engine -run TestFolderShadowJobRecordDifferential/" + name + "$ -count=1";
         std::ofstream overlay(dir.path() + "/overlay.json");
         ASSERT_TRUE(overlay);
         overlay << "{\"Replace\":{\"" << std::string(WS_REPO)

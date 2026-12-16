@@ -17,7 +17,7 @@ func TestFolderShadowJobRecordDifferential(t *testing.T) {
 		t.Fatal("GITSTATE_FIXTURE_ROOT is required")
 	}
 	fov := testFuseOverlayfs(t)
-	for _, name := range []string{"clean", "dirty-index", "dirty-worktree", "untracked", "ignored", "stash", "notes", "submodule", "cap-exceeded"} {
+	for _, name := range []string{"clean", "dirty-index", "dirty-worktree", "untracked", "ignored", "stash", "notes", "submodule", "cap-exceeded", "hidden-index-edit", "own-work", "stash-work", "notes-work", "submodule-dirty"} {
 		t.Run(name, func(t *testing.T) {
 			d := filepath.Join(root, name)
 			data, err := os.ReadFile(filepath.Join(d, "folderRecord.json"))
