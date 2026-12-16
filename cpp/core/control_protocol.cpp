@@ -729,7 +729,7 @@ std::string positional(Positional kind, const std::string &command, const std::v
         }
         return {};
     case Positional::Folder: {
-        const std::string why = folder_paths(args);
+        const std::string why = folder_paths_impl(args);
         if (!why.empty()) {
             return command + ": " + why + " (not allowed through the control socket)";
         }
@@ -758,6 +758,10 @@ std::string json_string_array(const json::Value &value, const char *field, std::
 }
 
 } // namespace
+
+std::string folder_paths(const std::vector<std::string> &args) {
+    return folder_paths_impl(args);
+}
 
 std::string marshal_reply(const Reply &reply) {
     std::vector<std::pair<std::string, json::Value>> fields;
