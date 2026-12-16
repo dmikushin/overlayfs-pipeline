@@ -34,7 +34,7 @@ struct Fail {
 
 Fail fail(int errno_value, std::string text = {}) { return Fail{errno_value, std::move(text)}; }
 
-std::string join_path(std::string_view dir, std::string_view name) {
+std::string claim_join_path(std::string_view dir, std::string_view name) {
     if (dir.empty()) {
         return std::string(name);
     }
@@ -47,7 +47,7 @@ std::string join_path(std::string_view dir, std::string_view name) {
 }
 
 // Go's os.MkdirAll(dir, 0700): the mode is applied before umask.
-std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
+std::expected<void, IoError> claim_mkdir_all_0700(const std::string &path) {
     if (path.empty() || path == ".") {
         return {};
     }
@@ -746,7 +746,7 @@ std::string clip_client(std::string_view text) {
 }
 
 std::string claim_path(const Layout &layout, std::string_view name) {
-    return join_path(layout.projects, std::string(name) + ".claim");
+    return claim_join_path(layout.projects, std::string(name) + ".claim");
 }
 
 std::vector<std::string> claim_claims(std::string_view path) {
@@ -903,16 +903,16 @@ std::expected<std::vector<std::string>, IoError> claim_overlaps(
 std::expected<void, IoError> claim(const Layout &layout, const std::vector<ClaimedProject> &js,
                                    std::string_view project, std::string_view path,
                                    std::chrono::milliseconds lock_timeout) {
-    const std::string locks = join_path(layout.state, "locks");
-    if (auto made = mkdir_all_0700(locks); !made) {
+    const std::string locks = claim_join_path(layout.state, "locks");
+    if (auto made = claim_mkdir_all_0700(locks); !made) {
         return std::unexpected(made.error());
     }
-    auto lock = ovl::sys::stdfs::open(join_path(locks, "projects.lock"), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    auto lock = ovl::sys::stdfs::open(claim_join_path(locks, "projects.lock"), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (!lock) {
         return fail(lock.error(), "open projects lock: " + ovl::sys::stdfs::io_error_text(lock.error()));
     }
     if (auto held = lock_within(lock->as_raw_fd(), LockMode::Exclusive, lock_timeout, "projects",
-                                join_path(locks, "projects.lock"));
+                                claim_join_path(locks, "projects.lock"));
         !held) {
         return std::unexpected(held.error());
     }
