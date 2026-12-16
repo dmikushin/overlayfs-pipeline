@@ -43,10 +43,17 @@ struct BuildResolution {
 };
 
 class SnapshotStore;
+struct Layout;
 /// resolveBuild without the checkpoint side effect. The caller must hold the
 /// shared maintenance lock before it acts on this result.
 std::expected<BuildResolution, IoError> resolve_build(SnapshotStore &store, std::string_view name,
                                                        std::string_view parent, int checkpoint_depth);
+
+/// checkpoint materializes PARENT's merged view into flat-PARENT when it has
+/// reached checkpoint_depth. The caller retries resolve_build after this call,
+/// just as runBuild does. Mount execution is host-namespace dependent.
+std::expected<std::string, IoError> checkpoint_snapshot(const Layout &layout, SnapshotStore &store,
+                                                         std::string_view parent, std::chrono::milliseconds lock_timeout);
 
 /// readHead: the head file's content trimmed, "" when the file is missing. An
 /// existing head that is empty or blank is an error, not "". Its IoError::text
