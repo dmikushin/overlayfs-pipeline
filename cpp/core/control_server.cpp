@@ -2768,6 +2768,8 @@ private:
             reply(Reply{kExitFailure, child.error, {}, {}});
             return;
         }
+        log.info("client request started",
+                 {Attr::argv("argv", argv), Attr::integer("child", child.pid)});
         std::atomic<bool> replied{false};
         std::atomic<bool> client_hung{false};
         std::thread watcher([&] {
@@ -2777,6 +2779,9 @@ private:
                 n = ::read(conn, &byte, 1);
             } while (n < 0 && errno == EINTR);
             if (n <= 0 && !replied.load()) {
+                log.warn("client hung up; terminating its command",
+                         {Attr::str("event", "client_gone"), Attr::argv("argv", argv),
+                          Attr::integer("child", child.pid)});
                 client_hung.store(true);
                 signal_group(child.pid, SIGTERM);
                 if (options_.cleanup_timeout_seconds > 0) {
@@ -2787,8 +2792,6 @@ private:
                 signal_group(child.pid, SIGKILL);
             }
         });
-        log.info("client request started",
-                 {Attr::argv("argv", argv), Attr::integer("child", child.pid)});
         char report[16]{};
         ssize_t report_size = -1;
         if (child.report_fd >= 0) {
@@ -2811,12 +2814,17 @@ private:
                 supervisor_signal = ::strsignal(WTERMSIG(status));
             }
         } else {
+            // Go's daemon.go:1345 sets code = 128 + SIGKILL on a client
+            // hangup; an exited supervisor's own status is what replaces it
+            // (daemon.go:1353-1361), so an abandoned one keeps 137.
+            if (client_hung.load()) {
+                code = 128 + SIGKILL;
+            }
             log.warn("request supervisor has not exited; answering the client without it (a leftover stuck in the kernel?)",
                      {Attr::argv("argv", argv), Attr::integer("child", child.pid), Attr::integer("exit", code),
                       Attr::integer("bound_s", options_.request_timeout_seconds)});
             reap_supervisor_later(child.pid);
         }
-        (void)client_hung.load();
         log.info("client request finished",
                  {Attr::argv("argv", argv), Attr::integer("exit", code),
                   Attr::str("supervisor_signal", supervisor_signal)});
