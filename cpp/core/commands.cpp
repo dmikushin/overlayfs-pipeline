@@ -4099,17 +4099,22 @@ int request_main(int argc, char **argv) {
     }
     g_invocation = control::new_request_id();
     g_request_id = sysx::get_env(control::kRequestEnv);
+    const bool top_of_request = !g_request_id.empty() && sysx::get_env(control::kRequestNestedEnv).empty();
     if (g_request_id.empty()) {
         // ops.go setupLogging gives an operator invocation its invocation id as
         // requestID; only a daemon request brings an already assigned id.
         g_request_id = g_invocation;
     }
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go): only daemon requests have
-    // a request id and therefore an id line; operator invocations do not.
-    if (!g_request_id.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
-        write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
-                                    std::string(kProgramName) + " explain " + g_request_id + ")\n");
+    // setupLogging's topOfRequest branch (ops.go): a daemon-provided request
+    // id prints once, before a nested child marks itself; operator invocations
+    // still record their own request id but never print a banner.
+    if (top_of_request) {
+        ::setenv(std::string(control::kRequestNestedEnv).c_str(), "1", 1);
+        if (sysx::get_env(control::kRequestQuietEnv).empty()) {
+            write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
+                                        std::string(kProgramName) + " explain " + g_request_id + ")\n");
+        }
     }
     g_last_error.clear();
     g_recorded = false;
