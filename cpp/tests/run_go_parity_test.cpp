@@ -44,10 +44,10 @@ Result invoke(const char *bin, const std::vector<std::string>& words, const std:
     return {WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status), ws::test::read_file(out), ws::test::read_file(err)};
 }
 std::string config(const ws::test::TempDir& d) {
-    std::filesystem::create_directories(d("s"));
+    std::filesystem::create_directories(d("service/socket"));
     std::filesystem::create_directories(d("view"));
     const std::string c=d("c.json"); std::ofstream f(c);
-    f << "{\"root\":\""<<d("root")<<"\",\"socket\":\""<<d("s/p.sock")<<"\",\"state\":\""<<d("state")<<"\",\"view\":\""<<d("view")<<"\",\"projects\":\""<<d("projects")<<"\",\"log_file\":\""<<d("audit")<<"\",\"control\":\""<<d("s/c.sock")<<"\",\"project_paths\":[\""<<d("src")<<"\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"log_max_bytes\":4096,\"log_keep\":1}";
+    f << "{\"root\":\""<<d("service/root")<<"\",\"socket\":\""<<d("service/socket/p.sock")<<"\",\"state\":\""<<d("service/state")<<"\",\"view\":\""<<d("view")<<"\",\"projects\":\""<<d("service/projects")<<"\",\"log_file\":\""<<d("service/audit/log")<<"\",\"control\":\""<<d("service/socket/c.sock")<<"\",\"project_paths\":[\""<<d("src")<<"\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"log_max_bytes\":4096,\"log_keep\":1}";
     return c;
 }
 
@@ -205,7 +205,7 @@ WorkerProbe mount_worker_available(const ws::test::TempDir &dir, std::string *er
     }
     const std::string cfg = config(dir);
     ws::PluginServer plugin;
-    if (!plugin.start(dir("s/p.sock"))) {
+    if (!plugin.start(dir("service/socket/p.sock"))) {
         *error = "mount-worker probe: start plugin";
         return WorkerProbe::LaunchFailed;
     }
@@ -288,8 +288,8 @@ struct Fixture {
         const std::string path = base + "/pipeline.json";
         const std::vector<std::string> flags{
             "init", "-config", path, "-root", base + "/backend", "-socket", base + "/run/plugin.sock",
-            "-state", base + "/state", "-view", base + "/view", "-log-file", base + "/log/audit.jsonl",
-            "-min-free-bytes", "1048576", "-lock-timeout", "5", "-control", base + "/run-control/control.sock"};
+            "-state", dir("service/" + side + "-state"), "-view", base + "/view", "-log-file", dir("service/" + side + "-audit/audit.jsonl"),
+            "-projects", dir("service/" + side + "-projects"), "-min-free-bytes", "1048576", "-lock-timeout", "5", "-control", dir("service/" + side + "-control/control.sock")};
         Process init;
         if (!init.start(bin, flags, base, environment)) return {};
         if (init.wait() != 0) {
@@ -376,7 +376,7 @@ void equal_refusal(std::vector<std::string> tail, bool plugin_present = true) {
     std::filesystem::create_directories(d("go")); std::filesystem::create_directories(d("cpp"));
     ws::PluginServer plugin;
     if (plugin_present) {
-        ASSERT_TRUE(plugin.start(d("s/p.sock")));
+        ASSERT_TRUE(plugin.start(d("service/socket/p.sock")));
     }
     std::vector<std::string> args{"run", "-config", c}; args.insert(args.end(), tail.begin(), tail.end());
     auto go=invoke(WS_GO_WORKSPACED,args,d("go")); auto cpp=invoke(WS_CONTROL,args,d("cpp"));
@@ -389,8 +389,8 @@ TEST(RunGoParity, RefusesReservedProtectName) { equal_refusal({"-commit", "name"
 TEST(RunGoParity, RefusesPausedBuild) {
     ws::test::TempDir d; ASSERT_FALSE(d.path().empty()); const std::string c=config(d);
     std::filesystem::create_directories(d("go")); std::filesystem::create_directories(d("cpp"));
-    std::filesystem::create_directories(d("state")); std::ofstream(d("state/paused")) << "maintenance";
-    ws::PluginServer plugin; ASSERT_TRUE(plugin.start(d("s/p.sock")));
+    std::filesystem::create_directories(d("service/state")); std::ofstream(d("service/state/paused")) << "maintenance";
+    ws::PluginServer plugin; ASSERT_TRUE(plugin.start(d("service/socket/p.sock")));
     const std::vector<std::string> a{"run", "-config", c, "-commit", "name", "--", "true"};
     auto go=invoke(WS_GO_WORKSPACED,a,d("go")); auto cpp=invoke(WS_CONTROL,a,d("cpp"));
     EXPECT_EQ(cpp.code,go.code); EXPECT_EQ(cpp.out,go.out);
@@ -409,13 +409,36 @@ void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, in
     EXPECT_EQ(cpp.out, go.out);
     if (compare_records) {
         EXPECT_EQ(normalize(cpp.err), normalize(go.err));
-        EXPECT_EQ(normalize(request_records(fixture.dir("cpp/log/audit.jsonl"), cpp.err)),
-                  normalize(request_records(fixture.dir("go/log/audit.jsonl"), go.err)));
+        EXPECT_EQ(normalize(request_records(fixture.dir("service/cpp-audit/audit.jsonl"), cpp.err)),
+                  normalize(request_records(fixture.dir("service/go-audit/audit.jsonl"), go.err)));
     }
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
     if (!expected_file.empty()) {
         EXPECT_EQ(committed_file(fixture.dir("cpp/backend"), "written", "result"), expected_file);
         EXPECT_EQ(committed_file(fixture.dir("go/backend"), "written", "result"), expected_file);
+    }
+}
+
+// R23: project builds may not fall back to the operator isolation payload.
+// This refusal is intentionally removed only by the next project-path slice.
+TEST(RunGoParity, RefusesProjectBuildIsolationUntilProjectPathSlice) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    Process go_serve, cpp_serve;
+    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config,
+                                   {"-commit", "project-refused", "--", "sh", "-ec", "printf ran > result"}, "cpp",
+                                   {{"OVERLAY_LAND_PROJECT", "project"}});
+    go_serve.stop();
+    cpp_serve.stop();
+    EXPECT_EQ(cpp.code, 1);
+    EXPECT_TRUE(cpp.out.empty());
+    EXPECT_NE(cpp.err.find(" level=ERROR msg=\"project build isolation is not ported\" component=workspaced op=run "),
+              std::string::npos) << cpp.err;
+    // Refused before the mount worker starts: nothing ran, nothing committed.
+    EXPECT_EQ(cpp.err.find("build command"), std::string::npos) << cpp.err;
+    for (const std::string &snapshot : snapshots(fixture.dir("cpp/backend"))) {
+        EXPECT_EQ(snapshot.find("project-refused"), std::string::npos) << snapshot;
     }
 }
 
@@ -427,6 +450,52 @@ TEST(RunGoParity, SuccessCommitsWrittenFile) {
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     assert_equal_run(fixture, {"-commit", "written", "--", "sh", "-ec", "printf committed > result"}, 0, "committed");
+}
+
+TEST(RunGoParity, IsolationViewMatchesGo) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    std::string worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    std::ofstream(fixture.dir("service/go-state/isolation-listing-marker")) << "go";
+    std::ofstream(fixture.dir("service/cpp-state/isolation-listing-marker")) << "cpp";
+    Process go_serve, cpp_serve;
+    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
+    const std::string script =
+        "printf 'root\\n'; LC_ALL=C ls -1 / | LC_ALL=C sort; "
+        "printf 'proc-count\\n'; LC_ALL=C ls -1 /proc | wc -l; "
+        "printf 'state\\n'; state=$(LC_ALL=C ls -1a \"$1\" 2>state.err) || true; printf 'state-err=%s\\n' \"$(cat state.err)\"; printf '%s\\n' \"$state\" | LC_ALL=C sort; printf 'state-end\\n'; "
+        "printf 'cwd\\n'; pwd; printf 'env\\n'; env | LC_ALL=C sort; "
+        // The cover is locked in the build's nested user namespace (main.go
+        // ~1030-1038): unmounting it must fail, or the store underneath shows.
+        "if umount \"$1\" 2>/dev/null; then printf 'umount-state=allowed\\n'; else printf 'umount-state=refused\\n'; fi";
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config,
+                                  {"-commit", "isolation-go", "--", "sh", "-ec", script, "sh", fixture.dir("service/go-state")},
+                                  "go");
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config,
+                                   {"-commit", "isolation-cpp", "--", "sh", "-ec", script, "sh", fixture.dir("service/cpp-state")},
+                                   "cpp");
+    go_serve.stop();
+    cpp_serve.stop();
+    ASSERT_EQ(go.code, 0) << go.err;
+    EXPECT_EQ(cpp.code, go.code) << cpp.err;
+    EXPECT_EQ(normalize(cpp.out), normalize(go.out));
+    // The state directory is a cover: Go's build sees it as an empty tmpfs.
+    // Listing it with -a must succeed (no stderr, "." and "..") and must not
+    // show the marker written on the host, so a missing path cannot pass.
+    for (const Result *side : {&go, &cpp}) {
+        constexpr std::string_view head = "state\nstate-err=\n";
+        const std::size_t begin = side->out.find(head);
+        const std::size_t end = side->out.find("state-end\n");
+        ASSERT_NE(begin, std::string::npos) << side->out;
+        ASSERT_NE(end, std::string::npos) << side->out;
+        const std::string listing = side->out.substr(begin + head.size(), end - begin - head.size());
+        EXPECT_EQ(listing, ".\n..\n");
+        EXPECT_EQ(side->out.find("isolation-listing-marker"), std::string::npos);
+        EXPECT_NE(side->out.find("umount-state=refused\n"), std::string::npos) << side->out;
+    }
 }
 
 TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
@@ -470,8 +539,8 @@ TEST(RunGoParity, SigtermDuringBuild) {
     go_serve.stop();
     cpp_serve.stop();
     EXPECT_EQ(normalize(cpp_err), normalize(go_err));
-    EXPECT_EQ(normalize(request_records(fixture.dir("cpp/log/audit.jsonl"), cpp_err)),
-              normalize(request_records(fixture.dir("go/log/audit.jsonl"), go_err)));
+    EXPECT_EQ(normalize(request_records(fixture.dir("service/cpp-audit/audit.jsonl"), cpp_err)),
+              normalize(request_records(fixture.dir("service/go-audit/audit.jsonl"), go_err)));
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
 }
 
@@ -517,10 +586,10 @@ TEST(RunGoParity, LowSpaceWaitsForBackgroundSweep) {
     EXPECT_EQ(cpp.code, go.code);
     EXPECT_EQ(cpp.out, go.out);
     EXPECT_EQ(normalize(cpp.err), normalize(go.err));
-    EXPECT_EQ(normalize(request_records(fixture.dir("cpp/log/audit.jsonl"), cpp.err)),
-              normalize(request_records(fixture.dir("go/log/audit.jsonl"), go.err)));
-    EXPECT_TRUE(std::filesystem::exists(fixture.dir("go/state/maintenance.ran")));
-    EXPECT_TRUE(std::filesystem::exists(fixture.dir("cpp/state/maintenance.ran")));
+    EXPECT_EQ(normalize(request_records(fixture.dir("service/cpp-audit/audit.jsonl"), cpp.err)),
+              normalize(request_records(fixture.dir("service/go-audit/audit.jsonl"), go.err)));
+    EXPECT_TRUE(std::filesystem::exists(fixture.dir("service/go-state/maintenance.ran")));
+    EXPECT_TRUE(std::filesystem::exists(fixture.dir("service/cpp-state/maintenance.ran")));
 }
 
 #ifdef WS_TESTHOOKS
@@ -542,8 +611,8 @@ TEST(RunGoParity, KillPointRecoversActiveSnapshot) {
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
     go_serve.stop();
     cpp_serve.stop();
-    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
-              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("service/cpp-audit/audit.jsonl"))),
+              normalize(ws::test::read_file(fixture.dir("service/go-audit/audit.jsonl"))));
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
 }
 #endif

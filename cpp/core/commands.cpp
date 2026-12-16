@@ -8,6 +8,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -3647,6 +3648,84 @@ bool wait_maintenance(const EngineConfig &cfg, std::chrono::system_clock::time_p
 std::string go_duration(std::chrono::milliseconds duration);
 int archive_restore_error(const IoError &error);
 
+std::string run_isolation_json_impl(const EngineConfig &cfg) {
+    // Port Config.isolation() for an operator run. Project builds set
+    // OVERLAY_LAND_PROJECT and require the later minimal-root/fork-helper path.
+    const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
+        std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
+                                                                  {"writable", json::Value::boolean(writable)}};
+        if (single) fields.emplace_back("single", json::Value::boolean(true));
+        return json::Value::object(std::move(fields));
+    };
+    const auto parent_dir = [](const std::string &path) {
+        if (path.empty()) return std::string(".");
+        const std::size_t slash = path.rfind('/');
+        if (slash == std::string::npos) return std::string(".");
+        return slash == 0 ? std::string("/") : path.substr(0, slash);
+    };
+    std::vector<std::string> ro{cfg.root, cfg.state, parent_dir(cfg.socket)};
+    if (!cfg.log_file.empty()) ro.push_back(parent_dir(cfg.log_file));
+    if (!cfg.projects.empty()) ro.push_back(cfg.projects);
+    if (!cfg.control.empty() && cfg.control.front() == '/') ro.push_back(parent_dir(cfg.control));
+    std::vector<std::string> forbidden;
+    for (const std::string *dir : {&cfg.root, &cfg.state, &cfg.view, &cfg.projects}) {
+        if (!dir->empty() && *dir != ".") forbidden.push_back(*dir);
+    }
+    for (const std::string *path : {&cfg.socket, &cfg.log_file, &cfg.control}) {
+        const std::string dir = parent_dir(*path);
+        if (!path->empty() && dir != ".") forbidden.push_back(dir);
+    }
+    forbidden.insert(forbidden.end(), {"/run", "/proc", "/sys"});
+    if (!cfg.projects.empty()) {
+        std::error_code error;
+        std::vector<std::string> claims;
+        // filepath.Glob(path.Join(projects, "*.claim")) treats glob metacharacters
+        // in projects as patterns; mirror it rather than iterating the literal dir.
+        const std::filesystem::path project_path(cfg.projects);
+        const std::filesystem::path parent = project_path.parent_path();
+        const std::string pattern = project_path.filename().string();
+        for (const auto &dir : std::filesystem::directory_iterator(parent.empty() ? "." : parent, error)) {
+            if (error || !dir.is_directory(error)) continue;
+            if (::fnmatch(pattern.c_str(), dir.path().filename().c_str(), 0) != 0) continue;
+            for (const auto &entry : std::filesystem::directory_iterator(dir.path(), error)) {
+                if (error || !entry.is_regular_file(error)) continue;
+                const std::string path = entry.path().string();
+                if (path.ends_with(".claim")) claims.push_back(path);
+            }
+        }
+        std::sort(claims.begin(), claims.end()); // filepath.Glob order
+        for (const std::string &path : claims) {
+            auto data = ovl::sys::stdfs::read_to_string(path);
+            if (!data) continue;
+            auto claim = parse_claim(*data);
+            if (!claim) continue;
+            for (const std::string &dir : *claim) {
+                if (dir.starts_with(kLegacyWorktreeClaimPrefix)) continue;
+                forbidden.push_back(dir);
+                ro.push_back(dir);
+            }
+        }
+    }
+    std::sort(ro.begin(), ro.end());
+    std::vector<json::Value> covers;
+    for (const std::string &dir : ro) {
+        if (!covers.empty() && covers.back().field("dir")->str() == dir) continue;
+        bool nested = false;
+        for (const json::Value &parent : covers) {
+            const std::string &parent_dir = parent.field("dir")->str();
+            nested = nested || (dir.size() > parent_dir.size() && dir.starts_with(parent_dir) && dir[parent_dir.size()] == '/');
+        }
+        if (!nested) covers.push_back(cover_json(dir));
+    }
+    return json::Value::object({
+        {"covers", json::Value::array(std::move(covers))},
+        {"exposes", json::Value::null()},
+        {"network", json::Value::boolean(true)},
+        {"forbidden", [&] { std::vector<json::Value> values; for (const std::string &dir : forbidden) values.push_back(json::Value::string(dir)); return json::Value::array(std::move(values)); }()},
+        {"minimal_root", json::Value::boolean(false)},
+    }).dump();
+}
+
 std::expected<std::vector<SnapMount>, IoError> run_fork_mounts(std::vector<SnapMount> mounts) {
     for (SnapMount &mount : mounts) {
         if (mount.type != "overlay") continue;
@@ -3876,10 +3955,18 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                     std::pair<std::string, std::string>{"commit", commit->second}});
     WS_KILL_POINT("vfolder-prepared");
     auto forked = run_fork_mounts(*mounts);
+    // Go selects project isolation from OVERLAY_LAND_PROJECT.  This C++ slice
+    // intentionally has no pivot/fork implementation, so it must not send the
+    // operator payload and weaken a project build.
+    if (const char *project = ::getenv("OVERLAY_LAND_PROJECT"); project != nullptr && *project != '\0') {
+        return fail_with("project build isolation is not ported");
+    }
+    const std::string isolation_json = run_isolation_json(cfg);
     // Cancelled before the command started: Go's exec refuses a done context.
     const bool cancelled_before = g_run_cancelled != 0;
     int status = forked && !cancelled_before
-                     ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd(), &g_run_child)
+                     ? run_mount_worker(cfg.view, *forked, flags.positional, isolation_json, active->lease_fd(),
+                                        &g_run_child)
                      : 1;
     g_run_child = -1;
     restore_workdirs(*mounts);
@@ -4282,6 +4369,8 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 }
 
 } // namespace
+
+std::string run_isolation_json(const EngineConfig &cfg) { return run_isolation_json_impl(cfg); }
 
 void command_failure(std::string_view message, int) { g_last_error = message; }
 

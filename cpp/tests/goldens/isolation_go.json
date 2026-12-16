@@ -1,0 +1,402 @@
+[
+  {
+    "name": "defaults",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/claimed/a",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": null,
+      "network": true,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys",
+        "/claimed/a"
+      ],
+      "minimal_root": false
+    }
+  },
+  {
+    "name": "no-log-file",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/claimed/a",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": null,
+      "network": true,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys",
+        "/claimed/a"
+      ],
+      "minimal_root": false
+    }
+  },
+  {
+    "name": "no-projects",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": null,
+      "network": true,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": false
+    }
+  },
+  {
+    "name": "relative-control",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "control must be an absolute canonical path other than /, got \"control.sock\""
+  },
+  {
+    "name": "relative-root",
+    "config": {
+      "root": "relative",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "root must be an absolute canonical path other than /, got \"relative\""
+  },
+  {
+    "name": "invalid-quota",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "bad",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "user_quota must be auto, required or off, got \"bad\""
+  },
+  {
+    "name": "invalid-log-limit",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4095,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "log_max_bytes must be at least 4096"
+  },
+  {
+    "name": "invalid-project-prefix",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "relative"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "project_paths entry \"relative\" must be an absolute canonical path other than /"
+  }
+]
