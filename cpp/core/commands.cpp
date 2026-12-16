@@ -3846,10 +3846,6 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     }
     const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
-    if (!plugin) {
-        return fail_with(plugin.error());
-    }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
     remove_cfg.state = cfg.state;
@@ -4071,6 +4067,10 @@ int dispatch_main(int argc, char **argv) {
     if (!read_only) {
         g_log_cfg = &*cfg;
     }
+    // check-state reports format compatibility without creating an audit record.
+    if (command == "check-state") {
+        g_log_cfg = nullptr;
+    }
     // main.go enables the audit sink before dispatch for any -full-argv
     // request, so even an argument or service-only-file refusal is recorded.
     if (command == "logs" || command == "explain") {
@@ -4106,7 +4106,8 @@ int dispatch_main(int argc, char **argv) {
     }
     // setupLogging's topOfRequest branch (ops.go:89): only a request passed
     // down by the daemon emits this request-id line.
-    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1") {
+    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1" &&
+        sysx::get_env("BUILD_SNAPSHOTTER_REQUEST_NESTED").empty()) {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
@@ -4129,6 +4130,15 @@ int dispatch_main(int argc, char **argv) {
         g_log_cfg = nullptr;
         log_error(format_code);
         return format_code;
+    }
+    // Go dials before the command switch, so these commands report an absent
+    // plugin before their command-specific positional or filesystem checks.
+    if (command == "sweep" || command == "remove" || command == "archive" || command == "restore") {
+        if (auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds); !plugin) {
+            g_last_error = plugin.error();
+            log_error(kExitFailure);
+            return kExitFailure;
+        }
     }
     int code = kExitFailure;
     if (command == "status") {
@@ -4155,16 +4165,11 @@ int dispatch_main(int argc, char **argv) {
         }
         return 0;
     } else if (command == "sweep") {
-        auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
-        if (!plugin) {
-            code = fail_with(plugin.error());
-        } else {
-            std::vector<std::string> request;
-            request.push_back(command);
-            request.insert(request.end(), args.begin(), args.end());
-            code = cmd_sweep(request);
-            g_recorded = true;
-        }
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        code = cmd_sweep(request);
+        g_recorded = true;
     } else if (ws::request::handles(command)) {
         std::vector<std::string> updown_argv;
         updown_argv.push_back(command);
