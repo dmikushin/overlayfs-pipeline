@@ -11,7 +11,9 @@
 #include "core/json_go.hpp"
 #include "core/modules.hpp"
 #include "core/path_util.hpp"
+#include "core/sha256.hpp"
 #include "core/sysx.hpp"
+#include "core/tar_writer.hpp"
 #include "core/workspace_cache.hpp"
 #include "core/workspace_record.hpp"
 
@@ -626,7 +628,7 @@ int workspace_git_rm(const std::string &name) {
 }
 
 // Go's os.MkdirAll(dir, 0700), returning the PathError text Go gives when a
-// component is not a directory or cannot be made.
+// component is not a directory or cannot be made (os/path.go:19-65).
 std::string go_mkdir_all_0700(const std::string &path) {
     if (path.empty() || path == ".") {
         return {};
@@ -638,15 +640,19 @@ std::string go_mkdir_all_0700(const std::string &path) {
         }
         return ws::go_path_error("mkdir", path, ENOTDIR);
     }
-    std::size_t i = path.size();
-    while (i > 0 && path[i - 1] == '/') {
+    std::ptrdiff_t i = static_cast<std::ptrdiff_t>(path.size()) - 1;
+    while (i >= 0 && path[static_cast<std::size_t>(i)] == '/') {
         --i;
     }
-    while (i > 0 && path[i - 1] != '/') {
+    while (i >= 0 && path[static_cast<std::size_t>(i)] != '/') {
         --i;
     }
-    if (i > 0) {
-        const std::string error = go_mkdir_all_0700(path.substr(0, i));
+    if (i < 0) {
+        i = 0;
+    }
+    const std::string parent = path.substr(0, static_cast<std::size_t>(i));
+    if (!parent.empty()) {
+        const std::string error = go_mkdir_all_0700(parent);
         if (!error.empty()) {
             return error;
         }
@@ -666,13 +672,16 @@ std::string go_mkdir_all_0700(const std::string &path) {
 // overlayfs-workspace). workspaceGitCreate discards this call's error in Go
 // (the err from `runtime, err :=` is overwritten in the if below), so the
 // path is returned whether or not the directory could be made.
-std::string workspace_runtime_dir() {
+std::string workspace_runtime_dir(std::string *mkdir_error = nullptr) {
     std::string base = ws::sysx::get_env("XDG_RUNTIME_DIR");
     if (base.empty()) {
         base = "/run/user/" + std::to_string(::getuid());
     }
-    const std::string dir = ws::join_path(base, "overlayfs-workspace");
-    (void)go_mkdir_all_0700(dir);
+    const std::string dir = ws::clean_path(ws::join_path(base, "overlayfs-workspace"));
+    const std::string error = go_mkdir_all_0700(dir);
+    if (mkdir_error != nullptr) {
+        *mkdir_error = error;
+    }
     return dir;
 }
 
@@ -917,6 +926,503 @@ int workspace_git_command(const std::vector<std::string> &full_args) {
     return 2;
 }
 
+// workspaceOverlayNames (workspace_overlay.go): every overlay base the service
+// holds, in name order. `project` lists every name, then `project -project
+// NAME` says which are of this kind; a per-name failure is skipped.
+NamesResult workspace_overlay_names() {
+    NamesResult result;
+    const WorkspaceCallResult call = workspace_call({"project"});
+    if (call.error || call.code != 0) {
+        const std::string detail = call.error ? call.error->message : "<nil>";
+        result.failure = Failure{"workspace: listing the overlays: " + detail, 1};
+        return result;
+    }
+    std::vector<std::string> names;
+    for (std::size_t at = 0; at <= call.out.size();) {
+        const std::size_t nl = call.out.find('\n', at);
+        const std::string_view line(call.out.data() + at, (nl == std::string::npos ? call.out.size() : nl) - at);
+        const std::string name = ws::trim_space(line);
+        if (!name.empty()) {
+            names.push_back(name);
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        at = nl + 1;
+    }
+    std::vector<std::string> overlays;
+    for (const std::string &name : names) {
+        const WorkspaceCallResult record = workspace_call({"project", "-project", name});
+        if (record.error || record.code != 0) {
+            continue;
+        }
+        for (std::size_t at = 0; at <= record.out.size();) {
+            const std::size_t nl = record.out.find('\n', at);
+            const std::string_view line(record.out.data() + at,
+                                        (nl == std::string::npos ? record.out.size() : nl) - at);
+            if (ws::trim_space(line) == "kind=overlay") {
+                overlays.push_back(name);
+                break;
+            }
+            if (nl == std::string::npos) {
+                break;
+            }
+            at = nl + 1;
+        }
+    }
+    std::sort(overlays.begin(), overlays.end());
+    result.names = std::move(overlays);
+    return result;
+}
+
+int workspace_overlay_ls() {
+    const NamesResult names = workspace_overlay_names();
+    if (names.failure) {
+        return report_failure(*names.failure);
+    }
+    const FoldersResult folders = workspace_folders();
+    if (folders.failure) {
+        return report_failure(*folders.failure);
+    }
+    std::map<std::string, int> counts;
+    for (const auto &[id, folder] : folders.folders) {
+        (void)id;
+        counts[folder.project]++;
+    }
+    std::fputs("NAME\tATTACHMENTS\n", stdout);
+    for (const std::string &name : names.names) {
+        std::fprintf(stdout, "%s\t%d\n", name.c_str(), counts[name]);
+    }
+    return 0;
+}
+
+int workspace_overlay_rm(const std::string &name) {
+    if (!name_ok(name, 64)) {
+        report_workspace_error("workspace: overlay rm: name " + ws::go_quote(name) + " must match " +
+                                   std::string(kProjectNameRule),
+                               2);
+        return 2;
+    }
+    const NamesResult names = workspace_overlay_names();
+    if (names.failure) {
+        return report_failure(*names.failure);
+    }
+    if (std::find(names.names.begin(), names.names.end(), name) == names.names.end()) {
+        report_workspace_error("workspace: overlay " + name + " does not exist", 1);
+        return 1;
+    }
+    const FoldersResult folders = workspace_folders();
+    if (folders.failure) {
+        return report_failure(*folders.failure);
+    }
+    std::vector<std::string> refs;
+    for (const auto &[id, folder] : folders.folders) {
+        if (folder.project != name) {
+            continue;
+        }
+        const std::vector<std::string> containers = workspace_containers_with_folder(id);
+        if (!containers.empty()) {
+            refs.push_back("folder " + id + " (container " + join_strings(containers, ", ") + ")");
+        } else {
+            refs.push_back("folder " + id);
+        }
+    }
+    std::sort(refs.begin(), refs.end());
+    if (!refs.empty()) {
+        report_workspace_error("workspace: overlay " + name + " is still referenced: " + join_strings(refs, "; ") +
+                                   "; remove those containers first (workspace rm NAME [--discard])",
+                               1);
+        return 1;
+    }
+    const WorkspaceCallResult down = workspace_call({"down", "-project", name, "-purge"});
+    if (down.error) {
+        report_workspace_error("workspace: removing overlay " + name + ": " + down.error->message,
+                               down.error->exit_code);
+        return down.error->exit_code;
+    }
+    if (down.code != 0) {
+        report_workspace_error("workspace: removing overlay " + name + ": `down -project " + name +
+                                   " -purge` failed (exit " + std::to_string(down.code) + "): " +
+                                   ws::trim_space(down.out),
+                               1);
+        return 1;
+    }
+    const std::string removed = "overlay " + name + " removed: " + ws::trim_space(down.out) + "\n";
+    std::fwrite(removed.data(), 1, removed.size(), stdout);
+    return 0;
+}
+
+// Go's FileMode.Type().String(): the type letters followed by nine dashes for
+// the masked permission bits (io/fs/fs.go:215-239).
+std::string go_mode_type_string(mode_t mode) {
+    std::string letters;
+    if (S_ISDIR(mode)) {
+        letters += 'd';
+    } else if (S_ISLNK(mode)) {
+        letters += 'L';
+    } else if (S_ISFIFO(mode)) {
+        letters += 'p';
+    } else if (S_ISSOCK(mode)) {
+        letters += 'S';
+    } else if (S_ISBLK(mode)) {
+        letters += 'D';
+    } else if (S_ISCHR(mode)) {
+        letters += "Dc";
+    } else {
+        letters += '?';
+    }
+    letters += "---------";
+    return letters;
+}
+
+struct OverlayTarResult {
+    bool ok = false;
+    int fd = -1;
+    std::int64_t length = 0;
+    std::string sha256;
+    Failure failure;
+};
+
+bool overlay_tar_write(int fd, const std::string &tar_name, std::string_view bytes, ws::Sha256 &digest,
+                       Failure &failure) {
+    std::size_t off = 0;
+    while (off < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            failure = Failure{ws::go_path_error("write", tar_name, errno), 1};
+            return false;
+        }
+        if (n == 0) {
+            failure = Failure{ws::go_path_error("write", tar_name, EIO), 1};
+            return false;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    if (!bytes.empty()) {
+        ws::sha256_update(digest, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+    }
+    return true;
+}
+
+bool overlay_tar_walk(const std::string &dir, const std::string &rel, int fd, const std::string &tar_name,
+                      ws::Sha256 &digest, Failure &failure) {
+    auto entries = ovl::sys::stdfs::read_dir(dir);
+    if (!entries) {
+        failure = Failure{ws::go_path_error("open", dir, entries.error()), 1};
+        return false;
+    }
+    std::sort(entries->begin(), entries->end(), [](const ovl::sys::stdfs::DirEntry &a,
+                                                   const ovl::sys::stdfs::DirEntry &b) {
+        return std::lexicographical_compare(
+            a.name.begin(), a.name.end(), b.name.begin(), b.name.end(),
+            [](unsigned char x, unsigned char y) { return x < y; });
+    });
+    for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
+        const std::string child_rel = rel.empty() ? entry.name : rel + "/" + entry.name;
+        if (!entry.metadata) {
+            failure = Failure{ws::go_path_error("lstat", entry.path, entry.metadata.error()), 1};
+            return false;
+        }
+        const struct stat &st = *entry.metadata;
+        ws::TarWriteEntry item;
+        item.name = child_rel;
+        item.mtime = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+        item.mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+        std::int64_t body_size = 0;
+        if (S_ISREG(st.st_mode)) {
+            item.typeflag = '0';
+            item.mode = static_cast<std::int64_t>(st.st_mode & 0777);
+            body_size = static_cast<std::int64_t>(st.st_size);
+        } else if (S_ISDIR(st.st_mode)) {
+            item.typeflag = '5';
+            item.mode = static_cast<std::int64_t>(st.st_mode & 0777);
+            item.name = child_rel + "/";
+        } else if (S_ISLNK(st.st_mode)) {
+            const auto target = ovl::sys::stdfs::read_link(entry.path);
+            if (!target) {
+                failure = Failure{ws::go_path_error("readlink", entry.path, target.error()), 1};
+                return false;
+            }
+            item.typeflag = '2';
+            item.mode = 0777;
+            item.linkname = *target;
+        } else {
+            failure = Failure{"overlay create: " + child_rel + " is a " + go_mode_type_string(st.st_mode) +
+                                  "; an overlay base takes regular files, directories and symbolic links",
+                              1};
+            return false;
+        }
+        auto headers = ws::tar_entry_headers(item, body_size);
+        if (!headers) {
+            failure = Failure{headers.error().text.empty() ? headers.error().to_string() : headers.error().text, 1};
+            return false;
+        }
+        if (!overlay_tar_write(fd, tar_name, *headers, digest, failure)) {
+            return false;
+        }
+        if (S_ISREG(st.st_mode)) {
+            const int src = ::open(entry.path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (src < 0) {
+                failure = Failure{ws::go_path_error("open", entry.path, errno), 1};
+                return false;
+            }
+            char buf[65536];
+            std::int64_t total = 0;
+            for (;;) {
+                const ssize_t n = ::read(src, buf, sizeof buf);
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    const int err = errno;
+                    ::close(src);
+                    failure = Failure{ws::go_path_error("read", entry.path, err), 1};
+                    return false;
+                }
+                if (n == 0) {
+                    break;
+                }
+                total += n;
+                if (!overlay_tar_write(fd, tar_name, std::string_view(buf, static_cast<std::size_t>(n)), digest,
+                                       failure)) {
+                    ::close(src);
+                    return false;
+                }
+            }
+            ::close(src);
+            if (total < body_size) {
+                failure = Failure{"archive/tar: missed writing " + std::to_string(body_size - total) + " bytes", 1};
+                return false;
+            }
+            if (total > body_size) {
+                failure = Failure{"archive/tar: write too long", 1};
+                return false;
+            }
+        }
+        const std::int64_t rem = body_size % 512;
+        if (rem != 0) {
+            const std::string padding(static_cast<std::size_t>(512 - rem), '\0');
+            if (!overlay_tar_write(fd, tar_name, padding, digest, failure)) {
+                return false;
+            }
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!overlay_tar_walk(entry.path, child_rel, fd, tar_name, digest, failure)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// workspaceOverlayTar: the directory's tar written to an unnamed file in
+// TMPDIR (O_TMPFILE), hashed and returned at offset 0.
+OverlayTarResult workspace_overlay_tar(const std::string &src) {
+    OverlayTarResult result;
+    const std::string dir = temp_directory();
+    const int fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        result.failure = Failure{"client: open an unnamed file in " + dir + " (TMPDIR, O_TMPFILE): " +
+                                     ws::go_errno_text(errno),
+                                 1};
+        return result;
+    }
+    const std::string tar_name = ws::join_path(dir, "workspace-overlay-tar (unnamed)");
+    ws::Sha256 digest;
+    Failure failure;
+    bool walked = true;
+    const auto root = ovl::sys::stdfs::symlink_metadata(src);
+    if (!root) {
+        failure = Failure{ws::go_path_error("lstat", src, root.error()), 1};
+        walked = false;
+    } else if (S_ISDIR(root->st_mode)) {
+        walked = overlay_tar_walk(src, "", fd, tar_name, digest, failure);
+    }
+    if (walked) {
+        const std::string trailer(1024, '\0');
+        walked = overlay_tar_write(fd, tar_name, trailer, digest, failure);
+    }
+    if (!walked) {
+        ::close(fd);
+        result.failure = std::move(failure);
+        return result;
+    }
+    if (::fsync(fd) != 0) {
+        result.failure = Failure{ws::go_path_error("sync", tar_name, errno), 1};
+        ::close(fd);
+        return result;
+    }
+    const off_t length = ::lseek(fd, 0, SEEK_END);
+    if (length < 0) {
+        result.failure = Failure{ws::go_path_error("seek", tar_name, errno), 1};
+        ::close(fd);
+        return result;
+    }
+    if (::lseek(fd, 0, SEEK_SET) < 0) {
+        result.failure = Failure{ws::go_path_error("seek", tar_name, errno), 1};
+        ::close(fd);
+        return result;
+    }
+    result.ok = true;
+    result.fd = fd;
+    result.length = static_cast<std::int64_t>(length);
+    result.sha256 = ws::sha256_hex(digest);
+    return result;
+}
+
+std::optional<Failure> client_overlay_up(const std::string &file, int tar_fd, std::int64_t length,
+                                         const std::string &sum) {
+    const int body = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (body < 0) {
+        return Failure{"client: read " + file + ": " + ws::go_path_error("open", file, errno), 1};
+    }
+    const std::string dir = temp_directory();
+    std::string pattern = dir + "/workspace-overlay-reply-XXXXXX";
+    std::vector<char> name(pattern.begin(), pattern.end());
+    name.push_back('\0');
+    const int out = ::mkstemp(name.data());
+    if (out < 0) {
+        const int err = errno;
+        ::close(body);
+        return Failure{"open " + pattern + ": " + ws::go_errno_text(err), 1};
+    }
+    (void)::fcntl(out, F_SETFD, FD_CLOEXEC);
+    ::unlink(name.data());
+    ws::control::Call request;
+    request.argv = {"up", "-kind", "overlay", "-file-fd", "3", "-tar-fd", "4", "-tar-bytes",
+                    std::to_string(length), "-tar-sha256", sum};
+    request.stdin_fd = body;
+    request.stdout_fd = out;
+    request.stderr_fd = STDERR_FILENO;
+    request.extra_fds.push_back(body);
+    request.extra_fds.push_back(tar_fd);
+    const ws::control::Outcome outcome = ws::control::call(request);
+    ::close(body);
+    if (outcome.usage) {
+        ::close(out);
+        return Failure{"workspace: overlay create: " + outcome.error, 2};
+    }
+    if (!outcome.replied) {
+        ::close(out);
+        return Failure{"workspace: overlay create: " + outcome.error, 1};
+    }
+    if (::lseek(out, 0, SEEK_SET) >= 0) {
+        const std::string data = read_fd_all(out);
+        if (!data.empty()) {
+            std::fwrite(data.data(), 1, data.size(), stdout);
+        }
+    }
+    ::close(out);
+    if (outcome.exit_code != 0) {
+        return Failure{"workspace: overlay create failed (exit " + std::to_string(outcome.exit_code) + ")", 1};
+    }
+    return std::nullopt;
+}
+
+int workspace_overlay_create(const std::vector<std::string> &args) {
+    std::string git_root = ws::sysx::get_env("WORKSPACE_GIT_ROOT");
+    std::vector<std::string> rest;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--git-root") {
+            if (i + 1 == args.size()) {
+                report_workspace_error("workspace: --git-root takes a directory", 2);
+                return 2;
+            }
+            git_root = args[++i];
+        } else if (arg.starts_with("--git-root=")) {
+            git_root = arg.substr(std::string("--git-root=").size());
+        } else {
+            rest.push_back(arg);
+        }
+    }
+    if (rest.size() != 2) {
+        report_workspace_error("workspace: overlay create takes NAME DIRECTORY", 2);
+        return 2;
+    }
+    const std::string name = rest[0];
+    const std::string dir = rest[1];
+    if (!name_ok(name, 48)) {
+        report_workspace_error("workspace: overlay name " + ws::go_quote(name) + " must match " +
+                                   std::string(kProjectNameRule),
+                               2);
+        return 2;
+    }
+    if (git_root.empty()) {
+        report_workspace_error("workspace: overlay create needs the git root (--git-root or WORKSPACE_GIT_ROOT): "
+                               "the directory under the service's project_paths where the base's build path is made",
+                               2);
+        return 2;
+    }
+    std::string src;
+    if (!go_abs(dir, src)) {
+        report_workspace_error("workspace: overlay create: " + dir + ": getwd: " + ws::go_errno_text(errno), 2);
+        return 2;
+    }
+    struct stat st {};
+    if (::stat(src.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        report_workspace_error("workspace: overlay create: " + src + " is not a directory", 2);
+        return 2;
+    }
+    std::string runtime_error;
+    const std::string runtime = workspace_runtime_dir(&runtime_error);
+    if (!runtime_error.empty()) {
+        report_workspace_error(runtime_error, 1);
+        return 1;
+    }
+    const std::string file = ws::join_path(runtime, "overlay-" + name + "-" + std::to_string(::getpid()) + ".yml");
+    const std::string body =
+        "version: 1\nproject: " + name + "\npath: " + trim_right_slashes(git_root) + "/" + name + "\n";
+    const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        report_workspace_error("overlay create: write " + file + ": " + ws::go_path_error("open", file, errno), 1);
+        return 1;
+    }
+    const ssize_t wrote = ::write(fd, body.data(), body.size());
+    const int write_err = wrote == static_cast<ssize_t>(body.size()) ? 0 : (wrote < 0 ? errno : EIO);
+    ::close(fd);
+    if (write_err != 0) {
+        report_workspace_error("overlay create: write " + file + ": " +
+                                   ws::go_path_error("write", file, write_err),
+                               1);
+        return 1;
+    }
+    OverlayTarResult tar = workspace_overlay_tar(src);
+    if (!tar.ok) {
+        (void)::unlink(file.c_str());
+        return report_failure(tar.failure);
+    }
+    const std::optional<Failure> failure = client_overlay_up(file, tar.fd, tar.length, tar.sha256);
+    ::close(tar.fd);
+    (void)::unlink(file.c_str());
+    if (failure) {
+        return report_failure(*failure);
+    }
+    return 0;
+}
+
+int workspace_overlay_command(const std::vector<std::string> &full_args) {
+    if (full_args.empty() || full_args[0] != "overlay") {
+        report_workspace_error("unknown workspace command " + ws::go_quote(full_args.empty() ? "" : full_args[0]), 2);
+        return 2;
+    }
+    const std::vector<std::string> rest(full_args.begin() + 1, full_args.end());
+    if (rest.size() == 1 && rest[0] == "ls") {
+        return workspace_overlay_ls();
+    }
+    if (rest.size() == 2 && rest[0] == "rm") {
+        return workspace_overlay_rm(rest[1]);
+    }
+    if (rest.size() >= 1 && rest[0] == "create") {
+        return workspace_overlay_create(std::vector<std::string>(rest.begin() + 1, rest.end()));
+    }
+    report_workspace_error("workspace: overlay takes create NAME DIRECTORY, ls, or rm NAME", 2);
+    return 2;
+}
+
 // Go's flag.FlagSet.Parse writes the failure itself (the error line, or only
 // the defaults for ErrHelp) before the caller's usageError is logged.
 std::string flag_failure_output(const ws::goflag::FlagSet &flags) {
@@ -1077,9 +1583,11 @@ int workspace_frontend(ws::control::Call &request) {
         }
     } else if (command == "git") {
         return workspace_git_command(request.argv);
-    } else if (command == "agent" || command == "overlay" || command == "run-container" ||
+    } else if (command == "overlay") {
+        return workspace_overlay_command(request.argv);
+    } else if (command == "agent" || command == "run-container" ||
                command == "ps" || command == "down" || command == "rm" || command == "logs") {
-        // Local container front-end words (tests/WSCLI-PLAN.md items 9, 11, 14, 16-19)
+        // Local container front-end words (tests/WSCLI-PLAN.md items 9, 14, 16-19)
         // are excluded from this control-client slice; say so rather than claim
         // the word does not exist.
         report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);

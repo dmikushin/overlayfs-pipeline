@@ -62,10 +62,24 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     `clientUp` with `--source DIR --dir DIR`). The golden records stdout,
     stderr, exit, every control request and descriptor payload, and the
     on-disk state of the runtime/state/TMPDIR directories for 47 cases.
-11. **`overlay`** — **Excluded local front-end command: local overlay subcommands create and transmit
-    a tar source descriptor.** Go calls `workspaceOverlayMain`; this slice does
-    not add container/base creation beyond the existing tar writer and therefore
-    excludes overlay subcommands.
+11. **`overlay`** — **Ported and Go-recorded.** Go calls `workspaceOverlayMain`
+    (`internal/engine/workspace_overlay.go`): dispatch over `create NAME
+    DIRECTORY`, `ls`, and `rm NAME`; the manual `--git-root` scan (flag or
+    `$WORKSPACE_GIT_ROOT`); `overlay ls` (`project` then `project -project
+    NAME` for each name, `kind=overlay` filtered and sorted, `folder -op ls
+    -json` attachment counts); `overlay rm` (name rule, existence, workspace
+    record scan for attached folders/containers, `down -project NAME -purge`
+    with the daemon's owner refusal relayed); and `overlay create` (name/root/
+    directory refusals, project file `version: 1` in
+    `$XDG_RUNTIME_DIR/overlayfs-workspace`, a Go `archive/tar` `FormatPAX` walk
+    of the directory streamed to an unnamed `$TMPDIR` file with its length and
+    sha256 declared on `up -kind overlay -file-fd 3 -tar-fd 4 -tar-bytes N
+    -tar-sha256 SUM`). The golden records stdout, stderr, exit, every control
+    request and descriptor payload, and the on-disk state of the
+    runtime/state/TMPDIR directories for 53 cases, including `-h` at each
+    level, unsupported (fifo/socket) members, missing `TMPDIR`, blocked runtime
+    directory, name rules at 48 and 49 characters, missing overlays, and the
+    non-owner purge refusal of ruling R2.
 12. **`up` with no `-name` before `--`** — **Ported and Go-recorded.** C++
     follows Go's separate `clientUp` route; the recorder compares the project
     source descriptor and the nested-module descriptors byte for byte.

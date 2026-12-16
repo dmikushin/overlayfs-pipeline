@@ -25,10 +25,10 @@ std::string run_go_recorder() {
 TEST(Tar, WriterEqualsGoCorpus) {
     const std::string long_name = "dir/" + std::string(105, 'n');
     const std::vector<ws::TarWriteEntry> entries = {
-        {"zero", "", 0644, 0, 0, 0, '0', {}},
-        {"boundary", std::string(512, 'b'), 0755, 42, 0, 1700000000, '0', {}},
-        {long_name, "pax", 0600, 1000, 0, 1700000001, '0', {{"OVERLAY.commit", "0123456789012345678901234567890123456789"}}},
-        {std::string(101, 'x'), "long", 0640, 7, 0, 1700000002, '0', {}},
+        {"zero", "", 0644, 0, 0, 0, '0', {}, 0, ""},
+        {"boundary", std::string(512, 'b'), 0755, 42, 0, 1700000000, '0', {}, 0, ""},
+        {long_name, "pax", 0600, 1000, 0, 1700000001, '0', {{"OVERLAY.commit", "0123456789012345678901234567890123456789"}}, 0, ""},
+        {std::string(101, 'x'), "long", 0640, 7, 0, 1700000002, '0', {}, 0, ""},
     };
     const auto cpp = ws::tar_write(entries);
     ASSERT_TRUE(cpp.has_value()) << cpp.error().to_string();
