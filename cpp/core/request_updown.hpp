@@ -79,7 +79,5 @@ struct UpDownFlags {
 /// parsed their flags once and loaded CFG. LINE_MAX_BYTES is the config's
 /// line_max_bytes (0: Go's default, 1 MiB).
 int run_updown(const UpDownFlags &flags, const commands::EngineConfig &cfg, int line_max_bytes);
-/// Test-facing direct invocation adapter; production dispatch_main parses once.
-int run_updown(const std::vector<std::string> &argv, const commands::EngineConfig &cfg, int line_max_bytes);
 
 } // namespace ws::request

@@ -26,7 +26,6 @@
 
 #include "core/request_updown.hpp"
 #include "core/path_util.hpp"
-#include "core/goflag.hpp"
 
 #include <fcntl.h>
 #include <linux/memfd.h>
@@ -702,19 +701,6 @@ int run_updown(const UpDownFlags &set, const EngineConfig &cfg, int line_max_byt
     log.record(Level::Error, failure->second, {Attr::integer("exit", code)});
     log.flush();
     return code;
-}
-
-int run_updown(const std::vector<std::string> &argv, const EngineConfig &cfg, int line_max_bytes) {
-    if (argv.empty() || !handles(argv.front())) return kExitFailure;
-    goflag::FlagSet parsed(argv.front(), goflag::ErrorHandling::ContinueOnError);
-    parsed.String("config", "", "pipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)");
-    if (argv.front() == "up") {
-        parsed.Int("file-fd", -1, "descriptor carrying the project file (required)"); parsed.String("kind", "", "kind of base: git (default) or overlay"); parsed.Int("tar-fd", -1, "descriptor carrying a tar of the base's directory (up -kind overlay)"); parsed.Int64("tar-bytes", 0, "the tar's byte count, as the client declares it (up -kind overlay)"); parsed.String("tar-sha256", "", "the tar's sha256, as the client declares it (up -kind overlay)"); parsed.Int("objects-fd", -1, "descriptor carrying a pack with the first published commit of a new project"); parsed.String("tip", "", "the first published commit of a new project"); parsed.Int("modules-fd", -1, "descriptor carrying a tar of packs of the submodule commits of the published tip");
-    } else { parsed.String("project", "", "project name"); parsed.Bool("purge", false, "also delete the canonical repository and the stored file (operator only)"); }
-    const std::vector<std::string> args(argv.begin() + 1, argv.end());
-    if (!parsed.Parse(args)) { if (parsed.help()) { write_fd(STDERR_FILENO, parsed.PrintDefaults()); return 0; } write_fd(STDERR_FILENO, parsed.error() + "\n" + parsed.PrintDefaults()); return kExitUsage; }
-    UpDownFlags flags; flags.command=argv.front(); flags.positional=parsed.args(); flags.file_fd=parsed.Int64Value("file-fd",-1); flags.kind=parsed.StringValue("kind"); flags.tar_fd=parsed.Int64Value("tar-fd",-1); flags.tar_bytes=parsed.Int64Value("tar-bytes"); flags.tar_sha256=parsed.StringValue("tar-sha256"); flags.objects_fd=parsed.Int64Value("objects-fd",-1); flags.tip=parsed.StringValue("tip"); flags.modules_fd=parsed.Int64Value("modules-fd",-1); flags.project=parsed.StringValue("project"); flags.purge=parsed.BoolValue("purge");
-    return run_updown(flags, cfg, line_max_bytes);
 }
 
 } // namespace ws::request
