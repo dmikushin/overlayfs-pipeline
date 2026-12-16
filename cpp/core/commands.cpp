@@ -4110,7 +4110,8 @@ int dispatch_main(int argc, char **argv) {
     g_op = command;
     // setupLogging's topOfRequest branch (ops.go:89): only a request passed
     // down by the daemon emits this request-id line.
-    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1") {
+    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1" &&
+        sysx::get_env("BUILD_SNAPSHOTTER_REQUEST_NESTED").empty()) {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
