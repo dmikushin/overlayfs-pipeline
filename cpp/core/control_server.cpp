@@ -104,7 +104,7 @@ void on_stop_signal(int sig) {
     const int saved_errno = errno;
     const int fd = g_stop_pipe.load(std::memory_order_relaxed);
     if (fd >= 0) {
-        const char byte = sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't');
+        const char byte = sig == SIGUSR2 ? 'u' : (sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't'));
         const ssize_t n = ::write(fd, &byte, 1);
         (void)n;
     }
@@ -1386,12 +1386,22 @@ int serve(const ServerOptions &options) {
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
     ::sigaction(SIGHUP, &action, nullptr);
+    ::sigaction(SIGUSR2, &action, nullptr);
     sigset_t start_signals {};
     sigemptyset(&start_signals);
     sigaddset(&start_signals, SIGTERM);
     sigaddset(&start_signals, SIGINT);
     ::sigprocmask(SIG_UNBLOCK, &start_signals, nullptr);
 
+    // A successor gets the predecessor's descriptors before any open or bind.
+    // take_inherited also removes the marker, so request children cannot inherit
+    // a false handover state (daemon.go:281-295, handover.go:70-108).
+    auto inherited = handover::take_inherited();
+    if (!inherited) {
+        std::fprintf(stderr, "%s\n", inherited.error().c_str());
+        return 1;
+    }
+    const bool successor = inherited->has_value();
     // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
     // path, so a second process cannot remove the live socket and then fail.
     // Held until this function returns (Go defers lock.Close); O_CLOEXEC so a
@@ -1405,11 +1415,25 @@ int serve(const ServerOptions &options) {
             }
         }
     } instance_lock;
-    instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (instance_lock.fd < 0) {
-        // os.OpenFile's PathError: "open <path>: <errno>".
-        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
-        return 1;
+    std::optional<ws::SnapListener> inherited_plugin;
+    ovl::sys::UniqueFd inherited_ready;
+    int inherited_listen = -1;
+    if (successor) {
+        handover::Inherited adopted = std::move(**inherited);
+        inherited_listen = adopted.control;
+        instance_lock.fd = adopted.control_lock;
+        inherited_plugin.emplace();
+        inherited_plugin->socket.reset(adopted.plugin);
+        inherited_plugin->lock.reset(adopted.plugin_lock);
+        inherited_ready.reset(adopted.ready);
+        adopted.control = adopted.control_lock = adopted.plugin = adopted.plugin_lock = adopted.ready = -1;
+    } else {
+        instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (instance_lock.fd < 0) {
+            // os.OpenFile's PathError: "open <path>: <errno>".
+            std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
+            return 1;
+        }
     }
     if (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
         const ws::Holders held = ws::lock_holders(instance_lock.fd);
@@ -1562,10 +1586,16 @@ int serve(const ServerOptions &options) {
         }
     }
     std::string error;
-    const int listen_fd = listen_socket(options.socket_path, error);
+    const int listen_fd = successor ? inherited_listen : listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
+    }
+    if (successor) {
+        const int flags = ::fcntl(listen_fd, F_GETFL);
+        if (flags >= 0) {
+            ::fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK);
+        }
     }
     // Go logs the listener before its asynchronous start attempt, while every
     // request remains behind the gate until that attempt completes.
@@ -1651,6 +1681,8 @@ int serve(const ServerOptions &options) {
         std::atomic<bool> stop{false};
         std::atomic<bool> stopped{false};
         std::thread thread;
+        ovl::sys::UniqueFd listener;
+        ovl::sys::UniqueFd lock;
     };
     std::mutex plugin_run_mu;
     std::shared_ptr<PluginRun> plugin_run;
@@ -1690,7 +1722,7 @@ int serve(const ServerOptions &options) {
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
                     attempt_thread = std::thread([config, attempt, &plugin_run_mu, &plugin_run, &plugin_failure_mu,
-                                                  &plugin_failure, &start_wait, &daemon_invocation] {
+                                                  &plugin_failure, &start_wait, &daemon_invocation, &inherited_plugin] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1704,7 +1736,13 @@ int serve(const ServerOptions &options) {
                             restore_layout.state = config.state;
                             (void)ws::load_restores(restore_layout);
                             {
-                                auto listener = ws::plugin_listen(config.socket);
+                                std::expected<ws::SnapListener, std::string> listener = std::unexpected("");
+                                if (inherited_plugin.has_value()) {
+                                    listener.emplace(std::move(*inherited_plugin));
+                                    inherited_plugin.reset();
+                                } else {
+                                    listener = ws::plugin_listen(config.socket);
+                                }
                                 if (!listener) {
                                     failure = "plugin server: " + listener.error();
                                 } else {
@@ -1714,13 +1752,23 @@ int serve(const ServerOptions &options) {
                                         if (plugin_run != nullptr) {
                                             failure = "plugin server: previous server still running";
                                         } else {
-                                            plugin_run = run;
+                                            const int socket_copy = ::fcntl(listener->socket.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
+                                            const int lock_copy = ::fcntl(listener->lock.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
+                                            if (socket_copy < 0 || lock_copy < 0) {
+                                                if (socket_copy >= 0) ::close(socket_copy);
+                                                if (lock_copy >= 0) ::close(lock_copy);
+                                                failure = "plugin server: duplicate inherited listener: " + go_errno_text(errno);
+                                            } else {
+                                                run->listener.reset(socket_copy);
+                                                run->lock.reset(lock_copy);
+                                                plugin_run = run;
+                                            }
                                         }
                                     }
                                     if (!failure.empty()) {
                                         // The previous run owns the listener until it has ended.
                                     } else {
-                                    run->thread = std::thread([config, listener = std::move(*listener), run, &plugin_failure_mu, &plugin_failure,
+                                    run->thread = std::thread([config, run, &plugin_failure_mu, &plugin_failure,
                                                                  &start_wait, &daemon_invocation] () mutable {
                                         const auto log = [&daemon_invocation](ws::Level level, std::string_view message,
                                                                               const std::vector<std::pair<std::string, std::string>> &attrs) {
@@ -1740,6 +1788,18 @@ int serve(const ServerOptions &options) {
                                         };
                                         // The daemon owns the listener before this attempt can pass its Stat gate.
                                         // The standalone `serve` path keeps using the same serve_plugin composition.
+                                        const int socket = ::fcntl(run->listener.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
+                                        const int lock = ::fcntl(run->lock.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
+                                        if (socket < 0 || lock < 0) {
+                                            if (socket >= 0) ::close(socket);
+                                            if (lock >= 0) ::close(lock);
+                                            std::lock_guard guard(plugin_failure_mu);
+                                            plugin_failure = "plugin server: duplicate listener: " + go_errno_text(errno);
+                                            run->stopped.store(true);
+                                            start_wait.notify_all();
+                                            return;
+                                        }
+                                        ws::SnapListener listener{ovl::sys::UniqueFd(lock), ovl::sys::UniqueFd(socket)};
                                         auto served = ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
                                                                           [run] { return run->stop.load(); }, maintenance, log, false);
                                         if (!run->stop.load()) {
@@ -1881,13 +1941,26 @@ int serve(const ServerOptions &options) {
                              {"pid", std::to_string(sysx::get_pid())}, {"path", pid_path}, {"error", wrote.error().to_string()}}, "ERROR");
                         std::fputs(line.c_str(), stderr);
                     }
-                    const std::string ready_state = "READY=1";
+                    const std::string ready_state = successor
+                                                        ? "MAINPID=" + std::to_string(sysx::get_pid()) + "\nREADY=1"
+                                                        : "READY=1";
                     if (auto notified = handover::sd_notify(ready_state); !notified) {
                         const std::string line = ws::slog_text_line(
                             "systemd notification failed",
                             {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
                              {"pid", std::to_string(sysx::get_pid())}, {"state", ready_state}, {"error", notified.error()}}, "WARN");
                         std::fputs(line.c_str(), stderr);
+                    }
+                    if (successor) {
+                        const char ready[] = "ready\n";
+                        if (::write(inherited_ready.as_raw_fd(), ready, sizeof ready - 1) != sizeof ready - 1) {
+                            const std::string line = ws::slog_text_line(
+                                "daemon: handover: readiness not reported; the predecessor keeps serving and stops this daemon",
+                                {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                                 {"pid", std::to_string(sysx::get_pid())}, {"error", go_errno_text(errno)}}, "ERROR");
+                            std::fputs(line.c_str(), stderr);
+                        }
+                        inherited_ready.reset();
                     }
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);

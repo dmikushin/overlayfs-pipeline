@@ -66,6 +66,13 @@ int main(int argc, char **argv) {
                         ws::kStateFormatVersion, ws::testhooks_built() ? "on" : "off");
             return 0;
         }
+        if (mode == "handover") {
+            // checkRelease executes this probe against the release that a
+            // daemon will exec. The operator-side pid scan is dispatched by
+            // workspace; this is the daemon binary's compatibility marker.
+            std::fprintf(stderr, "usage: workspaced handover PREFIX (absolute; the daemons run PREFIX/current/workspaced)\n");
+            return 2;
+        }
         if (mode == "serve") {
             // Main's FlagSet parses serve before loading config, logging and
             // the shared state-format gate. No serve-specific hand parser.
@@ -246,7 +253,31 @@ int main(int argc, char **argv) {
     }
     ws::control::ServerOptions options;
     options.stub_path = argc > 0 ? argv[0] : "";
-    for (int i = 1; i < argc; ++i) {
+    for (int i = 0; i < argc; ++i) {
+        options.argv.emplace_back(argv[i] == nullptr ? "" : argv[i]);
+    }
+    const bool daemon = argc >= 2 && std::string(argv[1]) == "daemon";
+    int option_start = daemon ? 2 : 1;
+    std::string daemon_config;
+    if (daemon) {
+        for (int i = option_start; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if ((arg == "-config" || arg == "--config") && i + 1 < argc) {
+                daemon_config = argv[++i];
+            } else if (arg.starts_with("-config=") || arg.starts_with("--config=")) {
+                daemon_config = arg.substr(arg.find('=') + 1);
+            }
+        }
+        auto cfg = ws::commands::load_serving_config(daemon_config);
+        if (!cfg || !cfg->error.empty()) {
+            std::fputs(ws::commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
+            return 1;
+        }
+        options.socket_path = cfg->control;
+        options.config_path = daemon_config;
+        return ws::control::serve(options);
+    }
+    for (int i = option_start; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--control") {
             options.socket_path = need(i, argc, argv, "--control");
