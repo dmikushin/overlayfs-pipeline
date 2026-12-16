@@ -6036,8 +6036,12 @@ RestoreSupervision supervise_restore(const EngineConfig &cfg, std::string_view n
     const std::size_t last_nl = stdout_trimmed.rfind('\n');
     const std::string last = last_nl == std::string::npos ? stdout_trimmed : stdout_trimmed.substr(last_nl + 1);
     if (timed_out && !run.cancel.load() && !restore_daemon_stopping.load()) {
+        // Go trims the whole join (strings.TrimSpace(out+"\n"+errOut)), not
+        // only stdout: a trailing newline of either stream does not reach the
+        // error text, the reply, the restore state, the log or the audit.
         result.error = "the restore of " + std::string(name) + " did not end within restore_timeout_seconds=" +
-                       std::to_string(timeout_seconds) + " and was killed: " + tail_text(stdout_trimmed + "\n" + err_text, 400);
+                       std::to_string(timeout_seconds) + " and was killed: " +
+                       tail_text(trim_space(out_text + "\n" + err_text), 400);
         return result;
     }
     const bool success = reaped && status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
