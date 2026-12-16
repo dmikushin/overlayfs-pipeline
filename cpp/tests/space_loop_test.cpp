@@ -52,13 +52,15 @@ void write_text(const std::string &path, const std::string &text) {
     out << text;
 }
 
-std::string folder_record(const std::string &id, const std::string &project, uint64_t cap) {
+std::string folder_record(const std::string &id, const std::string &project, uint64_t cap,
+                          bool with_git = true) {
     return "{\"id\":\"" + id + "\",\"project\":\"" + project + "\",\"owner_uid\":1000,\"owner_gid\":1000,"
            "\"generation\":\"alpha.3.git-" + std::string(40, 'a') +
            "\",\"lowers\":[],\"view\":\"\",\"views\":1,\"mount\":\"/home/marcusmae/f/" + id +
            "\",\"parent\":\"\",\"path_in_container\":\"/w\",\"store\":\"/home/marcusmae/f/store/" + id +
            "\",\"max_upper_bytes\":" + std::to_string(cap) + ",\"trash_max_bytes\":0,"
-           "\"created\":\"2026-12-16T00:00:00Z\",\"git\":{\"repo\":\"r\",\"base\":\"b\"}}\n";
+           "\"created\":\"2026-12-16T00:00:00Z\",\"git\":" +
+           (with_git ? "{\"repo\":\"r\",\"base\":\"b\"}" : "null") + "}\n";
 }
 
 // The fixture, laid out as probe/w9f/w9f_probe.py lays it out: a store, its
@@ -298,6 +300,14 @@ TEST(SpaceLoop, OneIterationWithFoldersBooked) {
 TEST(SpaceLoop, PublishedViewRoundTripsThroughStatus) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);
+    // The daemon runs its folder pass at start and sync_folders publishes a
+    // view after it (Go spaceloop.go syncFolders). A git record would gain
+    // its shadow booking there, so the file read after the status reply
+    // could be a newer document than the reply carried; these records carry
+    // no git object, so that publish leaves the document byte-identical.
+    // The sync publish itself is SpaceLoop.FolderPassSyncPublishesTheViewImmediately.
+    write_text(f.root + "/state/folders/f1.json", folder_record("f1", "alpha", uint64_t{1} << 30, false));
+    write_text(f.root + "/state/folders/f2.json", folder_record("f2", "alpha", 0, false));
     SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
     auto once = ws::space_loop_once(state, f.inputs, f.sampler, f.root + "/state/space.json");
     ASSERT_TRUE(once.has_value());
