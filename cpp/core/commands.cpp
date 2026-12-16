@@ -3599,8 +3599,9 @@ std::string go_duration(std::chrono::milliseconds duration);
 int archive_restore_error(const IoError &error);
 
 std::string run_isolation_json_impl(const EngineConfig &cfg) {
-    // Port Config.isolation() for an operator run. Project builds set
-    // OVERLAY_LAND_PROJECT and require the later minimal-root/fork-helper path.
+    // Config.isolation (isolation.go:82-165), including the project branch
+    // selected by OVERLAY_LAND_PROJECT. The mount worker's minimal-root/pivot
+    // port is later; cmd_run still refuses a project build before starting it.
     const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
         std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
                                                                   {"writable", json::Value::boolean(writable)}};
@@ -3613,6 +3614,15 @@ std::string run_isolation_json_impl(const EngineConfig &cfg) {
         if (slash == std::string::npos) return std::string(".");
         return slash == 0 ? std::string("/") : path.substr(0, slash);
     };
+    const auto getenv = [](const char *name) {
+        const char *value = ::getenv(name);
+        return value != nullptr ? std::string(value) : std::string();
+    };
+    const auto absolute = [](const std::string &path) {
+        // main.go absolute: absolute, already canonical, and not "/".
+        return !path.empty() && path.front() == '/' && clean_path(path) == path && path != "/";
+    };
+    const std::string current = getenv("OVERLAY_LAND_PROJECT");
     std::vector<std::string> ro{cfg.root, cfg.state, parent_dir(cfg.socket)};
     if (!cfg.log_file.empty()) ro.push_back(parent_dir(cfg.log_file));
     if (!cfg.projects.empty()) ro.push_back(cfg.projects);
@@ -3649,11 +3659,16 @@ std::string run_isolation_json_impl(const EngineConfig &cfg) {
             if (!data) continue;
             auto claim = parse_claim(*data);
             if (!claim) continue;
+            const std::size_t slash = path.find_last_of('/');
+            const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+            const std::string name = base.substr(0, base.size() - std::string_view(".claim").size());
+            std::vector<std::string> dirs;
             for (const std::string &dir : *claim) {
                 if (dir.starts_with(kLegacyWorktreeClaimPrefix)) continue;
-                forbidden.push_back(dir);
-                ro.push_back(dir);
+                dirs.push_back(dir);
             }
+            if (name != current) forbidden.insert(forbidden.end(), dirs.begin(), dirs.end());
+            if (current.empty()) ro.insert(ro.end(), dirs.begin(), dirs.end());
         }
     }
     std::sort(ro.begin(), ro.end());
@@ -3667,12 +3682,41 @@ std::string run_isolation_json_impl(const EngineConfig &cfg) {
         }
         if (!nested) covers.push_back(cover_json(dir));
     }
+    bool minimal_root = false;
+    bool network = true;
+    std::vector<json::Value> exposes;
+    const bool project = !current.empty();
+    if (project) {
+        // isolation.go:125-149: a project build gets a minimal root, no
+        // network, a writable view and path, read-only repository, modules and
+        // tar directory; non-absolute exposes are dropped.
+        minimal_root = true;
+        network = false;
+        std::vector<std::pair<std::string, std::pair<bool, bool>>> wanted{
+            {cfg.view, {true, false}},
+            {getenv("OVERLAY_LAND_PATH"), {true, true}},
+            {getenv("OVERLAY_LAND_REPO"), {false, false}},
+            {getenv("OVERLAY_LAND_MODULES"), {false, false}},
+        };
+        // filepath.Dir of the tar: Clean of everything before its last slash.
+        const std::string tar = getenv("OVERLAY_LAND_TAR");
+        if (!tar.empty()) {
+            const std::size_t slash = tar.rfind('/');
+            wanted.push_back({slash == std::string::npos ? std::string(".") : clean_path(tar.substr(0, slash + 1)),
+                              {false, false}});
+        }
+        for (const auto &[dir, flags] : wanted) {
+            if (!absolute(dir)) continue;
+            exposes.push_back(cover_json(dir, flags.first, flags.second));
+        }
+    }
+    json::Value exposes_value = project ? json::Value::array(std::move(exposes)) : json::Value::null();
     return json::Value::object({
         {"covers", json::Value::array(std::move(covers))},
-        {"exposes", json::Value::null()},
-        {"network", json::Value::boolean(true)},
+        {"exposes", std::move(exposes_value)},
+        {"network", json::Value::boolean(network)},
         {"forbidden", [&] { std::vector<json::Value> values; for (const std::string &dir : forbidden) values.push_back(json::Value::string(dir)); return json::Value::array(std::move(values)); }()},
-        {"minimal_root", json::Value::boolean(false)},
+        {"minimal_root", json::Value::boolean(minimal_root)},
     }).dump();
 }
 

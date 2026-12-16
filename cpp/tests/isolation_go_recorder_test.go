@@ -6,14 +6,47 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
 type isolationGoldenCase struct {
-	Name       string          `json:"name"`
-	Config     json.RawMessage `json:"config"`
-	Validation string          `json:"validation"`
-	Isolation  json.RawMessage `json:"isolation,omitempty"`
+	Name       string            `json:"name"`
+	Config     json.RawMessage   `json:"config"`
+	Validation string            `json:"validation"`
+	Isolation  json.RawMessage   `json:"isolation,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Claims     map[string]string `json:"claims,omitempty"`
+}
+
+var isolationEnvVars = []string{"OVERLAY_LAND_PROJECT", "OVERLAY_LAND_PATH", "OVERLAY_LAND_REPO", "OVERLAY_LAND_MODULES", "OVERLAY_LAND_TAR"}
+
+// writeClaims sets cfg.Projects to exactly the case's claim files: every other
+// *.claim is removed so one case cannot leak into the next.
+func writeClaims(t *testing.T, projects string, claims map[string]string) {
+	if projects == "" {
+		if len(claims) != 0 {
+			t.Fatal("claims given for a config with no projects directory")
+		}
+		return
+	}
+	if err := os.MkdirAll(projects, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := filepath.Glob(filepath.Join(projects, "*.claim"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range stale {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range claims {
+		if err := os.WriteFile(filepath.Join(projects, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 type isolationDecodeCase struct {
@@ -33,10 +66,14 @@ func TestIsolationGoRecorder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range cases {
+		for _, key := range isolationEnvVars {
+			t.Setenv(key, cases[i].Env[key])
+		}
 		var cfg Config
 		if err := json.Unmarshal(cases[i].Config, &cfg); err != nil {
 			t.Fatalf("%s: %v", cases[i].Name, err)
 		}
+		writeClaims(t, cfg.Projects, cases[i].Claims)
 		if err := cfg.validate(); err != nil {
 			cases[i].Validation = err.Error()
 			cases[i].Isolation = nil

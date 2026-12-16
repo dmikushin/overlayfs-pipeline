@@ -79,6 +79,9 @@
         "/claimed/a"
       ],
       "minimal_root": false
+    },
+    "claims": {
+      "other.claim": "[\"/claimed/a\",\"worktree:retired\"]"
     }
   },
   {
@@ -156,6 +159,9 @@
         "/claimed/a"
       ],
       "minimal_root": false
+    },
+    "claims": {
+      "other.claim": "[\"/claimed/a\",\"worktree:retired\"]"
     }
   },
   {
@@ -398,5 +404,399 @@
       "restore_timeout_seconds": 0
     },
     "validation": "project_paths entry \"relative\" must be an absolute canonical path other than /"
+  },
+  {
+    "name": "project-minimal-root",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/source/ov",
+          "writable": true,
+          "single": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/repos/ov.git",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/repos/ov.modules",
+          "writable": false
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys",
+        "/claimed/a"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "/dev/shm/isolation-golden/repos/ov.modules",
+      "OVERLAY_LAND_PATH": "/dev/shm/isolation-golden/source/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "/dev/shm/isolation-golden/repos/ov.git",
+      "OVERLAY_LAND_TAR": ""
+    },
+    "claims": {
+      "other.claim": "[\"/claimed/a\", \"worktree:retired\"]",
+      "ov.claim": "[\"/dev/shm/isolation-golden/source/ov\"]"
+    }
+  },
+  {
+    "name": "project-overlay-tar",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/source/ov",
+          "writable": true,
+          "single": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects/ov.overlay",
+          "writable": false
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "",
+      "OVERLAY_LAND_PATH": "/dev/shm/isolation-golden/source/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "",
+      "OVERLAY_LAND_TAR": "/dev/shm/isolation-golden/projects/ov.overlay/1.tar"
+    },
+    "claims": {
+      "ov.claim": "[\"/dev/shm/isolation-golden/source/ov\"]"
+    }
+  },
+  {
+    "name": "project-relative-path",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "",
+      "OVERLAY_LAND_PATH": "relative/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "relative/repo",
+      "OVERLAY_LAND_TAR": ""
+    }
+  },
+  {
+    "name": "project-claims-legacy-only",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/source/ov",
+          "writable": true,
+          "single": true
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "",
+      "OVERLAY_LAND_PATH": "/dev/shm/isolation-golden/source/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "",
+      "OVERLAY_LAND_TAR": ""
+    },
+    "claims": {
+      "other.claim": "[\"worktree:old\"]"
+    }
   }
 ]
