@@ -333,18 +333,20 @@ bool workspace_frontend(ws::control::Call &request) {
             request.extra_fds.push_back(fd);
             if (!source.empty()) {
                 const std::string source_dir = local(source);
-                const auto tip = ws::git_in_dir(source_dir, {"rev-parse", "--verify", "HEAD^{commit}"});
-                if (!tip) {
+                const ws::GitCaptured resolved = ws::git_capture({"-C", source_dir, "rev-parse", "--verify", "HEAD^{commit}"});
+                if (resolved.code != 0) {
                     ::close(fd);
                     request.extra_fds.clear();
-                    report_workspace_error("git rev-parse --verify HEAD^{commit}: exit status 128", 128, "up");
+                    std::fputs(resolved.err.c_str(), stderr);
+                    report_workspace_error("git rev-parse --verify HEAD^{commit}: exit status " + std::to_string(resolved.code), resolved.code, "up");
                     return false;
                 }
-                const ws::GitCaptured packed = ws::git_capture({"-C", source_dir, "pack-objects", "--stdout", "--revs", "--thin", "-q"}, *tip + "\n");
+                const std::string tip = resolved.out.substr(0, resolved.out.find('\n'));
+                const ws::GitCaptured packed = ws::git_capture({"-C", source_dir, "pack-objects", "--stdout", "--revs", "--thin", "-q"}, tip + "\n");
                 std::string error;
                 const int objects = packed.code == 0 ? spool_bytes(packed.out, "objects", error) : -1;
                 if (packed.code != 0) error = "client: prepare objects: exit status " + std::to_string(packed.code);
-                const auto packed_modules = objects >= 0 ? ws::module_packs(source_dir, *tip, "")
+                const auto packed_modules = objects >= 0 ? ws::module_packs(source_dir, tip, "")
                                                          : std::expected<std::string, ws::IoError>(std::unexpected(ws::IoError{EINVAL, error}));
                 const int modules = packed_modules ? spool_bytes(*packed_modules, "modules", error) : -1;
                 if (!packed_modules) error = packed_modules.error().to_string();
@@ -355,7 +357,7 @@ bool workspace_frontend(ws::control::Call &request) {
                     report_workspace_error(error, 1);
                     return false;
                 }
-                request.argv.insert(request.argv.end(), {"-objects-fd", "4", "-modules-fd", "5", "-tip", *tip});
+                request.argv.insert(request.argv.end(), {"-objects-fd", "4", "-modules-fd", "5", "-tip", tip});
                 request.extra_fds.push_back(objects);
                 request.extra_fds.push_back(modules);
             }
