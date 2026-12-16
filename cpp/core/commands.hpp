@@ -131,6 +131,11 @@ std::optional<int> dispatch_operator_command(std::string_view command, const std
 /// fillReserve does. A full filesystem leaves the pool short.
 void fill_reserve(const EngineConfig &cfg);
 
+/// `folder-mount` and `folder-job`: the two service-manager unit commands.
+/// They parse the direct invocation flags, load the folder record, and dispatch
+/// its FUSE mount or pending operation without contacting the control socket.
+int run_folder_unit(std::string_view command, const std::vector<std::string> &args,
+                    std::string_view self_path);
 /// `init`: the flag set of config.go initPipeline with every Config default,
 /// the private directories it makes, and one JSON object written atomically.
 /// Returns the process exit code.

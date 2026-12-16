@@ -449,7 +449,7 @@ std::expected<Plan, IoError> make_plan(const Runner &runner) {
     if (!lower) {
         return std::unexpected(lower.error());
     }
-    auto mounted = mount_view(runner.fuse, view, "lowerdir=" + *lower);
+    auto mounted = mount_view(runner.fuse, runner.record.id, view, "lowerdir=" + *lower);
     if (!mounted) {
         return std::unexpected(mounted.error());
     }
@@ -972,7 +972,8 @@ std::expected<RechainReport, IoError> rechain_apply(const Runner &runner, const 
         }
         lower += runner.next_lowers[i];
     }
-    auto mounted = mount_view(runner.fuse, mnt, "lowerdir=" + lower + ",upperdir=" + upper_of(runner.record) + ",workdir=" + work_of(runner.record));
+    auto mounted = mount_view(runner.fuse, runner.record.id, mnt,
+                              "lowerdir=" + lower + ",upperdir=" + upper_of(runner.record) + ",workdir=" + work_of(runner.record));
     if (!mounted) {
         return std::unexpected(mounted.error());
     }
@@ -1169,7 +1170,8 @@ std::expected<void, IoError> roll_back(RechainWorld &world, FolderRecord &record
 
 } // namespace
 
-std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &target, const std::string &opts) {
+std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &folder_id,
+                                        const std::string &target, const std::string &opts) {
     auto ran = spawn_scrubbed({fuse, "-o", opts, target});
     if (!ran) {
         return std::unexpected(ran.error());
@@ -1179,7 +1181,12 @@ std::expected<void, IoError> mount_view(const std::string &fuse, const std::stri
         while (!detail.empty() && (detail.back() == '\n' || detail.back() == '\r' || detail.back() == ' ')) {
             detail.pop_back();
         }
-        return std::unexpected(IoError(EIO, "mount " + target + ": " + detail));
+        if (ran->exit_code < 0) {
+            std::string signal_name = ::strsignal(-ran->exit_code);
+            if (!signal_name.empty()) signal_name[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(signal_name[0])));
+            detail = "signal: " + signal_name + ": " + detail;
+        }
+        return std::unexpected(IoError(EIO, "folder " + folder_id + ": mount " + target + ": " + detail));
     }
     return {};
 }
