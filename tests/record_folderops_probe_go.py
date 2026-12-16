@@ -324,7 +324,16 @@ def both(*fs):
     return make
 
 
+def cfg_patch(**kv):
+    def make(fx, state, rec):
+        c = json.loads((fx / "config.json").read_text())
+        c.update(kv)
+        (fx / "config.json").write_text(json.dumps(c) + "\n")
+    return make
+
+
 TINY = "version: 1\nproject: p\npath: /source/p\nfolder:\n  idle_reap_hours: 0.0000001\n"
+BADSIZE = "version: 1\nproject: p\npath: /source/p\nfolder:\n  max_upper_bytes: lots\n  trash_max_bytes: 3MiB\n"
 
 
 CASES = [
@@ -355,12 +364,14 @@ CASES = [
     ("create-lock-busy", ["-op", "create", "-project", "p", "-id", "leased"], {}, {}, "folder-leased", False),
     ("create-bad-kind", ["-op", "create", "-project", "p", "-id", "x"], {}, {"project_kind": "cache"}, None, False),
     ("create-bad-work-rule", ["-op", "create", "-project", "p", "-id", "x"], {}, {"project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  ignored_work:\n    - \"a,b\"\n"}, None, False),
+    ("create-invalid-size", ["-op", "create", "-project", "p", "-id", "x"], unit_env("activebin"), {"project_yaml": BADSIZE, "extra": both(overlay_snapshot_extra, cfg_patch(user_quota="required", default_worktree_reservation_bytes=1 << 20))}, None, "ready"),
     ("create-no-socket", ["-op", "create", "-project", "p", "-id", "x"], {}, {}, None, False),
     ("create-store-exists", ["-op", "create", "-project", "p", "-id", "x"], {}, {"extra": create_store_exists_extra}, None, False),
     ("create-overlay-base-flag", ["-op", "create", "-project", "p", "-id", "x", "-base", "a" * 40], lambda fx: {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}, {}, None, "ready"),
     ("create-overlay-no-version", ["-op", "create", "-project", "p", "-id", "x"], lambda fx: {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}, {}, None, "ready"),
     ("create-git-no-published", ["-op", "create", "-project", "p", "-id", "x"], quiet_env, {"project_kind": "git"}, None, "ready"),
     ("create-git-base-not-commit", ["-op", "create", "-project", "p", "-id", "x", "-base", "a" * 40], quiet_env, {"project_kind": "git", "extra": git_project_repo_extra}, None, "ready"),
+    ("create-git-objects-no-base", ["-op", "create", "-project", "p", "-id", "x", "-objects-fd", "@OBJECTS_FD@"], unit_env("activebin"), {"project_kind": "git", "extra": source_pack_extra}, None, "ready"),
     ("create-overlay-active", ["-op", "create", "-project", "p", "-id", "x"], unit_env("activebin"), {"extra": overlay_snapshot_extra}, None, "ready"),
     ("create-overlay-mount-fail", ["-op", "create", "-project", "p", "-id", "x"], unit_env("failbin"), {"extra": overlay_snapshot_extra}, None, "ready"),
     ("create-overlay-undo-fail", ["-op", "create", "-project", "p", "-id", "x"], unit_env("stopfailbin"), {"extra": overlay_snapshot_extra}, None, "ready"),
