@@ -4318,9 +4318,15 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         write_fd(STDERR_FILENO, record.error().to_string() + "\n");
         return record.error().errno_value == ENOENT ? kExitUsage : kExitFailure;
     }
-    const std::string fuse = !cfg->fuse_overlayfs.empty()
-                                 ? cfg->fuse_overlayfs
-                                 : std::string(std::filesystem::path(self_path).parent_path() / "bin/fuse-overlayfs");
+    std::string fuse = cfg->fuse_overlayfs;
+    if (fuse.empty()) {
+        fuse = (std::filesystem::path(self_path).parent_path() / "bin/fuse-overlayfs").string();
+        struct stat st {};
+        if (::stat(fuse.c_str(), &st) != 0) {
+            write_fd(STDERR_FILENO, "folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat " + fuse + ": " + std::strerror(errno) + "\n");
+            return kExitFailure;
+        }
+    }
     if (command == "folder-mount") {
         const bool git_mount = flags.bools.count("git") != 0 && flags.bools.at("git");
         if (record->pending && ((!git_mount && record->pending->op != "shadow") ||
