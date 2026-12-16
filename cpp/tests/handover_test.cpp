@@ -221,7 +221,10 @@ bool one_request(const std::string &path, ClientCount &count) {
     const char req[] = "{\"argv\":[\"status\"]}\n";
     std::string_view left(req, sizeof req - 1);
     while (!left.empty()) {
-        const ssize_t n = ::write(fd, left.data(), left.size());
+        // A peer may close while handover transfers the listener. Go's net
+        // write returns EPIPE here; MSG_NOSIGNAL gives this client the same
+        // error path without changing the process-wide signal disposition.
+        const ssize_t n = ::send(fd, left.data(), left.size(), MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
