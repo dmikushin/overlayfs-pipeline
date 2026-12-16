@@ -4411,7 +4411,7 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
     pcfg.readonly_plugin_timeout_seconds = cfg.readonly_plugin_timeout_seconds;
     auto lock = acquire_project_up_lock(pcfg.layout, name, "restoring");
     if (!lock) {
-        if (lock.error().errno_value == EAGAIN || lock.error().errno_value == ETIMEDOUT) {
+        if (lock.error().errno_value == EAGAIN) {
             return std::unexpected(RestoreFailure{true, {}});
         }
         return std::unexpected(RestoreFailure{false, io_error_text(lock.error())});
@@ -4478,20 +4478,44 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
         return std::unexpected(RestoreFailure{false, io_error_text(prepared.error())});
     }
     if (prepared->noop) return {};
+    if (g_restore_cancelled != 0) {
+        // Go's Cmd.Start checks ctx before starting (os/exec exec.go:713-719):
+        // a restore already stopped refuses the seed with context.Canceled.
+        return std::unexpected(RestoreFailure{false, "context canceled"});
+    }
+    // A signal between the spawn and g_restore_child's assignment found no pid
+    // to kill and the seed outlived the stop. Hold SIGTERM/SIGINT across the
+    // spawn and the assignment so the handler sees the pid and kills it.
+    sigset_t restore_block {};
+    sigset_t restore_old {};
+    ::sigemptyset(&restore_block);
+    ::sigaddset(&restore_block, SIGTERM);
+    ::sigaddset(&restore_block, SIGINT);
+    const bool masked = ::sigprocmask(SIG_BLOCK, &restore_block, &restore_old) == 0;
     auto spawned = sysx::spawn_piped_session(prepared->program, prepared->args, prepared->env, prepared->dir, true);
+    ovl::sys::Spawned child;
+    if (spawned) {
+        child = std::move(*spawned);
+        child.stdin_write.reset();
+        g_restore_child = child.pid;
+    }
+    if (masked) (void)::sigprocmask(SIG_SETMASK, &restore_old, nullptr);
     if (!spawned) {
         return std::unexpected(RestoreFailure{
             false, "fork/exec " + prepared->program + ": " + go_errno_text(spawned.error())});
     }
-    ovl::sys::Spawned child = std::move(*spawned);
-    child.stdin_write.reset();
-    g_restore_child = child.pid;
+    if (g_restore_cancelled != 0) {
+        // The signal was deferred by the mask (delivered on unblock) or ran on
+        // another thread while g_restore_child was still -1.
+        (void)::kill(child.pid, SIGKILL);
+    }
     const int out_fd = child.stdout_read.as_raw_fd();
     std::string output;
     bool reaped = false;
     bool eof = false;
     int status = 0;
     int wait_error = 0;
+    bool wait_delay_expired = false;
     std::chrono::steady_clock::time_point exit_deadline{};
     for (;;) {
         if (!eof) {
@@ -4523,6 +4547,7 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
             if (exit_deadline.time_since_epoch().count() == 0) {
                 exit_deadline = now + std::chrono::seconds(1);
             } else if (now >= exit_deadline) {
+                wait_delay_expired = true;
                 break;
             }
         }
@@ -4539,6 +4564,15 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
         return std::unexpected(RestoreFailure{
             false, "the source checkout of " + name + " at " + at + " failed (wait: " + go_errno_text(wait_error) +
                        "): " + tail_text(trim_space(output), 400)});
+    }
+    if (wait_delay_expired && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        // Go's Cmd.Wait (os/exec awaitGoroutines): the process exited 0 but a
+        // descendant still held the I/O pipe open after WaitDelay=1s, so Wait
+        // returns exec.ErrWaitDelay instead of nil.
+        return std::unexpected(RestoreFailure{
+            false, "the source checkout of " + name + " at " + at +
+                       " failed (exec: WaitDelay expired before I/O complete): " +
+                       tail_text(trim_space(output), 400)});
     }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return {};
     return std::unexpected(RestoreFailure{

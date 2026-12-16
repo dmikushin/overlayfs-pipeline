@@ -193,14 +193,19 @@ public:
 private:
     friend std::expected<UpLockHold, IoError> write_up_marker(const Layout &layout, std::string_view name,
                                                               std::string_view what,
-                                                              std::chrono::milliseconds wait);
+                                                              std::chrono::milliseconds wait,
+                                                              bool *lock_phase_failed);
     int fd_ = -1;
     std::string marker_;
 };
 
+/// LOCK_PHASE_FAILED, when non-null, is set when the failure is lockFile's
+/// (state/locks mkdir, the lock file's open or flock), which Go's upLock
+/// reports as a refusal; a marker write failure after the lock is plain.
 std::expected<UpLockHold, IoError> write_up_marker(const Layout &layout, std::string_view name,
                                                    std::string_view what,
-                                                   std::chrono::milliseconds wait = std::chrono::milliseconds{0});
+                                                   std::chrono::milliseconds wait = std::chrono::milliseconds{0},
+                                                   bool *lock_phase_failed = nullptr);
 
 // --- release: state/releases/<name> ---------------------------------------
 //

@@ -25,6 +25,10 @@ namespace ws {
 
 std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                            std::string_view level);
+// core/path_util.hpp, declared here because its join_path and mkdir_all_0700
+// would make this file's own unqualified calls ambiguous.
+std::string go_errno_text(int error);
+std::string go_path_error(std::string_view operation, std::string_view path, int error);
 
 namespace {
 
@@ -83,14 +87,14 @@ std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
             continue;
         }
         if (errno != EEXIST) {
-            return fail(errno);
+            return fail(errno, go_path_error("mkdir", prefix, errno));
         }
         auto st = ovl::sys::stdfs::metadata(prefix);
         if (!st) {
-            return fail(st.error());
+            return fail(st.error(), go_path_error("mkdir", prefix, st.error()));
         }
         if (!S_ISDIR(st->st_mode)) {
-            return fail(ENOTDIR);
+            return fail(ENOTDIR, go_path_error("mkdir", prefix, ENOTDIR));
         }
     }
     return {};
@@ -315,7 +319,7 @@ bool under_projects(const Layout &layout, std::string_view path) {
 // upLock (project.go:1024-1048) with wait 0, through lock_within.
 std::expected<UpLockHold, IoError> up_lock(const Layout &layout, std::string_view name,
                                            std::string_view what) {
-    return write_up_marker(layout, name, what);
+    return write_up_marker(layout, name, what, std::chrono::milliseconds{0}, nullptr);
 }
 
 // probeLease (ops.go:347-363) through lock_within. A zero timeout's ETIMEDOUT
@@ -387,22 +391,30 @@ void UpLockHold::release() {
 }
 
 std::expected<UpLockHold, IoError> write_up_marker(const Layout &layout, std::string_view name,
-                                                   std::string_view what, std::chrono::milliseconds wait) {
+                                                   std::string_view what, std::chrono::milliseconds wait,
+                                                   bool *lock_phase_failed) {
     const std::string locks = join_path(layout.state, "locks");
     if (auto made = mkdir_all_0700(locks); !made) {
+        if (lock_phase_failed != nullptr) *lock_phase_failed = true;
         return std::unexpected(made.error());
     }
     const std::string path = join_path(locks, std::string("project-") + std::string(name) + ".up.lock");
+    const std::string what_text = std::string("project ") + std::string(name);
     // OPENED closes the lock file on every path below that does not hand it
     // to the returned hold, as Go's deferred file.Close() does
     // (project.go:1045-1046): a refused or failed up drops its lock at once.
     auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
     if (!opened) {
-        return fail(opened.error());
+        if (lock_phase_failed != nullptr) *lock_phase_failed = true;
+        return fail(opened.error(), "open " + what_text + " lock: " + go_path_error("open", path, opened.error()));
     }
-    const std::string what_text = std::string("project ") + std::string(name);
     if (auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, wait, what_text, path); !locked) {
-        return std::unexpected(locked.error());
+        if (lock_phase_failed != nullptr) *lock_phase_failed = true;
+        IoError error = locked.error();
+        if (error.text.empty() && error.errno_value != 0) {
+            error.text = "lock " + what_text + " (" + path + "): " + go_errno_text(error.errno_value);
+        }
+        return std::unexpected(std::move(error));
     }
     const std::string marker = join_path(join_path(layout.state, "runtime"), std::string(name) + ".up.json");
     if (auto made = mkdir_all_0700(directory_of(marker)); !made) {

@@ -56,6 +56,23 @@ bool write_all(int fd, std::string_view bytes) {
     return true;
 }
 
+// Go's exec.Command with a nil Stdin opens os.DevNull for the child. The
+// mount-worker's fork helper and inline fork daemon are both started that way
+// (forkmount.go forkMountHelper through exec.Command, mountFork through
+// sessionCommand), so their stdin is /dev/null, never the worker's.
+bool redirect_stdin_to_dev_null() {
+    const int fd = ::open("/dev/null", O_RDONLY);
+    if (fd < 0) return false;
+    if (fd != STDIN_FILENO) {
+        if (::dup2(fd, STDIN_FILENO) != STDIN_FILENO) {
+            (void)::close(fd);
+            return false;
+        }
+        if (fd > STDERR_FILENO) (void)::close(fd);
+    }
+    return true;
+}
+
 void close_on_exec_above2() {
     DIR *fds = ::opendir("/proc/self/fd");
     if (fds == nullptr) return;
@@ -1021,6 +1038,7 @@ bool mount_fork_files(const ForkFiles &f, const std::string &target, std::string
         return false;
     }
     if (helper == 0) {
+        if (!redirect_stdin_to_dev_null()) ::_exit(127);
         if (::setsid() < 0) ::_exit(127);
         (void)::dup2(STDERR_FILENO, STDOUT_FILENO);
         if (::chdir("/") != 0) ::_exit(127);
@@ -1112,6 +1130,10 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         error = "mount path " + target + " must be empty";
         return 1;
     }
+    // Go mounted's first closeOnExecAbove2 (main.go:976), before the mounts:
+    // the fork's daemon, the fork helper and the build command must not
+    // inherit the build's lease on fd 3; the worker process itself holds it.
+    close_on_exec_above2();
     std::optional<ForkFiles> deferred;
     for (const SnapMount &mount : snapshot) {
         if (mount.type == "bind") {
@@ -1148,6 +1170,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
                 // The verification daemon must not keep the request's directory
                 // as its cwd when it daemonizes, because the namespace's covers
                 // may subsequently hide that path.
+                if (!redirect_stdin_to_dev_null()) ::_exit(127);
                 if (::setsid() < 0 || ::chdir("/") != 0) ::_exit(127);
                 ::execl(mount.source.c_str(), mount.source.c_str(), "-o", options.c_str(), target.c_str(), nullptr);
                 ::_exit(127);
@@ -1233,6 +1256,13 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
             ::_exit(127);
         }
         close_on_exec_above2();
+        // Go's os/exec clears close-on-exec on ExtraFiles when it gives the
+        // mount worker the lease as fd 3 (main.go:913); the mounting worker
+        // starts with fd 3 inherited and closeOnExecAbove2 marks it again
+        // before any child of the worker runs.
+        if (lease_fd >= 0 && ::fcntl(3, F_SETFD, 0) < 0) {
+            ::_exit(127);
+        }
         std::vector<std::string> words{"mount-worker", target, mounts, std::move(isolation_json)};
         words.insert(words.end(), argv.begin(), argv.end());
         std::vector<char *> exec_argv;

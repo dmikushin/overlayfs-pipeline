@@ -424,10 +424,14 @@ std::expected<void, IoError> prepare_path(std::string_view path) {
 
 std::expected<UpLockHold, IoError> project_up_lock(const Layout &layout, std::string_view name, std::string_view what,
                                                    std::chrono::milliseconds wait = {}) {
-    auto hold = write_up_marker(layout, name, what, wait);
-    if (hold || hold.error().errno_value != ETIMEDOUT) {
+    bool lock_phase_failed = false;
+    auto hold = write_up_marker(layout, name, what, wait, &lock_phase_failed);
+    if (hold || !lock_phase_failed) {
         return hold;
     }
+    // Go's upLockWithin (project.go:1090-1101): every lockFile failure (its
+    // mkdir, open or flock, timeout included) is the refusal naming the
+    // marker's holder when one reads, else the error it returned.
     const std::string marker = project_join_path(project_join_path(layout.state, "runtime"), std::string(name) + ".up.json");
     auto bytes = read_exact(marker);
     if (bytes) {
@@ -436,10 +440,15 @@ std::expected<UpLockHold, IoError> project_up_lock(const Layout &layout, std::st
             const json::Value *w = parsed->field("what");
             const json::Value *pid = parsed->field("pid");
             const json::Value *since = parsed->field("since");
-            if (w && w->kind() == json::Value::Kind::String && pid && pid->kind() == json::Value::Kind::Int && since &&
-                since->kind() == json::Value::Kind::String) {
-                return fail(EAGAIN, "project " + std::string(name) + ": " + w->str() + " since " + since->str() +
-                                        " (pid " + std::to_string(pid->integer()) + "); retry when it is done");
+            const bool types_ok = (w == nullptr || w->kind() == json::Value::Kind::String) &&
+                                  (pid == nullptr || pid->kind() == json::Value::Kind::Int) &&
+                                  (since == nullptr || since->kind() == json::Value::Kind::String);
+            if (types_ok) {
+                const std::string held_what = w != nullptr ? w->str() : std::string();
+                const std::string held_since = since != nullptr ? since->str() : std::string();
+                const int64_t held_pid = pid != nullptr ? pid->integer() : 0;
+                return fail(EAGAIN, "project " + std::string(name) + ": " + held_what + " since " + held_since +
+                                        " (pid " + std::to_string(held_pid) + "); retry when it is done");
             }
         }
     }
