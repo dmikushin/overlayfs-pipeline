@@ -66,7 +66,7 @@ def fixture(root, case):
         write(work / "own.txt", "private commit\n")
         git(work, "add", "own.txt")
         git(work, "commit", "-qm", "private work")
-    elif case == "submodule-dirty":
+    elif case in ("submodule", "submodule-dirty"):
         sub = d / "subsrc"
         sub_source = sub
         sub.mkdir()

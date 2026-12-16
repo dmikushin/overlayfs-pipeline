@@ -566,9 +566,12 @@ std::expected<GitStateResult, IoError> folder_git_state(const FolderRecord &fold
     std::vector<std::string> work;
     for (const auto &oid : stash) parents.push_back({oid, "stash"});
     if (!stash.empty()) work.push_back(std::to_string(stash.size()) + " stash entries");
+    std::string busy;
     for (const std::string_view marker : kGitStateBusy) {
-        struct stat st {}; if (::lstat((*gitview + "/" + std::string(marker)).c_str(), &st) == 0) work.push_back("an operation in progress (" + std::string(marker) + ")");
+        struct stat st {};
+        if (::lstat((*gitview + "/" + std::string(marker)).c_str(), &st) == 0) { if (!busy.empty()) busy += ", "; busy += marker; }
     }
+    if (!busy.empty()) work.push_back("an operation in progress (" + busy + ")");
     if (!notes0.empty()) { work.push_back("notes (refs/notes)"); for (const auto &oid : notes0) parents.push_back({oid, "notes"}); }
     auto edits = git_state_hidden(top, view, {}); if (!edits) return std::unexpected(edits.error());
     if (!edits->empty()) { std::string names; for (std::size_t i = 0; i < std::min<std::size_t>(3, edits->size()); ++i) { if (i) names += " "; names += (*edits)[i].path; } work.push_back(std::to_string(edits->size()) + " edits hidden by assume-unchanged or skip-worktree, e.g. [" + names + "]"); }
