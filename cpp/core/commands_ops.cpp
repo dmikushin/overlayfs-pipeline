@@ -469,60 +469,6 @@ private:
     }
 };
 
-/// configFlag (config.go:234): the -config every command but init and
-/// journal-points defines.
-[[maybe_unused]] void config_flag(FlagSet &flags, std::string &value) {
-    flags.string_flag("config", "pipeline config file (default $" + std::string(kConfigEnv) + ")", &value);
-}
-
-// ---- main.go:134's records ---------------------------------------------------
-
-/// newID()[:12] (ops.go setupLogging invocationID): 12 lowercase hex.
-std::string new_invocation_id() { return new_short_id(); }
-
-/// What setupLogging gives a process: the op and the invocation id. The
-/// request id is $BUILD_SNAPSHOTTER_REQUEST, or the invocation itself when the
-/// process is its own request (ops.go:88-92).
-struct Session {
-    std::string op;
-    std::string invocation = new_invocation_id();
-    std::string request = sysx::get_env(kRequestEnv);
-    const EngineConfig &cfg;
-    bool audit = false;
-
-    Session(std::string name, const EngineConfig &config) : op(std::move(name)), cfg(config) {}
-
-    std::string request_id() const { return request.empty() ? invocation : request; }
-
-    /// main.go:134's logger.Error(err.Error(), "exit", code), with the
-    /// attributes setupLogging's .With chain attaches (ops.go:140).
-    void write(std::string_view level, std::string_view message, const std::vector<Attr> &attrs, const EngineConfig &cfg) {
-        const std::string request = request_id();
-        const std::string pid = std::to_string(static_cast<long>(::getpid()));
-        std::vector<std::pair<std::string, std::string>> text = {
-            {"component", std::string(kProgramName)}, {"op", op}, {"request", request}, {"invocation", invocation}, {"pid", pid}};
-        for (const Attr &attr : attrs) {
-            text.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
-        }
-        write_fd(STDERR_FILENO, slog_text_line(message, text, level));
-        if (!audit || cfg.log_file.empty()) return;
-        const LogIdentity identity{std::string(kProgramName), op, request, invocation, static_cast<int>(::getpid()), true};
-        const Level audit_level = level == "INFO" ? Level::Info : Level::Error;
-        const std::string line = audit_json_record(identity, audit_level, message, attrs);
-        auto file = open_rotating_path(cfg.log_file, static_cast<int64_t>(cfg.log_max_bytes), static_cast<int>(cfg.log_keep),
-                                       kAuditLogMode, std::chrono::milliseconds{5000});
-        if (file) (void)ovl::sys::stdfs::write_all(file->as_raw_fd(), line);
-    }
-
-    void failure(std::string_view message, int code) {
-        write("ERROR", message, {Attr::integer("exit", code)}, cfg);
-    }
-
-    void record(std::string_view message, const std::vector<Attr> &attrs) {
-        write("INFO", message, attrs, cfg);
-    }
-};
-
 /// The package logger before setupLogging (ops.go newLogger: component only),
 /// which is what a flag failure (main.go:350) and a config-loader failure
 /// (main.go:370) are logged by; both run before main.go:386's setupLogging.
@@ -585,24 +531,6 @@ std::string unsupported_format(const std::string &found) {
     return "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
            " reads format " + std::to_string(kStateFormatVersion) +
            " and migrates older ones at the daemon's start): activate a release that supports format " + found;
-}
-
-[[maybe_unused]] std::optional<std::string> check_state_format(const EngineConfig &cfg) {
-    const FormatRecord format = read_state_format(cfg.state);
-    if (!format.error.empty()) {
-        return format.error;
-    }
-    if (format.unsupported) {
-        return unsupported_format(go_quote(format.shown));
-    }
-    if (format.version > kStateFormatVersion) {
-        return unsupported_format(std::to_string(format.version));
-    }
-    if (format.version < kStateFormatVersion) {
-        return "state format " + std::to_string(format.version) + " predates this release's format " +
-               std::to_string(kStateFormatVersion) + ": the daemon migrates it at its start";
-    }
-    return std::nullopt;
 }
 
 // ---- project records -----------------------------------------------------------
@@ -702,33 +630,11 @@ generation_of(const std::string &repo, const std::string &name, int64_t epoch,
 
 // ---- the shared dispatch tail ----------------------------------------------------
 
-/// -config, or $BUILD_SNAPSHOTTER_CONFIG; an empty one is the loader's usage
-/// sentence "no config: ...".
-[[maybe_unused]] std::string load_command_config(const std::string &flag_value, EngineConfig &cfg) {
-    std::string path = flag_value;
-    if (path.empty()) {
-        path = sysx::get_env(kConfigEnv);
-    }
-    if (path.empty()) {
-        return "no config: pass -config or set $" + std::string(kConfigEnv) + " (create one with `init`)";
-    }
-    auto config = load_config(path);
-    if (!config) {
-        return config.error();
-    }
-    if (!config->error.empty()) {
-        return config->error;
-    }
-    cfg = std::move(*config);
-    return {};
-}
-
 } // namespace commands_detail
 } // namespace
 
 // The shared helpers and types of commands_detail (above).
 using commands_detail::FlagSet;
-using commands_detail::Session;
 using commands_detail::kExitUsage;
 using commands_detail::kExitFailure;
 using commands_detail::kExitRefused;
@@ -739,9 +645,7 @@ using commands_detail::kRequestNestedEnv;
 using commands_detail::kRequestQuietEnv;
 using commands_detail::absolute_path;
 using commands_detail::dir_of;
-using commands_detail::config_flag;
 using commands_detail::early_failure;
-using commands_detail::load_command_config;
 using commands_detail::project_config_of;
 using commands_detail::project_error_exit;
 using commands_detail::project_load_error_text;
@@ -750,7 +654,6 @@ using commands_detail::FormatRecord;
 using commands_detail::read_state_format;
 using commands_detail::unsupported_format;
 using commands_detail::generation_of;
-using commands_detail::check_state_format;
 
 } // namespace
 
