@@ -403,6 +403,14 @@ if(NOT WS_TESTHOOKS)
     set_tests_properties(FolderPass.Golden PROPERTIES
         ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 endif()
+add_test(NAME HandoverOp.Golden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_handoverop_go.py"
+        --binary "$<TARGET_FILE:wscore_control>"
+        --out "${WS_TEST_TMPDIR}/handoverop"
+        --golden "${WS_TEST_TMPDIR}/handoverop.golden"
+        --expected "${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/handoverop.golden")
+set_tests_properties(HandoverOp.Golden PROPERTIES
+    ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 add_test(NAME FolderOps.Golden
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_folderops_go.py"
         --binary "$<TARGET_FILE:wscore_control>"
