@@ -57,4 +57,16 @@ std::expected<RuntimeState, IoError> show_runtime(const Layout &layout, std::str
 /// the instant is then the Unix epoch rather than a guess.
 std::string utc_rfc3339_seconds(int64_t unix_sec, int32_t nanosecond);
 
+/// time.Time.MarshalJSON / RFC3339Nano: the instant in OFFSET_SECONDS east of
+/// UTC, fractional seconds to nanoseconds with trailing zeros dropped (the
+/// fraction and its '.' vanish when it is zero), offset "Z" when zero and
+/// "+hh:mm"/"-hh:mm" otherwise. Go's encoding/json writes time.Time through
+/// AppendFormat(RFC3339Nano) in the value's location.
+std::string rfc3339_nano_at(int64_t unix_sec, int32_t nanosecond, int32_t offset_seconds);
+
+/// slog.TextHandler's time.Time value: the instant in OFFSET_SECONDS east of
+/// UTC with exactly three fractional digits (milliseconds, truncated) and the
+/// same zone spelling as rfc3339_nano_at ("2006-01-02T15:04:05.000Z07:00").
+std::string rfc3339_millis_at(int64_t unix_sec, int32_t nanosecond, int32_t offset_seconds);
+
 } // namespace ws

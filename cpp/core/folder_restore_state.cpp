@@ -179,11 +179,12 @@ std::string restore_state_path(const Layout &layout, std::string_view name) {
     return join_path(join_path(layout.state, "restore"), std::string(name) + ".json");
 }
 
-std::string restore_time_rfc3339(int64_t unix_sec, int32_t nanos) {
-    return utc_rfc3339_seconds(unix_sec, nanos);
+std::string restore_time_rfc3339(int64_t unix_sec, int32_t nanos, int32_t offset_seconds) {
+    return rfc3339_nano_at(unix_sec, nanos, offset_seconds);
 }
 
-std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::string_view text) {
+std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::string_view text,
+                                                                           int32_t *offset_out) {
     // time.Parse(time.RFC3339, ...) of "2006-01-02T15:04:05[.fraction](Z|+hh:mm)".
     auto num = [&](std::size_t at, std::size_t n) -> long long {
         if (at + n > text.size()) {
@@ -274,6 +275,9 @@ std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::
     const long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     const long long days = era * 146097 + doe - 719468;
     const long long utc = days * 86400 + h * 3600 + mi * 60 + se - offset;
+    if (offset_out != nullptr) {
+        *offset_out = static_cast<int32_t>(offset);
+    }
     return std::pair<int64_t, int32_t>{utc, static_cast<int32_t>(nanos)};
 }
 
@@ -281,12 +285,13 @@ std::string marshal_restore_record(const RestoreState &state) {
     // restoreRecord's field order (storeloss.go:504-509). failed is the only
     // omitempty field; attempts and next are always written.
     std::vector<std::pair<std::string, json::Value>> fields;
-    fields.emplace_back("since", json::Value::string(restore_time_rfc3339(state.since, state.since_nanos)));
+    fields.emplace_back("since",
+                        json::Value::string(restore_time_rfc3339(state.since, state.since_nanos, state.since_offset)));
     if (!state.failed.empty()) {
         fields.emplace_back("failed", json::Value::string(state.failed));
     }
     fields.emplace_back("attempts", json::Value::integer(state.attempts));
-    fields.emplace_back("next", json::Value::string(restore_time_rfc3339(state.next, state.next_nanos)));
+    fields.emplace_back("next", json::Value::string(restore_time_rfc3339(state.next, state.next_nanos, state.next_offset)));
     return json::Value::object(std::move(fields)).dump() + "\n";
 }
 
@@ -356,7 +361,7 @@ LoadedRestores load_restores(const Layout &layout) {
                 const json::Value &obj = *value;
                 auto failed = strict_string_field(obj, "failed", "string");
                 auto attempts = strict_int_field(obj, "attempts", "int");
-                auto read_time = [&](const char *key, int64_t &into, int32_t &into_nanos) -> bool {
+                auto read_time = [&](const char *key, int64_t &into, int32_t &into_nanos, int32_t &into_offset) -> bool {
                     const json::Value *v = obj.field(key);
                     if (v == nullptr || v->is_null()) {
                         return true;
@@ -366,7 +371,7 @@ LoadedRestores load_restores(const Layout &layout) {
                                       " into Go struct field " + key + " of type time.Time";
                         return false;
                     }
-                    auto parsed = parse_restore_time(v->str());
+                    auto parsed = parse_restore_time(v->str(), &into_offset);
                     if (!parsed) {
                         field_error = parsed.error();
                         return false;
@@ -379,8 +384,8 @@ LoadedRestores load_restores(const Layout &layout) {
                     field_error = failed.error();
                 } else if (!attempts) {
                     field_error = attempts.error();
-                } else if (!read_time("since", rec.since, rec.since_nanos) ||
-                           !read_time("next", rec.next, rec.next_nanos)) {
+                } else if (!read_time("since", rec.since, rec.since_nanos, rec.since_offset) ||
+                           !read_time("next", rec.next, rec.next_nanos, rec.next_offset)) {
                 } else {
                     rec.failed = *failed;
                     rec.attempts = static_cast<int>(*attempts);
