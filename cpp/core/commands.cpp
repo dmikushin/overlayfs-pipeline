@@ -38,6 +38,7 @@
 
 #include "core/audit.hpp"
 #include "core/archive_snapshot.hpp"
+#include "core/archive_transient.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -48,17 +49,20 @@
 #include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/lock.hpp"
+#include "core/mount_worker.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
+#include "core/publication.hpp"
 #include "core/request_updown.hpp"
 #include "core/restore_snapshot.hpp"
 #include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
+#include "core/snapshot_chain.hpp"
 #include "core/space_ledger.hpp"
 #include "core/space_loop.hpp"
 #include "core/sysx.hpp"
@@ -3661,6 +3665,103 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // dropped here: the same child, one line. It is Go's line for the request,
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
+std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store);
+int archive_restore_error(const IoError &error);
+
+int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config", "commit", "generation", "protect"}, {});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, flag_usage("run"));
+        g_recorded = true;
+        return 0;
+    }
+    if (!flags.error.empty()) return command_usage_error("run", flags.error);
+    const auto commit = flags.values.find("commit");
+    if (commit == flags.values.end() || flags.positional.empty()) {
+        return command_usage_error("run", "run requires -commit NAME -- command [args...]");
+    }
+    const std::string generation = flags.values.count("generation") ? flags.values.at("generation") : "";
+    const std::string protect = flags.values.count("protect") ? flags.values.at("protect") : "";
+    for (const std::string *name : {&commit->second, &generation, &protect}) {
+        if (!name->empty()) {
+            auto valid = check_snapshot_name("snapshot name", *name);
+            if (!valid) {
+                g_last_error = valid.error().text;
+                return kExitUsage;
+            }
+        }
+    }
+    auto store = SnapshotStore::open_shared(cfg.root);
+    if (!store) return fail_with(store.error().text);
+    // Go resolves before any admission side effect, so an invalid parent or an
+    // occupied destination neither increments admissions nor requests maintenance.
+    auto initial = resolve_build(*store, commit->second, generation, cfg.checkpoint_depth);
+    if (!initial) return fail_with(initial.error().text);
+    const std::string lease_dir = join_path(cfg.state, "leases");
+    if (auto made = mkdir_all_0700(lease_dir); !made) return fail_with(made.error().to_string());
+    std::vector<ovl::sys::UniqueFd> pins;
+    for (const std::string *name : {&protect, &generation}) {
+        if (name->empty()) continue;
+        auto pin = lock_verified(join_path(lease_dir, *name + ".lease"), LockMode::Shared,
+                                 std::chrono::seconds(cfg.lock_timeout_seconds), "lease " + *name);
+        if (!pin) return fail_with("pin \"" + *name + "\" for the build: " + pin.error().to_string());
+        pins.push_back(std::move(*pin));
+    }
+    if (const std::string paused = read_trim(join_path(cfg.state, "paused")); !paused.empty()) {
+        g_last_error = "admission paused by operator: " + paused + " (run `resume` to admit builds)";
+        return kExitTemporary;
+    }
+    auto due = count_admission(cfg.state, cfg.maintenance_every, std::chrono::seconds(cfg.lock_timeout_seconds));
+    if (!due) return fail_with(due.error().text);
+    // Maintenance is requested by the daemon, never run in this request child.
+    // The port has no requestMaintenance peer yet; space still gates this build.
+    auto headroom = archive_headroom(cfg, *store);
+    if (!headroom) return archive_restore_error(headroom.error());
+    const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
+    if (const std::string shortfall = archive_shortfall(*headroom, admission, 0); !shortfall.empty()) {
+        g_last_error = "admission refused (space): " + shortfall;
+        return kExitTemporary;
+    }
+    auto active = ArchiveTransient::create(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, "build",
+                                           std::chrono::seconds(cfg.lock_timeout_seconds));
+    if (!active) return fail_with("acquire build lease: " + active.error().to_string());
+    auto target_pin = lock_verified(join_path(lease_dir, commit->second + ".lease"), LockMode::Shared,
+                                    std::chrono::seconds(cfg.lock_timeout_seconds), "lease " + commit->second);
+    if (!target_pin) return fail_with("pin \"" + commit->second + "\": " + target_pin.error().to_string());
+    auto maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
+                                         std::chrono::seconds(cfg.lock_timeout_seconds));
+    if (!maint) return fail_with(maint.error().to_string());
+    auto resolved = resolve_build(*store, commit->second, generation, cfg.checkpoint_depth);
+    if (!resolved) return fail_with(resolved.error().text);
+    // Checkpoint must materialize a merged tree. Its C++ port is not present;
+    // refuse rather than substitute a host-side copy absent from Go.
+    if (resolved->compact) return fail_with("checkpoint of \"" + resolved->parent + "\" is not available");
+    auto mounts = store->prepare(active->id(), resolved->physical);
+    maint->reset();
+    if (!mounts) return fail_with("prepare build from \"" + resolved->parent + "\" (layer \"" + resolved->physical + "\"): " + mounts.error().text);
+    active->track(active->id());
+    log_info("preparing build", std::vector<std::pair<std::string, std::string>>{
+                                    std::pair<std::string, std::string>{"build", active->id()},
+                                    std::pair<std::string, std::string>{"parent", resolved->parent},
+                                    std::pair<std::string, std::string>{"layer", resolved->physical}});
+    const int status = run_mount_worker(active->mountpoint(), *mounts, flags.positional, active->lease_fd());
+    if (status != 0) {
+        g_last_error = "build command: exit status " + std::to_string(status);
+        return status;
+    }
+    maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
+                                     std::chrono::seconds(cfg.lock_timeout_seconds));
+    if (!maint) return fail_with(maint.error().to_string());
+    if (auto committed = store->commit(commit->second, active->id()); !committed) {
+        return fail_with("commit snapshot \"" + commit->second + "\": " + committed.error().text);
+    }
+    active->forget(active->id());
+    log_info("snapshot committed", std::vector<std::pair<std::string, std::string>>{
+                                     std::pair<std::string, std::string>{"snapshot", commit->second},
+                                     std::pair<std::string, std::string>{"parent", resolved->parent}});
+    return 0;
+}
+
 int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
     // request_main parsed pin's flags before setupLogging, as Go does.
@@ -4023,6 +4124,9 @@ int request_main(int argc, char **argv) {
     } else if (command == "head" || command == "ps") {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = flag_usage(command);
+    } else if (command == "run") {
+        early_flags = parse_flags(args, {"config", "commit", "generation", "protect"}, {});
+        early_usage = flag_usage("run");
     } else if (command == "archive") {
         early_flags = parse_flags(args, {"config", "o"}, {});
         early_usage = flag_usage("archive");
@@ -4144,6 +4248,8 @@ int request_main(int argc, char **argv) {
         code = cmd_archive(*cfg, early_flags);
     } else if (command == "restore") {
         code = cmd_restore(*cfg, early_flags);
+    } else if (command == "run") {
+        code = cmd_run(*cfg, args);
     }
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
@@ -4171,7 +4277,7 @@ bool domain_command(std::string_view name) {
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
            name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "archive" ||
-           name == "restore" || name == "pin";
+           name == "restore" || name == "pin" || name == "run";
 }
 
 EngineConfig engine_config(const ControlConfig &source) {
@@ -4195,6 +4301,8 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
+    cfg.checkpoint_depth = static_cast<int>(source.checkpoint_depth);
+    cfg.maintenance_every = static_cast<int>(source.maintenance_every);
     cfg.project_paths = source.project_paths;
     cfg.control = source.control;
     cfg.line_max_bytes = source.line_max_bytes;
