@@ -143,6 +143,64 @@ void rewrite_client_argv(std::vector<std::string> &argv) {
     argv = std::move(rewritten);
 }
 
+bool flag_before(const std::vector<std::string> &args, std::string_view name) {
+    for (const std::string &arg : args) {
+        if (arg == "--") {
+            return false;
+        }
+        const std::size_t first = arg.find_first_not_of('-');
+        const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
+        if (bare != arg && (bare == name || (bare.starts_with(name) && bare.size() > name.size() && bare[name.size()] == '='))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> tail(const std::vector<std::string> &argv) {
+    return {argv.begin() + 1, argv.end()};
+}
+
+bool workspace_frontend(ws::control::Call &request) {
+    const std::string &command = request.argv.front();
+    const std::vector<std::string> args = tail(request.argv);
+    if (command == "service-logs") {
+        request.argv.front() = "logs";
+    } else if (command == "sweep") {
+        if (flag_before(args, "apply")) {
+            report_workspace_error("sweep -apply is the service's: it runs on the daemon's own machine "
+                                   "(`workspaced sweep -config FILE -apply`); this program prints the plan", 2);
+            return false;
+        }
+    } else if (command == "folder") {
+        if (args.size() == 1 && args[0] == "ls") {
+            request.argv = {"folder", "-op", "ls"};
+        }
+    } else if (command == "up") {
+        if (!flag_before(args, "name")) {
+            std::string file = "overlayfs-pipeline.yml";
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                if (args[i] == "-f" && i + 1 < args.size()) {
+                    file = args[i + 1];
+                    break;
+                }
+            }
+            const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                report_workspace_error("client: read project file: " + std::string(std::strerror(errno)), 1);
+                return false;
+            }
+            request.argv = {"up", "-file-fd", "3"};
+            request.extra_fds.push_back(fd);
+        }
+    } else if (command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
+        report_workspace_error("unknown workspace command " + ws::control::go_quote(command), 2);
+        return false;
+    }
+    rewrite_client_argv(request.argv);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -198,7 +256,6 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    rewrite_client_argv(request.argv);
     if (request.program == ws::control::Program::Workspace) {
         if (request.argv.empty()) {
             std::fputs(kWorkspaceUsage.data(), stderr);
@@ -215,6 +272,9 @@ int main(int argc, char **argv) {
         }
         if (request.argv[0] == "cache") {
             return workspace_cache_command(request.argv);
+        }
+        if (!workspace_frontend(request)) {
+            return 2;
         }
     }
     const ws::control::Outcome out = ws::control::call(request);
