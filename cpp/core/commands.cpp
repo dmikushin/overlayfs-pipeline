@@ -70,6 +70,7 @@
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/overlay_base.hpp"
+#include "core/overlay_seed.hpp"
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
@@ -117,6 +118,17 @@ volatile sig_atomic_t g_folder_job_cancel_signal = 0;
 volatile sig_atomic_t g_pin_cancelled = 0;
 volatile sig_atomic_t g_run_child = -1;
 volatile sig_atomic_t g_run_cancelled = 0;
+volatile sig_atomic_t g_restore_child = -1;
+volatile sig_atomic_t g_restore_cancelled = 0;
+
+void restore_cancel(int) {
+    g_restore_cancelled = 1;
+    const sig_atomic_t child = g_restore_child;
+    if (child > 0) {
+        // Go's context cancels the seed: restoreProject kills cmd.Process.
+        (void)::kill(static_cast<pid_t>(child), SIGKILL);
+    }
+}
 
 void run_cancel(int) {
     g_run_cancelled = 1;
@@ -849,6 +861,8 @@ ws::ProjectConfig project_config_of(const EngineConfig &cfg) {
     out.socket = cfg.socket;
     out.log_file = cfg.log_file;
     out.config_path = cfg.path;
+    out.lock_timeout = std::chrono::seconds{cfg.lock_timeout_seconds};
+    out.readonly_plugin_timeout_seconds = cfg.readonly_plugin_timeout_seconds;
     return out;
 }
 
@@ -3599,8 +3613,8 @@ std::string go_duration(std::chrono::milliseconds duration);
 int archive_restore_error(const IoError &error);
 
 std::string run_isolation_json_impl(const EngineConfig &cfg) {
-    // Port Config.isolation() for an operator run. Project builds set
-    // OVERLAY_LAND_PROJECT and require the later minimal-root/fork-helper path.
+    // Config.isolation (isolation.go:82-165), including the project branch
+    // selected by OVERLAY_LAND_PROJECT.
     const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
         std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
                                                                   {"writable", json::Value::boolean(writable)}};
@@ -3613,6 +3627,15 @@ std::string run_isolation_json_impl(const EngineConfig &cfg) {
         if (slash == std::string::npos) return std::string(".");
         return slash == 0 ? std::string("/") : path.substr(0, slash);
     };
+    const auto getenv = [](const char *name) {
+        const char *value = ::getenv(name);
+        return value != nullptr ? std::string(value) : std::string();
+    };
+    const auto absolute = [](const std::string &path) {
+        // main.go absolute: absolute, already canonical, and not "/".
+        return !path.empty() && path.front() == '/' && clean_path(path) == path && path != "/";
+    };
+    const std::string current = getenv("OVERLAY_LAND_PROJECT");
     std::vector<std::string> ro{cfg.root, cfg.state, parent_dir(cfg.socket)};
     if (!cfg.log_file.empty()) ro.push_back(parent_dir(cfg.log_file));
     if (!cfg.projects.empty()) ro.push_back(cfg.projects);
@@ -3649,11 +3672,16 @@ std::string run_isolation_json_impl(const EngineConfig &cfg) {
             if (!data) continue;
             auto claim = parse_claim(*data);
             if (!claim) continue;
+            const std::size_t slash = path.find_last_of('/');
+            const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+            const std::string name = base.substr(0, base.size() - std::string_view(".claim").size());
+            std::vector<std::string> dirs;
             for (const std::string &dir : *claim) {
                 if (dir.starts_with(kLegacyWorktreeClaimPrefix)) continue;
-                forbidden.push_back(dir);
-                ro.push_back(dir);
+                dirs.push_back(dir);
             }
+            if (name != current) forbidden.insert(forbidden.end(), dirs.begin(), dirs.end());
+            if (current.empty()) ro.insert(ro.end(), dirs.begin(), dirs.end());
         }
     }
     std::sort(ro.begin(), ro.end());
@@ -3667,12 +3695,41 @@ std::string run_isolation_json_impl(const EngineConfig &cfg) {
         }
         if (!nested) covers.push_back(cover_json(dir));
     }
+    bool minimal_root = false;
+    bool network = true;
+    std::vector<json::Value> exposes;
+    const bool project = !current.empty();
+    if (project) {
+        // isolation.go:125-149: a project build gets a minimal root, no
+        // network, a writable view and path, read-only repository, modules and
+        // tar directory; non-absolute exposes are dropped.
+        minimal_root = true;
+        network = false;
+        std::vector<std::pair<std::string, std::pair<bool, bool>>> wanted{
+            {cfg.view, {true, false}},
+            {getenv("OVERLAY_LAND_PATH"), {true, true}},
+            {getenv("OVERLAY_LAND_REPO"), {false, false}},
+            {getenv("OVERLAY_LAND_MODULES"), {false, false}},
+        };
+        // filepath.Dir of the tar: Clean of everything before its last slash.
+        const std::string tar = getenv("OVERLAY_LAND_TAR");
+        if (!tar.empty()) {
+            const std::size_t slash = tar.rfind('/');
+            wanted.push_back({slash == std::string::npos ? std::string(".") : clean_path(tar.substr(0, slash + 1)),
+                              {false, false}});
+        }
+        for (const auto &[dir, flags] : wanted) {
+            if (!absolute(dir)) continue;
+            exposes.push_back(cover_json(dir, flags.first, flags.second));
+        }
+    }
+    json::Value exposes_value = project ? json::Value::array(std::move(exposes)) : json::Value::null();
     return json::Value::object({
         {"covers", json::Value::array(std::move(covers))},
-        {"exposes", json::Value::null()},
-        {"network", json::Value::boolean(true)},
+        {"exposes", std::move(exposes_value)},
+        {"network", json::Value::boolean(network)},
         {"forbidden", [&] { std::vector<json::Value> values; for (const std::string &dir : forbidden) values.push_back(json::Value::string(dir)); return json::Value::array(std::move(values)); }()},
-        {"minimal_root", json::Value::boolean(false)},
+        {"minimal_root", json::Value::boolean(minimal_root)},
     }).dump();
 }
 
@@ -3906,12 +3963,6 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                     std::pair<std::string, std::string>{"commit", commit->second}});
     WS_KILL_POINT("vfolder-prepared");
     auto forked = run_fork_mounts(*mounts);
-    // Go selects project isolation from OVERLAY_LAND_PROJECT.  This C++ slice
-    // intentionally has no pivot/fork implementation, so it must not send the
-    // operator payload and weaken a project build.
-    if (const char *project = ::getenv("OVERLAY_LAND_PROJECT"); project != nullptr && *project != '\0') {
-        return fail_with("project build isolation is not ported");
-    }
     const std::string isolation_json = run_isolation_json(cfg);
     // Cancelled before the command started: Go's exec refuses a done context.
     const bool cancelled_before = g_run_cancelled != 0;
@@ -4319,6 +4370,209 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     return 0;
 }
 
+std::string io_error_text(const IoError &error) {
+    return error.text.empty() ? error.to_string() : error.text;
+}
+
+std::string tail_text(const std::string &text, std::size_t n) {
+    return text.size() > n ? text.substr(text.size() - n) : text;
+}
+
+std::string exit_error_text(int status) {
+    if (WIFEXITED(status)) return "exit status " + std::to_string(WEXITSTATUS(status));
+    if (WIFSIGNALED(status)) {
+        std::string name = ::strsignal(WTERMSIG(status));
+        for (char &c : name) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        return "signal: " + name;
+    }
+    return "exit status 1";
+}
+
+// Go gitText (git_source.go:369-372): sessionCommand("git", -C DIR ARGS).Output().
+std::expected<std::string, std::string> git_text_go(const std::string &dir, const std::vector<std::string> &args) {
+    std::vector<std::string> full{"-C", dir};
+    full.insert(full.end(), args.begin(), args.end());
+    GitCaptured ran = git_capture(full);
+    if (ran.code != 0) {
+        if (ran.code > 0) return std::unexpected("exit status " + std::to_string(ran.code));
+        return std::unexpected("signal: killed");
+    }
+    return trim_space(ran.out);
+}
+
+struct RestoreFailure {
+    bool busy = false;
+    std::string text;
+};
+
+std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg, const std::string &name) {
+    ProjectConfig pcfg = project_config_of(cfg);
+    pcfg.lock_timeout = std::chrono::seconds{cfg.lock_timeout_seconds};
+    pcfg.readonly_plugin_timeout_seconds = cfg.readonly_plugin_timeout_seconds;
+    auto lock = acquire_project_up_lock(pcfg.layout, name, "restoring");
+    if (!lock) {
+        if (lock.error().errno_value == EAGAIN || lock.error().errno_value == ETIMEDOUT) {
+            return std::unexpected(RestoreFailure{true, {}});
+        }
+        return std::unexpected(RestoreFailure{false, io_error_text(lock.error())});
+    }
+    auto loaded = load_project(pcfg, name);
+    if (!loaded) {
+        return std::unexpected(RestoreFailure{false, io_error_text(loaded.error())});
+    }
+    const ProjectRecord &project = *loaded;
+    if (project.down) return {};
+    if (auto prepared = prepare_project_path(project.file.path); !prepared) {
+        return std::unexpected(RestoreFailure{false, io_error_text(prepared.error())});
+    }
+    if (!project.kind.empty() && project.kind != "git" && project.kind != "overlay") {
+        return std::unexpected(RestoreFailure{
+            false, "project " + name + ": its record names kind " + go_quote(clip_client(project.kind)) +
+                       ", and this release knows \"git\" and \"overlay\""});
+    }
+    if (project.kind == "overlay") {
+        auto store = SnapshotStore::open_shared(pcfg.layout.root);
+        if (!store) {
+            return std::unexpected(RestoreFailure{
+                false, "open snapshot store " + pcfg.layout.root + ": " + store.error().text});
+        }
+        OverlayConfig overlay;
+        overlay.layout = pcfg.layout;
+        overlay.project_paths = pcfg.project_paths;
+        overlay.lock_timeout = pcfg.lock_timeout;
+        OverlayProject base;
+        base.name = project.name;
+        base.epoch = project.epoch;
+        base.owner = project.owner;
+        base.kind = project.kind;
+        base.down = project.down;
+        base.file = project.file_text;
+        base.path = project.file.path;
+        const OverlaySeedFn seed = fill_overlay_seed(*store, overlay);
+        if (auto reseeded = overlay_reseed(overlay, base, seed); !reseeded) {
+            return std::unexpected(RestoreFailure{false, io_error_text(reseeded.error())});
+        }
+        return {};
+    }
+    auto missing = missing_runtime(pcfg, project);
+    if (!missing) {
+        return std::unexpected(RestoreFailure{false, io_error_text(missing.error())});
+    }
+    if (!missing->generation_missing) return {};
+    auto current = git_text_go(project.repo, {"rev-parse", "--verify", std::string(kPublishedRef)});
+    if (!current) {
+        return std::unexpected(RestoreFailure{false, "read the published line: " + current.error()});
+    }
+    const std::string snapshot = project.name + "." + std::to_string(project.epoch) + ".git-" + *current;
+    const std::string lease_dir = join_path(pcfg.layout.state, "leases");
+    if (auto made = mkdir_all_0700(lease_dir); !made) {
+        return std::unexpected(RestoreFailure{false, io_error_text(made.error())});
+    }
+    auto lease = lock_verified(join_path(lease_dir, snapshot + ".lease"), LockMode::Shared, pcfg.lock_timeout,
+                               "lease " + snapshot);
+    if (!lease) {
+        return std::unexpected(RestoreFailure{false, lease.error().to_string()});
+    }
+    auto prepared = prepare_source_snapshot_command(pcfg, project, project.epoch, *current);
+    if (!prepared) {
+        return std::unexpected(RestoreFailure{false, io_error_text(prepared.error())});
+    }
+    if (prepared->noop) return {};
+    auto spawned = sysx::spawn_piped_session(prepared->program, prepared->args, prepared->env, prepared->dir, true);
+    if (!spawned) {
+        return std::unexpected(RestoreFailure{
+            false, "fork/exec " + prepared->program + ": " + go_errno_text(spawned.error())});
+    }
+    ovl::sys::Spawned child = std::move(*spawned);
+    child.stdin_write.reset();
+    g_restore_child = child.pid;
+    const int out_fd = child.stdout_read.as_raw_fd();
+    std::string output;
+    bool reaped = false;
+    bool eof = false;
+    int status = 0;
+    int wait_error = 0;
+    std::chrono::steady_clock::time_point exit_deadline{};
+    for (;;) {
+        if (!eof) {
+            struct pollfd pfd {out_fd, POLLIN | POLLHUP, 0};
+            const int polled = ::poll(&pfd, 1, 10);
+            if (polled > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                char bytes[4096];
+                const ssize_t n = ::read(out_fd, bytes, sizeof bytes);
+                if (n > 0) output.append(bytes, static_cast<std::size_t>(n));
+                else if (n == 0) eof = true;
+                else if (errno != EINTR && errno != EAGAIN) eof = true;
+            }
+        } else {
+            ::usleep(10000);
+        }
+        if (!reaped) {
+            int ws = 0;
+            const pid_t waited = ::waitpid(child.pid, &ws, WNOHANG);
+            if (waited == child.pid) {
+                reaped = true;
+                status = ws;
+            } else if (waited < 0 && errno != EINTR) {
+                reaped = true;
+                wait_error = errno;
+            }
+        }
+        if (reaped && !eof) {
+            const auto now = std::chrono::steady_clock::now();
+            if (exit_deadline.time_since_epoch().count() == 0) {
+                exit_deadline = now + std::chrono::seconds(1);
+            } else if (now >= exit_deadline) {
+                break;
+            }
+        }
+        if (reaped && eof) break;
+    }
+    g_restore_child = -1;
+    const std::string at = current->substr(0, std::min<std::size_t>(12, current->size()));
+    if (g_restore_cancelled != 0) {
+        return std::unexpected(RestoreFailure{
+            false, "the source checkout of " + name + " at " + at + " was stopped (context canceled): " +
+                       tail_text(trim_space(output), 400)});
+    }
+    if (wait_error != 0) {
+        return std::unexpected(RestoreFailure{
+            false, "the source checkout of " + name + " at " + at + " failed (wait: " + go_errno_text(wait_error) +
+                       "): " + tail_text(trim_space(output), 400)});
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return {};
+    return std::unexpected(RestoreFailure{
+        false, "the source checkout of " + name + " at " + at + " failed (" + exit_error_text(status) + "): " +
+                   tail_text(trim_space(output), 400)});
+}
+
+int cmd_restore_runtime(const EngineConfig &cfg, const std::string &project) {
+    struct sigaction action {};
+    action.sa_handler = restore_cancel;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    struct sigaction old_term {};
+    struct sigaction old_int {};
+    (void)::sigaction(SIGTERM, &action, &old_term);
+    (void)::sigaction(SIGINT, &action, &old_int);
+    g_restore_cancelled = 0;
+    g_restore_child = -1;
+    auto result = restore_project_body(cfg, project);
+    (void)::sigaction(SIGTERM, &old_term, nullptr);
+    (void)::sigaction(SIGINT, &old_int, nullptr);
+    if (result) return 0;
+    if (result.error().busy) {
+        write_fd(STDOUT_FILENO, "restore-runtime: the project's up lock is held\n");
+        return kExitTemporary;
+    }
+    std::string line = result.error().text;
+    for (char &c : line) {
+        if (c == '\n') c = ' ';
+    }
+    write_fd(STDOUT_FILENO, line + "\n");
+    return kExitFailure;
+}
+
 } // namespace
 
 std::string run_isolation_json(const EngineConfig &cfg) { return run_isolation_json_impl(cfg); }
@@ -4696,10 +4950,12 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "check-state") {
         code = run_check_state(*cfg, early_flags.positional);
     } else if (command == "restore-runtime") {
-        if (early_flags.values["project"].empty()) {
+        if (!early_flags.positional.empty()) {
+            code = command_usage_error(command, "restore-runtime takes no positional arguments");
+        } else if (early_flags.values["project"].empty()) {
             code = command_usage_error(command, "restore-runtime: -project is required");
         } else {
-            code = kExitFailure;
+            code = cmd_restore_runtime(*cfg, early_flags.values["project"]);
         }
     } else if (command == "run") {
         code = cmd_run(*cfg, args);
