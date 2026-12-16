@@ -6,7 +6,7 @@
 package engine
 
 import (
-	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"log/slog"
 )
 
 func TestRecordRecoveryGoValues(t *testing.T) {
@@ -58,11 +57,13 @@ func TestRecordRecoveryGoValues(t *testing.T) {
 	must(os.WriteFile(nested, nil, 0600))
 	must(os.Chtimes(nested, past, past))
 
-	var log bytes.Buffer
-	oldLogger, oldAudit := logger, auditLogger
-	logger = slog.New(slog.NewTextHandler(&log, nil)).With("component", "workspaced")
-	auditLogger = slog.New(slog.NewTextHandler(&log, nil)).With("component", "workspaced")
-	defer func() { logger, auditLogger = oldLogger, oldAudit; _ = fd.Close() }()
+	oldLogger, oldAudit, oldStderr := logger, auditLogger, os.Stderr
+	logRead, logWrite, err := os.Pipe()
+	must(err)
+	os.Stderr = logWrite
+	logger = newLogger()
+	auditLogger = logger
+	defer func() { logger, auditLogger, os.Stderr = oldLogger, oldAudit, oldStderr; _ = logRead.Close(); _ = logWrite.Close(); _ = fd.Close() }()
 	// These are the states a kill after purge-removing and after beginRelease
 	// leaves. The pass's first and fourth steps must finish both journals.
 	purged := filepath.Join(root, "purged")
@@ -84,7 +85,10 @@ func TestRecordRecoveryGoValues(t *testing.T) {
 		result.WriteString(name + "=")
 		if os.IsNotExist(err) { result.WriteString("gone\n") } else if err == nil { result.WriteString("kept\n") } else { t.Fatal(err) }
 	}
+	must(logWrite.Close())
+	log, err := io.ReadAll(logRead)
+	must(err)
 	result.WriteString("log=")
-	result.WriteString(strings.ReplaceAll(log.String(), root, "<root>"))
+	result.WriteString(strings.ReplaceAll(string(log), root, "<root>"))
 	must(os.WriteFile(out, []byte(result.String()), 0600))
 }

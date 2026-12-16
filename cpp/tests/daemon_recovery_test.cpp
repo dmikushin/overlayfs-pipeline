@@ -953,6 +953,46 @@ TEST(DaemonRecovery, SweepGitLocksRemovesOnlyGoEligibleLocks) {
     EXPECT_TRUE(exists(projects + "/one.git/fresh.lock"));
 }
 
+TEST(DaemonRecovery, GoldenRecoveryCrashStatesMatchGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    std::filesystem::create_directories(projects);
+    std::filesystem::create_directories(state + "/mnt");
+    std::filesystem::create_directories(state + "/leases/eisdir.lease");
+    std::filesystem::create_directories(state + "/mnt/eisdir");
+    std::filesystem::create_directories(state + "/folders");
+    put(state + "/folders/f1.json", "{}\n");
+    git_repo(projects + "/one.git");
+    const std::string target = dir("old-target");
+    put(target, "", 7200);
+    const std::string link = projects + "/one.git/refs/heads/link.lock";
+    ASSERT_EQ(::symlink(target.c_str(), link.c_str()), 0) << std::strerror(errno);
+    std::filesystem::create_directories(projects + "/p.modules/lib/sub.git/refs/heads");
+    put(projects + "/p.modules/lib/sub.git/refs/heads/m.lock", "", 7200);
+    const std::string purged = dir("purged");
+    mkdirs(purged);
+    ws::Layout layout{"", state, projects, ""};
+    ASSERT_TRUE(ws::write_purge_journal(layout, "purge", {purged}));
+
+    ws::sweep_mount_points(layout);
+    ws::sweep_git_locks(layout, std::chrono::system_clock::now(), nullptr);
+    ws::finish_purges(layout);
+
+    const std::string golden = ws::test::read_file(std::string(WS_REPO) + "/tests/recovery/recovery_go.golden");
+    EXPECT_NE(golden.find("mnt/eisdir=kept\n"), std::string::npos);
+    EXPECT_NE(golden.find("projects/one.git/refs/heads/link.lock=kept\n"), std::string::npos);
+    EXPECT_NE(golden.find("projects/p.modules/lib/sub.git/refs/heads/m.lock=gone\n"), std::string::npos);
+    EXPECT_NE(golden.find("state/folders/f1.json=kept\n"), std::string::npos);
+    EXPECT_NE(golden.find("msg=\"interrupted purge finished\" component=workspaced project=purge\n"), std::string::npos);
+    EXPECT_TRUE(exists(state + "/mnt/eisdir"));
+    EXPECT_TRUE(exists(projects + "/one.git/refs/heads/link.lock"));
+    EXPECT_FALSE(exists(projects + "/p.modules/lib/sub.git/refs/heads/m.lock"));
+    EXPECT_TRUE(exists(state + "/folders/f1.json"));
+    EXPECT_FALSE(exists(purged));
+}
+
 TEST(DaemonRecovery, SweepMountPointsMatchesGoFreeLeaseRule) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
