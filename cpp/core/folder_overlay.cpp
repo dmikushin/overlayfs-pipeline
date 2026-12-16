@@ -840,7 +840,9 @@ std::expected<bool, IoError> undelete_shown(const FolderRecord &record, std::str
     for (const std::string &layer : layers) {
         auto current = lstat_nofollow(layer, rel);
         if (current) return !is_whiteout_stat(*current);
-        if (current.error().errno_value != ENOENT && layer == record.store + "/upper") {
+        // Go stops only on a refusedPathError (encoded as ELOOP by refused()); any
+        // other error falls through to the whiteout check (folder_agent.go shown).
+        if (current.error().errno_value == ELOOP && layer == record.store + "/upper") {
             return std::unexpected(current.error());
         }
         if (lstat_nofollow(layer, whiteout)) return false;
