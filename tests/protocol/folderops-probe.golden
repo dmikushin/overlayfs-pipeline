@@ -750,6 +750,60 @@ state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "
 state/format_version 1
 state/locks/
 
+[create-git-source-pack]
+exit=0
+stdout='x\tp\t/run/create-git-source-pack-folders/x/p\tbase=3eb81efeae2faba23bc67cd0478eb3f96d87617a\thead=3eb81efeae2faba23bc67cd0478eb3f96d87617a\tconflicts=0\tactive\n'
+stderr='time=<t> level=INFO msg="folder created" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=x project=p owner_uid=1000 base=3eb81efeae2faba23bc67cd0478eb3f96d87617a generation=p.1.git-3eb81efeae2faba23bc67cd0478eb3f96d87617a lowers=1\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder created","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"x","project":"p","owner_uid":<n>,"base":"3eb81efeae2faba23bc67cd0478eb3f96d87617a","generation":"p.1.git-3eb81efeae2faba23bc67cd0478eb3f96d87617a","lowers":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=create-git-source-pack-folder-job@x.<attempt>.service -p Description=overlayfs-pipeline folder x prepare <self> folder-job -config <fx>/config.json -id x\n--user --wait --pipe --quiet --collect --unit=create-git-source-pack-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active create-git-source-pack-folder-git@x.service\n--user --wait --pipe --quiet --collect --unit=create-git-source-pack-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active create-git-source-pack-folder@x.service\n--user --wait --pipe --quiet --collect --unit=create-git-source-pack-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active create-git-source-pack-folder@x.service\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/folders/x.json {
+ "id": "x",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "git",
+ "generation": "p.1.git-3eb81efeae2faba23bc67cd0478eb3f96d87617a",
+ "lowers": [
+  "<fx>/root/snapshots/1/fs"
+ ],
+ "view": "folder-x-1",
+ "views": 1,
+ "mount": "/run/create-git-source-pack-folders/x/p",
+ "parent": "/run/create-git-source-pack-folders/x",
+ "path_in_container": "/source/p",
+ "store": "<fx>/root/folders/x",
+ "max_upper_bytes": 536870912,
+ "trash_max_bytes": 1073741824,
+ "created": "<time>",
+ "git": {
+  "base": "3eb81efeae2faba23bc67cd0478eb3f96d87617a",
+  "gen_commit": "3eb81efeae2faba23bc67cd0478eb3f96d87617a",
+  "head": "3eb81efeae2faba23bc67cd0478eb3f96d87617a",
+  "sent_objects": "<fx>/root/folders/x/sent.git",
+  "repo": "<fx>/shadow/p/folders/x.git",
+  "repo_parent": "/run/create-git-source-pack-folders/x.repo",
+  "repo_mount": "/run/create-git-source-pack-folders/x.repo/x.git",
+  "empty_hooks": "<fx>/shadow/p/empty-hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-x
+state/locks/job-x
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+
 [recover-sock]
 exit=1
 stdout=''

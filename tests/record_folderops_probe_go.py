@@ -42,7 +42,7 @@ def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=
     state = fx / "state"; (state / "folders").mkdir(parents=True)
     (state / "format_version").write_text("1\n")
     (fx / "projects").mkdir()
-    (fx / "config.json").write_text(json.dumps({"root": str(fx / "root"), "state": str(state), "view": str(fx / "view"), "projects": str(fx / "projects"), "socket": str(fx / "socket"), "control": str(fx / "control.sock"), "log_file": str(fx / "audit.jsonl"), "log_max_bytes": 1 << 20, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "readonly_plugin_timeout_seconds": 1, "max_clients": 1, "user_quota": "off", "project_paths": ["/source"]}) + "\n")
+    (fx / "config.json").write_text(json.dumps({"root": str(fx / "root"), "state": str(state), "view": str(fx / "view"), "projects": str(fx / "projects"), "socket": str(fx / "socket"), "control": str(fx / "control.sock"), "log_file": str(fx / "audit.jsonl"), "log_max_bytes": 1 << 20, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "readonly_plugin_timeout_seconds": 1, "max_clients": 1, "user_quota": "off", "project_paths": ["/source"], "shadow_root": str(fx / "shadow")}) + "\n")
     (fx / "projects" / "p.json").write_text(json.dumps({"file": project_yaml, "epoch": 1, "down": False, "kind": project_kind}) + "\n")
     rec = {"project": "p", "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}
     extra_record = record(fx) if callable(record) else (record or {})
@@ -107,6 +107,42 @@ def unit_env(binname):
         return {"PATH": str(fx.parent / binname) + ":" + os.environ.get("PATH", ""),
                 "FAKE_LOG": str(fx / "fake.log")}
     return make
+
+
+def source_pack_extra(fx, state, rec):
+    repo = fx / "projects" / "p.git"
+    repo.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ | {
+        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b",
+        "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@b",
+        "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000",
+    }
+    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True, env=env)
+    seed = fx / "seed.txt"
+    seed.write_text("hello\n")
+    blob = subprocess.run(["git", "--git-dir", str(repo), "hash-object", "-w", str(seed)],
+                          capture_output=True, text=True, check=True, env=env).stdout.strip()
+    tree_in = fx / "tree.txt"
+    tree_in.write_text("100644 blob " + blob + "\tfile.txt\n")
+    tree = subprocess.run(["git", "--git-dir", str(repo), "mktree"], input=tree_in.read_text(),
+                          capture_output=True, text=True, check=True, env=env).stdout.strip()
+    commit = subprocess.run(["git", "--git-dir", str(repo), "commit-tree", tree, "-m", "c"],
+                            capture_output=True, text=True, check=True, env=env).stdout.strip()
+    (repo / "refs" / "heads").mkdir(parents=True, exist_ok=True)
+    (repo / "refs" / "heads" / "main").write_text(commit + "\n")
+    (repo / "HEAD").write_text("ref: refs/heads/main\n")
+    (fx / "commit.txt").write_text(commit + "\n")
+    pack = subprocess.run(["git", "--git-dir", str(repo), "pack-objects", "--stdout", "--all"],
+                          capture_output=True, check=True, env=env).stdout
+    (fx / "pack.bin").write_bytes(pack)
+    (fx / "root" / "snapshots" / "1" / "fs").mkdir(parents=True)
+    (fx / "root" / "metadata.db").write_text(json.dumps({
+        "version": 1,
+        "next": 2,
+        "snaps": [{"id": "1", "name": "p.1.git-" + commit, "parent": "", "kind": "committed",
+                   "size": 0, "inodes": 1, "created": 0, "updated": 0}],
+    }) + "\n")
 
 
 def recover_journal_extra(fx, state, rec):
@@ -180,7 +216,21 @@ def run(binary, fx, cmd, env, hold=None, silent_socket=False):
         server = socket.socket(socket.AF_UNIX)
         server.bind(str(fx / "socket"))
         server.listen(8)
-    r = subprocess.run([str(binary), "folder", "-config", str(fx / "config.json"), *cmd], cwd=REPO, env=os.environ | {"GO111MODULE": "on"} | env, text=True, capture_output=True, timeout=30)
+    pack_file = None
+    resolved_cmd = []
+    for arg in cmd:
+        if arg == "@COMMIT@":
+            resolved_cmd.append((fx / "commit.txt").read_text().strip())
+        elif arg == "@OBJECTS_FD@":
+            if pack_file is None:
+                pack_file = open(fx / "pack.bin", "rb")
+            resolved_cmd.append(str(pack_file.fileno()))
+        else:
+            resolved_cmd.append(arg)
+    pass_fds = (pack_file.fileno(),) if pack_file is not None else ()
+    r = subprocess.run([str(binary), "folder", "-config", str(fx / "config.json"), *resolved_cmd], cwd=REPO, env=os.environ | {"GO111MODULE": "on"} | env, text=True, capture_output=True, timeout=30, pass_fds=pass_fds)
+    if pack_file is not None:
+        pack_file.close()
     if ready_stop is not None:
         ready_stop.set()
     if server:
@@ -315,6 +365,7 @@ CASES = [
     ("create-overlay-mount-fail", ["-op", "create", "-project", "p", "-id", "x"], unit_env("failbin"), {"extra": overlay_snapshot_extra}, None, "ready"),
     ("create-overlay-undo-fail", ["-op", "create", "-project", "p", "-id", "x"], unit_env("stopfailbin"), {"extra": overlay_snapshot_extra}, None, "ready"),
     ("recover-created-journal", ["-op", "recover"], unit_env("failbin"), {"extra": recover_journal_extra}, None, "ready"),
+    ("create-git-source-pack", ["-op", "create", "-project", "p", "-id", "x", "-base", "@COMMIT@", "-objects-fd", "@OBJECTS_FD@"], unit_env("activebin"), {"project_kind": "git", "extra": source_pack_extra}, None, "ready"),
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),

@@ -2043,7 +2043,20 @@ TEST(FolderCreateChord, MatchesGo) {
         }
         std::vector<std::pair<std::string, Value>> fields;
         for (const auto &[key, value] : parsed->object()) {
-            if (key != "pending") fields.emplace_back(key, value);
+            if (key == "pending") continue;
+            if (key == "created" && value.kind() == Value::Kind::String) {
+                fields.emplace_back(key, Value::string("<created>"));
+                continue;
+            }
+            if (key == "git" && value.is_object()) {
+                std::vector<std::pair<std::string, Value>> git_fields;
+                for (const auto &[gkey, gvalue] : value.object()) {
+                    if (gkey != "shadow") git_fields.emplace_back(gkey, gvalue);
+                }
+                fields.emplace_back(key, Value::object(std::move(git_fields)));
+                continue;
+            }
+            fields.emplace_back(key, value);
         }
         return canonical_json(normalize_record_value(Value::object(std::move(fields)), root));
     };
