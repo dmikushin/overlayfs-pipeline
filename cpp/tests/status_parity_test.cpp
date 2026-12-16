@@ -816,11 +816,13 @@ TEST(StatusParity, ServerLogIsTheDaemonsOwnStderr) {
     // to the audit log: handle's log is logger.With(peer_uid, peer_pid,
     // peer_cmdline, request, daemon_pid) (daemon.go:1108) and logger's handler
     // is the MultiHandler of stderr and the audit JSON (ops.go setupLogging).
-    // The lines a later maintenance pass adds, if any, are the pass's.
+    // Go's recorded request phase for this served status holds "client request
+    // started", "client request finished" and the maintenance pass's "reaper:
+    // run finished"; no refusal record belongs to a served request. The lines
+    // a later maintenance pass adds, if any, are the pass's.
     const std::string added = after.substr(start.size());
     EXPECT_NE(added.find("client request started"), std::string::npos) << added;
     EXPECT_NE(added.find("client request finished"), std::string::npos) << added;
-    EXPECT_NE(added.find("request refused"), std::string::npos) << added;
     // The server's log is not a stream this program's own refusals use for the
     // start: the log is the daemon's.
     EXPECT_EQ(after.find("control: refusing"), std::string::npos) << after;
