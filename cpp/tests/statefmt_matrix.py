@@ -184,13 +184,14 @@ def run_daemon(program, kind, root, case):
             disk[leaf] = read_file(path)
         elif os.path.exists(path):
             disk[leaf] = "<nonregular>"
-    # The stop records follow this test's SIGTERM, not the format step; the
-    # Go daemon itself wrote "daemon stopping" in one hung-case run and not in
-    # the next (2026-12-16, cause not established), so they are not compared.
+    # Go's daemon defer writes "daemon stopped" on every return
+    # (daemon.go:246-252), so the stop record is deterministic and compared.
+    # Only "daemon stopping", logged by Go's signal goroutine, raced in one
+    # hung-case run and not in the next, and is dropped.
     def stop_line(text):
-        return "\"daemon stopping\"" in text or "\"daemon stopped\"" in text or "msg=\"daemon stopped\"" in text
+        return "\"daemon stopping\"" in text
     stderr = "".join(line for line in read_file(log).splitlines(True) if not stop_line(line))
-    audit = [line for line in audit_lines(read_file(root + "/audit.jsonl")) if line.get("msg") not in ("daemon stopping", "daemon stopped")]
+    audit = [line for line in audit_lines(read_file(root + "/audit.jsonl")) if line.get("msg") != "daemon stopping"]
     argv = audit_lines(read_file(root + "/audit-argv.jsonl"))
     if case in ("absent", "current"):
         # A served daemon's start (recovery, plugin probe, request children)
