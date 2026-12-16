@@ -38,7 +38,7 @@ constexpr const char *kMetaName = "metadata.db";
 constexpr const char *kMetaLock = "metadata.lock";
 constexpr const char *kBootLock = "boot.lock";
 
-std::string join_path(std::string_view dir, std::string_view name) {
+std::string snap_join_path(std::string_view dir, std::string_view name) {
     std::string out(dir);
     if (out.empty() || out.back() != '/') {
         out.push_back('/');
@@ -456,7 +456,7 @@ std::string marshal_mount(const SnapMount &mount, bool options_nil) {
 }
 
 bool metadata_lock_busy(std::string_view root) {
-    auto opened = ovl::sys::stdfs::open(join_path(root, kMetaLock), O_RDWR, 0);
+    auto opened = ovl::sys::stdfs::open(snap_join_path(root, kMetaLock), O_RDWR, 0);
     if (!opened) {
         return false;
     }
@@ -468,18 +468,18 @@ bool metadata_lock_busy(std::string_view root) {
 }
 
 std::string SnapshotStore::upper(std::string_view id) const {
-    return join_path(join_path(join_path(root_, "snapshots"), id), "fs");
+    return snap_join_path(snap_join_path(snap_join_path(root_, "snapshots"), id), "fs");
 }
 
 std::string SnapshotStore::work(std::string_view id) const {
-    return join_path(join_path(join_path(root_, "snapshots"), id), "work");
+    return snap_join_path(snap_join_path(snap_join_path(root_, "snapshots"), id), "work");
 }
 
 std::expected<void, SnapError> SnapshotStore::with_lock(const std::function<std::expected<void, SnapError>()> &fn) {
     if (auto made = mkdir_mode(root_, 0700); !made) {
         return made;
     }
-    const std::string path = join_path(root_, kMetaLock);
+    const std::string path = snap_join_path(root_, kMetaLock);
     auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
     if (!opened) {
         return std::unexpected(err_io(opened.error(), "snapshot store: open metadata lock: " +
@@ -495,7 +495,7 @@ std::expected<void, SnapError> SnapshotStore::with_lock(const std::function<std:
 }
 
 std::expected<MetaDoc, SnapError> SnapshotStore::read_doc() const {
-    const std::string path = join_path(root_, kMetaName);
+    const std::string path = snap_join_path(root_, kMetaName);
     auto bytes = ovl::sys::stdfs::read(path);
     if (!bytes) {
         if (bytes.error() == ENOENT) {
@@ -520,7 +520,7 @@ std::expected<MetaDoc, SnapError> SnapshotStore::read_doc() const {
 
 std::expected<void, SnapError> SnapshotStore::save_doc(MetaDoc doc) {
     doc.version = kMetaVersion;
-    const std::string path = join_path(root_, kMetaName);
+    const std::string path = snap_join_path(root_, kMetaName);
     const std::string bytes = marshal_meta(doc) + "\n";
     if (snap_fault_before_rename != nullptr) {
         const std::string fault = snap_fault_before_rename(path);
@@ -541,7 +541,7 @@ std::expected<void, SnapError> SnapshotStore::save_doc(MetaDoc doc) {
 }
 
 std::expected<void, SnapError> SnapshotStore::refuse_unexplained(const MetaDoc &doc) const {
-    const std::string dir = join_path(root_, "snapshots");
+    const std::string dir = snap_join_path(root_, "snapshots");
     auto entries = ovl::sys::stdfs::read_dir(dir);
     if (!entries) {
         if (entries.error() == ENOENT) {
@@ -568,7 +568,7 @@ std::expected<void, SnapError> SnapshotStore::refuse_unexplained(const MetaDoc &
         const bool numeric = atoi_go(entry.name).has_value();
         if (!numeric || known.find(entry.name) == known.end()) {
             return std::unexpected(err_io(
-                EEXIST, "serve: " + root_ + "/snapshots/" + entry.name + " is not named by " + join_path(root_, kMetaName) +
+                EEXIST, "serve: " + root_ + "/snapshots/" + entry.name + " is not named by " + snap_join_path(root_, kMetaName) +
                             " and is not the in-flight transaction; refusing to start, because deleting it can destroy "
                             "a snapshot whose record was lost. Restore metadata.db, or move the snapshot directories away yourself"));
         }
@@ -601,7 +601,7 @@ std::expected<void, SnapError> SnapshotStore::recover_txn() {
             return {};
         }
     }
-    const std::string dir = join_path(join_path(root_, "snapshots"), id);
+    const std::string dir = snap_join_path(snap_join_path(root_, "snapshots"), id);
     auto st = ovl::sys::stdfs::metadata(dir);
     if (st) {
         if (auto removed = discard_dir(id); !removed) {
@@ -625,7 +625,7 @@ std::expected<std::string, SnapError> SnapshotStore::alloc_id(MetaDoc &doc) cons
             max = *n;
         }
     }
-    auto entries = ovl::sys::stdfs::read_dir(join_path(root_, "snapshots"));
+    auto entries = ovl::sys::stdfs::read_dir(snap_join_path(root_, "snapshots"));
     if (!entries) {
         if (entries.error() != ENOENT) {
             return std::unexpected(err_io(entries.error(), ovl::sys::stdfs::io_error_text(entries.error())));
@@ -643,8 +643,8 @@ std::expected<std::string, SnapError> SnapshotStore::alloc_id(MetaDoc &doc) cons
 }
 
 std::expected<void, SnapError> SnapshotStore::place_dir(std::string_view id, SnapKind kind) const {
-    const std::string dest = join_path(join_path(root_, "snapshots"), id);
-    const std::string fs = join_path(dest, "fs");
+    const std::string dest = snap_join_path(snap_join_path(root_, "snapshots"), id);
+    const std::string fs = snap_join_path(dest, "fs");
     // Both Go calls pass their mode to mkdir(2), so umask applies to each
     // directory created (os.MkdirAll and os.Mkdir in Go's open_dir_unix.go).
     // The daemon runs with umask 0027 (main.go serviceUmask), so a created
@@ -656,21 +656,21 @@ std::expected<void, SnapError> SnapshotStore::place_dir(std::string_view id, Sna
                                                                      std::string(id) + ": " + made.error().text));
     }
     if (kind == SnapKind::Active) {
-        const std::string work_dir = join_path(dest, "work");
+        const std::string work_dir = snap_join_path(dest, "work");
         if (::mkdir(work_dir.c_str(), 0711) != 0 && errno != EEXIST) {
             return std::unexpected(err_io(errno, "snapshot store: create snapshot directory " + std::string(id) + ": " +
                                                    ovl::sys::stdfs::io_error_text(errno)));
         }
     }
-    if (auto synced = ovl::sys::sync_dir(join_path(root_, "snapshots")); !synced) {
+    if (auto synced = ovl::sys::sync_dir(snap_join_path(root_, "snapshots")); !synced) {
         return std::unexpected(err_io(synced.error().err, ovl::sys::stdfs::io_error_text(synced.error().err)));
     }
     return {};
 }
 
 std::expected<void, SnapError> SnapshotStore::discard_dir(std::string_view id) const {
-    const std::string dir = join_path(join_path(root_, "snapshots"), id);
-    const std::string work_work = join_path(join_path(dir, "work"), "work");
+    const std::string dir = snap_join_path(snap_join_path(root_, "snapshots"), id);
+    const std::string work_work = snap_join_path(snap_join_path(dir, "work"), "work");
     auto st = ovl::sys::stdfs::symlink_metadata(work_work);
     if (st && (st->st_mode & 0700) != 0700) {
         ::chmod(work_work.c_str(), 0700);
@@ -900,7 +900,7 @@ std::expected<SnapshotStore, SnapError> SnapshotStore::open_meta(std::string roo
         if (auto recovered = store.recover_txn(); !recovered) {
             return recovered;
         }
-        const std::string path = join_path(store.root_, kMetaName);
+        const std::string path = snap_join_path(store.root_, kMetaName);
         auto bytes = ovl::sys::stdfs::read(path);
         if (!bytes) {
             if (bytes.error() != ENOENT) {
@@ -909,7 +909,7 @@ std::expected<SnapshotStore, SnapError> SnapshotStore::open_meta(std::string roo
         } else if (!trim_space(std::string(bytes->begin(), bytes->end())).empty()) {
             return {};
         }
-        if (auto made = mkdir_mode(join_path(store.root_, "snapshots"), 0700); !made) {
+        if (auto made = mkdir_mode(snap_join_path(store.root_, "snapshots"), 0700); !made) {
             return made;
         }
         return store.save_doc(MetaDoc{});
@@ -924,7 +924,7 @@ std::expected<SnapshotStore, SnapError> SnapshotStore::open_shared(std::string r
     if (auto made = mkdir_mode(root, 0700); !made) {
         return std::unexpected(made.error());
     }
-    const std::string path = join_path(root, kBootLock);
+    const std::string path = snap_join_path(root, kBootLock);
     auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
     if (!opened) {
         return std::unexpected(
