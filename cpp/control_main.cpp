@@ -112,7 +112,11 @@ int main(int argc, char **argv) {
                 std::vector<ws::Attr> record;
                 record.reserve(attrs.size());
                 for (const auto &attr : attrs) {
-                    record.push_back(ws::Attr::str(attr.first, attr.second));
+                    if (attr.first == "pid" || attr.first == "seconds") {
+                        record.push_back(ws::Attr::integer(attr.first, std::stoll(attr.second)));
+                    } else {
+                        record.push_back(ws::Attr::str(attr.first, attr.second));
+                    }
                 }
                 (*audit)->record(level, message, std::move(record));
                 (*audit)->flush();
