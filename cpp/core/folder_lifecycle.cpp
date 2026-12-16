@@ -723,6 +723,21 @@ RecoveryStore::~RecoveryStore() {
     }
 }
 
+void folder_info_record(LifecycleWorld &world, std::string_view message,
+                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+    if (world.info_log) {
+        world.info_log(message, attrs);
+    }
+    if (world.audit) {
+        std::vector<Attr> record;
+        record.reserve(attrs.size());
+        for (const auto &[key, value] : attrs) {
+            record.push_back(Attr::str(key, value));
+        }
+        world.audit->record(Level::Info, message, std::move(record));
+    }
+}
+
 std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id) {
     const std::string path = folder_create_path(world.layout, id);
     auto bytes = read_exact(path);
@@ -741,7 +756,11 @@ std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_v
     if (!store) {
         return std::unexpected(store.error());
     }
-    return undo_create(world, *record);
+    if (auto undone = undo_create(world, *record); !undone) {
+        return undone;
+    }
+    folder_info_record(world, "folder create recovered: undone", {{"folder", std::string(id)}});
+    return {};
 }
 
 std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_view id) {
@@ -762,7 +781,12 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
     if (!store) {
         return std::unexpected(store.error());
     }
-    return finish_remove(world, *record);
+    if (auto removed = finish_remove(world, *record); !removed) {
+        return removed;
+    }
+    folder_info_record(world, "folder removal recovered: finished from its journal",
+                       {{"folder", std::string(id)}});
+    return {};
 }
 
 std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view only) {

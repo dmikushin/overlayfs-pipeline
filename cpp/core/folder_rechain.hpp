@@ -10,15 +10,19 @@
 #pragma once
 
 #include <expected>
+#include <functional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/folder_fuse.hpp"
 #include "core/journal_folder.hpp"
 
 namespace ws {
+
+class AuditRecordSink;
 
 struct RechainReport {
     std::vector<std::string> written;
@@ -140,6 +144,11 @@ struct RechainWorld {
     FolderMountRequest mount_request;
     /// recoverOne's folder-<id> lock is already held by the caller.
     bool folder_locked = false;
+    /// Recovery's INFO records (Go's logger.Info in recoverOne).
+    std::function<void(std::string_view message,
+                       const std::vector<std::pair<std::string, std::string>> &attrs)>
+        info_log;
+    AuditRecordSink *audit = nullptr;
 };
 
 /// folderRechain's destructive sequence for a base the caller already

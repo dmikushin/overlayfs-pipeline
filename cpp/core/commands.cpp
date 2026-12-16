@@ -4914,6 +4914,8 @@ int dispatch_main(int argc, char **argv) {
                         RechainWorld rechain;
                         rechain.layout = layout;
                         rechain.folder_locked = true;
+                        rechain.info_log = world.info_log;
+                        rechain.audit = world.audit;
                         rechain.fuse_bin = WS_FUSE_BIN;
                         rechain.views_root = cfg->view;
                         rechain.object_store = project->repo + "/objects";

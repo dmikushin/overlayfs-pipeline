@@ -492,8 +492,24 @@ TEST(FolderRechain, KillPointsConverge) {
             EXPECT_EQ(read_text(fixture.root + "/upper/top.c"), before);
         }
         auto world = world_of(fixture, state, fixture.root + "/views");
+        std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
+        world.info_log = [&](std::string_view message,
+                             const std::vector<std::pair<std::string, std::string>> &attrs) {
+            logs.emplace_back(std::string(message), attrs);
+        };
         auto recovered = ws::recover_rechain(world, "f");
         EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
+        ASSERT_EQ(logs.size(), 1u) << point;
+        const std::string expected =
+            rolled_back.count(point) != 0
+                ? "folder rechain recovered: rolled back"
+                : (point == "folder-recorded" || point == "folder-old-view-removed"
+                       ? "folder rechain recovered: rolled forward from the record"
+                       : "folder rechain recovered: rolled forward from its plan");
+        EXPECT_EQ(logs[0].first, expected) << point;
+        EXPECT_EQ(logs[0].second,
+                  (std::vector<std::pair<std::string, std::string>>{{"folder", "f"}, {"base", fixture.base}}))
+            << point;
         (void)ws::unmount_quiet(fixture.root + "/scratch/view");
         (void)ws::unmount_quiet(fixture.root + "/scratch/mnt");
         EXPECT_FALSE(fs::exists(state + "/folders/f.rechain"));

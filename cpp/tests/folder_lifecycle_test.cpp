@@ -710,8 +710,18 @@ TEST(FolderLifecycle, KillPointsConverge) {
         const int status = exec_child("create", fixture.dir.path(), point);
         EXPECT_EQ(status, -SIGKILL) << point;
         auto world = fixture.world();
+        std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
+        world.info_log = [&](std::string_view message,
+                             const std::vector<std::pair<std::string, std::string>> &attrs) {
+            logs.emplace_back(std::string(message), attrs);
+        };
         auto recovered = ws::recover_folder_journals(world, "f1");
         EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
+        ASSERT_FALSE(logs.empty()) << point;
+        EXPECT_EQ(logs.back().first, "folder create recovered: undone") << point;
+        EXPECT_EQ(logs.back().second,
+                  (std::vector<std::pair<std::string, std::string>>{{"folder", "f1"}}))
+            << point;
         EXPECT_FALSE(std::filesystem::exists(ws::folder_create_path(fixture.layout, "f1")));
         EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
         EXPECT_FALSE(std::filesystem::exists(fixture.layout.root + "/folders/f1"));
@@ -729,8 +739,18 @@ TEST(FolderLifecycle, KillPointsConverge) {
         fixture.write_world("kind=overlay\n");
         const int status = exec_child("remove", fixture.dir.path(), point);
         EXPECT_EQ(status, -SIGKILL) << point;
+        std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
+        world.info_log = [&](std::string_view message,
+                             const std::vector<std::pair<std::string, std::string>> &attrs) {
+            logs.emplace_back(std::string(message), attrs);
+        };
         auto recovered = ws::recover_folder_journals(world, "f1");
         EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
+        ASSERT_FALSE(logs.empty()) << point;
+        EXPECT_EQ(logs.back().first, "folder removal recovered: finished from its journal") << point;
+        EXPECT_EQ(logs.back().second,
+                  (std::vector<std::pair<std::string, std::string>>{{"folder", "f1"}}))
+            << point;
         EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(fixture.layout, "f1")));
         EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
         EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));

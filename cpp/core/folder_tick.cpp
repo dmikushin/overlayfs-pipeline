@@ -98,6 +98,8 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
         return std::unexpected(record.error());
     }
     if (journal->restored && !record->pending) {
+        folder_info_record(world, "folder restore recovered: finished from its journal",
+                           {{"folder", std::string(id)}});
         std::error_code ec;
         std::filesystem::remove_all(join_path(record->store, "rechain-plan"), ec);
         if (ec) {
@@ -128,6 +130,8 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
         return remove_folder_restore_journal(world.layout, id);
     }
     const std::string why = journal->why;
+    folder_info_record(world, "folder restore recovered: run again",
+                       {{"folder", std::string(id)}, {"store", why}});
     if (overlay_kind(*record)) {
         (void)overlay_restore_lost(*record, why);
         return {};

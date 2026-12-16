@@ -1629,7 +1629,23 @@ std::expected<void, IoError> recover_rechain(RechainWorld &world, std::string_vi
     if (!record) {
         return std::unexpected(record.error());
     }
+    const auto log_recovered = [&](std::string_view message) {
+        const std::vector<std::pair<std::string, std::string>> attrs{
+            {"folder", std::string(id)}, {"base", journal->base}};
+        if (world.info_log) {
+            world.info_log(message, attrs);
+        }
+        if (world.audit) {
+            std::vector<Attr> record_attrs;
+            record_attrs.reserve(attrs.size());
+            for (const auto &[key, value] : attrs) {
+                record_attrs.push_back(Attr::str(key, value));
+            }
+            world.audit->record(Level::Info, message, std::move(record_attrs));
+        }
+    };
     if (record->view == journal->view) {
+        log_recovered("folder rechain recovered: rolled forward from the record");
         return finish_rechain(world, *record, *journal, nullptr);
     }
     if (!journal->lowers.empty() && file_exists(join_path(plan_dir(*record), "plan.json"))) {
@@ -1646,9 +1662,15 @@ std::expected<void, IoError> recover_rechain(RechainWorld &world, std::string_vi
         if (!parsed) {
             return std::unexpected(fail(EINVAL, parsed.error()));
         }
+        log_recovered("folder rechain recovered: rolled forward from its plan");
         return finish_rechain(world, *record, *journal, &*parsed);
     }
-    return roll_back(world, *record, *journal);
+    auto back = roll_back(world, *record, *journal);
+    if (!back) {
+        return back;
+    }
+    log_recovered("folder rechain recovered: rolled back");
+    return {};
 }
 
 } // namespace ws

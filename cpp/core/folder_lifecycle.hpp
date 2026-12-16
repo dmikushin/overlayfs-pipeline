@@ -152,6 +152,11 @@ struct LifecycleWorld {
     std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
 };
 
+/// Go's logger.Info record of a folder command: stderr through info_log and
+/// the audit sink when the world has them.
+void folder_info_record(LifecycleWorld &world, std::string_view message,
+                        const std::vector<std::pair<std::string, std::string>> &attrs);
+
 /// A snapshot store recovery dialed for one journal (Go's dial(cfg)). The
 /// world's snaps points at the dialed store until the guard goes; a world
 /// with no plugin_socket keeps the caller's store.
