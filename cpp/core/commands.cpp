@@ -4106,7 +4106,7 @@ int dispatch_main(int argc, char **argv) {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = flag_usage(command);
     } else if (command == "folder") {
-        early_flags = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
+        early_flags = parse_flags(args, {"config", "op", "project", "id", "base", "json", "objects-fd", "pid", "label"}, {"json"});
         early_usage = flag_usage("folder");
     } else if (command == "archive") {
         early_flags = parse_flags(args, {"config", "o"}, {});
@@ -4161,6 +4161,16 @@ int dispatch_main(int argc, char **argv) {
     if (!early_usage.empty() && early_flags.help) {
         write_fd(STDERR_FILENO, early_usage);
         return 0;
+    }
+    // folderCommand is selected before main.go builds the general FlagSet and
+    // logging session. Its FlagSet and local admission refusals therefore show
+    // folder usage with a bare component/exit record and never enter audit.
+    if (command == "folder" && !early_flags.error.empty()) {
+        write_fd(STDERR_FILENO, early_flags.error + "\n" + early_usage);
+        write_fd(STDERR_FILENO, slog_text_line(early_flags.error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
     }
     if (!early_usage.empty() && !early_flags.error.empty()) {
         if (command == "remove") {

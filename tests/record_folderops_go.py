@@ -30,14 +30,18 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--golden", type=pathlib.Path, required=True)
+    parser.add_argument("--binary", type=pathlib.Path)
     args = parser.parse_args()
     repo = pathlib.Path(__file__).resolve().parents[1]
     out = args.out.resolve()
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    binary = out / "workspaced"
     env = os.environ | {"GO111MODULE": "on"}
-    subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=env, check=True)
+    if args.binary:
+        binary = args.binary.resolve()
+    else:
+        binary = out / "workspaced"
+        subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=env, check=True)
 
     # Every invocation receives its own state and audit file.  None of these
     # cases reaches folderRelease's systemd remove unit: each fails or returns
