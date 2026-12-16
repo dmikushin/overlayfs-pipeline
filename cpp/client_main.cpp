@@ -202,6 +202,7 @@ std::string git_commit(const std::string &revision) {
     return output;
 }
 
+
 bool workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
     const std::vector<std::string> args = tail(request.argv);

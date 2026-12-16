@@ -485,6 +485,7 @@ Captured run_exec(const std::string &program, const std::vector<std::string> &ar
 struct RecordedRequest {
     bool accepted = false;
     std::vector<std::string> argv;
+    std::vector<std::string> descriptors;
 };
 
 RecordedRequest record_request(int listen_fd) {
@@ -494,23 +495,46 @@ RecordedRequest record_request(int listen_fd) {
         return recorded;
     }
     recorded.accepted = true;
-    std::string line;
-    char byte = 0;
-    while (::read(fd, &byte, 1) == 1 && byte != '\n') {
-        line.push_back(byte);
-    }
-    const auto request = ws::json::parse(line);
-    if (request.has_value()) {
-        const ws::json::Value *field = request->field("argv");
-        if (field != nullptr && field->is_array()) {
-            for (const ws::json::Value &arg : field->array()) {
-                recorded.argv.push_back(arg.str());
+    char line[8192] = {};
+    alignas(cmsghdr) char control[CMSG_SPACE(8 * sizeof(int))] = {};
+    iovec iov {line, sizeof line - 1};
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    const ssize_t received = ::recvmsg(fd, &msg, 0);
+    if (received > 0) {
+        std::string request_line(line, static_cast<std::size_t>(received));
+        while (request_line.empty() || request_line.back() != '\n') {
+            char byte = 0;
+            const ssize_t n = ::read(fd, &byte, 1);
+            if (n != 1) break;
+            request_line.push_back(byte);
+        }
+        if (!request_line.empty() && request_line.back() == '\n') request_line.pop_back();
+        const auto request = ws::json::parse(request_line);
+        if (request.has_value()) {
+            const ws::json::Value *field = request->field("argv");
+            if (field != nullptr && field->is_array()) {
+                for (const ws::json::Value &arg : field->array()) recorded.argv.push_back(arg.str());
             }
         }
     }
     const char reply[] = "{\"exit\":0}\n";
     const ssize_t sent = ::send(fd, reply, sizeof reply - 1, MSG_NOSIGNAL);
     (void)sent;
+    for (cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) continue;
+        const std::size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        auto *passed = reinterpret_cast<int *>(CMSG_DATA(cmsg));
+        for (std::size_t i = 0; i < count; ++i) {
+            char first[4096];
+            const ssize_t n = ::read(passed[i], first, sizeof first);
+            recorded.descriptors.emplace_back(n > 0 ? std::string(first, static_cast<std::size_t>(n)) : std::string{});
+            ::close(passed[i]);
+        }
+    }
     ::close(fd);
     return recorded;
 }
@@ -819,19 +843,31 @@ TEST(ControlClient, ClientArgvMatchesGoClient) {
         {"logs-multiple-projects-refusal", {"logs", "alpha", "beta"}, &go_workspaced},
         {"logs-request-and-project-refusal", {"logs", "0123456789ab", "alpha"}, &go_workspaced},
         {"status-verbatim", {"status", "-json"}, &go_workspace},
+        {"up-project-file", {"up", "-f", "project.yml"}, &go_workspace},
     };
+    const std::string project = dir.path() + "/project.yml";
+    {
+        std::ofstream out(project);
+        out << "project: alpha\n";
+    }
     int equal = 0;
     for (const Case &c : cases) {
         const RequestRun go = record_program_request(*c.go, c.argv, {}, dir.path());
         ASSERT_EQ(go.process.code, 0) << c.name << " " << go.process.out;
         ASSERT_TRUE(go.request.accepted) << c.name;
-        std::vector<std::string> cpp_args{"--"};
+        std::vector<std::string> cpp_args{"--program", "workspace", "--"};
         cpp_args.insert(cpp_args.end(), c.argv.begin(), c.argv.end());
         const RequestRun cpp = record_program_request(WS_CLIENT, cpp_args, {}, dir.path());
         ASSERT_EQ(cpp.process.code, 0) << c.name << " " << cpp.process.out;
         ASSERT_TRUE(cpp.request.accepted) << c.name;
         EXPECT_EQ(cpp.request.argv, go.request.argv) << c.name;
-        if (cpp.request.argv == go.request.argv) {
+        EXPECT_EQ(cpp.request.descriptors.size(), go.request.descriptors.size()) << c.name;
+        if (c.argv[0] == "up") {
+            ASSERT_EQ(go.request.descriptors.size(), 4u) << c.name;
+            EXPECT_EQ(cpp.request.descriptors[3], go.request.descriptors[3]) << c.name;
+        }
+        if (cpp.request.argv == go.request.argv && cpp.request.descriptors.size() == go.request.descriptors.size() &&
+            (c.argv[0] != "up" || cpp.request.descriptors[3] == go.request.descriptors[3])) {
             ++equal;
         }
     }
