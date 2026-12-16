@@ -88,7 +88,60 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
 }
 
 SpaceLoopRunner::SpaceLoopRunner(SpaceLoopState state, SpaceLoopInputs inputs, Sampler sampler, std::string state_path)
-    : state_(std::move(state)), inputs_(std::move(inputs)), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {}
+    : state_(std::move(state)), inputs_(std::move(inputs)), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {
+    SpaceAdmissionHooks hooks;
+    hooks.measure = [this] {
+        return take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup,
+                                 sampler_);
+    };
+    hooks.dev_of = [this](std::string_view, std::string_view) {
+        return sampler_.stat_device(clean_path(inputs_.root)).value_or(0);
+    };
+    hooks.warm = [](std::string_view, std::string_view) { return uint64_t{0}; };
+    if (inputs_.folder_cap) {
+        hooks.folder_cap = [this](std::string_view project) -> std::optional<uint64_t> {
+            return inputs_.folder_cap(project);
+        };
+    }
+    hooks.ceiling = [this](std::string_view, std::string_view) -> std::optional<std::pair<uint64_t, std::string>> {
+        const uint64_t total = meminfo("MemTotal", sampler_.paths);
+        if (total == 0) {
+            return std::nullopt;
+        }
+        auto capped = reservation_ceiling(total);
+        if (capped.first == 0) {
+            return std::nullopt;
+        }
+        return capped;
+    };
+    hooks.publish = [this](const SpaceLedgerState &ledger, std::string_view at, bool running, uint64_t episodes) {
+        if (state_path_.empty()) {
+            return;
+        }
+        (void)atomic_write(state_path_, space_view_bytes(ledger, at, state_.delegation, running, episodes));
+    };
+    hooks.state_path = state_path_;
+    hooks.delegation = state_.delegation;
+    admission_ = std::make_shared<SpaceAdmissionLedger>(std::move(hooks));
+    admission_->state() = state_.ledger;
+    admission_->state().default_reserve = inputs_.default_reserve;
+}
+
+std::expected<SpaceJob, IoError> SpaceLoopRunner::admit(std::string_view kind, std::string_view project,
+                                                        std::string_view key) {
+    std::lock_guard lock(ledger_mu_);
+    return admission_->admit(kind, project, key);
+}
+
+void SpaceLoopRunner::folder_created(uint64_t id, bool ok) {
+    std::lock_guard lock(ledger_mu_);
+    admission_->folder_created(id, ok);
+}
+
+void SpaceLoopRunner::drop_folder(std::string_view id) {
+    std::lock_guard lock(ledger_mu_);
+    admission_->drop_folder(id);
+}
 
 SpaceLoopRunner::~SpaceLoopRunner() {
     // A destructor must not leave the thread running against a state that is
@@ -134,11 +187,21 @@ void SpaceLoopRunner::run() {
         }
         buffered_tick = false;
         lock.unlock();
-        // The sample is the loop's own reads of the host: not a member's.
-        auto once = space_loop_once(state_, inputs_, sampler_, state_path_);
-        if (!once) {
-            // publish logs its write failure and the daemon goes on (Go).
-            std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+        // loop(): sample, observe and publish through the admission ledger.
+        {
+            std::lock_guard ledger_lock(ledger_mu_);
+            const SpaceSample sample =
+                take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup,
+                                  sampler_);
+            admission_->observe(sample);
+            if (!state_path_.empty()) {
+                const std::string view = space_view_bytes(admission_->state(), sample.at, state_.delegation,
+                                                           false, admission_->episodes());
+                if (auto wrote = atomic_write(state_path_, view); !wrote) {
+                    std::fprintf(stderr, "space ledger: write status view: %s\n",
+                                 wrote.error().to_string().c_str());
+                }
+            }
         }
         lock.lock();
         const auto now = std::chrono::steady_clock::now();

@@ -178,6 +178,24 @@ func TestSpaceAdmissionProbe(t *testing.T) {
 		cancel()
 	}
 
+	// case=admission_kind (spaceloop.go admissionKind and flagPairs)
+	{
+		argvs := [][]string{
+			{"folder", "-op", "create", "-project", "p", "-id", "x"},
+			{"folder", "-op", "create", "-json", "-project", "p", "-id", "x"},
+			{"folder", "-project", "p", "-id", "x", "-op", "create"},
+			{"folder", "-op", "release", "-id", "x"},
+			{"folder", "-op", "create", "--", "-project", "p", "-id", "x"},
+			{"status"},
+		}
+		text.WriteString("case=admission_kind\n")
+		for i, argv := range argvs {
+			flags := flagPairs(argv)
+			text.WriteString(fmt.Sprintf("argv%d=kind:%s op:%s project:%s id:%s\n",
+				i+1, admissionKind(argv), flags["op"], flags["project"], flags["id"]))
+		}
+	}
+
 	if err := os.WriteFile(out, []byte(text.String()), 0o644); err != nil {
 		t.Fatalf("write %s: %v", out, err)
 	}

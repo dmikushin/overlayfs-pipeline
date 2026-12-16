@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -233,6 +234,14 @@ class SpaceAdmissionLedger {
     uint64_t exhausted_seq_ = 0;
     bool running_ = false;
 };
+
+/// Go's flagPairs for a checked request (spaceloop.go:241-260): "-flag
+/// value" pairs up to "--", with the schema's bool flag -json taking no
+/// value. Only the folder request schema is needed by admissionKind.
+std::map<std::string, std::string> space_request_flag_pairs(const std::vector<std::string> &argv);
+
+/// Go's admissionKind (spaceloop.go:230-239): a folder create books "folder".
+std::string space_admission_kind(const std::vector<std::string> &argv);
 
 /// The reason reservationCeiling reports (spaceloop.go:290).
 inline constexpr std::string_view kReservationCeilingReason = "25% of MemTotal";

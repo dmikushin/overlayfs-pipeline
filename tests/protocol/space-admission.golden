@@ -40,3 +40,10 @@ case=user_quota
 job=none
 job_err=admission refused (space): folder of project p reserves 104857600 bytes (folder cap); filesystem (user quota 209715200 bytes, 157286400 used) of /fake: free 52428800 of 1048576000 bytes, booked 104857600 over 1 jobs (a folder's cap each), E=10485760, LOW=20971520: free - booked - E = -62914560 <= LOW; largest consumers: /fake/filler 900 bytes
 order=garbage,folders
+case=admission_kind
+argv1=kind:folder op:create project:p id:x
+argv2=kind:folder op:create project:p id:x
+argv3=kind:folder op:create project:p id:x
+argv4=kind: op:release project: id:x
+argv5=kind:folder op:create project: id:
+argv6=kind: op: project: id:

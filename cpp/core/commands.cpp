@@ -6745,6 +6745,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.min_free_bytes = source.min_free_bytes;
     cfg.max_backend_bytes = source.max_backend_bytes;
     cfg.quota_bytes = source.quota_bytes;
+    cfg.default_reservation_bytes = source.default_reservation_bytes;
     cfg.default_worktree_reservation_bytes = source.default_worktree_reservation_bytes;
     cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
     cfg.log_keep = static_cast<uint64_t>(source.log_keep);
@@ -6873,6 +6874,26 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgr
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = cgroups.service;
     inputs.delegation_error = cgroups.error;
+    inputs.default_reserve = cfg.default_reservation_bytes == 0 ? (uint64_t{1} << 30)
+                                                                : cfg.default_reservation_bytes;
+    const ProjectConfig project_cfg = project_config_of(cfg);
+    const uint64_t default_floor = cfg.default_worktree_reservation_bytes == 0
+                                       ? (uint64_t{256} << 20)
+                                       : cfg.default_worktree_reservation_bytes;
+    inputs.folder_cap = [project_cfg, default_floor](std::string_view project) -> uint64_t {
+        auto loaded = load_project(project_cfg, project);
+        if (!loaded) {
+            return 0;
+        }
+        uint64_t max_upper = uint64_t{2} * default_floor;
+        if (loaded->file.has_folder) {
+            if (!loaded->file.folder.max_upper_bytes.empty()) {
+                auto parsed = parse_size(loaded->file.folder.max_upper_bytes);
+                max_upper = parsed ? *parsed : 0;
+            }
+        }
+        return max_upper;
+    };
     return inputs;
 }
 

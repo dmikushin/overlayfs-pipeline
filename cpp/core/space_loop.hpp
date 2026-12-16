@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -62,6 +63,10 @@ struct SpaceLoopInputs {
     std::string delegation_error;
     /// <state>/folders: startSpaceLoop books every record there that loads.
     std::string folder_state_dir;
+    /// cfg.defaultReservation (default 1 GiB).
+    uint64_t default_reserve = 0;
+    /// folderCap(project): the project's upper cap; absent: Go's nil hook.
+    std::function<uint64_t(std::string_view project)> folder_cap;
 };
 
 /// What one iteration did with the ledger.
@@ -125,6 +130,13 @@ class SpaceLoopRunner {
     /// Asks the thread to return and joins it. An iteration in flight finishes.
     void stop();
 
+    /// Go's spaceLedger.admit / folderCreated / dropFolder, serialized against
+    /// the loop's sampling and publishing.
+    std::expected<SpaceJob, IoError> admit(std::string_view kind, std::string_view project,
+                                           std::string_view key);
+    void folder_created(uint64_t id, bool ok);
+    void drop_folder(std::string_view id);
+
   private:
     void run();
 
@@ -132,6 +144,8 @@ class SpaceLoopRunner {
     SpaceLoopInputs inputs_;
     Sampler sampler_;
     std::string state_path_;
+    std::shared_ptr<SpaceAdmissionLedger> admission_;
+    std::mutex ledger_mu_;
     std::mutex mu_;
     std::condition_variable wake_;
     bool stopping_ = false;

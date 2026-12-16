@@ -678,6 +678,28 @@ TEST(FolderSpaceAdmission, MatchesGoRecorded) {
         text += "order=" + admission_order(order) + "\n";
     }
 
+    // case=admission_kind
+    {
+        const std::vector<std::vector<std::string>> argvs = {
+            {"folder", "-op", "create", "-project", "p", "-id", "x"},
+            {"folder", "-op", "create", "-json", "-project", "p", "-id", "x"},
+            {"folder", "-project", "p", "-id", "x", "-op", "create"},
+            {"folder", "-op", "release", "-id", "x"},
+            {"folder", "-op", "create", "--", "-project", "p", "-id", "x"},
+            {"status"},
+        };
+        text += "case=admission_kind\n";
+        for (std::size_t i = 0; i < argvs.size(); ++i) {
+            const auto flags = ws::space_request_flag_pairs(argvs[i]);
+            const auto value = [&](const char *key) {
+                const auto it = flags.find(key);
+                return it == flags.end() ? std::string() : it->second;
+            };
+            text += "argv" + std::to_string(i + 1) + "=kind:" + ws::space_admission_kind(argvs[i]) +
+                    " op:" + value("op") + " project:" + value("project") + " id:" + value("id") + "\n";
+        }
+    }
+
     const std::string want = ws::test::read_file(std::string(WS_PROTOCOL) + "/space-admission.golden");
     EXPECT_EQ(text, want);
 }

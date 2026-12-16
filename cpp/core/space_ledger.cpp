@@ -473,6 +473,42 @@ std::expected<void, IoError> publish_space_view(std::string_view state_path,
                         space_view_bytes(state, at, delegation, reclaim_running, reclaim_episodes));
 }
 
+std::map<std::string, std::string> space_request_flag_pairs(const std::vector<std::string> &argv) {
+    std::map<std::string, std::string> out;
+    if (argv.empty()) {
+        return out;
+    }
+    std::size_t i = 1;
+    while (i < argv.size() && argv[i] != "--") {
+        const std::string name = argv[i].substr(argv[i].find_first_not_of('-') == std::string::npos
+                                                       ? argv[i].size()
+                                                       : argv[i].find_first_not_of('-'));
+        if (name == "json") {
+            out[name] = "true";
+            ++i;
+            continue;
+        }
+        if (i + 1 >= argv.size()) {
+            break;
+        }
+        out[name] = argv[i + 1];
+        i += 2;
+    }
+    return out;
+}
+
+std::string space_admission_kind(const std::vector<std::string> &argv) {
+    if (argv.empty() || argv[0] != "folder") {
+        return {};
+    }
+    const auto flags = space_request_flag_pairs(argv);
+    const auto op = flags.find("op");
+    if (op != flags.end() && op->second == "create") {
+        return "folder";
+    }
+    return {};
+}
+
 SpaceAdmissionLedger::SpaceAdmissionLedger(SpaceAdmissionHooks hooks) : hooks_(std::move(hooks)) {}
 
 void SpaceAdmissionLedger::dequeue(uint64_t id) {

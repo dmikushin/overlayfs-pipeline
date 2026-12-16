@@ -77,6 +77,9 @@ struct EngineConfig {
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
     uint64_t quota_bytes = 0;
+    /// default_reservation_bytes (Go's Config field): reservation floor for a
+    /// job without a folder cap; 0 is Go's 1 GiB default.
+    uint64_t default_reservation_bytes = 0;
     /// default_worktree_reservation_bytes (Go's Config field): folder caps are
     /// twice this; 0 is Go's 256 MiB default.
     uint64_t default_worktree_reservation_bytes = 0;
