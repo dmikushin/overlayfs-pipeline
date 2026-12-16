@@ -1651,9 +1651,7 @@ int serve(const ServerOptions &options) {
                             ws::Layout restore_layout;
                             restore_layout.state = config.state;
                             (void)ws::load_restores(restore_layout);
-                            if (auto prepared = commands::prepare_serving(config); !prepared) {
-                                failure = prepared.error();
-                            } else {
+                            {
                                 auto listener = ws::plugin_listen(config.socket);
                                 if (!listener) {
                                     failure = "plugin server: " + listener.error();
@@ -1682,7 +1680,7 @@ int serve(const ServerOptions &options) {
                                         // The daemon owns the listener before this attempt can pass its Stat gate.
                                         // The standalone `serve` path keeps using the same serve_plugin composition.
                                         auto served = ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
-                                                                          [&plugin_stop] { return plugin_stop.load(); }, maintenance, log);
+                                                                          [&plugin_stop] { return plugin_stop.load(); }, maintenance, log, false);
                                         if (!plugin_stop.load()) {
                                             std::lock_guard lock(plugin_failure_mu);
                                             plugin_failure = "plugin server stopped: " + (served ? std::string("<nil>") : served.error());

@@ -112,11 +112,13 @@ std::expected<void, std::string> serve_plugin_on(const std::string &root, const 
                                                  std::string_view config_path, SnapListener listener,
                                                  const std::function<bool()> &stop,
                                                  const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance,
-                                                 const ServeLog &log) {
+                                                 const ServeLog &log, bool unlink_socket) {
     // serveOn checks for orphaned snapshot directories before taking boot.lock.
     if (auto metadata = check_metadata(root); !metadata) {
         listener.socket.reset();
-        (void)::unlink(socket.c_str());
+        if (unlink_socket) {
+            (void)::unlink(socket.c_str());
+        }
         return std::unexpected(metadata.error().text);
     }
     // The Go serve path waits for the store open or cancellation. If cancellation
@@ -160,19 +162,25 @@ std::expected<void, std::string> serve_plugin_on(const std::string &root, const 
             log(Level::Info, "plugin server stopped before it opened the metadata store", {{"pid", std::to_string(::getpid())}});
         }
         listener.socket.reset();
-        (void)::unlink(socket.c_str());
+        if (unlink_socket) {
+            (void)::unlink(socket.c_str());
+        }
         return {};
     }
     auto store = std::move(*opening->result);
     open_lock.unlock();
     if (!store) {
         listener.socket.reset();
-        (void)::unlink(socket.c_str());
+        if (unlink_socket) {
+            (void)::unlink(socket.c_str());
+        }
         return std::unexpected(store.error().text);
     }
     if (stop()) {
         listener.socket.reset();
-        (void)::unlink(socket.c_str());
+        if (unlink_socket) {
+            (void)::unlink(socket.c_str());
+        }
         return {};
     }
     auto shared_store = std::make_shared<SnapshotStore>(std::move(*store));
@@ -204,7 +212,7 @@ std::expected<void, std::string> serve_plugin_on(const std::string &root, const 
         stop_maintenance();
     }
     listener.socket.reset();
-    if (::unlink(socket.c_str()) != 0 && errno != ENOENT && served) {
+    if (unlink_socket && ::unlink(socket.c_str()) != 0 && errno != ENOENT && served) {
         return std::unexpected("serve: close plugin socket: " + go_errno_text(errno));
     }
     return served;

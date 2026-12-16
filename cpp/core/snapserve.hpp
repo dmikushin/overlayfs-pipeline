@@ -44,7 +44,7 @@ std::expected<void, std::string> serve_plugin_on(const std::string &root, const 
                                                  std::string_view config_path, SnapListener listener,
                                                  const std::function<bool()> &stop,
                                                  const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance = {},
-                                                 const ServeLog &log = {});
+                                                 const ServeLog &log = {}, bool unlink_socket = true);
 
 /// Standalone serve composition: acquire the listener then run serve_plugin_on.
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
