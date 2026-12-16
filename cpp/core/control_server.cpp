@@ -2225,8 +2225,10 @@ private:
             const std::string pid_text = rest.substr(0, dash);
             int pid = 0;
             const auto parsed = std::from_chars(pid_text.data(), pid_text.data() + pid_text.size(), pid);
+            // Go processAlive (handover.go:385): kill returns nil; EPERM
+            // (another uid's process) is not alive.
             const bool live = parsed.ec == std::errc{} && parsed.ptr == pid_text.data() + pid_text.size() &&
-                              pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
+                              pid > 0 && ::kill(pid, 0) == 0;
             if (live) {
                 continue;
             }

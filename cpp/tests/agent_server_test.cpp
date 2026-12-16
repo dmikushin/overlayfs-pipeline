@@ -981,20 +981,74 @@ TEST(AgentServer, UnreadSlotHeldThroughPackDeliveryMatchesGo) {
     EXPECT_EQ(cpp_first_norm, go_first_norm) << "first request's delivery reply";
 }
 
-TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
+TEST(AgentServer, SweepDeadRequestViewsMatchesGo) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const std::string workspaced = dir("workspaced");
     const std::string workspace = dir("workspace");
     ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
     ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
-
     const std::string scripts = make_dir(dir("scripts"));
     ASSERT_FALSE(scripts.empty());
-    write_file(scripts + "/systemd-run",
-               "#!/bin/bash\n"
-               "args=(\"$@\")\n"
-               "for ((i=0; i<${#args[@]}; i++)); do\n"
+    write_fake_systemd(scripts);
+
+    Daemon go{dir("go"), workspaced, scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
+    ASSERT_FALSE(prepare_side(go.root, workspaced, scripts).empty());
+    ASSERT_FALSE(prepare_side(cpp.root, workspaced, scripts).empty());
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+    const std::string out_dir = make_dir(dir("out"));
+    ASSERT_FALSE(out_dir.empty());
+
+    // A request view whose pid is init (pid 1, root's): kill(1, 0) is EPERM
+    // for the daemon's uid, and Go's processAlive treats EPERM as not alive.
+    const std::string stale_rel = "/projects/p/gitviews/fpack.request-1-deadbeef.git";
+    for (const Daemon *daemon : {&go, &cpp}) {
+        ASSERT_FALSE(make_dir(daemon->root + stale_rel).empty());
+        write_file(daemon->root + stale_rel + "/marker", "stale\n");
+    }
+    const RunResult go_sync =
+        run_client(workspace, {"agent", "sync"}, go.root + "/work/fpack", scripts, go.agent_sock("fpack"), out_dir,
+                   "go-sweep-sync");
+    const RunResult cpp_sync =
+        run_client(workspace, {"agent", "sync"}, cpp.root + "/work/fpack", scripts, cpp.agent_sock("fpack"),
+                   out_dir, "cpp-sweep-sync");
+    EXPECT_EQ(go_sync.code, 0) << go_sync.err;
+    EXPECT_EQ(cpp_sync.code, go_sync.code) << cpp_sync.err;
+    EXPECT_EQ(normalize_output(cpp_sync.out, cpp.root), normalize_output(go_sync.out, go.root));
+    EXPECT_EQ(normalize_output(cpp_sync.err, cpp.root), normalize_output(go_sync.err, go.root));
+    for (const Daemon *daemon : {&go, &cpp}) {
+        EXPECT_NE(::access((daemon->root + stale_rel).c_str(), F_OK), 0)
+            << daemon->root << ": dead request view was not swept";
+    }
+}
+
+TEST(AgentServer, DaemonConfigAdmissionCapsMatchGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+    const std::string scripts = make_dir(dir("scripts"));
+    ASSERT_FALSE(scripts.empty());
+    write_fake_systemd(scripts);
+
+    Daemon go{dir("go"), workspaced, scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
+    ASSERT_FALSE(prepare_\n"
                "  if [ \"${args[$i]}\" = \"folder-job\" ]; then\n"
                "    exec \"${args[@]:$((i-1))}\"\n"
                "  fi\n"
