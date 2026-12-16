@@ -242,6 +242,34 @@ CASES = [
     ("logs-state-blocked", ["logs", "c1"]),
     ("logs-runtime-blocked", ["logs", "c1"]),
     ("logs-no-systemctl", ["logs", "c1"]),
+    # `workspace agent` (workspace_command.go:79-83, folder_agent.go:agentClient):
+    # the folder's agent channel socket, its request frames and pack payload,
+    # the subcommands, replies, refusal and error texts, and explain's
+    # revision resolution through git.
+    ("agent-noargs", ["agent"]),
+    ("agent-help", ["agent", "-h"]),
+    ("agent-bogus-flag", ["agent", "-bogus"]),
+    ("agent-dashdash", ["agent", "--", "status"]),
+    ("agent-dash-word", ["agent", "-"]),
+    ("agent-status", ["agent", "status"]),
+    ("agent-status-output", ["agent", "status"]),
+    ("agent-status-refused", ["agent", "status"]),
+    ("agent-status-exit", ["agent", "status"]),
+    ("agent-ls", ["agent", "ls"]),
+    ("agent-ls-json", ["agent", "ls", "-json"]),
+    ("agent-ls-json-output", ["agent", "ls", "-json"]),
+    ("agent-status-after-flags", ["agent", "status", "-json"]),
+    ("agent-sync-outside", ["agent", "sync"]),
+    ("agent-sync-repo", ["agent", "sync"]),
+    ("agent-sync-tmp-missing", ["agent", "sync"]),
+    ("agent-explain-oid", ["agent", "explain", "0123456789abcdef0123456789abcdef01234567"]),
+    ("agent-explain-request", ["agent", "explain", "0123456789ab"]),
+    ("agent-explain-rev", ["agent", "explain", "HEAD"]),
+    ("agent-explain-bad-rev", ["agent", "explain", "nosuchrev"]),
+    ("agent-undelete", ["agent", "undelete"]),
+    ("agent-undelete-paths", ["agent", "undelete", "a.txt", "dir/b.txt"]),
+    ("agent-undelete-dash", ["agent", "undelete", "--", "-x"]),
+    ("agent-connect-missing", ["agent", "status"]),
 ]
 
 
@@ -633,6 +661,20 @@ CASE_CONFIG = {
         "setup": logs_setup(
             records=[("c1", None, "overlayfs-workspace-c1.service")],
             log=b"log-before-unit\n")},
+    "agent-status-output": {"script": [{"argv": ["status"], "stdout": "status-line\n"}]},
+    "agent-status-refused": {"script": [{"argv": ["status"], "exit": 3, "error": "refused here",
+                                         "request": "abcdef012345"}]},
+    "agent-status-exit": {"script": [{"argv": ["status"], "exit": 7}]},
+    "agent-ls-json-output": {"script": [{"argv": ["ls", "-json"], "stdout": "{\"folders\":[]}\n"}]},
+    "agent-sync-repo": {"cwd": "repo", "script": [
+        {"argv": ["sync"], "exit": 0,
+         "folder_head": ["1111111111111111111111111111111111111111"]}]},
+    "agent-sync-tmp-missing": {"env": {"TMPDIR": "ROOT/no-tmp"}},
+    "agent-explain-rev": {"cwd": "repo", "script": [
+        {"prefix": ["explain"], "exit": 0,
+         "folder_head": ["2222222222222222222222222222222222222222"]}]},
+    "agent-explain-bad-rev": {"cwd": "repo"},
+    "agent-connect-missing": {"env": {"BUILD_SNAPSHOTTER_AGENT": "ROOT/no-agent.sock"}},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -721,13 +763,15 @@ def handle_request(listener, root, case_root, script):
             reply["error"] = rule["error"]
         if rule.get("request"):
             reply["request"] = rule["request"]
+        if "folder_head" in rule:
+            reply["folder_head"] = rule["folder_head"]
         for fd in fds:
             os.close(fd)
         try:
             conn.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode())
         except BrokenPipeError:
             pass
-        return {"line": line, "payloads": payloads}
+        return {"line": line, "payloads": payloads, "fds": len(fds)}
     finally:
         conn.close()
 
@@ -791,13 +835,23 @@ def run_case(program, cpp, name, args, root, repo, env):
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(path)
     listener.listen(8)
-    local_case = name.startswith("git-") or name.startswith("overlay-") or name.startswith("logs-")
+    agent_case = name.startswith("agent-")
+    agent_path = os.path.join(root, name + ".agent.sock")
+    agent_listener = None
+    if agent_case:
+        agent_listener = socket.socket(socket.AF_UNIX)
+        agent_listener.bind(agent_path)
+        agent_listener.listen(8)
+    local_case = (name.startswith("git-") or name.startswith("overlay-") or
+                  name.startswith("logs-") or agent_case)
     logs_case = name.startswith("logs-")
     config = CASE_CONFIG.get(name, {})
     case_root = os.path.join(root, "cases", name)
     os.makedirs(case_root, exist_ok=True)
     os.makedirs(os.path.join(case_root, "tmp"), exist_ok=True)
     execution_env = {**env, "BUILD_SNAPSHOTTER_CONTROL": path}
+    if agent_case:
+        execution_env["BUILD_SNAPSHOTTER_AGENT"] = agent_path
     if local_case:
         execution_env.update({"TMPDIR": os.path.join(case_root, "tmp"),
                               "XDG_STATE_HOME": os.path.join(case_root, "state"),
@@ -811,6 +865,11 @@ def run_case(program, cpp, name, args, root, repo, env):
             execution_env[key] = value.replace("ROOT", case_root) if local_case else value
     if "setup" in config:
         config["setup"](case_root, root, repo)
+    if agent_case:
+        try:
+            os.unlink(os.path.join(repo, ".git", "overlayfs-pipeline-folder-head"))
+        except FileNotFoundError:
+            pass
     resolved_args = [item.replace("ROOT", case_root) for item in args] if local_case else args
     with open(os.path.join(root, "project.yml"), "wb") as project:
         project.write(b"project: alpha\n")
@@ -820,6 +879,7 @@ def run_case(program, cpp, name, args, root, repo, env):
     command += resolved_args
     try:
         received = []
+        agent_received = []
         project = name.startswith("folder-create-base-")
         canonical = fixture_project(root, repo, env, name) if project else None
         project_reply = "repo=" + canonical + "\nref=refs/heads/published\n" if project else None
@@ -835,6 +895,16 @@ def run_case(program, cpp, name, args, root, repo, env):
                 received.append(got)
         receiver = threading.Thread(target=receive)
         receiver.start()
+        agent_receiver = None
+        if agent_case:
+            def receive_agent():
+                while True:
+                    got = handle_request(agent_listener, root, case_root, script)
+                    if got is None:
+                        break
+                    agent_received.append(got)
+            agent_receiver = threading.Thread(target=receive_agent)
+            agent_receiver.start()
         cwd = root
         if config.get("cwd") == "repo":
             cwd = repo
@@ -851,6 +921,12 @@ def run_case(program, cpp, name, args, root, repo, env):
             wake.connect(path)
             wake.close()
         receiver.join()
+        if agent_receiver is not None:
+            if agent_receiver.is_alive():
+                wake = socket.socket(socket.AF_UNIX)
+                wake.connect(agent_path)
+                wake.close()
+            agent_receiver.join()
         requests = received or [None]
         final = requests[-1]
         request = None if final is None else normalize_request(final["line"].decode("utf-8", errors="surrogateescape"))
@@ -867,6 +943,18 @@ def run_case(program, cpp, name, args, root, repo, env):
             observed["requests"] = [normalize_request(item["line"].decode("utf-8", errors="surrogateescape"))
                                     for item in received]
             observed["disk"] = disk_snapshot(case_root)
+        if agent_case:
+            observed["agent"] = [
+                {"fds": item["fds"],
+                 "frame": item["line"].decode("utf-8", errors="surrogateescape"),
+                 "payloads": item["payloads"]}
+                for item in agent_received]
+            head_path = os.path.join(repo, ".git", "overlayfs-pipeline-folder-head")
+            if os.path.exists(head_path):
+                with open(head_path, "rb") as stream:
+                    observed["head_file"] = stream.read().decode("utf-8", errors="surrogateescape")
+            else:
+                observed["head_file"] = None
         if logs_case:
             call_log = os.path.join(case_root, "bin", "systemctl.log")
             text = ""
@@ -881,6 +969,12 @@ def run_case(program, cpp, name, args, root, repo, env):
             os.unlink(path)
         except FileNotFoundError:
             pass
+        if agent_listener is not None:
+            agent_listener.close()
+            try:
+                os.unlink(agent_path)
+            except FileNotFoundError:
+                pass
 
 
 def record(program, cpp):

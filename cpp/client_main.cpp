@@ -5,6 +5,7 @@
 // the daemon's reply exit — 75 and 128+signal included. A usage refusal from
 // dial_control is exit 2 and does not connect.
 
+#include "core/agent_client.hpp"
 #include "core/control_client.hpp"
 #include "core/child_env.hpp"
 #include "core/git_source.hpp"
@@ -1662,6 +1663,24 @@ std::string flag_failure_output(const ws::goflag::FlagSet &flags) {
     return flags.help() ? flags.PrintDefaults() : flags.error() + "\n" + flags.PrintDefaults();
 }
 
+// `workspace agent OP ...` (workspace_command.go:79-83): the folder's agent
+// channel, not the control socket. agentClient's own work is ws::agent::run;
+// the flag set and the workspace program's error record stay here.
+int workspace_agent_command(const std::vector<std::string> &args) {
+    ws::goflag::FlagSet flags("agent", ws::goflag::ErrorHandling::ContinueOnError);
+    if (!flags.Parse(args)) {
+        const std::string text = flag_failure_output(flags);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        report_workspace_error(flags.error(), 2, "agent");
+        return 2;
+    }
+    const ws::agent::Outcome outcome = ws::agent::run(ws::control::Program::Workspace, flags.args());
+    if (!outcome.error.empty()) {
+        report_workspace_error(outcome.error, outcome.exit_code, "agent");
+    }
+    return outcome.exit_code;
+}
+
 int workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
     const std::vector<std::string> args = tail(request.argv);
@@ -1820,9 +1839,11 @@ int workspace_frontend(ws::control::Call &request) {
         return workspace_overlay_command(request.argv);
     } else if (command == "logs") {
         return workspace_logs_command(args);
-    } else if (command == "agent" || command == "run-container" ||
+    } else if (command == "agent") {
+        return workspace_agent_command(args);
+    } else if (command == "run-container" ||
                command == "ps" || command == "down" || command == "rm") {
-        // Local container front-end words (tests/WSCLI-PLAN.md items 9, 14, 16-18)
+        // Local container front-end words (tests/WSCLI-PLAN.md items 14, 16-18)
         // are excluded from this control-client slice; say so rather than claim
         // the word does not exist.
         report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);

@@ -48,10 +48,17 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    includes both an ordinary `-apply` refusal and `-- -apply`, which relays.
 8. **`sweep` without that refusal** — **Ported and Go-recorded.** C++ sends
    `sweep` and its tail unchanged.
-9. **`agent`** — **Excluded local front-end command: separate agent transport.** Go calls the separate
-   agent socket client, not the control socket.  This slice excludes that
-   transport, and routing it to the control recorder would invent a Go-absent
-   mechanism.
+9. **`agent`** — **Ported and Go-recorded.** Go calls the folder's agent channel
+   client (`agentClient`, `internal/engine/folder_agent.go`), not the control
+   socket: its own socket `$BUILD_SNAPSHOTTER_AGENT` (default `/run/agent.sock`),
+   the `FlagSet("agent")` flag parse and usage errors, `sync | status | ls
+   [-json] | explain KEY | undelete [PATH...]`, `explain` revision resolution
+   through `git rev-parse --verify` with git's stderr passed through, the pack
+   descriptor for `explain` and `sync` (an empty pack outside a repository, the
+   folder's `clientDelivery` pack inside one), the daemon reply refusal line,
+   the folder head file, and the relayed reply exit status. The golden records
+   stdout, stderr, exit, the exact agent request frames and descriptor payloads
+   for 24 cases, and the folder head file in the recording repository.
 10. **`git`** — **Ported and Go-recorded.** Go calls `workspaceGitMain`
     (`internal/engine/workspace_git.go`): the manual `--git-root` scan (flag
     or `$WORKSPACE_GIT_ROOT`), `git ls` (`project` then `folder -op ls -json`,
