@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <charconv>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 
 namespace ws::goflag {
@@ -17,92 +19,241 @@ std::optional<bool> parse_bool(std::string_view s) {
     return std::nullopt;
 }
 
-bool underscores_ok(std::string_view s) {
-    if (s.empty()) return false;
-    bool previous_digit = false;
-    for (std::size_t i = 0; i < s.size(); ++i) {
+char lower_ascii(char c) { return static_cast<char>(static_cast<unsigned char>(c) | 0x20); }
+
+// strconv underscoreOK: an underscore must appear only between digits or
+// between a base prefix and a digit.
+bool underscore_ok(std::string_view s) {
+    char saw = '^';
+    if (!s.empty() && (s[0] == '-' || s[0] == '+')) s.remove_prefix(1);
+    bool hex = false;
+    std::size_t i = 0;
+    if (s.size() >= 2 && s[0] == '0' && (lower_ascii(s[1]) == 'b' || lower_ascii(s[1]) == 'o' || lower_ascii(s[1]) == 'x')) {
+        i = 2;
+        saw = '0'; // base prefix counts as a digit for "underscore as digit separator"
+        hex = lower_ascii(s[1]) == 'x';
+    }
+    for (; i < s.size(); ++i) {
         const char c = s[i];
+        if ((c >= '0' && c <= '9') || (hex && lower_ascii(c) >= 'a' && lower_ascii(c) <= 'f')) {
+            saw = '0';
+            continue;
+        }
         if (c == '_') {
-            if (!previous_digit || i + 1 == s.size()) return false;
-            previous_digit = false;
-        } else {
-            previous_digit = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (saw != '0') return false;
+            saw = '_';
+            continue;
         }
+        if (saw == '_') return false;
+        saw = '!';
     }
-    return true;
+    return saw != '_';
 }
 
-std::optional<uint64_t> parse_uint(std::string_view text, int base, bool &range) {
-    range = false;
-    if (text.empty() || text.front() == '-' || text.front() == '+' || !underscores_ok(text)) return {};
-    std::string s;
-    s.reserve(text.size());
-    for (char c : text) if (c != '_') s.push_back(c);
-    int actual = base;
-    std::size_t at = 0;
-    if (actual == 0) {
-        actual = 10;
-        if (s.size() > 1 && s[0] == '0') {
-            actual = 8;
-            if (s.size() > 2 && (s[1] == 'x' || s[1] == 'X')) actual = 16, at = 2;
-            else if (s.size() > 2 && (s[1] == 'b' || s[1] == 'B')) actual = 2, at = 2;
-            else if (s.size() > 2 && (s[1] == 'o' || s[1] == 'O')) actual = 8, at = 2;
-        }
-    }
-    if (at == s.size()) return {};
-    uint64_t out = 0;
-    const auto [end, ec] = std::from_chars(s.data() + at, s.data() + s.size(), out, actual);
-    if (ec == std::errc::result_out_of_range) range = true;
-    if (ec != std::errc{} || end != s.data() + s.size()) return {};
-    return out;
-}
-
-bool parse_signed(std::string_view text, int bits, int64_t &out, std::string &why) {
-    if (text.empty() || text.front() == ' ' || text.front() == '\t') { why = "parse error"; return false; }
-    bool neg = text.front() == '-';
-    if (text.front() == '+' || neg) text.remove_prefix(1);
+struct UintParse {
+    bool ok = false;
+    uint64_t value = 0;
     bool range = false;
-    const auto number = parse_uint(text, 0, range);
-    if (!number) {
-        why = range ? "value out of range" : "parse error";
-        if (range) out = neg ? (bits == 64 ? INT64_MIN : -(int64_t{1} << (bits - 1))) : (bits == 64 ? INT64_MAX : (int64_t{1} << (bits - 1)) - 1);
+};
+
+// strconv.ParseUint with bitSize 64 and base 0 or 10.  Underscores are
+// accepted only for base 0 and validated by underscoreOK on the original
+// text.  Syntax errors report value 0; range errors report UINT64_MAX.
+UintParse parse_uint(std::string_view s, int base) {
+    if (s.empty()) return {};
+    const bool base0 = base == 0;
+    const std::string_view s0 = s;
+    if (base0) {
+        base = 10;
+        if (s[0] == '0') {
+            if (s.size() >= 3 && lower_ascii(s[1]) == 'b') {
+                base = 2;
+                s.remove_prefix(2);
+            } else if (s.size() >= 3 && lower_ascii(s[1]) == 'o') {
+                base = 8;
+                s.remove_prefix(2);
+            } else if (s.size() >= 3 && lower_ascii(s[1]) == 'x') {
+                base = 16;
+                s.remove_prefix(2);
+            } else {
+                base = 8;
+                s.remove_prefix(1);
+            }
+        }
+    }
+    const uint64_t max_val = UINT64_MAX;
+    const uint64_t cutoff = max_val / static_cast<uint64_t>(base) + 1;
+    bool underscores = false;
+    uint64_t n = 0;
+    for (const char raw : s) {
+        const unsigned char c = static_cast<unsigned char>(raw);
+        uint64_t d = 0;
+        if (c == '_' && base0) {
+            underscores = true;
+            continue;
+        } else if (c >= '0' && c <= '9') {
+            d = c - '0';
+        } else if (lower_ascii(raw) >= 'a' && lower_ascii(raw) <= 'z') {
+            d = static_cast<uint64_t>(lower_ascii(raw) - 'a' + 10);
+        } else {
+            return {};
+        }
+        if (d >= static_cast<uint64_t>(base)) return {};
+        if (n >= cutoff) return {false, max_val, true};
+        n *= static_cast<uint64_t>(base);
+        const uint64_t n1 = n + d;
+        if (n1 < n) return {false, max_val, true};
+        n = n1;
+    }
+    if (underscores && !underscore_ok(s0)) return {};
+    return {true, n, false};
+}
+
+// strconv.ParseInt(s, 0, 64) and flag.go numError: a syntax error leaves 0,
+// a range error returns INT64_MAX or INT64_MIN.
+bool parse_signed(std::string_view text, int64_t &out, std::string &why) {
+    out = 0;
+    if (text.empty()) {
+        why = "parse error";
         return false;
     }
-    const uint64_t max = bits == 64 ? uint64_t(INT64_MAX) : uint64_t((uint64_t{1} << (bits - 1)) - 1);
-    const uint64_t min_abs = max + 1;
-    if ((!neg && *number > max) || (neg && *number > min_abs)) { out = neg ? (bits == 64 ? INT64_MIN : -(int64_t{1} << (bits - 1))) : (bits == 64 ? INT64_MAX : (int64_t{1} << (bits - 1)) - 1); why = "value out of range"; return false; }
-    out = neg ? (*number == min_abs ? (bits == 64 ? INT64_MIN : -static_cast<int64_t>(min_abs)) : -static_cast<int64_t>(*number)) : static_cast<int64_t>(*number);
+    bool neg = false;
+    if (text.front() == '+') {
+        text.remove_prefix(1);
+    } else if (text.front() == '-') {
+        neg = true;
+        text.remove_prefix(1);
+    }
+    const UintParse parsed = parse_uint(text, 0);
+    if (!parsed.ok && !parsed.range) {
+        why = "parse error";
+        return false;
+    }
+    const uint64_t cutoff = uint64_t{1} << 63;
+    if (!neg && parsed.value >= cutoff) {
+        out = INT64_MAX;
+        why = "value out of range";
+        return false;
+    }
+    if (neg && parsed.value > cutoff) {
+        out = INT64_MIN;
+        why = "value out of range";
+        return false;
+    }
+    out = neg ? (parsed.value == cutoff ? INT64_MIN : -static_cast<int64_t>(parsed.value))
+              : static_cast<int64_t>(parsed.value);
     return true;
 }
 
-bool parse_duration(std::string_view text, int64_t &out, std::string &why) {
-    // time.ParseDuration accepts a signed sequence of decimal number+unit terms.
-    if (text.empty()) { why = "time: invalid duration " + go_quote(text); return false; }
-    bool neg = false;
-    if (text.front() == '+' || text.front() == '-') { neg = text.front() == '-'; text.remove_prefix(1); }
-    if (text == "0") { out = 0; return true; }
-    __int128 total = 0;
-    while (!text.empty()) {
-        std::size_t n = 0;
-        bool dot = false;
-        while (n < text.size() && ((text[n] >= '0' && text[n] <= '9') || (!dot && text[n] == '.'))) { dot = dot || text[n] == '.'; ++n; }
-        if (n == 0 || n == text.size()) { why = "time: invalid duration " + go_quote(neg ? "-" + std::string(text) : std::string(text)); return false; }
-        std::string_view number = text.substr(0, n); text.remove_prefix(n);
-        int64_t scale = 0;
-        if (text.starts_with("ns")) scale = 1, text.remove_prefix(2);
-        else if (text.starts_with("us")) scale = 1000, text.remove_prefix(2);
-        else if (text.starts_with("ms")) scale = 1000000, text.remove_prefix(2);
-        else if (text.starts_with("s")) scale = 1000000000, text.remove_prefix(1);
-        else if (text.starts_with("m")) scale = 60000000000LL, text.remove_prefix(1);
-        else if (text.starts_with("h")) scale = 3600000000000LL, text.remove_prefix(1);
-        else { why = "time: unknown unit " + go_quote(std::string(text)) + " in duration " + go_quote(std::string(number) + std::string(text)); return false; }
-        const auto dot_at = number.find('.');
-        uint64_t whole = 0, fraction = 0; bool range = false;
-        if (dot_at != std::string_view::npos) { if (!parse_uint(number.substr(0, dot_at).empty() ? "0" : number.substr(0, dot_at), 10, range) || !parse_uint(number.substr(dot_at + 1).empty() ? "0" : number.substr(dot_at + 1), 10, range)) { why = "time: invalid duration"; return false; } whole = *parse_uint(number.substr(0, dot_at).empty() ? "0" : number.substr(0, dot_at), 10, range); fraction = *parse_uint(number.substr(dot_at + 1).empty() ? "0" : number.substr(dot_at + 1), 10, range); uint64_t divisor = 1; for (std::size_t j = dot_at + 1; j < number.size(); ++j) divisor *= 10; total += __int128(whole) * scale + (__int128(fraction) * scale) / divisor; }
-        else { auto parsed = parse_uint(number, 10, range); if (!parsed) { why = "time: invalid duration"; return false; } total += __int128(*parsed) * scale; }
-        if (total > __int128(INT64_MAX) + neg) { why = "time: invalid duration " + go_quote(std::string(number)); return false; }
+bool leading_int(std::string_view s, uint64_t &x, std::string_view &rem) {
+    x = 0;
+    std::size_t i = 0;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c < '0' || c > '9') break;
+        if (x > (uint64_t{1} << 63) / 10) return false;
+        x = x * 10 + static_cast<uint64_t>(c - '0');
+        if (x > (uint64_t{1} << 63)) return false;
     }
-    out = neg ? -static_cast<int64_t>(total) : static_cast<int64_t>(total); return true;
+    rem = s.substr(i);
+    return true;
+}
+
+void leading_fraction(std::string_view s, uint64_t &x, double &scale, std::string_view &rem) {
+    x = 0;
+    scale = 1;
+    std::size_t i = 0;
+    bool overflow = false;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c < '0' || c > '9') break;
+        if (overflow) continue;
+        if (x > ((uint64_t{1} << 63) - 1) / 10) {
+            overflow = true;
+            continue;
+        }
+        const uint64_t y = x * 10 + static_cast<uint64_t>(c - '0');
+        if (y > (uint64_t{1} << 63)) {
+            overflow = true;
+            continue;
+        }
+        x = y;
+        scale *= 10;
+    }
+    rem = s.substr(i);
+}
+
+bool duration_unit(std::string_view u, uint64_t &ns) {
+    if (u == "ns") { ns = 1; return true; }
+    if (u == "us" || u == "\xc2\xb5s" || u == "\xce\xbcs") { ns = 1000; return true; }
+    if (u == "ms") { ns = 1000000; return true; }
+    if (u == "s") { ns = 1000000000ULL; return true; }
+    if (u == "m") { ns = 60000000000ULL; return true; }
+    if (u == "h") { ns = 3600000000000ULL; return true; }
+    return false;
+}
+
+// time.ParseDuration, returned as an error to flag.go, which maps every
+// ParseDuration error to "parse error" and stores the returned zero value.
+bool parse_duration(std::string_view orig, int64_t &out) {
+    out = 0;
+    std::string_view s = orig;
+    uint64_t d = 0;
+    bool neg = false;
+    if (!s.empty()) {
+        const char c = s[0];
+        if (c == '-' || c == '+') {
+            neg = c == '-';
+            s.remove_prefix(1);
+        }
+    }
+    if (s == "0") return true;
+    if (s.empty()) return false;
+    constexpr uint64_t limit = uint64_t{1} << 63;
+    while (!s.empty()) {
+        if (!(s[0] == '.' || (s[0] >= '0' && s[0] <= '9'))) return false;
+        const std::size_t before_int = s.size();
+        uint64_t v = 0;
+        std::string_view rem;
+        if (!leading_int(s, v, rem)) return false;
+        s = rem;
+        const bool pre = before_int != s.size();
+        uint64_t f = 0;
+        double scale = 1;
+        bool post = false;
+        if (!s.empty() && s[0] == '.') {
+            s.remove_prefix(1);
+            const std::size_t before_frac = s.size();
+            leading_fraction(s, f, scale, rem);
+            s = rem;
+            post = before_frac != s.size();
+        }
+        if (!pre && !post) return false;
+        std::size_t i = 0;
+        for (; i < s.size(); ++i) {
+            const char c = s[i];
+            if (c == '.' || (c >= '0' && c <= '9')) break;
+        }
+        if (i == 0) return false;
+        uint64_t unit = 0;
+        if (!duration_unit(s.substr(0, i), unit)) return false;
+        s.remove_prefix(i);
+        if (v > limit / unit) return false;
+        v *= unit;
+        if (f > 0) {
+            v += static_cast<uint64_t>(static_cast<double>(f) * (static_cast<double>(unit) / scale));
+            if (v > limit) return false;
+        }
+        d += v;
+        if (d > limit) return false;
+    }
+    if (neg) {
+        out = d == limit ? INT64_MIN : -static_cast<int64_t>(d);
+        return true;
+    }
+    if (d > limit - 1) return false;
+    out = static_cast<int64_t>(d);
+    return true;
 }
 
 std::string duration_text(int64_t ns) {
@@ -126,7 +277,7 @@ std::string duration_text(int64_t ns) {
         out = std::to_string(n / 60000000000ULL) + "m" + decimal(n % 60000000000ULL, 1000000000ULL, "s");
     } else if (n >= 1000000000ULL) out = decimal(n, 1000000000ULL, "s");
     else if (n >= 1000000ULL) out = decimal(n, 1000000ULL, "ms");
-    else if (n >= 1000ULL) out = decimal(n, 1000ULL, "us");
+    else if (n >= 1000ULL) out = decimal(n, 1000ULL, "\xc2\xb5s");
     else out = std::to_string(n) + "ns";
     return neg ? "-" + out : out;
 }
@@ -162,7 +313,17 @@ std::pair<std::string, std::string> unquote_usage(const Flag &flag) {
 } // namespace
 
 FlagSet::FlagSet(std::string name, ErrorHandling) : name_(std::move(name)) {}
-void FlagSet::add(std::string name, Type type, std::string value, std::string usage) { flags_.push_back({name, type, usage, value}); values_[std::move(name)] = std::move(value); }
+void FlagSet::add(std::string name, Type type, std::string value, std::string usage) {
+    if (find(name) != nullptr) {
+        // flag.go FlagSet.Var: a redefined flag panics with this message
+        // (f.sprintf prints it to the FlagSet's output before the panic).
+        const std::string message = (name_.empty() ? std::string() : name_ + " ") + "flag redefined: " + name;
+        std::fprintf(stderr, "%s\n", message.c_str());
+        std::abort();
+    }
+    flags_.push_back({name, type, usage, value});
+    values_[std::move(name)] = std::move(value);
+}
 void FlagSet::Bool(std::string n, bool v, std::string u) { add(std::move(n), Type::Bool, v ? "true" : "false", std::move(u)); }
 void FlagSet::String(std::string n, std::string v, std::string u) { add(std::move(n), Type::String, std::move(v), std::move(u)); }
 void FlagSet::Int(std::string n, int v, std::string u) { add(std::move(n), Type::Int, std::to_string(v), std::move(u)); }
@@ -192,32 +353,37 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
         if (flag->type == Type::Bool) {
             if (!supplied) value = "true";
             const auto parsed = parse_bool(value);
-            if (!parsed) return fail("invalid boolean value " + go_quote(value) + " for -" + name + ": parse error", i + 1);
+            if (!parsed) {
+                // boolValue.Set writes the value ParseBool returned, false.
+                values_[name] = "false";
+                return fail("invalid boolean value " + go_quote(value) + " for -" + name + ": parse error", i + 1);
+            }
             values_[name] = *parsed ? "true" : "false"; continue;
         }
         if (!supplied) { if (++i == argv.size()) return fail("flag needs an argument: -" + name, i); value = argv[i]; }
         std::string why; int64_t signed_value = 0;
         if (flag->type == Type::Int || flag->type == Type::Int64) {
-            if (!parse_signed(value, 64, signed_value, why)) {
+            if (!parse_signed(value, signed_value, why)) {
                 values_[name] = std::to_string(signed_value);
                 return fail("invalid value " + go_quote(value) + " for flag -" + name + ": " + why, i + 1);
             }
             values_[name] = std::to_string(signed_value);
         } else if (flag->type == Type::Uint) {
-            bool range = false; const auto number = parse_uint(value, 0, range);
-            if (!number) {
-                values_[name] = range ? std::to_string(UINT64_MAX) : "0";
-                return fail("invalid value " + go_quote(value) + " for flag -" + name + ": " + (range ? "value out of range" : "parse error"), i + 1);
+            const UintParse number = parse_uint(value, 0);
+            if (!number.ok) {
+                values_[name] = std::to_string(number.value);
+                return fail("invalid value " + go_quote(value) + " for flag -" + name + ": " +
+                    (number.range ? "value out of range" : "parse error"), i + 1);
             }
-            values_[name] = std::to_string(*number);
+            values_[name] = std::to_string(number.value);
         } else if (flag->type == Type::Duration) {
             int64_t duration = 0;
-            if (!parse_duration(value, duration, why)) {
-                // time.Duration.Set writes the parsed zero value before
-                // flag.Value.Set returns its error; flag.go maps that error.
+            if (!parse_duration(value, duration)) {
+                // time.ParseDuration returns the zero Duration with its
+                // error, durationValue.Set stores it, and flag.go maps every
+                // ParseDuration error to "parse error".
                 values_[name] = duration_text(duration);
-                return fail("invalid value " + go_quote(value) + " for flag -" + name + ": " +
-                    (why == "value out of range" ? "value out of range" : "parse error"), i + 1);
+                return fail("invalid value " + go_quote(value) + " for flag -" + name + ": parse error", i + 1);
             }
             values_[name] = duration_text(duration);
         } else if (flag->type == Type::StringList) {
@@ -229,9 +395,9 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
     return true;
 }
 std::string FlagSet::StringValue(std::string_view n) const { auto it=values_.find(std::string(n)); return it==values_.end()?"":it->second; }
-int64_t FlagSet::Int64Value(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end()) return fallback; int64_t v; std::string why; return parse_signed(it->second,64,v,why)?v:fallback; }
-uint64_t FlagSet::UintValue(std::string_view n, uint64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; bool range; auto v=parse_uint(it->second,10,range);return v?*v:fallback; }
-int64_t FlagSet::DurationValue(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; int64_t v; std::string why; return parse_duration(it->second,v,why)?v:fallback; }
+int64_t FlagSet::Int64Value(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end()) return fallback; int64_t v; std::string why; return parse_signed(it->second,v,why)?v:fallback; }
+uint64_t FlagSet::UintValue(std::string_view n, uint64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; auto v=parse_uint(it->second,10);return v.ok?v.value:fallback; }
+int64_t FlagSet::DurationValue(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; int64_t v; return parse_duration(it->second,v)?v:fallback; }
 bool FlagSet::BoolValue(std::string_view n, bool fallback) const { auto v=parse_bool(StringValue(n));return v?*v:fallback; }
 std::vector<std::string> FlagSet::StringListValue(std::string_view n) const { auto it = list_values_.find(std::string(n)); return it == list_values_.end() ? std::vector<std::string>{} : it->second; }
 std::string FlagSet::PrintDefaults() const {
