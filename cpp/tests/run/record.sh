@@ -4,9 +4,12 @@ set -euo pipefail
 root=$(git -C "$(dirname "$0")/../../.." rev-parse --show-toplevel)
 overlay="$root/cpp/tests/run/record-overlay.json"
 
-GO111MODULE=on go test -tags recorder -overlay "$overlay" ./internal/engine -run TestRunGoRecorder -v
-
 : "${OVERLAYFS_PIPELINE_SCRATCH:?set OVERLAYFS_PIPELINE_SCRATCH}"
+mkdir -p "$root/cpp/tests/goldens"
+cd "$root"
+ISOLATION_GO_GOLDEN="$root/cpp/tests/goldens/isolation_go.json" \
+ISOLATION_GO_ERRORS="$root/cpp/tests/goldens/isolation_go_errors.json" \
+GO111MODULE=on go test -tags recorder -overlay "$overlay" ./internal/engine -run 'Test(RunGoRecorder|IsolationGoRecorder)' -v
 work="$OVERLAYFS_PIPELINE_SCRATCH/overlayfs-pipeline/run-recorder"
 rm -rf "$work"
 mkdir -p "$work"

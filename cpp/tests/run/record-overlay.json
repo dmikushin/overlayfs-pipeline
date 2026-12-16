@@ -1,1 +1,1 @@
-{"Replace":{"internal/engine/run_go_recorder_test.go":"cpp/tests/run_go_recorder_test.go"}}
+{"Replace":{"internal/engine/run_go_recorder_test.go":"cpp/tests/run_go_recorder_test.go","internal/engine/isolation_go_recorder_test.go":"cpp/tests/isolation_go_recorder_test.go"}}

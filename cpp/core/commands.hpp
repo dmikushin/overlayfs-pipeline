@@ -84,6 +84,9 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    int checkpoint_depth = 0;
+    int maintenance_every = 0;
+    int maintenance_min_interval_seconds = 0;
     /// readonly_plugin_timeout_seconds (0: Go's 10-second default).
     int64_t readonly_plugin_timeout_seconds = 0;
     int maintenance_interval_seconds = 0;
@@ -117,6 +120,8 @@ std::optional<std::string> state_format_error(const EngineConfig &cfg, int *foun
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+/// Config.isolation() serialized exactly as the mount worker receives it for an operator run.
+std::string run_isolation_json(const EngineConfig &cfg);
 /// Convert the validated config decoder's document into request-command fields.
 EngineConfig engine_config(const ControlConfig &source);
 
@@ -139,6 +144,7 @@ int run_generation(const EngineConfig &cfg, const std::vector<std::string> &posi
 /// dispatch_main's one logging pipeline, used by operator bodies.
 void command_failure(std::string_view message, int code);
 void command_record(std::string_view message, const std::vector<Attr> &attrs);
+void command_record(std::string_view level, std::string_view message, const std::vector<Attr> &attrs);
 
 /// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
 /// fillReserve does. A full filesystem leaves the pool short.

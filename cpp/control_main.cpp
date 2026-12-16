@@ -47,6 +47,22 @@ std::string need(int &i, int argc, char **argv, const char *flag) {
 } // namespace
 
 int main(int argc, char **argv) {
+    // daemon.go installs its SIGTERM/SIGINT context before parsing and
+    // loading. The control server owns the eventual self-pipe handler, but
+    // blocking both signals here closes the exec-to-serve race: serve() can
+    // install its handler and consume a pending stop rather than dying first.
+    sigset_t start_signals {};
+    sigemptyset(&start_signals);
+    sigaddset(&start_signals, SIGTERM);
+    sigaddset(&start_signals, SIGINT);
+    // --control is a flag, not necessarily argv[1]: daemon.go creates the
+    // cancellation context before parsing every daemon invocation shape.
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--control") {
+            ::sigprocmask(SIG_BLOCK, &start_signals, nullptr);
+            break;
+        }
+    }
     if (argc >= 2) {
         const std::string mode = argv[1];
         if (mode == "-version" || mode == "--version" || mode == "version") {
@@ -54,6 +70,13 @@ int main(int argc, char **argv) {
                         ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0).c_str(), WS_RELEASE_DATE,
                         ws::kStateFormatVersion, ws::testhooks_built() ? "on" : "off");
             return 0;
+        }
+        if (mode == "handover") {
+            // checkRelease executes this probe against the release that a
+            // daemon will exec. The operator-side pid scan is dispatched by
+            // workspace; this is the daemon binary's compatibility marker.
+            std::fprintf(stderr, "usage: workspaced handover PREFIX (absolute; the daemons run PREFIX/current/workspaced)\n");
+            return 2;
         }
         if (mode == "serve") {
             // Main's FlagSet parses serve before loading config, logging and
@@ -130,7 +153,7 @@ int main(int argc, char **argv) {
             auto format = ws::read_state_format(layout);
             if (!format || *format > ws::kStateFormatVersion) {
                 const std::string error = format ? "state format " + std::to_string(*format) +
-                                                       " is not supported by this release (" + ws::release_id(WS_RELEASE_COMMIT) +
+                                                       " is not supported by this release (" + ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
                                                        " reads format " + std::to_string(ws::kStateFormatVersion) +
                                                        " and migrates older ones at the daemon's start): activate a release that supports format " +
                                                        std::to_string(*format) :
@@ -227,15 +250,47 @@ int main(int argc, char **argv) {
             return ws::check_quota_mount_main(args);
         }
         if (mode == "pause" || mode == "resume" || mode == "generation" || mode == "project" ||
-            mode == "check-state" || mode == "journal-points" || mode == "init" || !mode.starts_with('-')) {
+            mode == "check-state" || mode == "journal-points" || mode == "init" ||
+            (mode != "daemon" && !mode.starts_with('-'))) {
             // Go main's FlagSet default prints Main's usage for an unknown
             // command before it can be mistaken for a control-server option.
+            // daemon is not one of them: main.go:441 runs it through daemon(),
+            // which the control server below serves (main.go:304 admits it in
+            // the FlagSet switch), and a Go handover execs the successor with
+            // the predecessor's own argv, `daemon -config FILE`.
             return ws::commands::dispatch_main(argc, argv);
         }
     }
     ws::control::ServerOptions options;
     options.stub_path = argc > 0 ? argv[0] : "";
-    for (int i = 1; i < argc; ++i) {
+    for (int i = 0; i < argc; ++i) {
+        options.argv.emplace_back(argv[i] == nullptr ? "" : argv[i]);
+    }
+    const bool daemon = argc >= 2 && std::string(argv[1]) == "daemon";
+    int option_start = daemon ? 2 : 1;
+    std::string daemon_config;
+    if (daemon) {
+        // main.go's serviceUmask for daemon (main.go:249-255), before anything
+        // the daemon creates.
+        (void)::umask(0027);
+        for (int i = option_start; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if ((arg == "-config" || arg == "--config") && i + 1 < argc) {
+                daemon_config = argv[++i];
+            } else if (arg.starts_with("-config=") || arg.starts_with("--config=")) {
+                daemon_config = arg.substr(arg.find('=') + 1);
+            }
+        }
+        auto cfg = ws::commands::load_serving_config(daemon_config);
+        if (!cfg || !cfg->error.empty()) {
+            std::fputs(ws::commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
+            return 1;
+        }
+        options.socket_path = cfg->control;
+        options.config_path = daemon_config;
+        return ws::control::serve(options);
+    }
+    for (int i = option_start; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--control") {
             options.socket_path = need(i, argc, argv, "--control");
