@@ -673,7 +673,7 @@ bool folder_path_ok(std::string_view path) {
     return true;
 }
 
-std::string folder_paths(const std::vector<std::string> &args) {
+std::string folder_paths_impl(const std::vector<std::string> &args) {
     if (args.size() > 64) {
         return "at most 64 paths, got " + std::to_string(args.size());
     }
@@ -757,6 +757,10 @@ std::string json_string_array(const json::Value &value, const char *field, std::
 }
 
 } // namespace
+
+std::string folder_paths(const std::vector<std::string> &args) {
+    return folder_paths_impl(args);
+}
 
 std::string go_quote(std::string_view text) {
     std::string out = "\"";

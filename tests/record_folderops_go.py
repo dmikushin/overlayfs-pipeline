@@ -50,10 +50,14 @@ def main() -> int:
         "release-wrong-owner": ["-op", "release", "-id", "foreign"],
         "recover-empty": ["-op", "recover"],
         "recover-peer-refused": ["-op", "recover", "-id", "peer"],
+        "undelete-missing-id": ["-op", "undelete"],
+        "undelete-bad-path": ["-op", "undelete", "-id", "missing", "/absolute"],
+        "undelete-missing": ["-op", "undelete", "-id", "missing"],
+        "undelete-wrong-owner": ["-op", "undelete", "-id", "foreign"],
     }
     lines = []
     for name, command in cases.items():
-        case_env = env | ({"BUILD_SNAPSHOTTER_PEER_PID": str(os.getpid()), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid() + 2)} if name in {"release-wrong-owner", "recover-peer-refused"} else {})
+        case_env = env | ({"BUILD_SNAPSHOTTER_PEER_PID": str(os.getpid()), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid() + 2)} if name in {"release-wrong-owner", "recover-peer-refused", "undelete-wrong-owner"} else {})
         result = subprocess.run([str(binary), "folder", "-config", str(config), *command], cwd=repo, env=case_env, text=True, capture_output=True)
         lines.append(f"[{name}]\nexit={result.returncode}\nstdout={result.stdout!r}\nstderr={clean(result.stderr)!r}\n")
     args.golden.write_text("\n".join(lines))

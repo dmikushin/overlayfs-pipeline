@@ -4169,12 +4169,12 @@ int request_main(int argc, char **argv) {
     } else if (command == "folder") {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
-        if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() ||
-            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create" && op->second != "release" && op->second != "recover")) {
+        if (!folder.error.empty() || (op != folder.values.end() && op->second != "undelete" && !folder.positional.empty()) || op == folder.values.end() ||
+            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create" && op->second != "release" && op->second != "recover" && op->second != "undelete")) {
             code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
         } else {
             const auto id = folder.values.find("id");
-            if ((op->second == "status" || op->second == "lease" || op->second == "unlease") &&
+            if ((op->second == "status" || op->second == "lease" || op->second == "unlease" || op->second == "undelete") &&
                 (id == folder.values.end() || id->second.empty())) {
                 code = command_usage_error("folder", "folder -op " + op->second + " needs -id");
             } else if (op->second == "lease" &&
@@ -4229,6 +4229,27 @@ int request_main(int argc, char **argv) {
                                     code = 0;
                                 }
                             }
+                        }
+                    }
+                }
+            } else if (op->second == "undelete") {
+                const std::string path_error = control::folder_paths(folder.positional);
+                if (!path_error.empty()) {
+                    code = command_usage_error("folder", "folder undelete: " + path_error);
+                } else {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
+                    if (!held) code = fail_with("folder: " + held.error().text);
+                    else {
+                        auto record = load_folder_record(layout, id->second);
+                        if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
+                        else if (!record) code = fail_with("folder: " + record.error().text);
+                        else {
+                            const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
+                                std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
+                            if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
+                                code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            } else code = fail_with("folder undelete not implemented");
                         }
                     }
                 }

@@ -95,12 +95,17 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
         {"release-wrong-owner", {"-op", "release", "-id", "foreign"}},
         {"recover-empty", {"-op", "recover"}},
         {"recover-peer-refused", {"-op", "recover", "-id", "peer"}},
+        {"undelete-missing-id", {"-op", "undelete"}},
+        {"undelete-bad-path", {"-op", "undelete", "-id", "missing", "/absolute"}},
+        {"undelete-missing", {"-op", "undelete", "-id", "missing"}},
+        {"undelete-wrong-owner", {"-op", "undelete", "-id", "foreign"}},
     };
     const std::string create_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-create-refusals.golden");
     const std::string release_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-release-refusals.golden");
     const std::string recover_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-recover-refusals.golden");
+    const std::string undelete_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-undelete-refusals.golden");
     for (const auto &[name, command] : cases) {
-        const std::string &want = name.starts_with("release-") ? release_want : name.starts_with("recover-") ? recover_want : create_want;
+        const std::string &want = name.starts_with("release-") ? release_want : name.starts_with("recover-") ? recover_want : name.starts_with("undelete-") ? undelete_want : create_want;
         ws::test::TempDir dir;
         const Result run = folder_refusal(dir, command);
         const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
@@ -120,6 +125,9 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
                                    name == "create-exists" ? "folder leased exists" :
                                    name == "release-wrong-owner" ? "folder foreign belongs to uid " + std::to_string(::geteuid() + 1) + ", not to the caller (uid " + std::to_string(::geteuid() + 2) + ")" :
                                    name == "recover-peer-refused" ? "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick" :
+                                   name == "undelete-missing-id" ? "folder -op undelete needs -id" :
+                                   name == "undelete-bad-path" ? "folder undelete: path \\\"/absolute\\\" must be relative and must not start with '-'" :
+                                   name == "undelete-wrong-owner" ? "folder foreign belongs to uid " + std::to_string(::geteuid() + 1) + ", not to the caller (uid " + std::to_string(::geteuid() + 2) + ")" :
                                    "folder missing does not exist";
         EXPECT_NE(want.find("[" + name + "]"), std::string::npos) << name;
         if (name != "recover-empty") {
