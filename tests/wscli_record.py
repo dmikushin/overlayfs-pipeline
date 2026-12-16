@@ -270,6 +270,53 @@ CASES = [
     ("agent-undelete-paths", ["agent", "undelete", "a.txt", "dir/b.txt"]),
     ("agent-undelete-dash", ["agent", "undelete", "--", "-x"]),
     ("agent-connect-missing", ["agent", "status"]),
+    # `workspace rm` (internal/engine/workspace_rm.go): flag parsing anywhere,
+    # name rule and usage refusals, record lookup and uid check, unit state and
+    # the systemctl show/reset-failed calls, folder lease and cleanliness
+    # refusals from the last shadow, --discard, release calls and the record's
+    # removal.
+    ("rm-noargs", ["rm"]),
+    ("rm-two", ["rm", "c1", "c2"]),
+    ("rm-discard-only", ["rm", "--discard"]),
+    ("rm-unknown-flag", ["rm", "--force", "c1"]),
+    ("rm-dashdash", ["rm", "--", "c1"]),
+    ("rm-dash-word", ["rm", "-"]),
+    ("rm-bad-name", ["rm", "Bad"]),
+    ("rm-name-49", ["rm", "a" * 49]),
+    ("rm-name-48", ["rm", "a" * 48]),
+    ("rm-absent", ["rm", "vola"]),
+    ("rm-other-uid", ["rm", "c1"]),
+    ("rm-record-invalid", ["rm", "c1"]),
+    ("rm-state-blocked", ["rm", "c1"]),
+    ("rm-unit-active", ["rm", "c1"]),
+    ("rm-unit-activating", ["rm", "c1"]),
+    ("rm-unit-deactivating", ["rm", "c1"]),
+    ("rm-unit-reloading", ["rm", "c1"]),
+    ("rm-unit-failed", ["rm", "c1"]),
+    ("rm-unit-error", ["rm", "c1"]),
+    ("rm-unit-noactive", ["rm", "c1"]),
+    ("rm-unit-unknown", ["rm", "c1"]),
+    ("rm-no-systemctl", ["rm", "c1"]),
+    ("rm-leased", ["rm", "c1"]),
+    ("rm-lease-dead", ["rm", "c1"]),
+    ("rm-dirty", ["rm", "c1"]),
+    ("rm-git-work", ["rm", "c1"]),
+    ("rm-ignored-work", ["rm", "c1"]),
+    ("rm-noshadow", ["rm", "c1"]),
+    ("rm-shadow-null", ["rm", "c1"]),
+    ("rm-folder-absent", ["rm", "c1"]),
+    ("rm-multi-dirty", ["rm", "c1"]),
+    ("rm-folder-ls-fails", ["rm", "c1"]),
+    ("rm-folder-bad-json", ["rm", "c1"]),
+    ("rm-folder-shadow-bad-type", ["rm", "c1"]),
+    ("rm-folder-git-work-elem", ["rm", "c1"]),
+    ("rm-discard", ["rm", "--discard", "c1"]),
+    ("rm-discard-after", ["rm", "c1", "--discard"]),
+    ("rm-discard-single-dash", ["rm", "-discard", "c1"]),
+    ("rm-remove", ["rm", "c1"]),
+    ("rm-remove-two-folders", ["rm", "c1"]),
+    ("rm-release-fails", ["rm", "c1"]),
+    ("rm-release-refused", ["rm", "c1"]),
 ]
 
 
@@ -305,6 +352,9 @@ while read -r u st; do
 done < "$units_file"
 case $state in
 active) printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+activating) printf 'ActiveState=activating\\nSubState=start\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+deactivating) printf 'ActiveState=deactivating\\nSubState=stop\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+reloading) printf 'ActiveState=reloading\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
 failed) printf 'ActiveState=failed\\nSubState=dead\\nMainPID=0\\nResult=exit-code\\nExecMainStatus=1\\nLoadState=loaded\\n' ;;
 inactive) printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
 partial) printf 'ActiveState=active\\nLoadState=loaded\\n' ;;
@@ -317,20 +367,24 @@ esac
 """
 
 
+def install_systemctl(case_root, units):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    units_path = os.path.join(bin_dir, "systemctl.units")
+    log_path = os.path.join(bin_dir, "systemctl.log")
+    with open(units_path, "w", encoding="utf-8") as stream:
+        for unit, state in units:
+            stream.write(unit + " " + state + "\n")
+    script = SYSTEMCTL_FIXTURE.replace("@UNITS@", shlex.quote(units_path)).replace("@LOG@", shlex.quote(log_path))
+    script_path = os.path.join(bin_dir, "systemctl")
+    with open(script_path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(script_path, 0o755)
+
+
 def logs_setup(units=(), records=(), log=None, log_name="c1", extra=None):
     def setup(case_root, root, repo):
-        bin_dir = os.path.join(case_root, "bin")
-        os.makedirs(bin_dir, exist_ok=True)
-        units_path = os.path.join(bin_dir, "systemctl.units")
-        log_path = os.path.join(bin_dir, "systemctl.log")
-        with open(units_path, "w", encoding="utf-8") as stream:
-            for unit, state in units:
-                stream.write(unit + " " + state + "\n")
-        script = SYSTEMCTL_FIXTURE.replace("@UNITS@", shlex.quote(units_path)).replace("@LOG@", shlex.quote(log_path))
-        script_path = os.path.join(bin_dir, "systemctl")
-        with open(script_path, "w", encoding="utf-8") as stream:
-            stream.write(script)
-        os.chmod(script_path, 0o755)
+        install_systemctl(case_root, units)
         for name, uid, unit in records:
             write_workspace_record(case_root, name, [], uid=uid, unit=unit)
         if log is not None:
@@ -341,6 +395,48 @@ def logs_setup(units=(), records=(), log=None, log_name="c1", extra=None):
         if extra is not None:
             extra(case_root)
     return setup
+
+
+def rm_attachment(git="p", folder="folder-1", target="/work"):
+    return {"git": git, "target": target, "folder": folder}
+
+
+def write_rm_record(case_root, name, attachments, uid=None, unit=None):
+    write_workspace_record(case_root, name, attachments, uid=uid, unit=unit)
+
+
+def rm_setup(units=(), records=(), extra=None):
+    def setup(case_root, root, repo):
+        install_systemctl(case_root, units)
+        for name, attachments, uid, unit in records:
+            write_rm_record(case_root, name, attachments, uid=uid, unit=unit)
+        if extra is not None:
+            extra(case_root)
+    return setup
+
+
+_MISSING = object()
+
+
+def rm_folder(fid, project="p", shadow=_MISSING, lease=None):
+    entry = {"id": fid, "mount": "/mnt", "project": project}
+    if shadow is not _MISSING:
+        entry["shadow"] = shadow
+    if lease is not None:
+        entry["lease"] = lease
+    return entry
+
+
+def rm_folders(*entries):
+    return json.dumps({"folders": list(entries)})
+
+
+def rm_ls(reply="{\"folders\":[]}"):
+    return {"argv": ["folder", "-op", "ls", "-json"], "stdout": reply}
+
+
+def rm_release(folder, **rule):
+    return {"argv": ["folder", "-op", "release", "-id", folder], **rule}
 
 
 def make_dir(case_root, name):
@@ -675,6 +771,172 @@ CASE_CONFIG = {
          "folder_head": ["2222222222222222222222222222222222222222"]}]},
     "agent-explain-bad-rev": {"cwd": "repo"},
     "agent-connect-missing": {"env": {"BUILD_SNAPSHOTTER_AGENT": "ROOT/no-agent.sock"}},
+    # `workspace rm` cases: the trimmed systemctl stand-in, a record with
+    # attachments, and scripted folder ls/release replies.
+    "rm-other-uid": {"setup": rm_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", [rm_attachment()], os.getuid() + 1, None)])},
+    "rm-record-invalid": {"setup": rm_setup(
+        records=[("c1", [], None, None)],
+        extra=lambda case_root: open(
+            os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "c1.json"), "w").write(
+                "{\"uid\":\"x\"}"))},
+    "rm-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
+    "rm-unit-active": {"setup": rm_setup(
+        units=[("overlayfs-workspace-c1.service", "active")],
+        records=[("c1", [rm_attachment()], None, None)])},
+    "rm-unit-activating": {"setup": rm_setup(
+        units=[("overlayfs-workspace-c1.service", "activating")],
+        records=[("c1", [rm_attachment()], None, None)])},
+    "rm-unit-deactivating": {"setup": rm_setup(
+        units=[("overlayfs-workspace-c1.service", "deactivating")],
+        records=[("c1", [rm_attachment()], None, None)])},
+    "rm-unit-reloading": {"setup": rm_setup(
+        units=[("overlayfs-workspace-c1.service", "reloading")],
+        records=[("c1", [rm_attachment()], None, None)])},
+    "rm-unit-failed": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "failed")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True}))),
+                   rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-unit-error": {"setup": rm_setup(
+        units=[("overlayfs-workspace-c1.service", "error")],
+        records=[("c1", [rm_attachment()], None, None)])},
+    "rm-unit-noactive": {"setup": rm_setup(
+        units=[("overlayfs-workspace-c1.service", "noactive")],
+        records=[("c1", [rm_attachment()], None, None)])},
+    "rm-unit-unknown": {
+        "setup": rm_setup(units=[], records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True}))),
+                   rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-no-systemctl": {
+        "env": {"PATH": "ROOT/tmp"},
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)])},
+    "rm-leased": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True},
+                                             lease={"pid": 4242, "live": True})))]},
+    "rm-lease-dead": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True},
+                                             lease={"pid": 4242, "live": False}))),
+                   rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-dirty": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": False})))]},
+    "rm-git-work": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder(
+            "folder-1",
+            shadow={"clean": True, "git_work": ["stash@{0}", "staged", "branch-a", "branch-b", "branch-c",
+                                                "branch-d"]})))]},
+    "rm-ignored-work": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder(
+            "folder-1",
+            shadow={"clean": True, "ignored_work": ["build/out.o", "build/a", "build/b", "build/c", "build/d",
+                                                    "build/e"]})))]},
+    "rm-noshadow": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1")))]},
+    "rm-shadow-null": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None)))]},
+    "rm-folder-absent": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls('{"folders":[]}')]},
+    "rm-multi-dirty": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment("p", "folder-1"), rm_attachment("q", "folder-2")], None, None)]),
+        "script": [rm_ls(rm_folders(
+            rm_folder("folder-2", shadow={"clean": False}),
+            rm_folder("folder-1")))]},
+    "rm-folder-ls-fails": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [{"argv": ["folder", "-op", "ls", "-json"], "exit": 1, "stdout": "boom\n"}]},
+    "rm-folder-bad-json": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [{"argv": ["folder", "-op", "ls", "-json"], "stdout": "{"}]},
+    "rm-folder-shadow-bad-type": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow="bad")))]},
+    "rm-folder-git-work-elem": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1",
+                                            shadow={"clean": True, "git_work": [1]})))]},
+    "rm-discard": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": False}))),
+                   rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-discard-after": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": False}))),
+                   rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-discard-single-dash": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": False}))),
+                   rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-remove": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True}))),
+                   rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-remove-two-folders": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment("p", "folder-1"), rm_attachment("q", "folder-2")], None, None)]),
+        "script": [rm_ls(rm_folders(
+            rm_folder("folder-2", project="q", shadow={"clean": True}),
+            rm_folder("folder-1", shadow={"clean": True}))),
+            rm_release("folder-1", stdout="released folder-1\n"),
+            rm_release("folder-2", stdout="released folder-2\n")]},
+    "rm-release-fails": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True}))),
+                   rm_release("folder-1", exit=1, stdout="boom\n")]},
+    "rm-release-refused": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True}))),
+                   rm_release("folder-1", exit=2, error="busy", request="r2")]},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -843,8 +1105,9 @@ def run_case(program, cpp, name, args, root, repo, env):
         agent_listener.bind(agent_path)
         agent_listener.listen(8)
     local_case = (name.startswith("git-") or name.startswith("overlay-") or
-                  name.startswith("logs-") or agent_case)
+                  name.startswith("logs-") or name.startswith("rm-") or agent_case)
     logs_case = name.startswith("logs-")
+    systemctl_case = name.startswith("logs-") or name.startswith("rm-")
     config = CASE_CONFIG.get(name, {})
     case_root = os.path.join(root, "cases", name)
     os.makedirs(case_root, exist_ok=True)
@@ -856,7 +1119,7 @@ def run_case(program, cpp, name, args, root, repo, env):
         execution_env.update({"TMPDIR": os.path.join(case_root, "tmp"),
                               "XDG_STATE_HOME": os.path.join(case_root, "state"),
                               "XDG_RUNTIME_DIR": os.path.join(case_root, "run")})
-    if logs_case:
+    if systemctl_case:
         execution_env["PATH"] = os.path.join(case_root, "bin") + os.pathsep + execution_env["PATH"]
     for key, value in config.get("env", {}).items():
         if value is None:
@@ -955,7 +1218,7 @@ def run_case(program, cpp, name, args, root, repo, env):
                     observed["head_file"] = stream.read().decode("utf-8", errors="surrogateescape")
             else:
                 observed["head_file"] = None
-        if logs_case:
+        if systemctl_case:
             call_log = os.path.join(case_root, "bin", "systemctl.log")
             text = ""
             if os.path.exists(call_log):

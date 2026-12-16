@@ -20,6 +20,7 @@
 #include "core/workspace_record.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -388,9 +389,28 @@ ServiceResult workspace_service(const std::vector<std::string> &args) {
     return result;
 }
 
+// workspaceFolderLease (workspace.go): the `lease` field of a folder view
+// (leaseView, folder_lease.go, prints the holder's pid and whether it is live).
+struct FolderLease {
+    int64_t pid = 0;
+    bool live = false;
+};
+
+// workspaceFolderShadow (workspace.go): the folder's last shadow, from which
+// `rm` reads whether the upper holds work.
+struct FolderShadow {
+    bool clean = false;
+    std::vector<std::string> git_work;
+    std::vector<std::string> ignored_work;
+};
+
 struct FolderView {
     std::string id;
     std::string project;
+    bool has_lease = false;
+    FolderLease lease;
+    bool has_shadow = false;
+    FolderShadow shadow;
 };
 
 struct FoldersResult {
@@ -412,6 +432,41 @@ std::string json_type_name(const ws::json::Value &value) {
         return "value";
     }
     return "value";
+}
+
+bool json_number_fits_int64(const ws::json::Value &value) {
+    if (value.kind() != ws::json::Value::Kind::Int) {
+        return false;
+    }
+    const std::string &text = value.number_text();
+    if (text.empty()) {
+        return false;
+    }
+    errno = 0;
+    char *end = nullptr;
+    (void)std::strtoll(text.c_str(), &end, 10);
+    return errno == 0 && end != nullptr && *end == '\0';
+}
+
+std::string json_unmarshal_kind(const ws::json::Value &value) {
+    switch (value.kind()) {
+    case ws::json::Value::Kind::Null:
+        return "null";
+    case ws::json::Value::Kind::Bool:
+        return "bool";
+    case ws::json::Value::Kind::Int:
+        if (json_number_fits_int64(value)) {
+            return "number";
+        }
+        return "number " + value.number_text();
+    case ws::json::Value::Kind::String:
+        return "string";
+    case ws::json::Value::Kind::Array:
+        return "array";
+    case ws::json::Value::Kind::Object:
+        return "object";
+    }
+    return "null";
 }
 
 FoldersResult workspace_folders() {
@@ -440,7 +495,9 @@ FoldersResult workspace_folders() {
         result.failure = Failure{"json: cannot unmarshal " + json_type_name(*list) + " into Go struct field .folders of type []*engine.workspaceFolderView", 1};
         return result;
     }
-    for (const ws::json::Value &item : list->array()) {
+    const std::vector<ws::json::Value> &items = list->array();
+    for (std::size_t index = 0; index < items.size(); ++index) {
+        const ws::json::Value &item = items[index];
         if (item.is_null()) {
             continue;
         }
@@ -460,7 +517,77 @@ FoldersResult workspace_folders() {
             }
             *target = value->str();
         }
-        result.folders[view.id] = view;
+        // The lease and shadow Go's workspaceFolderView carries: both are
+        // pointers, so null or absent stay nil and only a non-null object is
+        // read.
+        const auto field_error = [&](const ws::json::Value &value, const std::string &field,
+                                     std::string_view type) {
+            return Failure{"json: cannot unmarshal " + json_unmarshal_kind(value) + " into Go struct field .folders." +
+                               std::to_string(index) + field + " of type " + std::string(type),
+                           1};
+        };
+        if (const ws::json::Value *lease = item.field("lease"); lease != nullptr && !lease->is_null()) {
+            if (!lease->is_object()) {
+                result.failure = field_error(*lease, ".lease", "engine.workspaceFolderLease");
+                return result;
+            }
+            view.has_lease = true;
+            if (const ws::json::Value *pid = lease->field("pid"); pid != nullptr && !pid->is_null()) {
+                if (!json_number_fits_int64(*pid)) {
+                    result.failure = field_error(*pid, ".lease.pid", "int");
+                    return result;
+                }
+                view.lease.pid = pid->integer();
+            }
+            if (const ws::json::Value *live = lease->field("live"); live != nullptr && !live->is_null()) {
+                if (live->kind() != ws::json::Value::Kind::Bool) {
+                    result.failure = field_error(*live, ".lease.live", "bool");
+                    return result;
+                }
+                view.lease.live = live->boolean();
+            }
+        }
+        if (const ws::json::Value *shadow = item.field("shadow"); shadow != nullptr && !shadow->is_null()) {
+            if (!shadow->is_object()) {
+                result.failure = field_error(*shadow, ".shadow", "engine.workspaceFolderShadow");
+                return result;
+            }
+            view.has_shadow = true;
+            if (const ws::json::Value *clean = shadow->field("clean"); clean != nullptr && !clean->is_null()) {
+                if (clean->kind() != ws::json::Value::Kind::Bool) {
+                    result.failure = field_error(*clean, ".shadow.clean", "bool");
+                    return result;
+                }
+                view.shadow.clean = clean->boolean();
+            }
+            for (const auto &[key, target] : {std::pair{"git_work", &view.shadow.git_work},
+                                              std::pair{"ignored_work", &view.shadow.ignored_work}}) {
+                const ws::json::Value *list_value = shadow->field(key);
+                if (list_value == nullptr || list_value->is_null()) {
+                    continue;
+                }
+                if (!list_value->is_array()) {
+                    result.failure = field_error(*list_value, std::string(".shadow.") + key, "[]string");
+                    return result;
+                }
+                std::vector<std::string> values;
+                for (std::size_t element = 0; element < list_value->array().size(); ++element) {
+                    const ws::json::Value &item_value = list_value->array()[element];
+                    if (item_value.kind() != ws::json::Value::Kind::String) {
+                        // Go's decoder names the slice element path without the
+                        // "Go struct field" prefix (measured on Go 1.27).
+                        result.failure = Failure{"json: cannot unmarshal " + json_unmarshal_kind(item_value) +
+                                                     " into .folders." + std::to_string(index) + ".shadow." + key +
+                                                     "." + std::to_string(element) + " of type string",
+                                                 1};
+                        return result;
+                    }
+                    values.push_back(item_value.str());
+                }
+                *target = std::move(values);
+            }
+        }
+        result.folders[view.id] = std::move(view);
     }
     return result;
 }
@@ -1464,18 +1591,19 @@ std::vector<std::string> workspace_user_tool_env() {
     return env;
 }
 
-struct UnitShowResult {
-    std::map<std::string, std::string> fields;
+struct SystemctlResult {
+    std::string out;
+    int code = -1;
     std::string error;
 };
 
-// workspaceUnitShow (workspace_unit.go): systemctl --user show, its stdout and
-// stderr combined, fields from "key=value" lines.
-UnitShowResult workspace_unit_show(const std::string &unit) {
-    UnitShowResult result;
-    const std::vector<std::string> args{"--user", "show", "-p",
-                                        "ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState", unit};
-    auto spawned = ws::sysx::spawn_piped_session_env("systemctl", args, workspace_user_tool_env(), "/", true);
+// workspaceSystemctl (workspace_unit.go): `systemctl --user ARGS` for the
+// caller, stdout and stderr combined, and the exit status.
+SystemctlResult workspace_systemctl(const std::vector<std::string> &args) {
+    SystemctlResult result;
+    std::vector<std::string> full{"--user"};
+    full.insert(full.end(), args.begin(), args.end());
+    auto spawned = ws::sysx::spawn_piped_session_env("systemctl", full, workspace_user_tool_env(), "/", true);
     if (!spawned) {
         const int err = spawned.error();
         if (err == ENOENT) {
@@ -1487,11 +1615,29 @@ UnitShowResult workspace_unit_show(const std::string &unit) {
     }
     ovl::sys::Spawned child = std::move(*spawned);
     child.stdin_write.reset();
-    std::string out;
-    std::thread out_reader([&] { out = read_fd_all(child.stdout_read.as_raw_fd()); });
+    std::thread out_reader([&] { result.out = read_fd_all(child.stdout_read.as_raw_fd()); });
     out_reader.join();
     const auto waited = ovl::sys::wait(child.pid);
-    const int code = waited ? *waited : -1;
+    result.code = waited ? *waited : -1;
+    return result;
+}
+
+struct UnitShowResult {
+    std::map<std::string, std::string> fields;
+    std::string error;
+};
+
+// workspaceUnitShow (workspace_unit.go): systemctl --user show, its stdout and
+// stderr combined, fields from "key=value" lines.
+UnitShowResult workspace_unit_show(const std::string &unit) {
+    UnitShowResult result;
+    const SystemctlResult run = workspace_systemctl(
+        {"show", "-p", "ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState", unit});
+    if (!run.error.empty()) {
+        result.error = run.error;
+        return result;
+    }
+    const std::string &out = run.out;
     for (std::size_t at = 0; at <= out.size();) {
         const std::size_t nl = out.find('\n', at);
         const std::string_view line(out.data() + at, (nl == std::string::npos ? out.size() : nl) - at);
@@ -1508,8 +1654,8 @@ UnitShowResult workspace_unit_show(const std::string &unit) {
         const auto it = result.fields.find(key);
         return it == result.fields.end() ? std::string() : it->second;
     };
-    if (code != 0 && field("LoadState") != "not-found") {
-        result.error = "workspace: cannot inspect unit " + unit + ": systemctl exited " + std::to_string(code) +
+    if (run.code != 0 && field("LoadState") != "not-found") {
+        result.error = "workspace: cannot inspect unit " + unit + ": systemctl exited " + std::to_string(run.code) +
                        ": " + ws::trim_space(out);
         return result;
     }
@@ -1655,6 +1801,226 @@ int workspace_logs_command(const std::vector<std::string> &args) {
     const std::string line = "exit: result=" + result + " status=" + status + " state=" + state + "\n";
     (void)write_stdout_all(line);
     return 0;
+}
+
+// workspaceFolderRetained (workspace_rm.go): names what releasing the folder
+// would delete, from its last shadow, or "" when that shadow proves it clean.
+// A folder with no shadow cannot be proven clean, so it counts as retained
+// work.
+std::string workspace_folder_retained(const FolderView *folder) {
+    if (folder == nullptr) {
+        return {};
+    }
+    if (!folder->has_shadow) {
+        return "no shadow records its state, so it cannot be proven clean";
+    }
+    const auto first_n = [](const std::vector<std::string> &items, std::size_t n) {
+        if (items.size() <= n) {
+            return items;
+        }
+        return std::vector<std::string>(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(n));
+    };
+    std::vector<std::string> why;
+    if (!folder->shadow.clean) {
+        why.push_back("uncommitted changes since the shadow (index or working tree differ from HEAD, untracked files included)");
+    }
+    if (!folder->shadow.git_work.empty()) {
+        why.push_back("git state that is work: " + join_strings(first_n(folder->shadow.git_work, 5), "; "));
+    }
+    if (!folder->shadow.ignored_work.empty()) {
+        why.push_back("ignored files that count as work: " + join_strings(first_n(folder->shadow.ignored_work, 5), ", "));
+    }
+    return join_strings(why, "; ");
+}
+
+// workspaceReleaseFolder (workspace_rm.go): `folder -op release -id FOLDER`
+// through the daemon; the service removes the mount, the upper and the folder
+// record, keeping the git base. `folder release` prints one plain line, not
+// JSON, so the exit status is the answer.
+std::optional<Failure> workspace_release_folder(const std::string &folder) {
+    const WorkspaceCallResult call = workspace_call({"folder", "-op", "release", "-id", folder});
+    if (call.error) {
+        return Failure{"folder release " + folder + ": " + call.error->message, call.error->exit_code};
+    }
+    if (call.code != 0) {
+        return Failure{"folder release " + folder + " failed (exit " + std::to_string(call.code) + "): " +
+                           ws::trim_space(call.out),
+                       1};
+    }
+    return std::nullopt;
+}
+
+std::string dashes(const std::vector<std::string> &items) {
+    return items.empty() ? "-" : join_strings(items, " ");
+}
+
+bool workspace_unit_active(const std::string &state) {
+    return state == "active" || state == "activating" || state == "deactivating" || state == "reloading";
+}
+
+// workspaceRm (workspace_rm.go): remove a stopped container NAME: its record,
+// its attachment records and its folders' leases; the folders go with it, the
+// git bases stay.
+int workspace_rm(const std::string &name, bool discard) {
+    if (!name_ok(name, 48)) {
+        report_workspace_error("container name " + ws::go_quote(name) + " must match ^[a-z0-9][a-z0-9-]{0,47}$", 2);
+        return 2;
+    }
+    // lockWorkspace (workspace.go): the state directory, then the container's
+    // lock file, held for the whole command.
+    auto home = ws::workspace_state_home();
+    if (!home) {
+        const ws::IoError &err = home.error();
+        report_workspace_error(err.text.empty() ? err.to_string() : err.text, 1);
+        return 1;
+    }
+    const std::string state_dir = ws::join_path(ws::join_path(*home, "overlayfs-pipeline"), "workspaces");
+    const std::string state_error = go_mkdir_all_0700(state_dir);
+    if (!state_error.empty()) {
+        report_workspace_error(state_error, 1);
+        return 1;
+    }
+    const std::string lock_path = ws::join_path(state_dir, name + ".lock");
+    const int lock_fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0) {
+        report_workspace_error(ws::go_path_error("open", lock_path, errno), 1);
+        return 1;
+    }
+    struct LockGuard {
+        int fd;
+        ~LockGuard() { ::close(fd); }
+    } lock_guard{lock_fd};
+    if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        report_workspace_error("workspace: container " + name + ": another workspace up/down holds its lock", 1);
+        return 1;
+    }
+    const auto loaded = ws::load_workspace_record(name);
+    if (!loaded) {
+        const ws::IoError &err = loaded.error();
+        std::string text = err.text;
+        if (text.empty()) {
+            const std::string record_path = ws::join_path(state_dir, name + ".json");
+            text = ws::go_path_error(err.errno_value == EISDIR ? "read" : "open", record_path, err.errno_value);
+        }
+        report_workspace_error(text, 1);
+        return 1;
+    }
+    if (!loaded->has_value()) {
+        report_workspace_error("workspace: container " + name + " does not exist", 1);
+        return 1;
+    }
+    const ws::WorkspaceRecord &rec = loaded->value();
+    if (rec.uid != static_cast<int64_t>(::getuid())) {
+        report_workspace_error("workspace: container " + name + " belongs to uid " + std::to_string(rec.uid) +
+                                   ", not to the caller (uid " + std::to_string(::getuid()) + ")",
+                               1);
+        return 1;
+    }
+    const UnitShowResult show = workspace_unit_show(rec.unit);
+    if (!show.error.empty()) {
+        report_workspace_error(show.error, 1);
+        return 1;
+    }
+    const auto field = [&](const std::string &key) -> std::string {
+        const auto it = show.fields.find(key);
+        return it == show.fields.end() ? std::string() : it->second;
+    };
+    const std::string active_state = field("ActiveState");
+    if (workspace_unit_active(active_state)) {
+        report_workspace_error("workspace: container " + name + " is running (unit " + rec.unit + ", " + active_state +
+                                   "): stop it with `workspace down " + name + "` before rm",
+                               1);
+        return 1;
+    }
+    const FoldersResult folders = workspace_folders();
+    if (folders.failure) {
+        return report_failure(*folders.failure);
+    }
+    const auto folder_of = [&](const std::string &id) -> const FolderView * {
+        const auto it = folders.folders.find(id);
+        return it == folders.folders.end() ? nullptr : &it->second;
+    };
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        const FolderView *folder = folder_of(attachment.folder);
+        if (folder != nullptr && folder->has_lease && folder->lease.live) {
+            report_workspace_error("workspace: container " + name + ": folder " + attachment.folder +
+                                       " is leased by pid " + std::to_string(folder->lease.pid) +
+                                       ": stop that process before rm",
+                                   1);
+            return 1;
+        }
+    }
+    if (!discard) {
+        std::vector<std::string> refused;
+        for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+            const std::string why = workspace_folder_retained(folder_of(attachment.folder));
+            if (!why.empty()) {
+                refused.push_back("folder " + attachment.folder + ": " + why);
+            }
+        }
+        if (!refused.empty()) {
+            report_workspace_error("workspace: container " + name +
+                                       ": retained changes would be deleted by removing it: " +
+                                       join_strings(refused, "; ") + "; pass --discard to delete them",
+                                   1);
+            return 1;
+        }
+    }
+    // A unit that failed stays failed and would keep the name occupied.
+    (void)workspace_systemctl({"reset-failed", rec.unit});
+    std::vector<std::string> released;
+    std::vector<std::string> gits;
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        gits.push_back(attachment.git);
+        if (folder_of(attachment.folder) == nullptr) {
+            continue; // the folder is gone already: nothing of it to release
+        }
+        const std::optional<Failure> failure = workspace_release_folder(attachment.folder);
+        if (failure) {
+            report_workspace_error("workspace: container " + name + ": " + failure->message, failure->exit_code);
+            return failure->exit_code;
+        }
+        released.push_back(attachment.folder);
+    }
+    const auto record_path = ws::workspace_record_path(name);
+    if (!record_path) {
+        const ws::IoError &err = record_path.error();
+        report_workspace_error(err.text.empty() ? err.to_string() : err.text, 1);
+        return 1;
+    }
+    if (::unlink(record_path->c_str()) != 0 && errno != ENOENT) {
+        const int err = errno;
+        report_workspace_error("workspace: container " + name + ": removing " + *record_path + ": " +
+                                   ws::go_path_error("remove", *record_path, err),
+                               1);
+        return 1;
+    }
+    const std::string line = "container " + name + " removed (unit " + rec.unit + "); gits kept: " + dashes(gits) +
+                             "; folders deleted: " + dashes(released) + "\n";
+    std::fwrite(line.data(), 1, line.size(), stdout);
+    return 0;
+}
+
+// workspaceRmArgs (workspace_rm.go): `rm NAME [--discard]`; the flag may stand
+// anywhere.
+int workspace_rm_command(const std::vector<std::string> &args) {
+    bool discard = false;
+    std::vector<std::string> names;
+    for (const std::string &arg : args) {
+        if (arg == "--discard" || arg == "-discard") {
+            discard = true;
+        } else if (!arg.empty() && arg[0] == '-') {
+            report_workspace_error("unknown flag " + ws::go_quote(arg), 2);
+            return 2;
+        } else {
+            names.push_back(arg);
+        }
+    }
+    if (names.size() != 1) {
+        report_workspace_error("workspace rm takes one container name and [--discard]", 2);
+        return 2;
+    }
+    return workspace_rm(names[0], discard);
 }
 
 // Go's flag.FlagSet.Parse writes the failure itself (the error line, or only
@@ -1839,11 +2205,13 @@ int workspace_frontend(ws::control::Call &request) {
         return workspace_overlay_command(request.argv);
     } else if (command == "logs") {
         return workspace_logs_command(args);
+    } else if (command == "rm") {
+        return workspace_rm_command(args);
     } else if (command == "agent") {
         return workspace_agent_command(args);
     } else if (command == "run-container" ||
-               command == "ps" || command == "down" || command == "rm") {
-        // Local container front-end words (tests/WSCLI-PLAN.md items 14, 16-18)
+               command == "ps" || command == "down") {
+        // Local container front-end words (tests/WSCLI-PLAN.md items 14, 16-17)
         // are excluded from this control-client slice; say so rather than claim
         // the word does not exist.
         report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);
