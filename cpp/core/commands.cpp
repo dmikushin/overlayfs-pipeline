@@ -3971,9 +3971,11 @@ json::Value folder_trash_json(const std::vector<FolderTrashEntry> &entries) {
 // folderStatus (folder_agent.go): folderView plus the trash, one JSON object.
 std::expected<void, IoError> folder_status_cmd(const EngineConfig &cfg, const Layout &layout,
                                                const FolderRecord &record) {
+    // folderStatus builds folderView (folderUnitState's hostCtl included)
+    // before trashEntries; the order is visible when the trash read fails.
+    json::Value view = folder_view_json(cfg, layout, record);
     auto entries = folder_trash_entries(record);
     if (!entries) return std::unexpected(entries.error());
-    json::Value view = folder_view_json(cfg, layout, record);
     std::vector<std::pair<std::string, json::Value>> fields = view.object();
     const auto at = std::lower_bound(
         fields.begin(), fields.end(), std::string_view("trash"),

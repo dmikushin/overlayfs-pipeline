@@ -22,6 +22,7 @@ def clean(text, fx, binary=None):
     text = re.sub(r"time=[^ ]+", "time=<t>", text)
     text = re.sub(r"(-folder-job@[^.]+)\.[0-9a-f]{6}\.service", r"\1.<attempt>.service", text)
     text = re.sub(r"(-folder-ctl@[^.]+)-[0-9a-f]{6}\.service", r"\1-<attempt>.service", text)
+    text = re.sub(r"/run/user/[0-9]+", "/run/user/<uid>", text)
     text = re.sub(r'"time":"[^"]+"', '"time":"<t>"', text)
     text = re.sub(r"\b(request|invocation)=[0-9a-f]+", r"\1=<id>", text)
     text = re.sub(r'"(request|invocation)":"[0-9a-f]+"', r'"\1":"<id>"', text)
@@ -93,7 +94,11 @@ def run(binary, fx, cmd, env, hold=None, silent_socket=False):
     if held:
         held.close()
     audit = (fx / "audit.jsonl").read_text() if (fx / "audit.jsonl").exists() else ""
-    return f"exit={r.returncode}\nstdout={clean(r.stdout, fx, binary)!r}\nstderr={clean(r.stderr, fx, binary)!r}\naudit={clean(audit, fx, binary)!r}\ndisk:\n{clean(snapshot(fx), fx, binary)}\n"
+    calls_line = ""
+    if env.get("FAKE_LOG"):
+        log = pathlib.Path(env["FAKE_LOG"])
+        calls_line = f"calls={clean(log.read_text() if log.exists() else '', fx, binary)!r}\n"
+    return f"exit={r.returncode}\nstdout={clean(r.stdout, fx, binary)!r}\nstderr={clean(r.stderr, fx, binary)!r}\naudit={clean(audit, fx, binary)!r}\n" + calls_line + f"disk:\n{clean(snapshot(fx), fx, binary)}\n"
 
 
 def run_term(binary, fx, cmd, env, fake):
@@ -133,6 +138,7 @@ CASES = [
     ("status-malformed-top-array", ["-op", "status", "-id", "leased"], {}, {"raw_text": "[]\n"}, None, False),
     ("status-malformed-nested", ["-op", "status", "-id", "leased"], {}, {"raw_text": '{"id":"leased","owner_uid":1000,"kind":"overlay","git":{"repo":1}}\n'}, None, False),
     ("status-malformed-uint64", ["-op", "status", "-id", "leased"], {}, {"raw_text": '{"id":"leased","owner_uid":1000,"kind":"overlay","max_upper_bytes":-1}\n'}, None, False),
+    ("status-order-probe", ["-op", "status", "-id", "leased"], lambda fx: {"PATH": str(fx.parent / "fakebin") + ":" + os.environ.get("PATH", ""), "FAKE_LOG": str(fx / "fake.log")}, {"record": lambda fx: {"store": str(fx / "store")}, "extra": trash_regular_file}, None, False),
     ("op-absent", ["-id", "leased"], {}, {}, None, False),
     ("unlease-dead-holder-peer", ["-op", "unlease", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid())}, {"lease": live | {"pid": 999999999}}, None, False),
     ("lease-pid-zero", ["-op", "lease", "-id", "leased", "-pid", "0"], {}, {}, None, False),
@@ -191,14 +197,11 @@ def main() -> int:
         ("remove-valid-fuse", ["-op", "recover"], {}, {"extra": remove_valid_fuse_extra}, None, False),
     ]
     lines = []
-    for name, cmd, env, opts, hold, silent in cases:
-        fx = out / name
-        fx.mkdir()
-        fixture(fx, **opts)
-        lines.append(f"[{name}]\n" + run(binary, fx, cmd, env, hold, silent))
     # probe7's term-while-waiting: a fake systemd-run keeps the job unit
     # running until the folder command receives SIGTERM and stops it through
     # hostCtl's folder-ctl unit. The marker removes any timing dependence.
+    # status-order-probe reuses it with FAKE_JOB_STARTED unset: its log shows
+    # folderView's hostCtl ran before trashEntries failed.
     fake = out / "fakebin"
     fake.mkdir()
     (fake / "systemd-run").write_text("""#!/bin/sh
@@ -213,6 +216,12 @@ esac
 exit 0
 """)
     os.chmod(fake / "systemd-run", 0o755)
+    for name, cmd, env, opts, hold, silent in cases:
+        fx = out / name
+        fx.mkdir()
+        fixture(fx, **opts)
+        resolved_env = env(fx) if callable(env) else env
+        lines.append(f"[{name}]\n" + run(binary, fx, cmd, resolved_env, hold, silent))
     fx = out / "term-while-waiting"
     fx.mkdir()
     fixture(fx, extra=remove_valid_extra)
