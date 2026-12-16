@@ -455,7 +455,8 @@ bool managed_name(std::string_view name) {
 
 Walked walk_records(const EngineConfig &cfg) {
     Walked out;
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
         out.error = plugin.error();
         return out;
@@ -1311,7 +1312,8 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
         return fail_with(plugin.error());
     }
@@ -1356,7 +1358,8 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     // ps dials the store even when no project is recorded (git_source.go).
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
         return fail_with(plugin.error());
     }
@@ -3779,7 +3782,8 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     // runBuild dials the plugin once before all direct SnapshotStore calls;
     // the Go plugin itself exposes readiness only, not snapshot RPC methods.
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    auto plugin = dial_snapshot_plugin(cfg.socket,
+                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
     if (!plugin) return fail_with(plugin.error());
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) return fail_with(store.error().text);
@@ -4619,7 +4623,9 @@ int dispatch_main(int argc, char **argv) {
     // Go dials before the command switch, so these commands report an absent
     // plugin before their command-specific positional or filesystem checks.
     if (command == "sweep" || command == "remove" || command == "archive" || command == "restore") {
-        if (auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds); !plugin) {
+        if (auto plugin = dial_snapshot_plugin(cfg->socket,
+                                               cfg->readonly_plugin_timeout_seconds == 0 ? 10 : cfg->readonly_plugin_timeout_seconds);
+            !plugin) {
             g_last_error = plugin.error();
             log_error(kExitFailure);
             return kExitFailure;

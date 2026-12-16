@@ -10,6 +10,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/audit.hpp"
 
@@ -53,6 +54,9 @@ struct ServerOptions {
     bool stub_hold = false;
     /// Engine config for this daemon and every request child.
     std::string config_path;
+    /// Original daemon argv, including argv[0]. A release handover execs this
+    /// exact invocation after PREFIX/current has changed, as Go does.
+    std::vector<std::string> argv;
 };
 
 /// Listen, answer, and return when the process is asked to stop (SIGTERM or
