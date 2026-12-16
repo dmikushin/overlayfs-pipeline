@@ -44,6 +44,17 @@ CASES = [
     ("folder-unlease", ["folder", "unlease", "folder-123", "-pid=42"]),
     ("folder-rechain", ["folder", "rechain", "folder-123", "-base", "HEAD", "-json"]),
     ("folder-rechain-hex", ["folder", "rechain", "folder-123", "-base", "0123456789abcdef0123456789abcdef01234567"]),
+    ("folder-help", ["folder", "-h"]),
+    ("folder-create-help", ["folder", "create", "-h"]),
+    ("folder-status-json-after", ["folder", "status", "folder-123", "-json"]),
+    ("folder-json-before-id", ["folder", "release", "-json", "folder-123"]),
+    ("folder-create-dashdash", ["folder", "create", "--project", "alpha", "--name", "folder-123"]),
+    ("folder-create-noname", ["folder", "create", "-project", "alpha"]),
+    ("folder-lease-nopid", ["folder", "lease", "folder-123"]),
+    ("folder-lease-label-equals", ["folder", "lease", "folder-123", "-pid", "42", "-label=worker"]),
+    ("folder-release-two", ["folder", "release", "a", "b"]),
+    ("folder-ls-extra", ["folder", "ls", "x"]),
+    ("folder-rechain-nobase", ["folder", "rechain", "folder-123"]),
     ("up-file", ["up", "-f", "project.yml"]),
     ("up-file-equals", ["up", "-f=project.yml"]),
 ]
@@ -52,7 +63,19 @@ CASES = [
 def normalize(text):
     text = re.sub(r"time=[^ ]+", "time=TIME", text)
     text = re.sub(r"(?:request|invocation)=[0-9a-f]+", lambda m: m.group(0).split("=")[0] + "=ID", text)
-    return re.sub(r"pid=[0-9]+", "pid=PID", text)
+    text = re.sub(r"pid=[0-9]+", "pid=PID", text)
+    return re.sub(r"\(default [0-9]+\)", "(default PID)", text)
+
+
+def normalize_request(text):
+    request = json.loads(text)
+    argv = request.get("argv", [])
+    for index, word in enumerate(argv):
+        if word == "-pid" and index + 1 < len(argv):
+            argv[index + 1] = "PID"
+        elif re.fullmatch(r"alpha-[0-9a-f]{8}", word):
+            argv[index] = "alpha-ID"
+    return json.dumps(request, separators=(",", ":")) + "\n"
 
 
 def receive_request(listener):
@@ -112,7 +135,7 @@ def run_case(program, cpp, name, args, root, repo):
         receiver.join()
         request = received[0] or None
         if request is not None:
-            request = request.decode("utf-8", errors="surrogateescape")
+            request = normalize_request(request.decode("utf-8", errors="surrogateescape"))
         return {"exit": process.returncode, "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape")),
                 "stderr": normalize(stderr.decode("utf-8", errors="surrogateescape")), "request": request}
     finally:

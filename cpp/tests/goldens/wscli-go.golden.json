@@ -29,15 +29,57 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-create-dashdash": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-create-help": {
+    "exit": 2,
+    "request": null,
+    "stderr": "Usage of folder create:\n  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -name string\n    \tfolder id (create; default: a generated one)\n  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default PID)\n  -project string\n    \tproject name (create)\ntime=TIME level=ERROR msg=\"flag: help requested\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
   "folder-create-json": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\",\"-json\"]}\n",
     "stderr": "",
     "stdout": ""
   },
+  "folder-create-noname": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"alpha-ID\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-help": {
+    "exit": 2,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "folder-json-before-id": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"folder-123\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "folder-lease": {
     "exit": 0,
-    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-123\",\"-pid\",\"42\",\"-label\",\"worker\",\"-json\"]}\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-123\",\"-pid\",\"PID\",\"-label\",\"worker\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-lease-label-equals": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-123\",\"-pid\",\"PID\",\"-label\",\"worker\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-lease-nopid": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-123\",\"-pid\",\"PID\"]}\n",
     "stderr": "",
     "stdout": ""
   },
@@ -45,6 +87,12 @@
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"ls\"]}\n",
     "stderr": "",
+    "stdout": ""
+  },
+  "folder-ls-extra": {
+    "exit": 2,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"folder ls takes no arguments\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
     "stdout": ""
   },
   "folder-ls-json": {
@@ -65,10 +113,22 @@
     "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
     "stdout": ""
   },
+  "folder-rechain-nobase": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"rechain\",\"-id\",\"folder-123\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "folder-release": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"folder-123\"]}\n",
     "stderr": "",
+    "stdout": ""
+  },
+  "folder-release-two": {
+    "exit": 2,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"folder release takes one folder id\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
     "stdout": ""
   },
   "folder-status": {
@@ -77,9 +137,15 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-status-json-after": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"status\",\"-id\",\"folder-123\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "folder-unlease": {
     "exit": 0,
-    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-123\",\"-pid\",\"42\"]}\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-123\",\"-pid\",\"PID\"]}\n",
     "stderr": "",
     "stdout": ""
   },

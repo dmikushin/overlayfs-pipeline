@@ -235,81 +235,60 @@ bool workspace_frontend(ws::control::Call &request) {
             return false;
         }
     } else if (command == "folder") {
-        if (!args.empty() && args[0] == "ls" && (args.size() == 1 || (args.size() == 2 && args[1] == "-json"))) {
-            request.argv = {"folder", "-op", "ls"};
-            if (args.size() == 2) {
-                request.argv.push_back("-json");
-            }
-        } else if (args.size() == 2 && (args[0] == "release" || args[0] == "status")) {
-            request.argv = {"folder", "-op", args[0], "-id", args[1]};
-        } else if (!args.empty() && args[0] == "create") {
-            std::string project;
-            std::string name;
-            bool as_json = false;
-            for (std::size_t i = 1; i < args.size(); ++i) {
-                if (args[i] == "-project" && i + 1 < args.size()) {
-                    project = args[++i];
-                } else if (args[i].starts_with("-project=")) {
-                    project = args[i].substr(9);
-                } else if (args[i] == "-name" && i + 1 < args.size()) {
-                    name = args[++i];
-                } else if (args[i].starts_with("-name=")) {
-                    name = args[i].substr(6);
-                } else if (args[i] == "-json") {
-                    as_json = true;
+        const std::string usage = "usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]";
+        if (args.empty() || (args[0] != "create" && args[0] != "release" && args[0] != "ls" && args[0] != "status" && args[0] != "rechain" && args[0] != "lease" && args[0] != "unlease")) {
+            report_workspace_error(usage, 2, "folder");
+            return false;
+        }
+        const std::string op = args[0];
+        if (args.size() == 2 && (args[1] == "-h" || args[1] == "--help")) {
+            std::fprintf(stderr, "Usage of folder %s:\n  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -name string\n    \tfolder id (create; default: a generated one)\n  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default %d)\n  -project string\n    \tproject name (create)\n", op.c_str(), static_cast<int>(::getppid()));
+            report_workspace_error("flag: help requested", 2, "folder");
+            return false;
+        }
+        std::string project, name, base, pid = std::to_string(::getppid()), label;
+        bool as_json = false;
+        std::vector<std::string> positional;
+        for (std::size_t i = 1; i < args.size();) {
+            const std::string arg = args[i++];
+            if (arg == "-json" || arg == "--json") { as_json = true; continue; }
+            const auto value = [&](std::string_view flag, std::string &into) -> bool {
+                if (arg == flag || arg == "-" + std::string(flag).substr(2)) {
+                    if (i == args.size()) { report_workspace_error("flag needs an argument: " + arg, 2, "folder"); return false; }
+                    into = args[i++]; return true;
                 }
-            }
-            if (!project.empty() && !name.empty()) {
-                request.argv = {"folder", "-op", "create", "-project", project, "-id", name};
-                if (as_json) {
-                    request.argv.push_back("-json");
-                }
-            }
-        } else if (args.size() >= 2 && args[0] == "rechain") {
-            std::string base;
-            bool as_json = false;
-            for (std::size_t i = 2; i < args.size(); ++i) {
-                if (args[i] == "-base" && i + 1 < args.size()) {
-                    base = args[++i];
-                } else if (args[i] == "-json") {
-                    as_json = true;
-                }
-            }
-            std::string commit = git_commit(base);
-            if (commit.empty() && full_hex_object_id(base)) {
-                commit = base;
-            }
-            if (!commit.empty()) {
-                request.argv = {"folder", "-op", "rechain", "-id", args[1], "-base", commit};
-                if (as_json) {
-                    request.argv.push_back("-json");
-                }
-            }
-        } else if (args.size() >= 2 && (args[0] == "lease" || args[0] == "unlease")) {
-            std::string pid;
-            std::string label;
-            bool as_json = false;
-            for (std::size_t i = 2; i < args.size(); ++i) {
-                if (args[i] == "-pid" && i + 1 < args.size()) {
-                    pid = args[++i];
-                } else if (args[i].starts_with("-pid=")) {
-                    pid = args[i].substr(5);
-                } else if (args[i] == "-label" && i + 1 < args.size()) {
-                    label = args[++i];
-                } else if (args[i] == "-json") {
-                    as_json = true;
-                }
-            }
-            if (!pid.empty()) {
-                request.argv = {"folder", "-op", args[0], "-id", args[1], "-pid", pid};
-                if (!label.empty()) {
-                    request.argv.insert(request.argv.end(), {"-label", label});
-                }
-                if (as_json) {
-                    request.argv.push_back("-json");
-                }
+                const std::string eq = std::string(flag) + "=";
+                const std::string single_eq = "-" + std::string(flag).substr(2) + "=";
+                if (arg.starts_with(eq)) { into = arg.substr(eq.size()); return true; }
+                if (arg.starts_with(single_eq)) { into = arg.substr(single_eq.size()); return true; }
+                return false;
+            };
+            if (value("--project", project) || value("--name", name) || value("--base", base) || value("--pid", pid) || value("--label", label)) continue;
+            if (arg.starts_with('-')) { report_workspace_error("flag provided but not defined: " + arg, 2, "folder"); return false; }
+            positional.push_back(arg);
+        }
+        request.argv = {"folder", "-op", op};
+        if (op == "create") {
+            if (project.empty() || !positional.empty()) { report_workspace_error("folder create --project P [--name N] [--base REV] [--json]", 2, "folder"); return false; }
+            if (name.empty()) name = project + "-" + ws::control::new_request_id().substr(0, 8);
+            request.argv.insert(request.argv.end(), {"-project", project, "-id", name});
+        } else if (op == "ls") {
+            if (!positional.empty()) { report_workspace_error("folder ls takes no arguments", 2, "folder"); return false; }
+        } else {
+            if (positional.size() != 1) { report_workspace_error("folder " + op + " takes one folder id", 2, "folder"); return false; }
+            request.argv.insert(request.argv.end(), {"-id", positional[0]});
+            if (op == "lease" || op == "unlease") {
+                request.argv.insert(request.argv.end(), {"-pid", pid});
+                if (!label.empty()) request.argv.insert(request.argv.end(), {"-label", label});
             }
         }
+        if (!base.empty() && op == "rechain") {
+            std::string commit = git_commit(base);
+            if (commit.empty() && full_hex_object_id(base)) commit = base;
+            if (commit.empty()) return false;
+            request.argv.insert(request.argv.end(), {"-base", commit});
+        }
+        if (as_json) request.argv.push_back("-json");
     } else if (command == "up") {
         if (!flag_before(args, "name")) {
             std::string file = "overlayfs-pipeline.yml";
@@ -371,7 +350,7 @@ bool workspace_frontend(ws::control::Call &request) {
             }
         }
     } else if (command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
-        report_workspace_error("unknown workspace command " + ws::control::go_quote(command), 2);
+        report_workspace_error("unknown workspace command " + ws::go_quote(command), 2);
         return false;
     }
     rewrite_client_argv(request.argv);
