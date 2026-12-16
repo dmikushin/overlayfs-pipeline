@@ -22,15 +22,15 @@ The expected command path is:
 
 | Go responsibility | C++ status | Location / next step |
 | --- | --- | --- |
-| `run` flag parsing and dispatch | missing | `commands::request_main` has no `run`; add after independent helpers have a public interface. |
+| `run` flag parsing and dispatch | ported | `commands::request_main` dispatches `run`; request flag parsing validates `-commit`, `-generation`, and repeated `-protect`. Host-only request scenarios still need Go recordings. |
 | `checkName` | ported | Go probe records exact `managedName` matching (only `build|ckpt|arch|rest-` followed by 32 lowercase hex), `%q` and `clipClient`; project reserved prefixes such as `flat-` remain valid. |
-| destination/parent depth resolution | missing | `SnapshotStore::{stat,prepare,commit,remove}` exist; implement `resolve_build` without mounting. |
-| `-protect`, parent, destination leases | partly present | `project_flock` and lease machinery exist in `project.cpp`; the run-specific ownership/cleanup protocol is missing. |
+| destination/parent depth resolution | ported | `resolve_build` validates absence, committed parent chain and checkpoint boundary before admission. |
+| `-protect`, parent, destination leases | ported | `run` retains shared leases for every `-protect`, generation, and destination; active build lease owns cleanup. |
 | admission | partly present | `count_admission`, pause refusal, archive-headroom space check, and `maintenance.request` touch are in the run composition; low-space waiting for `maintenance.ran`, maintenance interval suppression, space-account diagnostic, and Go log records remain. |
-| active snapshot prepare/commit/abort | primitives present | `SnapshotStore::{prepare,commit,remove}` exist; compose only after execution becomes available. |
-| checkpoint | API declared, implementation absent | `checkpoint_snapshot` must materialize the merged parent into `flat-<parent>` under Go's mount/execute lifecycle. |
-| audit/log records | primitives present | audit and request logging exist; exact `runBuild` records require the run execution path. |
-| snapshot mount and command execution | unavailable on main | `swarm/ARCH` owns `cpp/core/mount_worker.{hpp,cpp}` (not landed). Its public interface is `run_mount_worker(target, snapshot, argv)`. |
+| active snapshot prepare/commit/abort | ported | active key is tracked before `prepare`, transient cleanup removes it on every error, then success restores workdirs and commits the destination. Host-only success/failure/kill scenarios remain. |
+| checkpoint | ported, host-only success path pending | `checkpoint_snapshot` uses Go's checkpoint lease, shared maintenance lock, chain-usage space admission, transient view/root, fork mount, `cp -a`, and commit; Go-equal existing-flat and short-space controls pass. |
+| audit/log records | partly present | run emits preparing, prepared, command-failed, and committed records; exact Go audit comparison remains. |
+| snapshot mount and command execution | ported, host-only | `run_mount_worker` receives the forked snapshot and active lease; host policy currently refuses its user namespace, so the success path requires the coordinator's namespace host. |
 | `build-exec-gate` | independently port-able | Go `main.go:1077-1096`: fd 3 byte gate then exec. Its meaningful success path is exercised by ARCH's mount worker; unit refusal/argument cases can be ported now. |
 
 ## Ordered testable steps
