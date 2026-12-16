@@ -14,6 +14,8 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -42,6 +44,7 @@
 
 #include "core/audit.hpp"
 #include "core/archive_snapshot.hpp"
+#include "core/control_client.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -1274,6 +1277,8 @@ int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     write_fd(STDOUT_FILENO, *head + "\n");
     return 0;
 }
+
+int fail_with(const std::string &message);
 
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
@@ -3270,6 +3275,17 @@ std::string flag_usage(std::string_view command) {
     if (command == "ps") {
         return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    if (command == "pause") {
+        return "Usage of pause:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -reason string\n    \twhy builds are paused (required)\n";
+    }
+    if (command == "generation" || command == "project") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "resume" || command == "check-state") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     if (command == "archive") {
         return "Usage of archive:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -o string\n    \tabsolute path of the tar file to create\n";
@@ -3279,6 +3295,16 @@ std::string flag_usage(std::string_view command) {
                "  -expect string\n    \tcurrent head required by -head (empty: no head)\n"
                "  -head\n    \tpublish the restored snapshot as head (compare-and-swap)\n"
                "  -i string\n    \tabsolute path of a tar file written by archive\n";
+    }
+    if (command == "run") {
+        return "Usage of run:\n  -commit string\n    \tcommit a named snapshot without updating head\n"
+               "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -generation string\n    \tcommitted parent; defaults to current head\n"
+               "  -protect value\n    \troot kept by automatic maintenance (repeatable)\n";
+    }
+    if (command == "restore-runtime") {
+        return "Usage of restore-runtime:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
     }
     return {};
 }
@@ -3831,6 +3857,10 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     }
     const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
+    }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
     remove_cfg.state = cfg.state;
@@ -3873,31 +3903,83 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 
 } // namespace
 
-// `--request <command> [flags...]`: the request child of the control server,
-// the engine's first process of a daemon request (setupLogging). Its stderr is
-// the client's; it prints the request banner and leaves stdout empty.
-int request_main(int argc, char **argv) {
-    if (argc < 3 || std::string_view(argv[1]) != "--request") {
-        write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
-        return 2;
+void command_failure(std::string_view message, int) { g_last_error = message; }
+
+void command_record(std::string_view message, const std::vector<Attr> &attrs) {
+    std::vector<std::pair<std::string, std::string>> fields;
+    fields.reserve(attrs.size());
+    for (const Attr &attr : attrs) {
+        fields.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
     }
-    const std::string command = argv[2];
+    log_info(message, fields);
+}
+
+// The one dispatch for direct invocations and control-server request children.
+// Both enter with Go's COMMAND [ARGS...] shape; no private marker changes what
+// a command's FlagSet sees.
+int dispatch_main(int argc, char **argv) {
+    if (argc < 2) {
+        write_fd(STDERR_FILENO, usage_text());
+        return kExitUsage;
+    }
+    const std::string command = argv[1];
     std::vector<std::string> args;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = 2; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // sweep owns its flags and config loading before setupLogging. Its flag and
-    // missing-config refusals therefore carry neither a request banner nor the
-    // generic request child's exit-1 config record.
-    if (command == "sweep") {
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
-        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-        write_fd(STDOUT_FILENO, run.stdout_text);
-        write_fd(STDERR_FILENO, run.stderr_text);
-        return run.code;
+    if (command == "init") return run_init(args);
+    if (command == "journal-points") return run_journal_points(args);
+    const bool known_command = command == "status" || command == "ps" || command == "list" || command == "head" ||
+                               command == "config" || command == "logs" || command == "explain" || command == "pin" ||
+                               command == "folder" || command == "sweep" || command == "remove" || command == "archive" ||
+                               command == "restore" || command == "run" || command == "restore-runtime" ||
+                               command == "pause" || command == "resume" || command == "project" ||
+                               command == "generation" || command == "check-state" || ws::request::handles(command);
+    if (!known_command) {
+        const std::string error = "unknown command \"" + command + "\"";
+        write_fd(STDERR_FILENO, usage_text());
+        write_fd(STDERR_FILENO, slog_text_line(error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
+    // main.go's flagBefore runs before FlagSet.Parse: every client command
+    // therefore routes without letting this service reject a client-only flag.
+    const auto config_before = [&] {
+        for (const std::string &arg : args) {
+            if (arg == "--") break;
+            const std::size_t bare_at = arg.find_first_not_of('-');
+            const std::string_view bare = bare_at == std::string::npos ? std::string_view{} : std::string_view(arg).substr(bare_at);
+            if (bare_at != 0 && (bare == "config" || bare.starts_with("config="))) return true;
+        }
+        return false;
+    };
+    const bool client_command = command == "up" || command == "down" || command == "ps" || command == "config" ||
+                                command == "logs" || command == "explain" || command == "project" || command == "status" ||
+                                command == "list" || command == "head" || command == "sweep" || command == "folder";
+    if (client_command && sysx::get_env(kConfigEnv).empty() && !config_before()) {
+        if (command == "ps" || command == "down" || command == "logs") {
+            control::Call request;
+            request.program = control::Program::Workspaced;
+            request.argv.push_back(command);
+            request.argv.insert(request.argv.end(), args.begin(), args.end());
+            const control::Outcome outcome = control::call(request);
+            if (outcome.usage) {
+                write_fd(STDERR_FILENO, outcome.error + "\n");
+                return kExitUsage;
+            }
+            if (!outcome.replied) {
+                g_last_error = outcome.error;
+                log_failure(command, g_last_error, kExitFailure);
+                return kExitFailure;
+            }
+            return outcome.exit_code;
+        }
+        const std::string error = command + " is the workspace program's command: run `workspace " + command +
+                                  "` as yourself, or set the service's config (workspaced " + command +
+                                  " -config FILE) to run it here as the service user";
+        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
     }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
@@ -3935,6 +4017,21 @@ int request_main(int argc, char **argv) {
     } else if (command == "restore") {
         early_flags = parse_flags(args, {"config", "i", "expect", "head"}, {"head"});
         early_usage = flag_usage("restore");
+    } else if (command == "run") {
+        early_flags = parse_flags(args, {"config", "generation", "commit", "protect"}, {});
+        early_usage = flag_usage("run");
+    } else if (command == "restore-runtime") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage("restore-runtime");
+    } else if (command == "pause") {
+        early_flags = parse_flags(args, {"config", "reason"}, {});
+        early_usage = flag_usage("pause");
+    } else if (command == "resume" || command == "check-state") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = flag_usage(command);
+    } else if (command == "project" || command == "generation") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage(command);
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -3981,9 +4078,10 @@ int request_main(int argc, char **argv) {
         cfg = load_config(config_path);
     }
     if (!cfg) {
-        std::string error = cfg.error();
-        write_fd(STDERR_FILENO, config_refusal_text(error));
-        return kExitFailure;
+        const std::string error = cfg.error();
+        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
+        write_fd(STDERR_FILENO, config_refusal_text(error, code));
+        return code;
     }
     // main.go keeps setupLogging on its discard logger for every read-only
     // command. logs -full-argv enables its audit sink in cmd_logs because
@@ -4018,37 +4116,23 @@ int request_main(int argc, char **argv) {
     }
     g_last_error.clear();
     g_recorded = false;
-    // main.go:390-403 gates every command except daemon/check-state through
-    // the same bounded reader; every operator therefore sees the same result.
-    if (command != "daemon" && command != "check-state") {
-        std::optional<std::string> format_error;
-        int64_t found = kStateFormatVersion;
-        bool refusal = false;
-        auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
-        if (!result) {
-            // fsRead leaves OUT unchanged on helper failure. The status gate
-            // therefore reports its initialized format value, zero.
-            found = 0;
-            format_error = "state format: " + result.error();
-            refusal = true;
-        } else {
-            found = result->value;
-            if (!result->error.empty()) {
-                format_error = result->error;
-                refusal = result->refusal;
-            }
-        }
-        if (format_error) {
-            if (command == "status") {
-                write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
-                                        std::to_string(found) + "\nstate_format_supported=" +
+    // Main runs checkStateFormat after setupLogging and before every command
+    // body except daemon and check-state. All request commands arrive here
+    // after their FlagSet and config were accepted, so this is the sole gate.
+    int state_format_version = 0;
+    if (const auto format_error = state_format_error(*cfg, &state_format_version); command != "check-state" && format_error) {
+        const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
+        if (command == "status") {
+            write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+                                        std::to_string(state_format_version) + "\nstate_format_supported=" +
                                         std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
-            }
-            const int exit = refusal ? kExitRefused : kExitFailure;
-            g_last_error = *format_error;
-            log_error(exit);
-            return exit;
         }
+        g_last_error = *format_error;
+        // Go closes its audit session before returning this gate refusal
+        // (main.go:395-403), so Main's final stderr record is not persisted.
+        g_log_cfg = nullptr;
+        log_error(format_code);
+        return format_code;
     }
     int code = kExitFailure;
     if (command == "status") {
@@ -4067,8 +4151,6 @@ int request_main(int argc, char **argv) {
         code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
-    } else if (command == "project") {
-        return run_project(args);
     } else if (command == "folder") {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
@@ -4077,14 +4159,16 @@ int request_main(int argc, char **argv) {
         }
         return 0;
     } else if (command == "sweep") {
-        // The operator's sweep (W8A, control_sweep.hpp): its run writes the
-        // request's records itself, so main.go's deferred func logs nothing
-        // more (the record of a failed request is already the sweep's).
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        code = cmd_sweep(request);
-        g_recorded = true;
+        auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
+        if (!plugin) {
+            code = fail_with(plugin.error());
+        } else {
+            std::vector<std::string> request;
+            request.push_back(command);
+            request.insert(request.end(), args.begin(), args.end());
+            code = cmd_sweep(request);
+            g_recorded = true;
+        }
     } else if (ws::request::handles(command)) {
         std::vector<std::string> updown_argv;
         updown_argv.push_back(command);
@@ -4096,6 +4180,28 @@ int request_main(int argc, char **argv) {
         code = cmd_archive(*cfg, early_flags);
     } else if (command == "restore") {
         code = cmd_restore(*cfg, early_flags);
+    } else if (command == "pause") {
+        code = run_pause_resume(true, *cfg, early_flags.positional, early_flags.values["reason"]);
+    } else if (command == "resume") {
+        code = run_pause_resume(false, *cfg, early_flags.positional, "");
+    } else if (command == "project") {
+        code = run_project(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "generation") {
+        code = run_generation(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "check-state") {
+        code = run_check_state(*cfg, early_flags.positional);
+    } else if (command == "restore-runtime") {
+        if (early_flags.values["project"].empty()) {
+            code = command_usage_error(command, "restore-runtime: -project is required");
+        } else {
+            code = kExitFailure;
+        }
+    } else if (command == "run") {
+        if (early_flags.positional.empty() || early_flags.values["commit"].empty()) {
+            code = command_usage_error(command, "run requires -commit NAME -- command [args...]");
+        } else {
+            code = kExitFailure;
+        }
     }
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
@@ -4723,17 +4829,14 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     return {};
 }
 
-std::string config_refusal_text(const std::string &error) {
-    // The configuration is read before main.go's dispatch, in its config
-    // loader, so no request id is set and the package logger carries no
-    // op/request/invocation/pid: slog's TextHandler prints the message (the
-    // WHOLE loader sentence, as in config_loader_record) and the program as
-    // "component", and the loader's error wraps validate's sentence, which
-    // is not a usageError, so exitCode answers exitFailure.
+std::string config_refusal_text(const std::string &error, int code) {
+    // Configuration parsing is before dispatch, so the package logger carries
+    // no op/request/invocation/pid. Go classifies absent configuration as a
+    // usage error; malformed or unreadable configuration remains exit 1.
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    return slog_text(error, {{"exit", std::to_string(kExitFailure)}});
+    return slog_text(error, {{"exit", std::to_string(code)}});
 }
 
 // --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --

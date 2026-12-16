@@ -11,6 +11,7 @@
 #include "core/control_server.hpp"
 #include "core/fsread.hpp"
 #include "core/identity.hpp"
+#include "core/killpoint.hpp"
 #include "core/mount_worker.hpp"
 #include "core/quota.hpp"
 #include "core/path_util.hpp"
@@ -48,14 +49,51 @@ std::string need(int &i, int argc, char **argv, const char *flag) {
 int main(int argc, char **argv) {
     if (argc >= 2) {
         const std::string mode = argv[1];
+        if (mode == "-version" || mode == "--version" || mode == "version") {
+            std::printf("workspaced commit=%s built=%s state_format=%d testhooks=%s\n",
+                        ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0).c_str(), WS_RELEASE_DATE,
+                        ws::kStateFormatVersion, ws::testhooks_built() ? "on" : "off");
+            return 0;
+        }
         if (mode == "serve") {
+            // Main's FlagSet parses serve before loading config, logging and
+            // the shared state-format gate. No serve-specific hand parser.
             std::string config_path;
+            bool help = false;
+            std::string flag_error;
+            std::vector<std::string> positional;
             for (int i = 2; i < argc; ++i) {
-                if (std::string(argv[i]) == "-config" && i + 1 < argc) {
+                const std::string arg = argv[i];
+                if (arg == "-h" || arg == "-help" || arg == "--help") {
+                    help = true;
+                    break;
+                }
+                if (arg == "-config" || arg == "--config") {
+                    if (i + 1 >= argc) {
+                        flag_error = "flag needs an argument: -config";
+                        break;
+                    }
                     config_path = argv[++i];
                     continue;
                 }
-                std::fprintf(stderr, "serve: unexpected argument %s\n", argv[i]);
+                if (arg.starts_with("-config=") || arg.starts_with("--config=")) {
+                    config_path = arg.substr(arg.find('=') + 1);
+                    continue;
+                }
+                if (arg.size() > 1 && arg[0] == '-') {
+                    flag_error = "flag provided but not defined: " + arg;
+                    break;
+                }
+                positional.push_back(arg);
+            }
+            const std::string usage = "Usage of serve:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+            if (help) {
+                std::fputs(usage.c_str(), stderr);
+                return 0;
+            }
+            if (!flag_error.empty()) {
+                std::fputs((flag_error + "\n" + usage).c_str(), stderr);
+                std::fputs(ws::slog_text_line(flag_error, {{"component", "workspaced"}, {"exit", "2"}}).c_str(), stderr);
                 return 2;
             }
             auto cfg = ws::commands::load_serving_config(config_path);
@@ -96,6 +134,10 @@ int main(int argc, char **argv) {
                 const int code = format ? 75 : 1;
                 report(ws::Level::Error, error, code);
                 return code;
+            }
+            if (!positional.empty()) {
+                report(ws::Level::Error, "serve takes no positional arguments", 2);
+                return 2;
             }
             // AuditSession::open fills state/.reserve before serveOn accepts.
             serve_stopped = 0;
@@ -140,9 +182,6 @@ int main(int argc, char **argv) {
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
         }
-        if (mode == "--request") {
-            return ws::commands::request_main(argc, argv);
-        }
         if (mode == "fs-read") {
             return ws::fsread::main();
         }
@@ -165,17 +204,7 @@ int main(int argc, char **argv) {
         const bool daemon_request = std::getenv("BUILD_SNAPSHOTTER_REQUEST") != nullptr;
         if (ws::commands::domain_command(mode) || mode == "folder" ||
             (mode == "project" && daemon_request) || ws::request::handles(mode)) {
-            // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
-            // command and every following word intact while adapting only the
-            // request_main entry marker; in particular, -config is part of the
-            // request child's Go command shape, not a server-only option.
-            std::vector<char *> request;
-            request.reserve(static_cast<std::size_t>(argc) + 1);
-            request.push_back(argv[0]);
-            request.push_back(const_cast<char *>("--request"));
-            request.insert(request.end(), argv + 1, argv + argc);
-            request.push_back(nullptr);
-            return ws::commands::request_main(argc + 1, request.data());
+            return ws::commands::dispatch_main(argc, argv);
         }
         // main.go's dispatch of the operator commands. Each word after the
         // command belongs to that command's flag set; journal-points and init
@@ -190,26 +219,11 @@ int main(int argc, char **argv) {
         if (mode == "check-quota-mount") {
             return ws::check_quota_mount_main(args);
         }
-        if (mode == "pause") {
-            return ws::commands::run_pause(args);
-        }
-        if (mode == "resume") {
-            return ws::commands::run_resume(args);
-        }
-        if (mode == "generation") {
-            return ws::commands::run_generation(args);
-        }
-        if (mode == "project") {
-            return ws::commands::run_project(args);
-        }
-        if (mode == "check-state") {
-            return ws::commands::run_check_state(args);
-        }
-        if (mode == "journal-points") {
-            return ws::commands::run_journal_points(args);
-        }
-        if (mode == "init") {
-            return ws::commands::run_init(args);
+        if (mode == "pause" || mode == "resume" || mode == "generation" || mode == "project" ||
+            mode == "check-state" || mode == "journal-points" || mode == "init" || !mode.starts_with('-')) {
+            // Go main's FlagSet default prints Main's usage for an unknown
+            // command before it can be mistaken for a control-server option.
+            return ws::commands::dispatch_main(argc, argv);
         }
     }
     ws::control::ServerOptions options;

@@ -376,8 +376,14 @@ if(NOT WS_RELEASE_COMMIT)
                 "printed no commit; pass -DWS_RELEASE_COMMIT=<12 hex>")
     endif()
 endif()
-# Go's debug.ReadBuildInfo appends +dirty when the source tree had changes at
-# build time. Derive the same immutable build input while configuring.
+# Go's debug.ReadBuildInfo records the checked-out commit time as vcs.time and
+# appends +dirty when the source tree has modifications.  Derive both during
+# configure so `wscore_control version` states the same release identity.
+execute_process(COMMAND env TZ=UTC git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD
+    OUTPUT_VARIABLE WS_RELEASE_DATE OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _ws_date_rc ERROR_QUIET)
+if(NOT _ws_date_rc EQUAL 0 OR WS_RELEASE_DATE STREQUAL "")
+    message(FATAL_ERROR "wscore: git show did not provide the release timestamp")
+endif()
 execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." status --porcelain
     OUTPUT_VARIABLE _ws_status OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(_ws_status STREQUAL "")
@@ -388,9 +394,9 @@ endif()
 # The library names the release where Go's own words carry it (the state
 # format refusal: "<commit> reads format 1", identity.go:74-78), so the request
 # child needs the same stamp the tests assert against.
-target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
-target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
-target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
+target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
+target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
+target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 add_test(NAME WorkspaceCache.Golden

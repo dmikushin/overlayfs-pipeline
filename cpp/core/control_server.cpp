@@ -745,9 +745,8 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
-    // it, and it would land between "--request" and the command name, which
-    // request_main takes as the command ("--stub-exit=0 is not a domain
-    // command of this slice").
+    // it, and it would become the command name of the direct Go-shaped child
+    // invocation ("--stub-exit=0 is not a domain command of this slice").
     if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
