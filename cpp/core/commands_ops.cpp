@@ -1542,6 +1542,25 @@ std::optional<int> dispatch_operator_command(std::string_view command, const std
     if (command != "pause" && command != "resume" && command != "project" && command != "generation") {
         return std::nullopt;
     }
+    // Go main.go routes a client command before FlagSet.Parse when flagBefore
+    // finds no syntactic config flag before "--" and the environment is empty.
+    if (command == "project" && sysx::get_env(kConfigEnv).empty()) {
+        bool config_before = false;
+        for (const std::string &arg : args) {
+            if (arg == "--") break;
+            const std::size_t first = arg.find_first_not_of('-');
+            const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
+            if (first != std::string::npos && first > 0 && (bare == "config" || bare.starts_with("config="))) {
+                config_before = true;
+                break;
+            }
+        }
+        if (!config_before) {
+            early_failure("project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
+                          "(workspaced project -config FILE) to run it here as the service user", kExitUsage);
+            return kExitUsage;
+        }
+    }
 
     FlagSet flags;
     flags.name = std::string(command);
