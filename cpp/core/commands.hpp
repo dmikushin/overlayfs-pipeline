@@ -11,6 +11,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -184,7 +185,8 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const
 /// (project.cpp) would refuse and every pass would re-warn and leave the
 /// journal. Go's step order keeps finish_ups before finishArchives; skipping
 /// one step moves nothing else. Every other step runs exactly as Go's does.
-void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit);
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit,
+                       const std::atomic_bool *cancelled = nullptr);
 
 /// checkRuntimes' first operation, dropStaleLeases (storeloss.go): remove an
 /// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
@@ -217,6 +219,7 @@ private:
     std::mutex mu_;
     std::condition_variable wake_;
     bool stop_ = false;
+    std::atomic_bool cancelled_{false};
     std::thread thread_;
 };
 

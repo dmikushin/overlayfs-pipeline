@@ -7,6 +7,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/syscall.h>
@@ -30,6 +31,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <string>
@@ -4894,7 +4896,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, Snapsho
     }
 }
 
-void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit, const std::atomic_bool *cancelled) {
     Layout layout;
     layout.root = cfg.root;
     layout.state = cfg.state;
@@ -4922,7 +4924,7 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
         // restoreProject refused (commands.hpp).
         pass.set_hook("finishUps", [](const Layout &) {});
     }
-    pass.set_hook("recoverFolders", [&cfg](const Layout &l) {
+    pass.set_hook("recoverFolders", [&cfg, cancelled](const Layout &l) {
         std::error_code ec;
         const std::filesystem::path dir = std::filesystem::path(l.state) / "folders";
         if (!std::filesystem::exists(dir, ec) || ec) {
@@ -4958,11 +4960,49 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
         }
         ovl::sys::Spawned child = std::move(*spawned);
         child.stdin_write.reset();
-        auto output = ovl::sys::stdfs::read_to_end(child.stdout_read);
-        auto waited = ovl::sys::wait(child.pid);
-        if (!waited || *waited != 0) {
-            const std::string text = output ? trim_space(std::string(reinterpret_cast<const char *>(output->data()), output->size())) : std::string{};
-            const std::string error = waited ? "exit status " + std::to_string(*waited) : "wait folder: " + go_errno_text(waited.error());
+        std::vector<unsigned char> output;
+        const int output_fd = child.stdout_read.as_raw_fd();
+        bool term_sent = false;
+        std::optional<std::chrono::steady_clock::time_point> cancel_at;
+        int status = 0;
+        for (;;) {
+            const auto waited = ::waitpid(child.pid, &status, WNOHANG);
+            if (waited == child.pid) {
+                break;
+            }
+            if (waited < 0 && errno != EINTR) {
+                status = -1;
+                break;
+            }
+            if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!term_sent) {
+                    (void)::kill(child.pid, SIGTERM);
+                    term_sent = true;
+                    cancel_at = now;
+                } else if (now - *cancel_at >= std::chrono::seconds{15}) {
+                    (void)::kill(child.pid, SIGKILL);
+                }
+            }
+            struct pollfd pfd { output_fd, POLLIN | POLLHUP, 0 };
+            const int polled = ::poll(&pfd, 1, 10);
+            if (polled > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                std::array<unsigned char, 4096> bytes {};
+                const ssize_t n = ::read(output_fd, bytes.data(), bytes.size());
+                if (n > 0) {
+                    output.insert(output.end(), bytes.begin(), bytes.begin() + n);
+                }
+            }
+        }
+        auto tail = ovl::sys::stdfs::read_to_end(child.stdout_read);
+        if (tail) {
+            output.insert(output.end(), tail->begin(), tail->end());
+        }
+        if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            const std::string text = trim_space(std::string(reinterpret_cast<const char *>(output.data()), output.size()));
+            const std::string error = status == -1 ? "wait folder: " + go_errno_text(errno)
+                                      : WIFSIGNALED(status) ? "signal: " + std::string(WTERMSIG(status) == SIGKILL ? "killed" : ::strsignal(WTERMSIG(status)))
+                                                            : "exit status " + std::to_string(WEXITSTATUS(status));
             std::fputs(slog_text("folder recovery failed; retried next pass", {{"error", error}, {"output", text}}, "WARN").c_str(), stderr);
         }
     });
@@ -4996,7 +5036,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
             // Go's maintenance ticker calls checkRuntimes first, then the
             // separately-started recoveryPass ticker. Both use reap_interval.
             run_check_runtimes(cfg_, audit_, store_);
-            run_recovery_pass(cfg_, audit_, needs_audit_);
+            run_recovery_pass(cfg_, audit_, needs_audit_, &cancelled_);
             lock.lock();
             if (done) {
                 break;
@@ -5006,6 +5046,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
 }
 
 void RecoveryRunner::stop() {
+    cancelled_.store(true, std::memory_order_relaxed);
     {
         std::lock_guard lock(mu_);
         stop_ = true;

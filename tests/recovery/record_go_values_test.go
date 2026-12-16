@@ -29,6 +29,10 @@ func TestRecordRecoveryGoValues(t *testing.T) {
 	must(os.MkdirAll(filepath.Join(cfg.State, "leases"), 0700))
 	must(os.Mkdir(filepath.Join(cfg.mountDir(), "dead"), 0700))
 	must(os.Mkdir(filepath.Join(cfg.mountDir(), "live"), 0700))
+	must(os.Mkdir(filepath.Join(cfg.mountDir(), "eisdir"), 0700))
+	must(os.Mkdir(filepath.Join(cfg.State, "leases", "eisdir.lease"), 0700))
+	must(os.MkdirAll(cfg.folderStateDir(), 0700))
+	must(os.WriteFile(filepath.Join(cfg.folderStateDir(), "f1.json"), []byte("{}\n"), 0600))
 	live := leasePath(cfg, "live")
 	must(os.WriteFile(live, nil, 0600))
 	fd, err := os.OpenFile(live, os.O_RDWR, 0600)
@@ -44,6 +48,15 @@ func TestRecordRecoveryGoValues(t *testing.T) {
 	}
 	fresh := filepath.Join(repo, "fresh.lock")
 	must(os.WriteFile(fresh, nil, 0600))
+	oldTarget := filepath.Join(root, "old-target")
+	must(os.WriteFile(oldTarget, nil, 0600))
+	past := time.Now().Add(-2 * time.Hour)
+	must(os.Chtimes(oldTarget, past, past))
+	must(os.Symlink(oldTarget, filepath.Join(repo, "refs", "heads", "link.lock")))
+	nested := filepath.Join(cfg.Projects, "p.modules", "lib", "sub.git", "refs", "heads", "m.lock")
+	must(os.MkdirAll(filepath.Dir(nested), 0700))
+	must(os.WriteFile(nested, nil, 0600))
+	must(os.Chtimes(nested, past, past))
 
 	var log bytes.Buffer
 	oldLogger, oldAudit := logger, auditLogger
@@ -64,7 +77,7 @@ func TestRecordRecoveryGoValues(t *testing.T) {
 	finishReleases(t.Context(), cfg)
 
 	var result strings.Builder
-	for _, name := range []string{"mnt/dead", "mnt/live", "projects/one.git/HEAD.lock", "projects/one.git/refs/heads/main.lock", "projects/one.git/fresh.lock", "purged", "state/purges/purge.json", "state/releases/released"} {
+	for _, name := range []string{"mnt/dead", "mnt/live", "mnt/eisdir", "projects/one.git/HEAD.lock", "projects/one.git/refs/heads/main.lock", "projects/one.git/refs/heads/link.lock", "projects/one.git/fresh.lock", "projects/p.modules/lib/sub.git/refs/heads/m.lock", "state/folders/f1.json", "purged", "state/purges/purge.json", "state/releases/released"} {
 		path := filepath.Join(root, "state", name)
 		if strings.HasPrefix(name, "projects/") || name == "purged" || strings.HasPrefix(name, "state/") { path = filepath.Join(root, name) }
 		_, err := os.Lstat(path)
