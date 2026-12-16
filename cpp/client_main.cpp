@@ -2507,7 +2507,10 @@ BridgeResult workspace_hold_folder(const std::string &folder, const std::string 
         self->worker = std::thread([self, leased_folder, leased_label, every_ns] {
             std::unique_lock<std::mutex> lock(self->mu);
             while (!self->stop) {
-                if (self->cv.wait_for(lock, std::chrono::nanoseconds(every_ns), [&] { return self->stop; })) {
+                // Go's renewal goroutine selects on ctx.Done() (workspace_bridge.go:184):
+                // a stop signal ends the renewal even while the sandbox runs.
+                if (self->cv.wait_for(lock, std::chrono::nanoseconds(every_ns),
+                                      [&] { return self->stop || bridge_cancel_requested != 0; })) {
                     break;
                 }
                 lock.unlock();
@@ -2923,6 +2926,11 @@ int bridge_signal_write_fd = -1;
 
 void bridge_signal_handler(int sig) {
     const int saved = errno;
+    // Go's signal.NotifyContext cancels ctx on SIGTERM (main.go:113); SIGINT is
+    // ignored inside workspaceRunSandbox and SIGHUP does not cancel it.
+    if (sig == SIGTERM) {
+        bridge_cancel_requested = 1;
+    }
     if (bridge_signal_write_fd >= 0) {
         const unsigned char byte = static_cast<unsigned char>(sig);
         (void)::write(bridge_signal_write_fd, &byte, 1);

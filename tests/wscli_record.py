@@ -467,6 +467,11 @@ CASES = [
     ("rc-cancel-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-cancel-lease", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-cancel-ls", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # The review's four Go divergences (FINDINGS.md rc-p02, rc-p10, rc-p11,
+    # rc-p12): lease renewal after SIGTERM, a stop signal while the bridge is
+    # blocked opening the .yml fifo, duplicate native document keys, and a
+    # case-folded `folder ls -json` reply.
+    ("rc-renew-after-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -612,13 +617,31 @@ BWRAP_SIGNAL_FIXTURE = """#!/bin/sh
 kill -TERM $$
 """
 
+# The fake bwrap of rc-renew-after-sigterm: it traps SIGTERM and stays alive
+# for @SLEEP@ seconds, so a renewal thread that ignores the cancellation keeps
+# sending lease requests while the child is still running.
+BWRAP_TRAP_SLEEP_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+trap 'exit 0' TERM
+: > @START@
+sleep @SLEEP@
+exit 0
+"""
+
 
 def install_bwrap(case_root, exit_code=0, wait_marker=None, sleep_seconds=None, start_marker=None,
-                  signal_self=False):
+                  signal_self=False, trap_sleep_seconds=None):
     bin_dir = os.path.join(case_root, "bin")
     os.makedirs(bin_dir, exist_ok=True)
     log_path = os.path.join(bin_dir, "bwrap.log")
-    if signal_self:
+    if trap_sleep_seconds is not None:
+        script = BWRAP_TRAP_SLEEP_FIXTURE.replace("@START@", shlex.quote(start_marker or ""))
+        script = script.replace("@SLEEP@", str(trap_sleep_seconds))
+    elif signal_self:
         script = BWRAP_SIGNAL_FIXTURE
     elif sleep_seconds is not None:
         script = BWRAP_SLEEP_FIXTURE.replace("@START@", shlex.quote(start_marker or "")).replace(
@@ -652,12 +675,13 @@ def write_rc_record(case_root, uid=None, native=None, attachments=None, caches=N
 
 def rc_setup(has_record=True, uid=None, native=None, attachments=None, caches=None, go_marker=True,
              bwrap_exit=0, control_socket=None, wait_marker=False, go_fifo=False, sleep_seconds=None,
-             start_marker=False, signal_self=False, extra=None):
+             start_marker=False, signal_self=False, extra=None, trap_sleep_seconds=None):
     def setup(case_root, root, repo):
         marker_path = os.path.join(case_root, "tmp", "renewed") if wait_marker else None
         start_path = os.path.join(case_root, "tmp", "started") if start_marker else None
         install_bwrap(case_root, bwrap_exit, marker_path, sleep_seconds=sleep_seconds,
-                      start_marker=start_path, signal_self=signal_self)
+                      start_marker=start_path, signal_self=signal_self,
+                      trap_sleep_seconds=trap_sleep_seconds)
         if has_record:
             write_rc_record(case_root, uid=uid, native=native, attachments=attachments,
                             caches=caches, control_socket=control_socket)
@@ -1754,6 +1778,16 @@ CASE_CONFIG = {
         "setup": rc_setup(has_record=False, go_marker=False),
         "env": {"XDG_STATE_HOME": None, "HOME": None},
         "script": []},
+    "rc-renew-after-sigterm": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          trap_sleep_seconds="1.3", start_marker=True),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 1.5}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/started"}},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
