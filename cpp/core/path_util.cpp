@@ -406,8 +406,6 @@ void set_daemon_log_identity(std::string_view invocation, int pid) {
 
 void clear_daemon_log_identity() { daemon_log_identity() = {}; }
 
-std::string daemon_log_invocation() { return daemon_log_identity().invocation; }
-
 void note(const char *level, std::string_view msg) { note_from("wscore", level, msg, {}); }
 
 void note_from(std::string_view component, const char *level, std::string_view msg) { note_from(component, level, msg, {}); }

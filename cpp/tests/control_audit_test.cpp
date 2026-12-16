@@ -12,7 +12,6 @@
 #include "core/control_client.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_server.hpp"
-#include "core/snapclient.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
 
@@ -118,8 +117,7 @@ public:
                                        "--max-clients-per-uid", "4", "--read-only-clients", "1",
                                        "--cleanup-timeout-seconds", "1"};
         words.insert(words.end(), extra_.begin(), extra_.end());
-        pid_ = run_process(words, {std::string("PATH=") + (std::getenv("PATH") ? std::getenv("PATH") : "")},
-                           {{STDOUT_FILENO, dir_ + "/daemon.log"}, {STDERR_FILENO, dir_ + "/daemon.log"}});
+        pid_ = run_process(words, {std::string("PATH=") + (std::getenv("PATH") ? std::getenv("PATH") : "")});
         if (pid_ < 0) {
             return false;
         }
@@ -142,8 +140,6 @@ public:
     }
 
     std::string sock() const { return dir_ + "/s/control.sock"; }
-    std::string plugin_sock() const { return dir_ + "/s/plugin.sock"; }
-    pid_t pid() const { return pid_; }
 
 private:
     std::string dir_;
@@ -343,9 +339,6 @@ public:
     }
 
     std::string sock() const { return dir_ + "/s/control.sock"; }
-    std::string plugin_sock() const { return dir_ + "/s/plugin.sock"; }
-    pid_t pid() const { return pid_; }
-    std::string log() const { return ws::test::read_file(dir_ + "/daemon.log"); }
 
     /// Bytes of each audit file that belong to the daemon before its gate
     /// opened (the probe's records, the start records); a comparison reads the
@@ -691,50 +684,6 @@ TEST(ControlAudit, StartedFinishedAndRefusedCarryTheDaemonsAttributes) {
 // both daemons are driven by the same client (this program's workspace client)
 // with the same descriptors, and both write their audit log and their argv
 // file.
-// Real Go/C++ daemon probe on matching empty fixtures. The startup proof is the
-// plugin Stat, not existence of its listener: pluginListen binds before the
-// metadata store opens. Both daemon logs must then contain the two Go events
-// emitted only after that Stat gate has completed.
-TEST(DaemonPlugin, GoAndCppServePluginReadinessBeforeStatus) {
-    ws::test::TempDir dir;
-    const std::string root = dir.path();
-    const std::string workspaced = root + "/workspaced";
-    const std::string workspace = root + "/workspace";
-    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, root + "/go-build-daemon.log"));
-    ASSERT_TRUE(go_build("./cmd/workspace", workspace, root + "/go-build-client.log"));
-    const std::string go_root = root + "/go";
-    const std::string cpp_root = root + "/cpp";
-    ASSERT_EQ(::mkdir(go_root.c_str(), 0700), 0);
-    ASSERT_EQ(::mkdir(cpp_root.c_str(), 0700), 0);
-    ASSERT_EQ(::mkdir((cpp_root + "/s").c_str(), 0700), 0);
-
-    GoDaemon go(go_root, workspaced, workspace);
-    ASSERT_TRUE(go.start()) << go.log();
-    ControlServer cpp(cpp_root, {});
-    ASSERT_TRUE(cpp.start());
-
-    for (const std::pair<std::string, std::string> endpoint :
-         {std::pair{"go", go.plugin_sock()}, std::pair{"cpp", cpp.plugin_sock()}}) {
-        EXPECT_EQ(::access(endpoint.second.c_str(), F_OK), 0) << endpoint.first;
-        const auto ready = ws::dial_snapshot_plugin(endpoint.second, 5);
-        EXPECT_TRUE(ready) << endpoint.first << ": " << ready.error();
-    }
-    const Answer go_status = ask(go.sock(), {"status"}, go_root, "plugin-status");
-    const Answer cpp_status = ask(cpp.sock(), {"status"}, cpp_root, "plugin-status");
-    EXPECT_TRUE(go_status.replied);
-    EXPECT_TRUE(cpp_status.replied);
-    EXPECT_EQ(cpp_status.code, go_status.code);
-    EXPECT_EQ(cpp_status.error, go_status.error);
-
-    go.stop();
-    cpp.stop();
-    for (const std::pair<std::string, std::string> log :
-         {std::pair{"go", go.log()}, std::pair{"cpp", ws::test::read_file(cpp_root + "/daemon.log")}}) {
-        EXPECT_NE(log.second.find("msg=serving"), std::string::npos) << log.first << "\n" << log.second;
-        EXPECT_NE(log.second.find("msg=\"daemon listening\""), std::string::npos) << log.first << "\n" << log.second;
-    }
-}
-
 TEST(ControlAudit, TheCppServersAuditLogIsTheGoDaemons) {
     ws::test::TempDir dir;
     const std::string go_src = dir.path();

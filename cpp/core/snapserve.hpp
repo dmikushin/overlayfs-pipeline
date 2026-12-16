@@ -37,16 +37,8 @@ std::expected<void, std::string> serve_readiness(int listener, std::shared_ptr<S
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
                                                  const std::function<bool()> &stop);
 
-/// Go serve composition after pluginListen: open and clean the store under its
-/// boot lock, then serve readiness requests until STOP returns true. The caller
-/// retains LISTENER's lock for the lifetime of the server.
-std::expected<void, std::string> serve_plugin_on(const std::string &root, const std::string &socket,
-                                                 std::string_view config_path, SnapListener listener,
-                                                 const std::function<bool()> &stop,
-                                                 const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance = {},
-                                                 const ServeLog &log = {}, bool unlink_socket = true);
-
-/// Standalone serve composition: acquire the listener then run serve_plugin_on.
+/// Go serve composition: take the plugin lock, open and clean the store under
+/// its boot lock, then serve readiness requests until STOP returns true.
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
                                               std::string_view config_path,
                                               const std::function<bool()> &stop,

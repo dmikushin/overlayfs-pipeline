@@ -71,7 +71,6 @@ void note_from(std::string_view component, const char *level, std::string_view m
 /// record. The server sets this before cgroup and store recovery run.
 void set_daemon_log_identity(std::string_view invocation, int pid);
 void clear_daemon_log_identity();
-std::string daemon_log_invocation();
 
 /// Go slog's TextHandler representation for one string value: needsQuoting and
 /// strconv.Quote, including Go's Unicode tables and malformed UTF-8 handling.

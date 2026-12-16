@@ -186,9 +186,7 @@ public:
 
     bool start(const std::string &config) {
         const std::string sock = dir_ + "/s/control.sock";
-        // The configured daemon owns its plugin listener and readiness server;
-        // an external test plugin would hold plugin.sock.lock and keep the
-        // daemon behind its Go start gate.
+        if (!plugin_.start(dir_ + "/s/plugin.sock")) return false;
         const std::string ready = dir_ + "/ready";
         const std::string log = dir_ + "/server.log";
         const pid_t parent = ::getpid();
