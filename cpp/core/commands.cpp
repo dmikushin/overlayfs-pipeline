@@ -4,6 +4,7 @@
 // the descriptors the client sent, and the exit code is the reply's exit.
 
 #include "core/commands.hpp"
+#include "core/folder_overlay.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -23,11 +24,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <array>
+#include <dirent.h>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <string>
@@ -35,23 +39,34 @@
 #include <vector>
 
 #include "core/audit.hpp"
+#include "core/archive_snapshot.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/fsread.hpp"
+#include "core/folder_restore_state.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
+#include "core/folder_lifecycle.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/folder_repo.hpp"
+#include "core/folder_restore.hpp"
+#include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
 #include "core/lock.hpp"
 #include "core/json_go.hpp"
+#include "core/killpoint.hpp"
 #include "core/overlay_base.hpp"
 #include "core/path_util.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
 #include "core/request_updown.hpp"
+#include "core/restore_snapshot.hpp"
+#include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
+#include "core/snapclient.hpp"
 #include "core/space_ledger.hpp"
 #include "core/space_loop.hpp"
 #include "core/sysx.hpp"
@@ -84,6 +99,7 @@ constexpr int kExitTemporary = 75;
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
 volatile sig_atomic_t g_pin_child = -1;
+volatile sig_atomic_t g_folder_job_cancel_signal = 0;
 volatile sig_atomic_t g_pin_cancelled = 0;
 
 void pin_cancel(int) {
@@ -413,6 +429,11 @@ bool managed_name(std::string_view name) {
 
 Walked walk_records(const EngineConfig &cfg) {
     Walked out;
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        out.error = plugin.error();
+        return out;
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         out.error = store.error().text.empty() ? "open snapshot store" : store.error().text;
@@ -1236,6 +1257,7 @@ void log_failure(std::string_view command, std::string_view message, int code) {
 
 std::string flag_usage(std::string_view command);
 int command_usage_error(std::string_view command, std::string_view message);
+int fail_with(const std::string &message);
 
 int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
@@ -1261,10 +1283,13 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + store.error().text);
     }
     std::vector<SnapInfo> infos;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1272,8 +1297,7 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + walked.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + walked.error().text);
     }
     std::sort(infos.begin(), infos.end(),
               [](const SnapInfo &a, const SnapInfo &b) { return a.name < b.name; });
@@ -1304,10 +1328,13 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     // ps dials the store even when no project is recorded (git_source.go).
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, store.error().text + "\n");
-        return kExitFailure;
+        return fail_with(store.error().text);
     }
     std::vector<std::pair<std::string, SnapKind>> records;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1315,8 +1342,7 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, walked.error().text + "\n");
-        return kExitFailure;
+        return fail_with(walked.error().text);
     }
     write_fd(STDOUT_FILENO, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\n");
     const ws::ProjectConfig pcfg = project_config_of(cfg);
@@ -1518,8 +1544,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     // directory until the store is initialized, and status then reports 0.
     Walked records = walk_records(cfg);
     if (!records.error.empty()) {
-        write_fd(STDERR_FILENO, "status: walk snapshots: " + records.error + "\n");
-        return 1;
+        return fail_with("status: walk snapshots: " + records.error);
     }
     add(fields, "records", json::Value::integer(records.total));
     // status.go: records_<kind> is the count of one Kind, lowercased.
@@ -1720,7 +1745,11 @@ void fill_spares(const std::string &dir) {
 
 std::string slog_text(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
                       std::string_view level = "ERROR") {
-    return slog_text_line(message, attrs, level);
+    std::vector<std::pair<std::string, std::string>> all;
+    all.reserve(attrs.size() + 1);
+    all.emplace_back("component", kProgramName);
+    all.insert(all.end(), attrs.begin(), attrs.end());
+    return slog_text_line(message, all, level);
 }
 
 // The Go error's text of a command that failed: the deferred func's record
@@ -1890,13 +1919,28 @@ EngineConfig *g_log_cfg = nullptr;
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
-void log_info(std::string_view message, std::string_view snapshot) {
+void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
     const int pid = sysx::get_pid();
-    write_fd(STDERR_FILENO, slog_text_line(message,
-                                           {{"component", std::string(kProgramName)}, {"op", g_op},
-                                            {"request", g_request_id}, {"invocation", g_invocation},
-                                            {"pid", std::to_string(pid)}, {"snapshot", std::string(snapshot)}},
-                                           "INFO"));
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.insert(fields.end(), attrs.begin(), attrs.end());
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    std::vector<Attr> audit_attrs;
+    audit_attrs.reserve(attrs.size());
+    for (const auto &[key, value] : attrs) audit_attrs.push_back(Attr::str(key, value));
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Info, message, audit_attrs);
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
+void log_info(std::string_view message, std::string_view snapshot) {
+    log_info(message, {{"snapshot", std::string(snapshot)}});
 }
 
 void log_cancelled(int exit_code) {
@@ -3224,6 +3268,16 @@ std::string flag_usage(std::string_view command) {
     if (command == "ps") {
         return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    if (command == "archive") {
+        return "Usage of archive:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -o string\n    \tabsolute path of the tar file to create\n";
+    }
+    if (command == "restore") {
+        return "Usage of restore:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -expect string\n    \tcurrent head required by -head (empty: no head)\n"
+               "  -head\n    \tpublish the restored snapshot as head (compare-and-swap)\n"
+               "  -i string\n    \tabsolute path of a tar file written by archive\n";
+    }
     return {};
 }
 
@@ -3645,6 +3699,129 @@ int remove_usage_error(std::string_view message) {
     return kExitUsage;
 }
 
+bool snapshot_name_ok(const std::string &name) {
+    static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
+    static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
+    return std::regex_match(name, snapshot_name) && !std::regex_search(name, managed_name);
+}
+
+std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store) {
+    struct statfs fs {};
+    ArchiveHeadroom out;
+    if (::statfs(cfg.root.c_str(), &fs) != 0) {
+        return std::unexpected(IoError{errno, "space check: statfs " + cfg.root + ": " + go_errno_text(errno)});
+    }
+    out.fs_avail = static_cast<uint64_t>(fs.f_bavail) * static_cast<uint64_t>(fs.f_bsize);
+    const QuotaSettings quota{cfg.user_quota, cfg.quota_bytes};
+    const QuotaObservation observation = measure_quota(quota, cfg.root, out.fs_avail, QuotaReads::on_this_host());
+    if (!observation.error.empty()) {
+        return std::unexpected(IoError{observation.refusal ? 0 : EIO, observation.error});
+    }
+    out.quota_checked = observation.checked;
+    out.quota_limit = observation.limit;
+    out.quota_used = observation.used;
+    if (cfg.max_backend_bytes != 0) {
+        auto usage = backend_usage(store);
+        if (!usage) {
+            return std::unexpected(IoError{usage.error().errno_value,
+                                           "space check: backend usage: " + usage.error().text});
+        }
+        out.backend_bytes = *usage;
+        out.backend_known = true;
+    }
+    return out;
+}
+
+int archive_restore_error(const IoError &error) {
+    g_last_error = error.text.empty() ? error.to_string() : error.text;
+    if (error.errno_value == EINVAL) {
+        return kExitUsage;
+    }
+    if (g_last_error.find("refused (space):") != std::string::npos || error.errno_value == ETIMEDOUT) {
+        return 75;
+    }
+    if (g_last_error.find(": tar: exit status ") != std::string::npos && error.errno_value > 0) {
+        return error.errno_value;
+    }
+    return kExitFailure;
+}
+
+int cmd_archive(const EngineConfig &cfg, const RequestFlagSet &flags) {
+    if (flags.positional.size() != 1) {
+        g_last_error = "archive requires -o FILE and one snapshot name";
+        return kExitUsage;
+    }
+    const auto output = flags.values.find("o");
+    const std::string output_path = output == flags.values.end() ? "" : output->second;
+    auto store = SnapshotStore::open_shared(cfg.root);
+    if (!store) {
+        return fail_with(store.error().text);
+    }
+    const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
+    auto headroom = archive_headroom(cfg, *store);
+    if (!headroom) return archive_restore_error(headroom.error());
+    auto archived = archive_snapshot(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, admission,
+                                     *headroom, flags.positional[0], output_path,
+                                     std::chrono::seconds{cfg.lock_timeout_seconds});
+    if (!archived) {
+        return archive_restore_error(archived.error());
+    }
+    log_info("archived", {{"snapshot", flags.positional[0]}, {"layer", archived->layer},
+                          {"output", archived->output}, {"sha256", archived->sha256}});
+    write_fd(STDOUT_FILENO, archived->sha256 + "  " + archived->output + "\n");
+    return 0;
+}
+
+int cmd_restore(const EngineConfig &cfg, const RequestFlagSet &flags) {
+    if (flags.positional.size() != 1) {
+        g_last_error = "restore requires -i FILE and one snapshot name";
+        return kExitUsage;
+    }
+    const bool set_head = flags.bools.count("head") != 0 && flags.bools.at("head");
+    const std::string expect = flags.values.count("expect") != 0 ? flags.values.at("expect") : "";
+    if (!snapshot_name_ok(flags.positional[0])) {
+        g_last_error = "snapshot name \"" + clip_client(flags.positional[0]) +
+                       "\" must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed "
+                       "prefix (build-, ckpt-, arch-, rest-)";
+        return kExitUsage;
+    }
+    if (!expect.empty() && !set_head) {
+        g_last_error = "-expect requires -head";
+        return kExitUsage;
+    }
+    const auto input = flags.values.find("i");
+    const std::string input_path = input == flags.values.end() ? "" : input->second;
+    auto store = SnapshotStore::open_shared(cfg.root);
+    if (!store) {
+        return fail_with(store.error().text);
+    }
+    const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
+    if (input_path.empty() || input_path.front() != '/') {
+        return archive_restore_error(IoError{EINVAL, "restore requires an absolute -i path"});
+    }
+    struct stat input_info {};
+    if (::stat(input_path.c_str(), &input_info) != 0) {
+        return archive_restore_error(IoError{errno, "restore: stat " + input_path + ": " + go_errno_text(errno)});
+    }
+    auto headroom = archive_headroom(cfg, *store);
+    if (!headroom) return archive_restore_error(headroom.error());
+    auto restored = restore_snapshot(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, admission,
+                                     *headroom, flags.positional[0], input_path, set_head, expect,
+                                     std::chrono::seconds{cfg.lock_timeout_seconds});
+    if (!restored) {
+        // Go logs the committed snapshot before publishHead. A failed CAS keeps
+        // that snapshot, so its INFO record precedes the request's ERROR.
+        if (restored.error().text.find(" kept but not published: ") != std::string::npos) {
+            log_info("restored", {{"snapshot", flags.positional[0]}, {"input", input_path}});
+        }
+        return archive_restore_error(restored.error());
+    }
+    log_info("restored", {{"snapshot", flags.positional[0]}, {"input", input_path}});
+    if (set_head) log_info("published", {{"snapshot", flags.positional[0]}, {"previous", expect}});
+    write_fd(STDOUT_FILENO, flags.positional[0] + "\n");
+    return 0;
+}
+
 int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     if (flags.positional.size() != 1) {
         g_last_error = "remove requires exactly one snapshot name";
@@ -3750,6 +3927,12 @@ int request_main(int argc, char **argv) {
     } else if (command == "head" || command == "ps") {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = flag_usage(command);
+    } else if (command == "archive") {
+        early_flags = parse_flags(args, {"config", "o"}, {});
+        early_usage = flag_usage("archive");
+    } else if (command == "restore") {
+        early_flags = parse_flags(args, {"config", "i", "expect", "head"}, {"head"});
+        early_usage = flag_usage("restore");
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -3806,13 +3989,6 @@ int request_main(int argc, char **argv) {
     g_log_cfg = nullptr;
     const bool read_only = bounded_config;
     if (!read_only) {
-        g_log_cfg = &*cfg;
-    }
-    // Go's setupLogging opens the deferred stderr record after loading the
-    // config, before the format gate. Read-only request children still write
-    // that record; their ordinary command output remains unaudited.
-    const bool format_gate_record = read_only;
-    if (format_gate_record) {
         g_log_cfg = &*cfg;
     }
     // main.go enables the audit sink before dispatch for any -full-argv
@@ -3914,6 +4090,10 @@ int request_main(int argc, char **argv) {
         return ws::request::run_updown(updown_argv, *cfg, static_cast<int>(cfg->line_max_bytes));
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
+    } else if (command == "archive") {
+        code = cmd_archive(*cfg, early_flags);
+    } else if (command == "restore") {
+        code = cmd_restore(*cfg, early_flags);
     }
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
@@ -3935,12 +4115,303 @@ int request_main(int argc, char **argv) {
     return code;
 }
 
+namespace {
+
+constexpr auto kFolderJobGrace = std::chrono::seconds{3};
+constexpr auto kFolderJobKillWait = std::chrono::seconds{2};
+
+std::vector<std::string> strings_fields(const std::string &text);
+
+std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    const pid_t self = ::getpid();
+    const std::string own = self_cgroup(EnginePaths{});
+    const std::string service = std::filesystem::path(cfg.control).parent_path().filename().string();
+    const std::string unit = std::filesystem::path(own).filename().string();
+    const std::string prefix = service + "-folder-job@" + std::string(id) + ".";
+    if (!own.empty() && unit.starts_with(prefix) && unit.ends_with(".service")) {
+        std::vector<pid_t> pids;
+        if (const auto data = ovl::sys::stdfs::read(own + "/cgroup.procs")) {
+            for (const std::string &word : strings_fields(std::string(data->begin(), data->end()))) {
+                int pid = 0;
+                const auto [at, error] = std::from_chars(word.data(), word.data() + word.size(), pid);
+                if (error == std::errc{} && at == word.data() + word.size() && pid > 0 && pid != self) {
+                    pids.push_back(static_cast<pid_t>(pid));
+                }
+            }
+        }
+        return pids;
+    }
+
+    std::map<pid_t, pid_t> parents;
+    if (DIR *proc = ::opendir("/proc")) {
+        while (dirent *entry = ::readdir(proc)) {
+            int pid = 0;
+            const std::string name(entry->d_name);
+            const auto [at, error] = std::from_chars(name.data(), name.data() + name.size(), pid);
+            if (error != std::errc{} || at != name.data() + name.size() || pid <= 0) continue;
+            if (const auto stat = ovl::sys::stdfs::read("/proc/" + name + "/stat")) {
+                const std::string text(stat->begin(), stat->end());
+                const std::size_t close = text.rfind(')');
+                if (close == std::string::npos) continue;
+                const std::vector<std::string> fields = strings_fields(text.substr(close + 1));
+                int parent = 0;
+                if (fields.size() >= 2 && fields[0] != "Z") {
+                    const auto [parent_at, parent_error] = std::from_chars(fields[1].data(), fields[1].data() + fields[1].size(), parent);
+                    if (parent_error == std::errc{} && parent_at == fields[1].data() + fields[1].size() && parent > 0) {
+                        parents.emplace(static_cast<pid_t>(pid), static_cast<pid_t>(parent));
+                    }
+                }
+            }
+        }
+        ::closedir(proc);
+    }
+    std::vector<pid_t> pids;
+    for (const auto &[pid, parent] : parents) {
+        for (pid_t ancestor = parent; ancestor > 1;) {
+            if (ancestor == self) { pids.push_back(pid); break; }
+            const auto it = parents.find(ancestor);
+            if (it == parents.end()) break;
+            ancestor = it->second;
+        }
+    }
+    return pids;
+}
+
+std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    int signal = SIGTERM;
+    auto deadline = std::chrono::steady_clock::now() + kFolderJobGrace;
+    for (;;) {
+        std::vector<pid_t> pids = folder_job_children(cfg, id);
+        if (pids.empty()) return {};
+        if (std::chrono::steady_clock::now() > deadline) {
+            if (signal == SIGKILL) return pids;
+            signal = SIGKILL;
+            deadline = std::chrono::steady_clock::now() + kFolderJobKillWait;
+        }
+        for (pid_t pid : pids) (void)::kill(pid, signal);
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+}
+
+void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
+    // Go's signal.NotifyContext cancels Main while this worker ends its
+    // children. The main path owns the resulting slog record and exit status.
+    g_folder_job_cancel_signal = signal;
+    (void)end_folder_job_children(cfg, id);
+}
+
+void cancel_folder_job_on_signal(const ControlConfig &cfg, std::string id) {
+    sigset_t signals;
+    ::sigemptyset(&signals);
+    ::sigaddset(&signals, SIGTERM);
+    ::sigaddset(&signals, SIGINT);
+    (void)::pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+    std::thread([cfg, id = std::move(id), signals] mutable {
+        int signal = 0;
+        if (::sigwait(&signals, &signal) == 0) cancel_folder_job(cfg, std::move(id), signal);
+    }).detach();
+}
+
+} // namespace
+
+int run_folder_unit(std::string_view command, const std::vector<std::string> &args, std::string_view self_path) {
+    const auto refuse = [](const std::string &message, int code) {
+        write_fd(STDERR_FILENO, slog_text_line(message,
+                                               {{"component", std::string(kProgramName)}, {"exit", std::to_string(code)}}));
+        return code;
+    };
+    const RequestFlagSet flags = parse_flags(args, {"config", "id", "git"}, {"git"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return refuse("flag: help requested", kExitUsage);
+    }
+    if (!flags.error.empty()) {
+        write_fd(STDERR_FILENO, flags.error + "\nUsage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return refuse(flags.error, kExitUsage);
+    }
+    const std::string id = flags.values.count("id") != 0 ? flags.values.at("id") : std::string();
+    if (!folder_id_ok(id)) {
+        return refuse(std::string(command) + ": -id " + go_quote(id) + " must match " +
+                      std::string(kFolderIdPattern), kExitUsage);
+    }
+    const std::string config_path = flags.values.count("config") != 0 ? flags.values.at("config") : std::string();
+    auto cfg = load_control_config(config_path);
+    if (!cfg) {
+        return refuse(cfg.error(), cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure);
+    }
+    Layout layout;
+    layout.state = cfg->state;
+    std::expected<FolderLock, IoError> held = std::unexpected(IoError(0));
+    if (command == "folder-job") {
+        cancel_folder_job_on_signal(*cfg, id);
+        held = lock_folder_job(layout, id, std::chrono::milliseconds{0});
+        if (!held) {
+            return refuse("folder-job: " + held.error().to_string(), kExitFailure);
+        }
+    }
+    auto record = load_folder(layout, id);
+    if (!record) {
+        return refuse(record.error().to_string(), record.error().errno_value == ENOENT ? kExitUsage : kExitFailure);
+    }
+    std::string fuse = cfg->fuse_overlayfs;
+    if (fuse.empty()) {
+        fuse = (std::filesystem::path(self_path).parent_path() / "bin/fuse-overlayfs").string();
+        struct stat st {};
+        if (::stat(fuse.c_str(), &st) != 0) {
+            return refuse("folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat " + fuse + ": " + ws::go_errno_text(errno), kExitFailure);
+        }
+    }
+    if (command == "folder-mount") {
+        const bool git_mount = flags.bools.count("git") != 0 && flags.bools.at("git");
+        if (record->pending && ((!git_mount && record->pending->op != "shadow") ||
+                                (git_mount && record->pending->op != "undelete" && record->pending->op != "shadow"))) {
+            return refuse("folder-mount: folder " + record->id + " has an unfinished " + record->pending->op +
+                          "; not mounting", kExitFailure);
+        }
+        if (auto dirs = folder_dirs(*record); !dirs) {
+            return refuse(dirs.error().to_string(), kExitFailure);
+        }
+        std::vector<std::string> argv;
+        if (git_mount) {
+            if (!record->git) {
+                return refuse("folder-mount: folder " + record->id + " has no repository", kExitFailure);
+            }
+            if (auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks); !sanitized) {
+                return refuse(sanitized.error().to_string(), kExitFailure);
+            }
+            const std::string work = record->store + "/git-work";
+            if (auto emptied = empty_dir(work); !emptied) {
+                return refuse(emptied.error().to_string(), kExitFailure);
+            }
+            std::string options = "lowerdir=" + record->store + "/git-lower,upperdir=" + record->git->repo + ",workdir=" + work;
+            options += ",allow_other,squash_to_uid=" + std::to_string(record->owner_uid);
+            options += ",squash_to_gid=" + std::to_string(record->owner_gid);
+            options += ",lockfile=" + record->store + "/git-lock,protect=";
+            const auto protect = folder_git_protect();
+            for (std::size_t i = 0; i < protect.size(); ++i) options += (i == 0 ? "" : ":") + protect[i];
+            options += ",max_upper_bytes=" + std::to_string(record->max_upper_bytes);
+            argv = {fuse, "-o", std::move(options), record->git->repo_mount};
+        } else {
+            if (auto emptied = empty_dir(record->store + "/work"); !emptied) {
+                return refuse(emptied.error().to_string(), kExitFailure);
+            }
+            FolderMountRequest request;
+            request.id = record->id; request.store = record->store; request.lowers = record->lowers;
+            request.mountpoint = record->mount; request.owner_uid = static_cast<int>(record->owner_uid);
+            request.owner_gid = static_cast<int>(record->owner_gid); request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
+            request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes); request.build_dirs = record->build_dirs;
+            if (record->git) request.git_repo = record->git->repo;
+            argv = folder_mount_argv(fuse, request);
+        }
+        std::vector<char *> raw; raw.reserve(argv.size() + 1);
+        for (const std::string &word : argv) raw.push_back(const_cast<char *>(word.c_str()));
+        raw.push_back(nullptr);
+        ::execve(fuse.c_str(), raw.data(), environ);
+        return refuse(ws::go_errno_text(errno), kExitFailure);
+    }
+    if (!record->pending) {
+        return refuse("folder-job: folder " + record->id + " has no pending operation", kExitFailure);
+    }
+    const std::string &op = record->pending->op;
+    const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
+        const std::string after = error.to_string();
+        if (g_folder_job_cancel_signal != 0) {
+            write_fd(STDERR_FILENO, slog_text_line("cancelled",
+                                                   {{"component", std::string(kProgramName)}, {"after", after},
+                                                    {"exit", std::to_string(code)}}, "INFO"));
+        } else {
+            return refuse(after, code);
+        }
+        return code;
+    };
+    if (op == "prepare") {
+        std::string object_store;
+        if (record->kind == "git") {
+            ProjectConfig project_cfg;
+            project_cfg.layout.root = cfg->root;
+            project_cfg.layout.state = cfg->state;
+            project_cfg.layout.projects = cfg->projects;
+            project_cfg.project_paths = cfg->project_paths;
+            project_cfg.config_path = cfg->path;
+            auto project = load_project(project_cfg, record->project);
+            if (!project) {
+                return refuse(project.error().to_string(), kExitFailure);
+            }
+            object_store = project->repo + "/objects";
+        }
+        auto done = folder_prepare_job(*record, fuse, object_store);
+        if (!done) {
+            return refuse(done.error().to_string(), kExitFailure);
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
+    if (op == "rechain") {
+        ProjectConfig project_cfg;
+        project_cfg.layout.root = cfg->root;
+        project_cfg.layout.state = cfg->state;
+        project_cfg.layout.projects = cfg->projects;
+        project_cfg.project_paths = cfg->project_paths;
+        project_cfg.config_path = cfg->path;
+        auto project = load_project(project_cfg, record->project);
+        if (!project) {
+            return refuse(project.error().to_string(), kExitFailure);
+        }
+        if (record->git && !record->git->repo.empty()) {
+            auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks);
+            if (!sanitized) {
+                return refuse(sanitized.error().to_string(), kExitFailure);
+            }
+        }
+        auto ran = run_rechain(*record, fuse, "rechain", project->repo + "/objects", record->lowers,
+                               record->pending->new_lowers, record->pending->base);
+        if (!ran) {
+            return job_failure(ran.error());
+        }
+        write_fd(STDOUT_FILENO, ran->json);
+        return 0;
+    }
+    if (op == "remove") {
+        auto done = folder_remove_job(*record);
+        if (!done) return refuse(done.error().to_string(), kExitFailure);
+        return 0;
+    }
+    if (op == "restore") {
+        auto done = run_restore_job(*record, record->pending->old_base);
+        if (!done) return refuse(done.error().text, done.error().status);
+        write_fd(STDOUT_FILENO, *done); return 0;
+    }
+    if (op == "undelete") {
+        auto done = folder_undelete(*record);
+        if (!done) {
+            return refuse(done.error().to_string(), kExitFailure);
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
+    if (op == "settle") {
+        const std::string scratch = record->store + "/scratch";
+        (void)unmount_quiet(scratch + "/view");
+        (void)unmount_quiet(scratch + "/mnt");
+        for (const std::string &path : {scratch, record->store + "/rechain-plan.tmp", record->store + "/rechain-plan"}) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            if (ec) {
+                return refuse("folder-job: remove " + path + ": " + ec.message(), kExitFailure);
+            }
+        }
+        return 0;
+    }
+    return refuse("folder-job: unknown operation " + go_quote(op), kExitFailure);
+}
+
 bool domain_command(std::string_view name) {
     // sweep is W8A's domain (control_sweep.hpp) and runs here, through
     // request_main's sweep branch: the server spawns the child as --request
     // once this says yes, and the stub's own sweep branch is then unreachable.
     return name == "status" || name == "ps" || name == "list" || name == "head" || name == "config" ||
-           name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "pin";
+           name == "logs" || name == "explain" || name == "sweep" || name == "remove" || name == "archive" ||
+           name == "restore" || name == "pin";
 }
 
 EngineConfig engine_config(const ControlConfig &source) {
@@ -3956,11 +4427,18 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.user_quota = source.user_quota;
     cfg.min_free_bytes = source.min_free_bytes;
     cfg.max_backend_bytes = source.max_backend_bytes;
+    cfg.quota_bytes = source.quota_bytes;
     cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
     cfg.log_keep = static_cast<uint64_t>(source.log_keep);
+    cfg.service_memory_max_bytes = source.service_memory_max_bytes == 0 ? (uint64_t{16} << 30)
+                                                                        : static_cast<uint64_t>(source.service_memory_max_bytes);
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
+    cfg.readonly_plugin_timeout_seconds = source.readonly_plugin_timeout_seconds;
+    cfg.maintenance_interval_seconds = static_cast<int>(source.maintenance_interval_seconds);
+    cfg.sweep_timeout_seconds = static_cast<int>(source.sweep_timeout_seconds);
+    cfg.protect = source.protect;
     cfg.project_paths = source.project_paths;
     cfg.control = source.control;
     cfg.line_max_bytes = source.line_max_bytes;
@@ -4017,18 +4495,9 @@ std::vector<std::string> engine_project_paths(const EngineConfig &cfg) {
     return paths;
 }
 
-/// serviceCgroup (spaceloop.go:758): the daemon's delegated cgroup, "" when
-/// none (the sampler then reads selfCgroup, as Go's sampleSpace does). This
-/// daemon joins no cgroup of its own (setupJobCgroups is jobcgroup.go), so
-/// Go's package variable stays empty and the sample reads the cgroup the
-/// daemon was started in.
-std::string service_cgroup() { return {}; }
-
 /// Under what service Cgroups.service would be after setupJobCgroups
 /// (jobcgroup.go): OWN, or its parent when OWN is already the leaf.
 std::string service_cgroup_of(const std::string &own) {
-    // Go's filepath.Base(own) == "daemon". Test the complete suffix rather
-    // than retaining a view into a temporary substring.
     if (!own.ends_with("/daemon")) {
         return own;
     }
@@ -4072,38 +4541,30 @@ bool has_fields_word(const std::string &text, std::string_view want) {
 
 } // namespace
 
-/// cgroup_delegation_check_of, defined below its own description with the rest
-/// of setupJobCgroups' check.
-std::string cgroup_delegation_check_of(const EnginePaths &paths);
-
 /// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
 /// Config and the package variables before the ledger exists.
-SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg) {
+SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgroups) {
     SpaceLoopInputs inputs;
     inputs.engine_paths = engine_paths(cfg.root, cfg.state, cfg.projects, engine_project_paths(cfg));
     inputs.root = cfg.root;
     inputs.quota.user_quota = cfg.user_quota;
     inputs.folder_state_dir = join_path(cfg.state, "folders");
-    inputs.service_cgroup = service_cgroup();
-    // setupJobCgroups' refusal, read under inputs.cgroup_paths (/sys/fs/cgroup
-    // unless the caller stands the host in a fixture), which is also the root
-    // a sampler measuring these inputs reads.
-    inputs.delegation_error = ws::commands::cgroup_delegation_check(inputs);
+    inputs.service_cgroup = cgroups.service;
+    inputs.delegation_error = cgroups.error;
     return inputs;
 }
 
-/// setupJobCgroups' check and cgroup.subtree_control write
-/// (jobcgroup.go:35-80). This process does not move itself to the daemon leaf,
-/// but otherwise preserves Go's branch order and failure frames.
-std::string cgroup_delegation_check_of(const EnginePaths &paths) {
-    const std::string own = self_cgroup(paths);
+/// setupJobCgroups (jobcgroup.go:35-88). Go names these host paths directly;
+/// this port deliberately does the same, rather than accepting test paths.
+JobCgroups setup_job_cgroups() {
+    const std::string own = self_cgroup(EnginePaths{});
     if (own.empty()) {
-        return "the daemon's cgroup v2 is unknown (/proc/self/cgroup)";
+        return {{}, "the daemon's cgroup v2 is unknown (/proc/self/cgroup)"};
     }
     const std::string service = service_cgroup_of(own);
     const auto failing = [&](const std::string &why) {
-        return "per-job cgroups unavailable under " + service + ": " + why +
-               "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)";
+        return JobCgroups{service, "per-job cgroups unavailable under " + service + ": " + why +
+                                       "; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)"};
     };
     const auto path_error = [](std::string_view operation, const std::string &path, int error) {
         std::string text = std::strerror(error);
@@ -4121,14 +4582,16 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
         return std::string(bytes->begin(), bytes->end());
     };
     const auto write = [&](const std::string &path, std::string_view bytes) -> std::expected<void, std::string> {
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        // os.WriteFile(path, data, 0): O_WRONLY|O_CREAT|O_TRUNC with mode 0, so
+        // a missing cgroup knob fails EACCES as in Go (cgroupfs refuses create).
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0);
         if (fd < 0) {
             return std::unexpected(path_error("open", path, errno));
         }
         const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
         const int error = errno;
         ::close(fd);
-        if (wrote < 0) {
+        if (wrote != static_cast<ssize_t>(bytes.size())) {
             return std::unexpected(path_error("write", path, error));
         }
         return {};
@@ -4161,36 +4624,54 @@ std::string cgroup_delegation_check_of(const EnginePaths &paths) {
             return failing("the cgroup also holds pids " + others);
         }
     }
+    if (service == own) {
+        const std::string leaf = join_path(service, "daemon");
+        if (::mkdir(leaf.c_str(), 0755) != 0 && errno != EEXIST) {
+            return failing(path_error("mkdir", leaf, errno));
+        }
+        auto moved = write(join_path(leaf, "cgroup.procs"), std::to_string(::getpid()));
+        if (!moved) {
+            return failing("move the daemon to " + leaf + ": " + moved.error());
+        }
+    }
     const std::string subtree_path = join_path(service, "cgroup.subtree_control");
     auto wrote = write(subtree_path, "+memory");
     if (!wrote) {
         return failing("enable +memory in cgroup.subtree_control: " + wrote.error());
     }
-    return {};
+    std::error_code listing_error;
+    std::filesystem::directory_iterator at(service, listing_error);
+    for (; !listing_error && at != std::filesystem::directory_iterator{}; at.increment(listing_error)) {
+        std::error_code type_error;
+        if (at->is_directory(type_error) && !type_error && at->path().filename().string().starts_with("job-")) {
+            std::error_code ignored;
+            std::filesystem::remove(at->path(), ignored);
+        }
+    }
+    return {service, {}};
 }
 
-std::string cgroup_delegation_check(const SpaceLoopInputs &inputs) {
-    return cgroup_delegation_check_of(inputs.cgroup_paths);
-}
-
-std::expected<void, std::string> publish_space_loop(const EngineConfig &cfg) {
-    // startSpaceLoop: the ledger's folders, one sample of the engine's
-    // filesystems and the host, and the view written to <state>/space.json,
-    // which status reads back. The daemon then starts the loop goroutine, which
-    // waits one interval before its first iteration: this call is
-    // startSpaceLoop's own sample and publish, not the first tick.
-    SpaceLoopInputs inputs = space_loop_inputs(cfg);
-    SpaceLoopState state = space_loop_start(inputs, Sampler::on_this_host());
-    auto once = space_loop_once(state, inputs, Sampler::on_this_host(), join_path(cfg.state, "space.json"));
-    if (!once) {
-        // publish logs its write failure and the daemon goes on (Go).
-        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+std::expected<void, std::string> limit_daemon_leaf(const std::string &service, uint64_t limit) {
+    const std::string leaf = join_path(service, "daemon");
+    for (const auto &[name, value] : std::array<std::pair<std::string, std::string>, 2>{{
+             {"memory.max", std::to_string(limit)}, {"memory.swap.max", "0"}}}) {
+        const std::string path = join_path(leaf, name);
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0);
+        if (fd < 0) {
+            return std::unexpected(path + ": open " + path + ": " + go_errno_text(errno));
+        }
+        const ssize_t written = ::write(fd, value.data(), value.size());
+        const int error = errno;
+        ::close(fd);
+        if (written != static_cast<ssize_t>(value.size())) {
+            return std::unexpected(path + ": write " + path + ": " + go_errno_text(error));
+        }
     }
     return {};
 }
 
-std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg) {
-    SpaceLoopInputs inputs = space_loop_inputs(cfg);
+std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const JobCgroups &cgroups) {
+    SpaceLoopInputs inputs = space_loop_inputs(cfg, cgroups);
     const Sampler sampler = Sampler::on_this_host();
     SpaceLoopState state = space_loop_start(inputs, sampler);
     auto once = space_loop_once(state, inputs, sampler, join_path(cfg.state, "space.json"));
@@ -4224,6 +4705,11 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) 
     return {};
 }
 
+void fill_reserve(const EngineConfig &cfg) {
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+}
+
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
@@ -4232,7 +4718,7 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     store->close();
     (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
     fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
-    return publish_space_loop(cfg);
+    return {};
 }
 
 std::string config_refusal_text(const std::string &error) {
@@ -4245,10 +4731,388 @@ std::string config_refusal_text(const std::string &error) {
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    return slog_text(error, {{"component", std::string(kProgramName)}, {"exit", std::to_string(kExitFailure)}});
+    return slog_text(error, {{"exit", std::to_string(kExitFailure)}});
 }
 
-// --- the recovery pass (journal.go recoveryPass) -----------------------------
+// --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --
+
+bool git_fsync_covers(std::string_view value) {
+    bool reference = false;
+    bool loose_object = false;
+    bool pack = false;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        const std::size_t end = value.find(',', start);
+        std::string part(value.substr(start, (end == std::string_view::npos ? value.size() : end) - start));
+        const auto first = part.find_first_not_of(" \t\r\n");
+        const auto last = part.find_last_not_of(" \t\r\n");
+        part = first == std::string::npos ? "" : part.substr(first, last - first + 1);
+        if (part == "all" || part == "committed") {
+            reference = loose_object = pack = true;
+        } else if (part == "objects" || part == "added") {
+            loose_object = pack = true;
+        } else if (part == "reference") {
+            reference = true;
+        } else if (part == "loose-object") {
+            loose_object = true;
+        } else if (part == "pack") {
+            pack = true;
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return reference && loose_object && pack;
+}
+
+void enforce_git_fsync(const EngineConfig &cfg) {
+    if (cfg.projects.empty() || !std::filesystem::exists(cfg.projects)) {
+        return;
+    }
+    std::vector<std::string> repos;
+    auto keep_repo = [&](const std::filesystem::path &repo) {
+        std::error_code error;
+        if (std::filesystem::is_regular_file(repo / "config", error)) {
+            repos.push_back(repo.string());
+        }
+    };
+    for (const auto &entry : std::filesystem::directory_iterator(cfg.projects)) {
+        if (entry.is_directory() && entry.path().filename().string().ends_with(".git")) {
+            keep_repo(entry.path());
+        }
+        if (entry.is_directory() && entry.path().filename().string().ends_with(".modules")) {
+            for (std::filesystem::recursive_directory_iterator nested(entry.path()), end; nested != end; ++nested) {
+                if (nested->is_directory() && nested->path().filename().string().ends_with(".git")) {
+                    keep_repo(nested->path());
+                    nested.disable_recursion_pending();
+                }
+            }
+        }
+    }
+    std::sort(repos.begin(), repos.end());
+    for (const std::string &repo : repos) {
+        const GitCaptured got = git_capture({"config", "--file", repo + "/config", "--get", "core.fsync"});
+        if (got.code == 0 && git_fsync_covers(got.out)) {
+            continue;
+        }
+        // durable.go's setGitFsync uses exec.Cmd.CombinedOutput: stdout and
+        // stderr share one pipe, preserving their write order in the error.
+        const GitCaptured set = git_capture({"config", "--file", repo + "/config", "core.fsync", std::string(kGitFsync)}, {}, {}, true);
+        if (set.code != 0) {
+            const std::string error = "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": exit status " +
+                                      std::to_string(set.code) + ": " + trim_space(set.out);
+            std::fputs(slog_text("durability: repository without core.fsync not repaired; retried next period",
+                                 {{"repo", repo}, {"error", error}}, "ERROR")
+                           .c_str(),
+                       stderr);
+            continue;
+        }
+        std::fputs(slog_text("durability: core.fsync was missing and is now set",
+                             {{"repo", repo}, {"core.fsync", std::string(kGitFsync)}}, "WARN")
+                       .c_str(),
+                   stderr);
+    }
+}
+
+void check_adoption(const EngineConfig &cfg) {
+    Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
+    const std::string mark = read_trim(adopt_pending_path(layout));
+    const std::size_t split = mark.find(' ');
+    const std::string when = mark.substr(0, split);
+    const std::string adoption = split == std::string::npos ? "" : mark.substr(split + 1);
+    if (when.empty()) {
+        return;
+    }
+
+    ProjectConfig project_cfg = project_config_of(cfg);
+    std::vector<std::string> lacking;
+    for (const std::string &name : projects_up(layout)) {
+        auto project = load_project(project_cfg, name);
+        if (!project) {
+            skip_broken_project("adoption check", name, project.error());
+            continue;
+        }
+        if (project->file.path.empty()) {
+            continue;
+        }
+        auto missing = missing_runtime(project_cfg, *project);
+        if (!missing) {
+            std::fputs(slog_text("adoption check failed; retried next period",
+                                 {{"error", "adoption check of " + name + ": " + missing.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
+            return;
+        }
+        if (missing->generation_missing) {
+            lacking.push_back(name);
+        }
+    }
+    if (!lacking.empty()) {
+        auto losses = read_losses(layout);
+        if (!losses) {
+            std::fputs(slog_text("adoption check failed; retried next period", {{"error", losses.error().to_string()}}, "ERROR").c_str(), stderr);
+            return;
+        }
+        if (losses->empty() || losses->back().cause != kLossAdopted || losses->back().adoption != adoption) {
+            LossRecord loss;
+            loss.time = when;
+            loss.cause = std::string(kLossAdopted);
+            loss.store_id = read_trim(store_id_path(layout));
+            loss.projects = std::move(lacking);
+            loss.adoption = adoption;
+            if (auto appended = append_loss(layout, loss); !appended) {
+                std::fputs(slog_text("adoption check failed; retried next period", {{"error", appended.error().to_string()}}, "ERROR").c_str(), stderr);
+                return;
+            }
+            std::string projects_text = "[";
+            for (std::size_t i = 0; i < loss.projects.size(); ++i) {
+                if (i != 0) {
+                    projects_text += " ";
+                }
+                projects_text += loss.projects[i];
+            }
+            projects_text += "]";
+            std::fputs(slog_text("store lost: the store had no id and projects recorded up lack their generation",
+                                 {{"time", when}, {"projects", projects_text}}, "ERROR")
+                           .c_str(),
+                       stderr);
+        }
+    }
+    testhook::die_store("adopt-recorded");
+    if (::unlink(adopt_pending_path(layout).c_str()) != 0 && errno != ENOENT) {
+        std::fputs(slog_text("adoption check failed; retried next period",
+                             {{"error", ovl::sys::stdfs::io_error_text(errno)}}, "ERROR")
+                       .c_str(),
+                   stderr);
+    }
+}
+
+namespace {
+
+// Go's restorer.state: persisted series are adopted once per daemon state
+// directory, then running/backoff decisions survive later maintenance ticks.
+struct RestoreSeries {
+    RestoreState state;
+    bool running = false;
+};
+std::mutex restore_series_mutex;
+std::map<std::string, std::map<std::string, RestoreSeries>> restore_series;
+std::set<std::string> restore_series_loaded;
+
+void adopt_restore_series(const Layout &layout) {
+    std::lock_guard lock(restore_series_mutex);
+    if (!restore_series_loaded.insert(layout.state).second) {
+        return;
+    }
+    for (const auto &[name, state] : load_restores(layout).series) {
+        restore_series[layout.state].emplace(name, RestoreSeries{state});
+        std::fputs(slog_text("restore state resumed", {{"project", name}, {"attempts", std::to_string(state.attempts)},
+                                                      {"failed", state.failed}, {"next", restore_time_rfc3339(state.next, state.next_nanos)}},
+                             "INFO")
+                       .c_str(),
+                   stderr);
+    }
+}
+
+bool restore_busy(const Layout &layout, std::string_view name, int64_t now) {
+    std::lock_guard lock(restore_series_mutex);
+    const auto state_dir = restore_series.find(layout.state);
+    if (state_dir == restore_series.end()) {
+        return false;
+    }
+    const auto series = state_dir->second.find(std::string(name));
+    return series != state_dir->second.end() &&
+           (series->second.running || (!series->second.state.failed.empty() && now < series->second.state.next));
+}
+
+void forget_restore_series(const Layout &layout, std::string_view name) {
+    bool had = false;
+    {
+        std::lock_guard lock(restore_series_mutex);
+        auto state_dir = restore_series.find(layout.state);
+        if (state_dir != restore_series.end()) {
+            had = state_dir->second.erase(std::string(name)) != 0;
+        }
+    }
+    if (had) {
+        (void)persist_restore(layout, name, nullptr);
+    }
+}
+
+RestoreState start_restore_series(const Layout &layout, std::string_view name, int64_t now, int32_t now_nanos) {
+    std::lock_guard lock(restore_series_mutex);
+    RestoreSeries &series = restore_series[layout.state][std::string(name)];
+    if (series.state.attempts == 0) {
+        series.state.since = now;
+        series.state.since_nanos = now_nanos;
+    }
+    series.running = true;
+    ++series.state.attempts;
+    (void)persist_restore(layout, name, &series.state);
+    return series.state;
+}
+
+} // namespace
+
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, SnapshotStore *open_store) {
+    // dropStaleLeases is deliberately before every later checkRuntimes step.
+    // serveOn supplies its already-open plugin store; daemon attempts open one
+    // only when no store is supplied.
+    const std::string leases = join_path(cfg.state, "leases");
+    auto entries = ovl::sys::stdfs::read_dir(leases);
+    if (entries && !entries->empty()) {
+        auto owned_store = open_store == nullptr ? SnapshotStore::open_shared(cfg.root) :
+                                                   std::expected<SnapshotStore, SnapError>{std::unexpected(SnapError{})};
+        SnapshotStore *store = open_store;
+        if (store == nullptr && owned_store) {
+            store = &*owned_store;
+        }
+        if (store == nullptr) {
+            const std::string error = owned_store.error().text;
+            std::fputs(slog_text("stale lease check: dial", {{"error", error}}, "ERROR").c_str(), stderr);
+        } else {
+            std::set<std::string> keys;
+            auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+                keys.insert(gc_lease_key(info.name));
+                return {};
+            });
+            if (!walked) {
+                std::fputs(slog_text("stale lease check: records", {{"error", walked.error().text}}, "ERROR").c_str(), stderr);
+            } else {
+                const time_t now = ::time(nullptr);
+                for (const auto &entry : *entries) {
+                    constexpr std::string_view suffix = ".lease";
+                    if (!entry.name.ends_with(suffix)) {
+                        continue;
+                    }
+                    const std::string key = entry.name.substr(0, entry.name.size() - suffix.size());
+                    if (keys.contains(key)) {
+                        continue;
+                    }
+                    const std::string path = join_path(leases, entry.name);
+                    struct stat st {};
+                    // A lease younger than a minute may have been created but not flocked.
+                    if (::stat(path.c_str(), &st) != 0 || now - st.st_mtime < 60) {
+                        continue;
+                    }
+                    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+                    if (fd < 0) {
+                        continue;
+                    }
+                    if (::flock(fd, LOCK_EX | LOCK_NB) == 0 && ::unlink(path.c_str()) == 0) {
+                        constexpr std::string_view message = "stale lease dropped: its snapshot no longer exists";
+                        if (audit != nullptr) {
+                            audit->record(Level::Info, message, std::vector<Attr>{Attr::str("lease", key)});
+                        }
+                        std::fputs(slog_text(message, {{"lease", key}}, "INFO").c_str(), stderr);
+                    }
+                    ::close(fd);
+                }
+            }
+        }
+    }
+    check_adoption(cfg);
+    enforce_git_fsync(cfg);
+
+    // Go's checkRuntimes project loop (storeloss.go:655-685), after its first
+    // three maintenance operations. The C++ tree has no superviseRestore yet;
+    // start_restore records Go's state and log up to that runner boundary.
+    std::string list_error;
+    const std::vector<std::string> names = project_names(cfg, list_error);
+    if (!list_error.empty()) {
+        std::fputs(slog_text("runtime check: list projects", {{"error", list_error}}, "ERROR").c_str(), stderr);
+        return;
+    }
+    const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
+    adopt_restore_series(layout);
+    const ProjectConfig project_cfg = project_config_of(cfg);
+    for (const std::string &name : names) {
+        auto project = load_project(project_cfg, name);
+        if (!project) {
+            skip_broken_project("runtime check", name, project.error());
+            if (auto shown = show_runtime(layout, name, "state unknown", project.error().to_string(),
+                                          std::chrono::system_clock::now());
+                !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "state unknown"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
+            continue;
+        }
+        if (project->down || project->file.path.empty()) {
+            continue;
+        }
+        const auto check_now = std::chrono::system_clock::now();
+        const auto check_seconds = std::chrono::duration_cast<std::chrono::seconds>(check_now.time_since_epoch()).count();
+        if (restore_busy(layout, name, check_seconds)) {
+            continue;
+        }
+        auto missing = missing_runtime(project_cfg, *project);
+        if (!missing) {
+            std::fputs(slog_text("runtime check failed; retried next period",
+                                 {{"project", name}, {"error", missing.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
+            if (auto shown = show_runtime(layout, name, "state unknown", missing.error().to_string(),
+                                          std::chrono::system_clock::now());
+                !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "state unknown"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
+            continue;
+        }
+        if (missing->missing.empty()) {
+            forget_restore_series(layout, name);
+            if (auto shown = show_runtime(layout, name, "up", "", std::chrono::system_clock::now()); !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "up"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
+            continue;
+        }
+        if (project->file.restart == "unless-stopped") {
+            const auto now = std::chrono::system_clock::now();
+            const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+            const RestoreState restoring = start_restore_series(layout, name, since / 1000000000LL,
+                                                                 static_cast<int32_t>(since % 1000000000LL));
+            // Go's startRestore persists its adopted series before this point;
+            // superviseRestore remains intentionally unported after it.
+            testhook::die_store("restore-started");
+            if (auto shown = show_runtime(layout, name, "restoring", missing->missing, now);
+                !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "restoring"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
+            std::fputs(slog_text("restoring the project's runtime (restart policy)",
+                                 {{"project", name}, {"missing", missing->missing}, {"attempt", std::to_string(restoring.attempts)}}, "WARN")
+                           .c_str(),
+                       stderr);
+            // Boundary: Go's startRestore now invokes superviseRestore. That
+            // function has no C++ port, so this loop deliberately starts none.
+            continue;
+        }
+        const std::string detail = missing->missing + "; restart policy is no";
+        if (auto shown = show_runtime(layout, name, "down (runtime missing)", detail, std::chrono::system_clock::now());
+            !shown) {
+            std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                 {{"project", name}, {"state", "down (runtime missing)"}, {"path", runtime_state_path(layout, name)},
+                                  {"error", shown.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
+        }
+    }
+}
 
 void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
     Layout layout;
@@ -4283,14 +5147,17 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
     pass.run();
 }
 
-RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit)
-    : cfg_(std::move(cfg)), audit_(audit), needs_audit_(needs_audit) {}
+RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit, SnapshotStore *store)
+    : cfg_(std::move(cfg)), audit_(audit), needs_audit_(needs_audit), store_(store) {}
 
 RecoveryRunner::~RecoveryRunner() { stop(); }
 
 void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds interval) {
     panic_ = std::move(panic);
     interval_ = interval;
+    // Go's successful start attempt checks runtimes before serving; its
+    // recovery pass starts later in startMaintenance.
+    run_check_runtimes(cfg_, audit_, store_);
     // startMaintenance: recoveryPass(ctx, cfg) before the ticker, then one
     // per tick. The first pass is here, on the caller's thread, so nothing
     // that started after it (a request) can run before it.
@@ -4304,6 +5171,9 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
             }
             lock.unlock();
             const bool done = panic_ && panic_();
+            // Go's maintenance ticker calls checkRuntimes first, then the
+            // separately-started recoveryPass ticker. Both use reap_interval.
+            run_check_runtimes(cfg_, audit_, store_);
             run_recovery_pass(cfg_, audit_, needs_audit_);
             lock.lock();
             if (done) {

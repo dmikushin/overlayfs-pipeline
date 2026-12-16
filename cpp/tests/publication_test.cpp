@@ -5,7 +5,10 @@
 // concurrency cases fork real children that each run countAdmission on one
 // state directory: the flock is the only thing between them and a lost count.
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <fstream>
 #include <memory>
@@ -13,6 +16,7 @@
 #include <vector>
 
 #include "core/publication.hpp"
+#include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 #include "support.hpp"
 
@@ -21,6 +25,9 @@
 #endif
 #ifndef WS_SELF
 #error "WS_SELF: this test binary"
+#endif
+#ifndef WS_CONTROL
+#error "WS_CONTROL: control binary"
 #endif
 
 namespace {
@@ -54,6 +61,168 @@ std::string admission_golden(int after) { return "admission-counter-after-" + st
 constexpr std::chrono::milliseconds kLockWait{5000};
 
 } // namespace
+
+TEST(Publication, BuildExecGateMatchesGoRefusalsAndHandoff) {
+    ws::test::TempDir dir;
+    const std::string log = dir("gate.log");
+    ws::test::Exec usage(WS_CONTROL, {"build-exec-gate"}, {}, ws::test::ExecEnv::Inherit, log);
+    EXPECT_EQ(usage.wait(), 2);
+    EXPECT_NE(ws::test::read_file(log).find("level=ERROR msg=\"build-exec-gate -- COMMAND [ARG...]\" component=workspaced exit=2\n"), std::string::npos);
+
+    int gate[2];
+    ASSERT_EQ(::pipe2(gate, O_CLOEXEC), 0);
+    const pid_t closed = ::fork();
+    ASSERT_NE(closed, -1);
+    if (closed == 0) {
+        ::close(gate[1]);
+        const int error = ::open(log.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+        if (error < 0 || ::dup2(error, STDERR_FILENO) < 0 || ::dup2(gate[0], 3) < 0) ::_exit(127);
+        ::close(error);
+        ::close(gate[0]);
+        const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", "/bin/true", nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    ::close(gate[0]);
+    ::close(gate[1]);
+    int status = 0;
+    ASSERT_EQ(::waitpid(closed, &status, 0), closed);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+
+    ASSERT_EQ(::pipe2(gate, O_CLOEXEC), 0);
+    const pid_t opened = ::fork();
+    ASSERT_NE(opened, -1);
+    if (opened == 0) {
+        ::close(gate[1]);
+        const int error = ::open(log.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+        if (error < 0 || ::dup2(error, STDERR_FILENO) < 0 || ::dup2(gate[0], 3) < 0) ::_exit(127);
+        ::close(error);
+        ::close(gate[0]);
+        const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", "/bin/true", nullptr};
+        ::execv(WS_CONTROL, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    ::close(gate[0]);
+    ASSERT_EQ(::write(gate[1], "x", 1), 1);
+    ::close(gate[1]);
+    ASSERT_EQ(::waitpid(opened, &status, 0), opened);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    const std::string denied = dir("g");
+    const std::string no_shebang = dir("noshebang");
+    ::unlink(denied.c_str());
+    const int denied_fd = ::open(denied.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0600);
+    ASSERT_GE(denied_fd, 0);
+    ASSERT_EQ(::close(denied_fd), 0);
+    const int script = ::open(no_shebang.c_str(), O_CREAT | O_WRONLY, 0700);
+    ASSERT_GE(script, 0);
+    ASSERT_EQ(::write(script, "no interpreter\n", 15), 15);
+    ASSERT_EQ(::close(script), 0);
+    const auto run_failure = [&](const char *command) {
+        ASSERT_EQ(::pipe2(gate, O_CLOEXEC), 0);
+        const pid_t child = ::fork();
+        ASSERT_NE(child, -1);
+        if (child == 0) {
+            ::close(gate[1]);
+            const int error = ::open(log.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+            if (error < 0 || ::dup2(error, STDERR_FILENO) < 0 || ::dup2(gate[0], 3) < 0 || ::chdir(dir.path().c_str()) != 0) ::_exit(127);
+            ::close(error);
+            const char *argv[] = {WS_CONTROL, "build-exec-gate", "--", command, nullptr};
+            ::execv(WS_CONTROL, const_cast<char **>(argv));
+            ::_exit(127);
+        }
+        ::close(gate[0]);
+        ASSERT_EQ(::write(gate[1], "x", 1), 1);
+        ::close(gate[1]);
+        ASSERT_EQ(::waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 1);
+    };
+    run_failure("does-not-exist");
+    run_failure("./g");
+    run_failure("./noshebang");
+    const std::string records = ws::test::read_file(log);
+    EXPECT_NE(records.find("msg=\"exec: \\\"does-not-exist\\\": executable file not found in $PATH\" component=workspaced exit=1"), std::string::npos);
+    EXPECT_NE(records.find("msg=\"exec: \\\"./g\\\": permission denied\" component=workspaced exit=1"), std::string::npos) << records;
+    EXPECT_NE(records.find("msg=\"exec format error\" component=workspaced exit=1"), std::string::npos);
+}
+
+TEST(Publication, CheckSnapshotNameMatchesGoProbe) {
+    for (const std::string &name : std::vector<std::string>{"generation", "x.1-2_3", std::string(201, 'a'), "build-id", "ckpt-id", "arch-id", "rest-id", "flat-id", "flat-x"}) {
+        EXPECT_TRUE(ws::check_snapshot_name("snapshot name", name)) << name;
+    }
+    const std::string long_name(202, 'a');
+    for (const std::pair<std::string, std::string> &sample : std::vector<std::pair<std::string, std::string>>{
+             {"", "\"\""}, {".hidden", "\".hidden\""}, {"has/slash", "\"has/slash\""},
+             {long_name, "\"" + std::string(64, 'a') + "...(138 more bytes)\""},
+             {"build-0123456789abcdef0123456789abcdef", "\"build-0123456789abcdef0123456789abcdef\""},
+             {"rest-0123456789abcdef0123456789abcdefX", "\"rest-0123456789abcdef0123456789abcdefX\""},
+             {std::string(70, 'b') + "/", "\"" + std::string(64, 'b') + "...(7 more bytes)\""}}) {
+        auto refused = ws::check_snapshot_name("snapshot name", sample.first);
+        ASSERT_FALSE(refused) << sample.first;
+        EXPECT_EQ(refused.error().text, "snapshot name " + sample.second +
+                                            " must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed prefix (build-, ckpt-, arch-, rest-)");
+    }
+}
+
+TEST(Publication, ResolveBuildMatchesGoParentRules) {
+    ws::test::TempDir dir;
+    auto opened = ws::SnapshotStore::open_meta(dir.path());
+    ASSERT_TRUE(opened) << opened.error().text;
+    ws::SnapshotStore store = std::move(*opened);
+    ASSERT_TRUE(store.prepare("active-root", ""));
+    ASSERT_TRUE(store.commit("root", "active-root"));
+    ASSERT_TRUE(store.prepare("active-child", "root"));
+    ASSERT_TRUE(store.commit("child", "active-child"));
+
+    auto root = ws::resolve_build(store, "next", "root", 2);
+    ASSERT_TRUE(root) << root.error().to_string();
+    EXPECT_EQ(root->physical, "root");
+    EXPECT_EQ(root->parent, "root");
+    EXPECT_FALSE(root->compact);
+
+    auto deep = ws::resolve_build(store, "next", "child", 2);
+    ASSERT_TRUE(deep) << deep.error().to_string();
+    EXPECT_EQ(deep->physical, "");
+    EXPECT_EQ(deep->parent, "child");
+    EXPECT_TRUE(deep->compact);
+
+    ASSERT_TRUE(store.prepare("active-flat", ""));
+    ASSERT_TRUE(store.commit("flat-child", "active-flat"));
+    auto flattened_at_one = ws::resolve_build(store, "next", "child", 1);
+    ASSERT_TRUE(flattened_at_one) << flattened_at_one.error().to_string();
+    EXPECT_EQ(flattened_at_one->physical, "");
+    EXPECT_EQ(flattened_at_one->parent, "child");
+    EXPECT_TRUE(flattened_at_one->compact);
+    auto flattened = ws::resolve_build(store, "next", "child", 2);
+    ASSERT_TRUE(flattened) << flattened.error().to_string();
+    EXPECT_EQ(flattened->physical, "flat-child");
+    EXPECT_FALSE(flattened->compact);
+
+    ASSERT_TRUE(store.prepare("active-open", ""));
+    auto not_committed = ws::resolve_build(store, "next", "active-open", 2);
+    ASSERT_FALSE(not_committed);
+    EXPECT_EQ(not_committed.error().classification, ws::IoError::Classification::Default);
+    EXPECT_EQ(not_committed.error().errno_value, 0);
+    EXPECT_EQ(not_committed.error().text, "parent \"active-open\" is not committed");
+
+    ASSERT_TRUE(store.prepare("active-flat-root", "root"));
+    ASSERT_TRUE(store.commit("flat-root", "active-flat-root"));
+    auto bad_checkpoint = ws::resolve_build(store, "next", "root", 2);
+    ASSERT_FALSE(bad_checkpoint);
+    EXPECT_EQ(bad_checkpoint.error().classification, ws::IoError::Classification::Default);
+    EXPECT_EQ(bad_checkpoint.error().errno_value, 0);
+    EXPECT_EQ(bad_checkpoint.error().text, "invalid checkpoint \"flat-root\"");
+
+    auto duplicate = ws::resolve_build(store, "root", "", 2);
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(duplicate.error().text, "snapshot \"root\" already exists; refusing to run build");
+    auto missing = ws::resolve_build(store, "next", "absent", 2);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().text, "inspect parent \"absent\": snapshot: not found");
+}
 
 TEST(Publication, CounterAfterEveryAdmissionMatchesGoGolden) {
     ws::test::TempDir dir;

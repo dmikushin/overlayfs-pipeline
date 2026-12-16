@@ -59,6 +59,10 @@ std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecor
 /// file (ruling R6, 93f37aa). An overlay record with git null is accepted.
 std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::string_view id);
 
+/// folderDirs (folder.go): recreate unit-owned mount directories before either
+/// tree or repository mount.
+std::expected<void, IoError> folder_dirs(const FolderRecord &record);
+
 /// newID's read (ops.go). A short or failed read is an error naming
 /// crypto/rand, never a token of zero bytes.
 std::expected<std::string, IoError> random_hex(std::size_t bytes, std::string_view source = "/dev/urandom");
@@ -154,6 +158,11 @@ std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_v
 /// refused and remounted. An overlay folder (git null) is removed without a
 /// shadow (7ea5363).
 std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int uid, std::string_view id);
+
+/// folderPrepare's job step. Git folders build their repository and materialize
+/// from OBJECT_STORE when their generation differs from pending.base.
+std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
+                                                        const std::string &object_store);
 
 /// folder.go folderRemove. The kill point folder-remove-job-store fires after
 /// the store is gone. folder_shadow's remove_folder calls this as its job host.

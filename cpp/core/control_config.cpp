@@ -29,6 +29,7 @@
 
 #include "core/atomic_write.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"
 
@@ -864,14 +865,20 @@ bool go_json_members_impl(std::string_view text, std::string_view go_type,
         error = type_error(document.kind, {}, go_type, go_type, false);
         return false;
     }
-    for (const auto &[key, value] : document.members) {
+    const auto member_of = [&](const auto &self, const DocValue &value) -> JsonMember {
         JsonMember member;
         member.kind = json_type_name(value.kind);
         if (value.kind == Kind::String || value.kind == Kind::Number) {
             member.text = value.text;
         }
         member.boolean = value.boolean;
-        out.emplace_back(key, std::move(member));
+        for (const DocValue &item : value.items) {
+            member.items.push_back(self(self, item));
+        }
+        return member;
+    };
+    for (const auto &[key, value] : document.members) {
+        out.emplace_back(key, member_of(member_of, value));
     }
     // RawMessage needs the source bytes of each member's JSON value. Parse a
     // second time only to locate token boundaries: values are decoded below by
@@ -1032,6 +1039,8 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
     cfg.control = text_of("control");
     cfg.projects = text_of("projects");
     cfg.shadow_root = text_of("shadow_root");
+    cfg.folders = text_of("folders");
+    cfg.fuse_overlayfs = text_of("fuse_overlayfs");
     cfg.previous_log_file = text_of("previous_log_file");
     cfg.log_file = text_of("log_file");
     cfg.user_quota = text_of("user_quota");
@@ -1261,11 +1270,9 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     int err = 0;
     const std::string data = read_file(at, err);
     if (err != 0) {
-        std::string errno_text = std::strerror(err);
-        if (!errno_text.empty() && errno_text[0] >= 'A' && errno_text[0] <= 'Z') {
-            errno_text[0] = static_cast<char>(errno_text[0] - 'A' + 'a');
-        }
-        return std::unexpected("config loader: read " + at + ": open " + at + ": " + errno_text);
+        // os.ReadFile returns an *os.PathError whose Error includes operation
+        // and pathname. Go's syscall.Errno.Error supplies the lowercase text.
+        return std::unexpected("config loader: read " + at + ": open " + at + ": " + go_errno_text(err));
     }
     return parse_control_config(at, data);
 }

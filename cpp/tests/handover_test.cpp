@@ -1006,76 +1006,102 @@ TEST(Handover, BadReleaseKeepsServing) {
 }
 
 TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
-    // Recorded from the Go daemon in this source tree (daemon.go:245-275):
-    // every daemon record carries this daemon's component/op/invocation/pid;
-    // SIGHUP keeps it serving, SIGTERM/SIGINT name their signal, and a clean
-    // return emits the terminal record. wscore_control has no SIGUSR2 route.
-    constexpr std::string_view hup = "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"";
-    constexpr std::string_view terminated = "terminated";
-    constexpr std::string_view interrupted = "interrupt";
-    const auto expect_daemon_line = [](std::string_view line, std::string_view expected, std::string_view extra) {
-        EXPECT_EQ(line.rfind("time=", 0), 0u) << line;
-        EXPECT_NE(line.find(expected), std::string_view::npos) << line;
-        EXPECT_NE(line.find("component=workspaced op=daemon invocation="), std::string_view::npos) << line;
-        EXPECT_NE(line.find(" pid="), std::string_view::npos) << line;
-        EXPECT_NE(line.find(extra), std::string_view::npos) << line;
-    };
+    // daemon.go:245-275 is the oracle. Record Go and C++ from fresh but
+    // identical corpus configs, then compare every slog record after masking
+    // only values allocated by an invocation or this host.
     ws::test::TempDir dir;
     ws::test::TestStarted started;
+    const std::string go_bin = dir("go-workspaced");
+    const Captured built = run_in(WS_REPO, {"go", "build", "-o", go_bin, "./cmd/workspaced"}, started);
+    ASSERT_EQ(built.status, 0) << built.out;
 
-    const auto exercise = [&](const std::string &program, const std::vector<std::string> &args, std::string_view stop,
-                              const std::string &name) {
-        const std::string ready = dir(name + ".ready");
-        const std::string log = dir(name + ".log");
-        std::vector<std::string> words = args;
-        words.insert(words.end(), {"--ready", ready});
-        const pid_t pid = spawn_server(program, words, log, started);
-        ASSERT_GT(pid, 0);
-        ASSERT_TRUE(wait_file(ready, 60000)) << slurp(log);
-        ASSERT_EQ(::kill(pid, SIGHUP), 0) << std::strerror(errno);
-        ASSERT_TRUE(wait_file(log, 1000));
-        for (int i = 0; i < 100 && slurp(log).find(hup) == std::string::npos; ++i) {
-            ::poll(nullptr, 0, 10);
-        }
-        const std::string after_hup = slurp(log);
-        const std::size_t hup_begin = after_hup.rfind("time=", after_hup.find(hup));
-        const auto hup_end = after_hup.find('\n', hup_begin);
-        ASSERT_NE(hup_end, std::string::npos) << after_hup;
-        expect_daemon_line(std::string_view(after_hup).substr(hup_begin, hup_end - hup_begin), hup, "");
-        const int signal = stop == interrupted ? SIGINT : SIGTERM;
-        ASSERT_EQ(::kill(pid, signal), 0) << std::strerror(errno);
-        int status = 0;
-        for (int i = 0; i < 200 && ::waitpid(pid, &status, WNOHANG) != pid; ++i) {
-            ::poll(nullptr, 0, 10);
-        }
-        ASSERT_FALSE(ws::test::alive(pid)) << slurp(log);
-        const std::string stopped = slurp(log);
+    const auto records = [](const std::string &log) {
         std::vector<std::string> lines;
         std::size_t begin = 0;
-        while (begin < stopped.size()) {
-            const auto end = stopped.find('\n', begin);
-            const std::string line = stopped.substr(begin, end - begin);
-            if (line.starts_with("time=")) {
-                lines.push_back(line);
-            }
-            if (end == std::string::npos) {
-                break;
-            }
+        while (begin < log.size()) {
+            const std::size_t end = log.find('\n', begin);
+            std::string line = log.substr(begin, end - begin);
+            if (line.starts_with("time=")) lines.push_back(std::move(line));
+            if (end == std::string::npos) break;
             begin = end + 1;
         }
-        ASSERT_EQ(lines.size(), 3u) << stopped;
-        expect_daemon_line(lines[0], hup, "");
-        expect_daemon_line(lines[1], "level=INFO msg=\"daemon stopping\"", stop == interrupted ? " signal=interrupt" : " signal=terminated");
-        expect_daemon_line(lines[2], "level=INFO msg=\"daemon stopped\"", "");
+        return lines;
     };
-
-    const std::string config = ws::test::write_corpus_config(dir.walk("r"));
-    ASSERT_FALSE(config.empty());
-    const std::string control = dir.walk("r") + "/c.sock";
-    exercise(WS_CONTROL, {"--control", control, "--config", config}, terminated, "control-term");
-    exercise(WS_CONTROL, {"--control", control + ".i", "--config", config}, interrupted, "control-int");
-    exercise(WS_HANDOVER, {"--control", control + ".h"}, terminated, "handover-term");
-    exercise(WS_HANDOVER, {"--control", control + ".hi"}, interrupted, "handover-int");
+    const auto mask = [](std::string line) {
+        const auto replace_value = [&line](std::string_view key, std::string_view value) {
+            for (std::size_t begin = line.find(key); begin != std::string::npos; begin = line.find(key, begin + key.size())) {
+                std::size_t end = begin + key.size();
+                if (end < line.size() && line[end] == '\"') {
+                    ++end;
+                    while (end < line.size() && line[end] != '\"') ++end;
+                    if (end < line.size()) ++end;
+                } else {
+                    end = line.find(' ', end);
+                    if (end == std::string::npos) end = line.size();
+                }
+                line.replace(begin, end - begin, std::string(key) + std::string(value));
+            }
+        };
+        const std::size_t time_end = line.find(' ');
+        if (time_end != std::string::npos) line.replace(0, time_end, "time=<time>");
+        replace_value("invocation=", "<invocation>");
+        replace_value("pid=", "<pid>");
+        replace_value("boot_id=", "<boot_id>");
+        replace_value("seconds=", "<seconds>");
+        replace_value("error=", "<error>");
+        replace_value("control=", "<control>");
+        replace_value("root=", "<root>");
+        replace_value("socket=", "<socket>");
+        return line;
+    };
+    const auto exercise = [&](bool go, int signal, const std::string &name) -> std::vector<std::string> {
+        const std::string root = dir.walk(name);
+        const std::string config = ws::test::write_corpus_config(root);
+        if (config.empty()) {
+            ADD_FAILURE() << "cannot write config";
+            return {};
+        }
+        const std::string log = dir(name + ".log");
+        const std::string ready = dir(name + ".ready");
+        const pid_t pid = go ? spawn_server(go_bin, {"daemon", "-config", config}, log, started)
+                             : spawn_server(WS_CONTROL, {"--control", root + "/c.sock", "--config", config, "--ready", ready}, log, started);
+        if (pid <= 0) {
+            ADD_FAILURE() << "cannot start daemon";
+            return {};
+        }
+        const std::string ready_text = go ? "daemon listening" : "serving\n";
+        for (int i = 0; i < 6000 && (go ? slurp(log).find(ready_text) == std::string::npos : ::access(ready.c_str(), R_OK) != 0); ++i) {
+            ::poll(nullptr, 0, 10);
+        }
+        if (go ? slurp(log).find(ready_text) == std::string::npos : ::access(ready.c_str(), R_OK) != 0) {
+            ADD_FAILURE() << slurp(log);
+            ::kill(pid, SIGTERM);
+            return {};
+        }
+        if (::kill(pid, SIGHUP) != 0) {
+            ADD_FAILURE() << std::strerror(errno);
+            return {};
+        }
+        for (int i = 0; i < 100 && slurp(log).find("SIGHUP ignored") == std::string::npos; ++i) ::poll(nullptr, 0, 10);
+        if (::kill(pid, signal) != 0) {
+            ADD_FAILURE() << std::strerror(errno);
+            return {};
+        }
+        int status = 0;
+        for (int i = 0; i < 200 && ::waitpid(pid, &status, WNOHANG) != pid; ++i) ::poll(nullptr, 0, 10);
+        if (ws::test::alive(pid)) {
+            ADD_FAILURE() << slurp(log);
+            return {};
+        }
+        std::vector<std::string> out = records(slurp(log));
+        for (std::string &line : out) line = mask(std::move(line));
+        return out;
+    };
+    for (const auto &[signal, name] : std::vector<std::pair<int, std::string>>{{SIGTERM, "term"}, {SIGINT, "int"}}) {
+        const std::vector<std::string> go = exercise(true, signal, "go-" + name);
+        const std::vector<std::string> cpp = exercise(false, signal, "cpp-" + name);
+        EXPECT_EQ(cpp, go);
+    }
     EXPECT_NO_LEAK(started);
 }
 

@@ -5,6 +5,7 @@
 // a kill leave either the old file or the new one.
 
 #include "core/atomic_write.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 

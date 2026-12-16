@@ -25,6 +25,10 @@ void die(std::string_view) noexcept {}
 
 void publish_delay() {}
 
+bool snapserve_silent() { return false; }
+
+bool snapserve_open_delay(std::string_view, const std::function<bool()> &) { return true; }
+
 void die_store(std::string_view) noexcept {}
 
 } // namespace ws::testhook

@@ -29,6 +29,8 @@ struct ControlConfig {
     std::string control;
     std::string projects;
     std::string shadow_root;
+    std::string folders;
+    std::string fuse_overlayfs;
     std::string previous_log_file;
     std::string log_file;
     std::vector<std::string> project_paths;
@@ -66,8 +68,6 @@ struct ControlConfig {
     uint64_t default_worktree_reservation_bytes = 0;
     std::vector<std::string> protect;
     bool protect_present = false; // distinguish Go's nil slice from an empty JSON array
-    std::string folders;
-    std::string fuse_overlayfs;
 };
 
 /// loadConfig (config.go:238): the file at PATH, else $BUILD_SNAPSHOTTER_CONFIG.
@@ -90,6 +90,7 @@ struct JsonMember {
     /// consumers must decode it directly, never parse then re-encode it.
     std::string raw;
     bool boolean = false;
+    std::vector<JsonMember> items;
 };
 
 /// json.Unmarshal one document into an object-like Go struct. OUT preserves
