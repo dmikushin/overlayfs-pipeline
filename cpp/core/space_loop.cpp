@@ -215,13 +215,28 @@ void SpaceLoopRunner::run() {
             next += kSpaceSampleInterval;
         }
         buffered_tick = false;
-        // Go's observe and view hold l.mu; holding it across the sample
-        // serializes a folder pass's sync_folders() with the published view.
-        auto once = space_loop_once(state_, inputs_, sampler_, state_path_);
-        if (!once) {
-            // publish logs its write failure and the daemon goes on (Go).
-            std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+        // Go's loop: s := l.measure() outside l.mu, observe(s) under it,
+        // publish() builds the view under l.mu and writes the file outside it
+        // (spaceloop.go ~714-717, ~617-637). A slow statfs must not hold mu_
+        // against sync_folders() or live_jobs().
+        lock.unlock();
+        const SpaceSample sample =
+            take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
+        lock.lock();
+        SpaceLedgerState &ledger = state_.ledger;
+        ledger.sample = sample;
+        (void)ledger.short_now(sample);
+        wake_.notify_all();
+        const std::string view = space_view_bytes(ledger, ledger.sample.at, state_.delegation, state_.running,
+                                                  state_.episodes);
+        lock.unlock();
+        if (!state_path_.empty()) {
+            if (auto wrote = atomic_write(state_path_, view); !wrote) {
+                // publish logs its write failure and the daemon goes on (Go).
+                std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+            }
         }
+        lock.lock();
         const auto now = std::chrono::steady_clock::now();
         while (next <= now) {
             next += kSpaceSampleInterval;
