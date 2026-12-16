@@ -14,8 +14,8 @@ def normalize(text, root):
     text = text.replace(str(root), "<root>")
     text = re.sub(r"time=[^ ]+", "time=<time>", text)
     text = re.sub(r'"time":"[^"]+"', '"time":"<time>"', text)
-    text = re.sub(r"(?:request|invocation|pid)=[^ ]+", lambda match: match.group(0).split("=", 1)[0] + "=<value>", text)
-    text = re.sub(r'"(?:request|invocation|pid)":(?:"[^"]+"|[0-9]+)', lambda match: '"' + match.group(0).split('"', 2)[1] + '":"<value>"', text)
+    text = re.sub(r"(?:request|invocation|pid)=[^ \n]+", lambda match: match.group(0).split("=", 1)[0] + "=<value>", text)
+    text = re.sub(r'"(?:request|invocation|pid)":(?:"[^"]+"|[0-9]+)', lambda match: '"' + match.group(0).split('"', 2)[1] + '":<value>', text)
     # The state-format sentence carries the build commit. The recorder and the
     # C++ test binary cannot share a commit after this golden is committed.
     return re.sub(r"\([0-9a-f]{12}(?:\+dirty)? reads format ", "(<release> reads format ", text)

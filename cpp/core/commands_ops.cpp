@@ -508,11 +508,7 @@ struct Session {
         if (!audit || cfg.log_file.empty()) return;
         const LogIdentity identity{std::string(kProgramName), op, request, invocation, static_cast<int>(::getpid()), true};
         const Level audit_level = level == "INFO" ? Level::Info : Level::Error;
-        std::string line = audit_json_record(identity, audit_level, message, attrs);
-        const std::string pid_field = "\"pid\":" + pid;
-        if (const std::size_t at = line.find(pid_field); at != std::string::npos) {
-            line.replace(at, pid_field.size(), "\"pid\":\"" + pid + "\"");
-        }
+        const std::string line = audit_json_record(identity, audit_level, message, attrs);
         auto file = open_rotating_path(cfg.log_file, static_cast<int64_t>(cfg.log_max_bytes), static_cast<int>(cfg.log_keep),
                                        kAuditLogMode, std::chrono::milliseconds{5000});
         if (file) (void)ovl::sys::stdfs::write_all(file->as_raw_fd(), line);
@@ -827,8 +823,9 @@ int run_check_state(const std::vector<std::string> &args) {
     }
     EngineConfig cfg;
     if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        early_failure(error, kExitFailure);
-        return kExitFailure;
+        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
+        early_failure(error, code);
+        return code;
     }
     Session session("check-state", cfg);
     if (!flags.positional.empty()) {
@@ -1544,24 +1541,6 @@ std::optional<int> dispatch_operator_command(std::string_view command, const std
     if (command == "check-state") return run_check_state(args);
     if (command != "pause" && command != "resume" && command != "project" && command != "generation") {
         return std::nullopt;
-    }
-
-    if (command == "project") {
-        const std::string config_env(kConfigEnv);
-        bool config_supplied = std::getenv(config_env.c_str()) != nullptr && std::getenv(config_env.c_str())[0] != '\0';
-        for (const std::string &arg : args) {
-            if (arg == "--") break;
-            const std::size_t first = arg.find_first_not_of('-');
-            const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
-            config_supplied = config_supplied || (first != std::string::npos && first > 0 &&
-                                                  (bare == "config" || bare.starts_with("config=")));
-        }
-        if (!config_supplied) {
-            early_failure("project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
-                          "(workspaced project -config FILE) to run it here as the service user",
-                          kExitUsage);
-            return kExitUsage;
-        }
     }
 
     FlagSet flags;
