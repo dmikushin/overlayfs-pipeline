@@ -4337,7 +4337,13 @@ void command_record(std::string_view level, std::string_view message, const std:
     std::vector<std::pair<std::string, std::string>> fields;
     fields.reserve(attrs.size());
     for (const Attr &attr : attrs) {
-        fields.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
+        if (attr.kind == Attr::Kind::Int) {
+            fields.emplace_back(attr.key, std::to_string(attr.i));
+        } else if (attr.kind == Attr::Kind::Time) {
+            fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
+        } else {
+            fields.emplace_back(attr.key, attr.text);
+        }
     }
     log_info(message, fields, level);
 }
@@ -5598,10 +5604,15 @@ void daemon_record_attrs(AuditRecordSink *audit, Level level, std::string_view m
     std::vector<std::pair<std::string, std::string>> text_values;
     text_values.reserve(attrs.size());
     for (const Attr &attr : attrs) {
-        const std::string value = attr.kind == Attr::Kind::Int || attr.kind == Attr::Kind::Duration
-                                      ? std::to_string(attr.i)
-                                      : attr.text;
-        text_values.emplace_back(attr.key, value);
+        std::string value;
+        if (attr.kind == Attr::Kind::Int || attr.kind == Attr::Kind::Duration) {
+            value = std::to_string(attr.i);
+        } else if (attr.kind == Attr::Kind::Time) {
+            value = rfc3339_millis_at(attr.i, attr.nanos, attr.offset);
+        } else {
+            value = attr.text;
+        }
+        text_values.emplace_back(attr.key, std::move(value));
     }
     daemon_text_line(level, message, text_values);
     if (audit != nullptr) {
@@ -5668,8 +5679,6 @@ std::string restore_key(std::string_view state_dir, std::string_view name) {
     return std::string(state_dir) + "\n" + std::string(name);
 }
 
-std::string restore_text_time(int64_t sec, int32_t nanos);
-
 void adopt_restore_series(const Layout &layout, AuditRecordSink *audit) {
     std::lock_guard lock(restore_series_mutex);
     if (!restore_series_loaded.insert(layout.state).second) {
@@ -5680,7 +5689,7 @@ void adopt_restore_series(const Layout &layout, AuditRecordSink *audit) {
         daemon_record_attrs(audit, Level::Info, "restore state resumed",
                             {Attr::str("project", name), Attr::integer("attempts", state.attempts),
                              Attr::str("failed", state.failed),
-                             Attr::str("next", restore_text_time(state.next, state.next_nanos))});
+                             Attr::time("next", state.next, state.next_nanos, state.next_offset)});
     }
 }
 
@@ -6076,12 +6085,6 @@ int32_t local_offset_at(int64_t unix_sec) {
     return lt.ok ? static_cast<int32_t>(lt.offset_seconds) : 0;
 }
 
-std::string restore_text_time(int64_t sec, int32_t nanos) {
-    // slog.TextHandler's time.Time value: RFC3339Milli in the value's
-    // location (the daemon runs in the machine's zone).
-    return rfc3339_millis_at(sec, nanos, local_offset_at(sec));
-}
-
 /// Go's startRestore: persists the series, shows "restoring", logs, and runs
 /// the restore under its request supervisor on a thread of its own (Go's
 /// goroutine, outliving the caller).
@@ -6174,7 +6177,8 @@ void start_restore_series(const EngineConfig &cfg, const ProjectConfig &pc, std:
                 daemon_record_attrs(audit, Level::Error, "restore failed; retried later",
                                     {Attr::str("project", project_name), Attr::str("error", failed_state.failed),
                                      Attr::integer("attempt", failed_state.attempts),
-                                     Attr::str("next", restore_text_time(failed_state.next, failed_state.next_nanos))});
+                                     Attr::time("next", failed_state.next, failed_state.next_nanos,
+                                                failed_state.next_offset)});
                 (void)show_runtime_logged(worker_layout, project_name, "restoring-failed", failed_state.failed, audit);
             } else if (restored) {
                 daemon_record(audit, Level::Info, "project runtime restored", {{"project", project_name}});

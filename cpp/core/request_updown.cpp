@@ -53,6 +53,7 @@
 
 #include "core/atomic_write.hpp"
 #include "core/audit.hpp"
+#include "core/runtime_state.hpp"
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
 #include "core/overlay_base.hpp"
@@ -404,6 +405,8 @@ std::string attr_value(const Attr &attr) {
         return json_float_text(attr.f);
     case Attr::Kind::Duration:
         return std::to_string(attr.i);
+    case Attr::Kind::Time:
+        return rfc3339_millis_at(attr.i, attr.nanos, attr.offset);
     case Attr::Kind::List:
     case Attr::Kind::Json:
         return attr.text;

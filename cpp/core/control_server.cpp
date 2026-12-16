@@ -21,6 +21,7 @@
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
+#include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapclient.hpp"
 #include "core/snapserve.hpp"
@@ -656,6 +657,11 @@ private:
             case Attr::Kind::Bool:
                 fields.emplace_back(attr.key, attr.b ? "true" : "false");
                 break;
+            case Attr::Kind::Time:
+                // Go's TextHandler time.Time value: RFC3339Milli in the
+                // value's zone (text_handler.go appendTime).
+                fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
+                break;
             case Attr::Kind::List: {
                 if (attr.key == "argv" || attr.key == "args") {
                     // redactingHandler.rewrite replaces a command line with
@@ -737,6 +743,9 @@ public:
             case Attr::Kind::Float:
                 // No request record carries a float; the text is Go's.
                 line += attr.text;
+                break;
+            case Attr::Kind::Time:
+                line += slog_json_string(rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
                 break;
             case Attr::Kind::List: {
                 line.push_back('[');
@@ -1749,6 +1758,7 @@ int serve(const ServerOptions &options) {
                 for (const Attr &attr : attrs) {
                     if (attr.kind == Attr::Kind::String) fields.emplace_back(attr.key, attr.text);
                     if (attr.kind == Attr::Kind::Int) fields.emplace_back(attr.key, std::to_string(attr.i));
+                    if (attr.kind == Attr::Kind::Time) fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
                     if (attr.kind == Attr::Kind::Json) {
                         if (const auto group = json::parse(attr.text); group && group->is_object()) {
                             for (const auto &[key, value] : group->object()) {
@@ -2266,6 +2276,9 @@ int serve(const ServerOptions &options) {
                                 }
                                 case Attr::Kind::Bool:
                                     fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                                    break;
+                                case Attr::Kind::Time:
+                                    fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
                                     break;
                                 case Attr::Kind::List:
                                     break;
