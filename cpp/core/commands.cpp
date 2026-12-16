@@ -4332,13 +4332,11 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         const bool git_mount = flags.bools.count("git") != 0 && flags.bools.at("git");
         if (record->pending && ((!git_mount && record->pending->op != "shadow") ||
                                 (git_mount && record->pending->op != "undelete" && record->pending->op != "shadow"))) {
-            write_fd(STDERR_FILENO, "folder-mount: folder " + record->id + " has an unfinished " + record->pending->op +
-                                       "; not mounting\n");
-            return kExitFailure;
+            return refuse("folder-mount: folder " + record->id + " has an unfinished " + record->pending->op +
+                          "; not mounting", kExitFailure);
         }
         if (auto dirs = folder_dirs(*record); !dirs) {
-            write_fd(STDERR_FILENO, dirs.error().to_string() + "\n");
-            return kExitFailure;
+            return refuse(dirs.error().to_string(), kExitFailure);
         }
         std::vector<std::string> argv;
         if (git_mount) {
