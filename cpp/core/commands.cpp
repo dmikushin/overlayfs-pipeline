@@ -1978,7 +1978,13 @@ void log_error(int exit_code) {
         {"component", std::string(kProgramName)}, {"op", g_op},       {"request", g_request_id},
         {"invocation", g_invocation},            {"pid", std::to_string(pid)}, {"exit", std::to_string(exit_code)},
     };
-    write_fd(STDERR_FILENO, slog_text_line(g_last_error, base));
+    const std::string record = slog_text_line(g_last_error, base);
+    write_fd(STDERR_FILENO, record);
+    // folderCommand's audit setup leaves Go's deferred error record on its
+    // direct child's stderr twice; its audit file still receives one record.
+    if (g_op == "folder") {
+        write_fd(STDERR_FILENO, record);
+    }
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
