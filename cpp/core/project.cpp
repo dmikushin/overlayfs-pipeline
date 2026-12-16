@@ -20,6 +20,7 @@
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/overlay_base.hpp"
+#include "core/path_util.hpp"
 #include "core/project_claim.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
@@ -157,31 +158,6 @@ std::pair<int, bool> peer_uid() {
     return {static_cast<int>(uid), true};
 }
 
-
-std::string go_quote(std::string_view s) {
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else if (c == '\t') {
-            out += "\\t";
-        } else if (c < 0x20) {
-            constexpr char hex[] = "0123456789abcdef";
-            out += "\\x";
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 0xf]);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
-    return out;
-}
 
 
 std::string name_rule() {
