@@ -5,7 +5,6 @@
 
 #include "core/atomic_write.hpp"
 #include "core/child_env.hpp"
-#include "core/control_config.hpp"
 #include "core/sysx.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_rechain.hpp"
@@ -541,11 +540,6 @@ std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::stri
         return std::unexpected(fail(
             EINVAL, "folder " + std::string(id) + ": its record " + path +
                         " predates this release's format (no \"git\" object) and is not migrated; release the folder and create it again"));
-    }
-    if (record->kind != "" && record->kind != "git" && record->kind != "overlay") {
-        return std::unexpected(fail(
-            EINVAL, "folder " + std::string(id) + ": its record names kind \"" + record->kind +
-                        "\", and this release knows only \"git\" and \"overlay\""));
     }
     return record;
 }
@@ -1198,11 +1192,6 @@ namespace {
 
 // json.Unmarshal into folderRecord: the parse failure in Go's words.
 std::expected<FolderRecord, std::string> parse_journal_record(std::string_view bytes, const std::string &path) {
-    std::vector<std::pair<std::string, JsonMember>> members;
-    std::string decode_error;
-    if (!go_json_members(bytes, "engine.folderRecord", members, decode_error)) {
-        return std::unexpected(decode_error);
-    }
     auto record = parse_folder_record_json(bytes, path);
     if (!record) {
         return std::unexpected(record.error().to_string());
@@ -1790,7 +1779,7 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
         return std::unexpected(record.error());
     }
     if (uid != static_cast<int>(::geteuid()) && uid != static_cast<int>(record->owner_uid)) {
-        IoError refused = fail(EPERM, "folder " + std::string(id) + " belongs to uid " +
+        IoError refused = fail(EPERM, "folder " + record->id + " belongs to uid " +
                                           std::to_string(record->owner_uid) + ", not to the caller (uid " +
                                           std::to_string(uid) + ")");
         refused.classification = IoError::Classification::Usage;

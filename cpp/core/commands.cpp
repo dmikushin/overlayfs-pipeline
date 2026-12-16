@@ -3876,6 +3876,115 @@ void folder_print_text(const EngineConfig &cfg, const Layout &layout, const Fold
     }
 }
 
+struct FolderTrashEntry {
+    std::string stamp;
+    std::string path;
+    int64_t bytes = 0;
+};
+
+// stampAfter (folder_agent.go): orders trash stamps <ns>-<seq> newest first.
+// strconv.ParseUint fails a key with the wrong syntax as 0 and an overflowing
+// one as its range limit.
+std::pair<std::uint64_t, std::uint64_t> folder_stamp_key(std::string_view stamp) {
+    const std::size_t dash = stamp.find('-');
+    const std::string_view ns = dash == std::string_view::npos ? stamp : stamp.substr(0, dash);
+    const std::string_view seq = dash == std::string_view::npos ? std::string_view{} : stamp.substr(dash + 1);
+    const auto parse_uint = [](std::string_view text) -> std::uint64_t {
+        if (text.empty()) return 0;
+        for (const char c : text) {
+            if (c < '0' || c > '9') return 0;
+        }
+        std::uint64_t value = 0;
+        for (const char c : text) {
+            const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+            if (value > (UINT64_MAX - digit) / 10) return UINT64_MAX;
+            value = value * 10 + digit;
+        }
+        return value;
+    };
+    return {parse_uint(ns), parse_uint(seq)};
+}
+
+// trashWalk: filepath.WalkDir(root, ...) of folderTrashEntries. Directories
+// are read in name order; every entry that is not a directory is charged its
+// lstat size, or 0 when it vanished before the lstat (as Go's d.Info()).
+void folder_trash_walk(const std::string &dir, const std::string &rel, const std::string &stamp,
+                       std::vector<FolderTrashEntry> &out) {
+    auto entries = ovl::sys::stdfs::read_dir(dir);
+    if (!entries) return;
+    std::sort(entries->begin(), entries->end(),
+              [](const auto &a, const auto &b) { return a.name < b.name; });
+    for (const auto &entry : *entries) {
+        const bool is_dir = entry.ok() && S_ISDIR(entry.metadata->st_mode);
+        const std::string child_rel = rel.empty() ? entry.name : rel + "/" + entry.name;
+        if (is_dir) {
+            folder_trash_walk(entry.path, child_rel, stamp, out);
+            continue;
+        }
+        FolderTrashEntry item;
+        item.stamp = stamp;
+        item.path = child_rel;
+        item.bytes = entry.ok() ? static_cast<int64_t>(entry.metadata->st_size) : 0;
+        out.push_back(std::move(item));
+    }
+}
+
+// trashEntries (folder_agent.go): the folder's trash, newest first:
+// <trash>/<ns>-<seq>/<path>. nil when the trash is absent or holds no file.
+std::expected<std::vector<FolderTrashEntry>, IoError> folder_trash_entries(const FolderRecord &record) {
+    const std::string trash = ws::join_path(record.store, "trash");
+    auto stamps = ovl::sys::stdfs::read_dir(trash);
+    if (!stamps) {
+        if (stamps.error() == ENOENT) return std::vector<FolderTrashEntry>{};
+        // os.ReadDir's error is the PathError of the open that fails; a
+        // regular file at the trash path reports "open <path>: not a
+        // directory" (measured against Go's own workspaced on this host).
+        return std::unexpected(IoError{stamps.error(), go_path_error("open", trash, stamps.error())});
+    }
+    std::sort(stamps->begin(), stamps->end(),
+              [](const auto &a, const auto &b) { return a.name < b.name; });
+    std::vector<FolderTrashEntry> out;
+    for (const auto &stamp : *stamps) {
+        if (!(stamp.ok() && S_ISDIR(stamp.metadata->st_mode))) continue;
+        folder_trash_walk(stamp.path, "", stamp.name, out);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const FolderTrashEntry &a, const FolderTrashEntry &b) {
+        return folder_stamp_key(a.stamp) > folder_stamp_key(b.stamp);
+    });
+    return out;
+}
+
+json::Value folder_trash_json(const std::vector<FolderTrashEntry> &entries) {
+    if (entries.empty()) return json::Value::null();
+    std::vector<json::Value> items;
+    items.reserve(entries.size());
+    for (const FolderTrashEntry &entry : entries) {
+        items.push_back(json::Value::object({
+            {"stamp", json::Value::string(entry.stamp)},
+            {"path", json::Value::string(entry.path)},
+            {"bytes", json::Value::integer(entry.bytes)},
+        }));
+    }
+    return json::Value::array(std::move(items));
+}
+
+// folderStatus (folder_agent.go): folderView plus the trash, one JSON object.
+std::expected<void, IoError> folder_status_cmd(const EngineConfig &cfg, const Layout &layout,
+                                               const FolderRecord &record) {
+    // folderStatus builds folderView (folderUnitState's hostCtl included)
+    // before trashEntries; the order is visible when the trash read fails.
+    json::Value view = folder_view_json(cfg, layout, record);
+    auto entries = folder_trash_entries(record);
+    if (!entries) return std::unexpected(entries.error());
+    std::vector<std::pair<std::string, json::Value>> fields = view.object();
+    const auto at = std::lower_bound(
+        fields.begin(), fields.end(), std::string_view("trash"),
+        [](const std::pair<std::string, json::Value> &field, std::string_view key) { return field.first < key; });
+    fields.insert(at, {"trash", folder_trash_json(*entries)});
+    write_fd(STDOUT_FILENO, json::Value::object(std::move(fields)).dump() + "\n");
+    return {};
+}
+
 std::expected<void, IoError> folder_list_cmd(const EngineConfig &cfg, const Layout &layout, int uid,
                                              const std::string &only, bool as_json) {
     const std::string dir = folder_state_dir(layout);
@@ -5587,7 +5696,7 @@ int dispatch_main(int argc, char **argv) {
                     else {
                         const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else {
                             const pid_t holder = *folder_pid(folder);
                             auto identity = folder_proc_identity(holder);
@@ -5658,7 +5767,7 @@ int dispatch_main(int argc, char **argv) {
                     else {
                         const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else code = fail_with("folder rechain not implemented");
                     }
                 }
@@ -5677,7 +5786,7 @@ int dispatch_main(int argc, char **argv) {
                         else {
                             const int caller = folder_caller();
                             if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                                code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                                code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                             } else code = fail_with("folder undelete not implemented");
                         }
                     }
@@ -5793,7 +5902,7 @@ int dispatch_main(int argc, char **argv) {
                         const int caller = folder_caller();
                         const pid_t holder = folder_pid(folder).value_or(0);
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else if (!record->lease) {
                             write_fd(STDOUT_FILENO, id->second + " has no lease\n");
                             code = 0;
@@ -5834,10 +5943,30 @@ int dispatch_main(int argc, char **argv) {
                 }
             } else if (op->second == "status") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-                auto record = load_folder_record(layout, id->second);
-                if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
-                else if (!record) code = fail_with("folder: " + record.error().text);
-                else code = fail_with("folder status not implemented");
+                auto record = ws::load_folder(layout, id->second);
+                if (!record) {
+                    const IoError &error = record.error();
+                    if (error.classification == IoError::Classification::Usage) {
+                        code = command_usage_error("folder", error.text);
+                    } else {
+                        code = fail_with(error.text.empty() ? error.to_string() : error.text);
+                    }
+                } else {
+                    const int caller = folder_caller();
+                    if (caller != static_cast<int>(::geteuid()) && caller != static_cast<int>(record->owner_uid)) {
+                        code = command_usage_error("folder", "folder " + record->id + " belongs to uid " +
+                                                                std::to_string(record->owner_uid) +
+                                                                ", not to the caller (uid " + std::to_string(caller) + ")");
+                    } else {
+                        auto printed = folder_status_cmd(*cfg, layout, *record);
+                        if (!printed) {
+                            const IoError &error = printed.error();
+                            code = fail_with(error.text.empty() ? error.to_string() : error.text);
+                        } else {
+                            code = 0;
+                        }
+                    }
+                }
             } else {
                 code = fail_with("folder " + op->second + " not implemented");
             }
