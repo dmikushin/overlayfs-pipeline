@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/folder_rechain.hpp"
+#include "core/control_sweep.hpp"
 
 #include "core/json_go.hpp"
 
@@ -415,11 +416,33 @@ merge_trees(const Runner &runner, const std::string &obj, const std::string &bas
                 conflicts.push_back(line.substr(in + 4));
             }
         }
+        // merge-tree's stderr format is not a stable conflict-path API. Go
+        // falls back to the written tree and identifies conflict-marker blobs.
+        if (conflicts.empty()) {
+            auto listed = runner.git("", obj, {"ls-tree", "-r", "-z", tree});
+            if (!listed) return std::unexpected(listed.error());
+            for (std::size_t start = 0; start < listed->out.size();) {
+                const std::size_t end = listed->out.find('\0', start);
+                const std::string_view entry(listed->out.data() + start, (end == std::string::npos ? listed->out.size() : end) - start);
+                start = end == std::string::npos ? listed->out.size() : end + 1;
+                const std::size_t tab = entry.find('\t');
+                if (tab == std::string::npos || !entry.starts_with("100")) continue;
+                std::istringstream meta{std::string(entry.substr(0, tab))};
+                std::string mode, type, blob;
+                meta >> mode >> type >> blob;
+                if (blob.empty()) continue;
+                auto content = runner.git("", obj, {"cat-file", "blob", blob});
+                if (content && content->code == 0 && content->out.find("<<<<<<< ") != std::string::npos) {
+                    conflicts.emplace_back(entry.substr(tab + 1));
+                }
+            }
+        }
     }
     std::sort(conflicts.begin(), conflicts.end());
     conflicts.erase(std::unique(conflicts.begin(), conflicts.end()), conflicts.end());
     if (ran->code != 0 && conflicts.empty()) {
-        return std::unexpected(fail(EIO, "folder " + runner.record.id + ": merge-tree conflict output has no paths"));
+        return std::unexpected(fail(EIO, "folder " + runner.record.id + ": merge-tree conflict output has no paths: stdout=" +
+                                            go_rune_quote(ran->out) + " stderr=" + go_rune_quote(ran->err)));
     }
     return std::pair<std::string, std::vector<std::string>>{tree, conflicts};
 }
