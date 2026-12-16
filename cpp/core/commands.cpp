@@ -29,6 +29,7 @@
 #include <charconv>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -3788,7 +3789,7 @@ json::Value folder_string_list_or_null(const std::vector<std::string> &list) {
 json::Value folder_cleaned_json(const FolderCleaned &cleaned) {
     return json::Value::object({{"base", json::Value::string(cleaned.base)},
                                 {"files", json::Value::integer(cleaned.files)},
-                                {"bytes", json::Value::integer(cleaned.bytes)}});
+                                {"bytes", u64_or_int(cleaned.bytes)}});
 }
 
 json::Value folder_shadow_json(const FolderShadow &shadow) {
@@ -4149,21 +4150,28 @@ std::size_t report_string_count(const json::Value &report, std::string_view key)
         [](const json::Value &item) { return item.kind() == json::Value::Kind::String; }));
 }
 
-// Go's uint64(report["deleted_build_bytes"].(float64)): a report number as
-// the float64 Unmarshal gave, and 0 for an absent or non-number entry.
+// Go's uint64(report["deleted_build_bytes"].(float64)) on amd64: the compiled
+// conversion (CVTTSD2SQ, out of range and NaN give int64 min; values at or
+// above 2^63 subtract 2^63, convert and set bit 63), a report number as the
+// float64 Unmarshal gave, and 0 for an absent or non-number entry.
 std::uint64_t report_bytes(const json::Value &report, std::string_view key) {
     const json::Value *field = report.field(key);
     if (field == nullptr || field->kind() != json::Value::Kind::Int) {
         return 0;
     }
     const double value = std::strtod(field->number_text().c_str(), nullptr);
-    if (!(value > 0)) {
-        return 0;
+    constexpr double kTwo63 = 9223372036854775808.0;
+    const auto cvt_signed = [](double x) -> std::uint64_t {
+        // CVTTSD2SQ: NaN and anything outside [INT64_MIN, 2^63) returns 0x8000...
+        if (std::isnan(x) || x >= kTwo63 || x < -kTwo63) {
+            return UINT64_C(0x8000000000000000);
+        }
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(x));
+    };
+    if (std::isnan(value) || value >= kTwo63) {
+        return cvt_signed(value - kTwo63) | UINT64_C(0x8000000000000000);
     }
-    if (value >= 18446744073709551616.0) {
-        return UINT64_MAX;
-    }
-    return static_cast<std::uint64_t>(value);
+    return cvt_signed(value);
 }
 
 // finishRechain (folder.go:1350-1376), shared by folder -op rechain and
