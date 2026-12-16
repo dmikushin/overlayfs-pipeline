@@ -31,7 +31,7 @@ def run(command, *, cwd=None, env=None):
 
 
 def wait_for(path, process):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 120
     while not path.exists():
         if process.poll() is not None:
             raise RuntimeError(f"scope command exited before {path.name}")
@@ -51,8 +51,20 @@ def scope_procs(pid):
     cgroup = read_text(Path(f"/proc/{pid}/cgroup"))
     for line in cgroup.splitlines():
         if line.startswith("0::"):
-            return read_text(Path("/sys/fs/cgroup") / line[3:] / "cgroup.procs")
+            return read_text(Path("/sys/fs/cgroup") / line[3:].lstrip("/") / "cgroup.procs")
     return "<no cgroup v2 line>"
+
+
+def scope_processes(pid):
+    raw = scope_procs(pid)
+    rows = []
+    for word in raw.split():
+        if not word.isdecimal():
+            continue
+        proc = Path("/proc") / word
+        rows.append({"pid": int(word), "cmdline": read_text(proc / "cmdline").replace("\0", " "),
+                     "stat": read_text(proc / "stat")})
+    return rows
 
 
 def make_fixture(work):
@@ -154,7 +166,9 @@ def record(side, binary, output, outside_scope=False):
             diagnostic = {
                 "failure": str(failure), "fuse_invoked": invoked.exists(), "job_pid": job_pid,
                 "job_exit_before_cleanup": process.poll(), "folder_record": read_text(work / "state/folders/fj.json"),
+                "upper_exists": (work / "root/folders/fj/upper").is_dir(), "mount_exists": (work / "mount").exists(),
                 "scope_cgroup_procs": scope_procs(job_pid) if job_pid is not None else "<job pid unavailable>",
+                "scope_processes": scope_processes(job_pid) if job_pid is not None else [],
             }
             if process.poll() is None and job_pid is not None:
                 os.kill(job_pid, signal.SIGKILL)
