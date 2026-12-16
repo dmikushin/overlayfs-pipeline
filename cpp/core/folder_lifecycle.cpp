@@ -1790,7 +1790,7 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
         return std::unexpected(record.error());
     }
     if (uid != static_cast<int>(::geteuid()) && uid != static_cast<int>(record->owner_uid)) {
-        IoError refused = fail(EPERM, "folder " + std::string(id) + " belongs to uid " +
+        IoError refused = fail(EPERM, "folder " + record->id + " belongs to uid " +
                                           std::to_string(record->owner_uid) + ", not to the caller (uid " +
                                           std::to_string(uid) + ")");
         refused.classification = IoError::Classification::Usage;

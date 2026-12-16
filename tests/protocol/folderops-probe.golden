@@ -170,6 +170,22 @@ state/folders/
 state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
 state/format_version 1
 
+[status-owner-mismatch-idfield]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder other belongs to uid <n>, not to the caller (uid <n>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder other belongs to uid <n>, not to the caller (uid <n>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder other belongs to uid <n>, not to the caller (uid <n>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "other", "owner_uid":<n>}
+state/format_version 1
+
 [op-absent]
 exit=2
 stdout=''

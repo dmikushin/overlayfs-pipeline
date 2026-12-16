@@ -5694,7 +5694,7 @@ int dispatch_main(int argc, char **argv) {
                     else {
                         const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else {
                             const pid_t holder = *folder_pid(folder);
                             auto identity = folder_proc_identity(holder);
@@ -5765,7 +5765,7 @@ int dispatch_main(int argc, char **argv) {
                     else {
                         const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else code = fail_with("folder rechain not implemented");
                     }
                 }
@@ -5784,7 +5784,7 @@ int dispatch_main(int argc, char **argv) {
                         else {
                             const int caller = folder_caller();
                             if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                                code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                                code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                             } else code = fail_with("folder undelete not implemented");
                         }
                     }
@@ -5900,7 +5900,7 @@ int dispatch_main(int argc, char **argv) {
                         const int caller = folder_caller();
                         const pid_t holder = folder_pid(folder).value_or(0);
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                            code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else if (!record->lease) {
                             write_fd(STDOUT_FILENO, id->second + " has no lease\n");
                             code = 0;
@@ -5952,7 +5952,7 @@ int dispatch_main(int argc, char **argv) {
                 } else {
                     const int caller = folder_caller();
                     if (caller != static_cast<int>(::geteuid()) && caller != static_cast<int>(record->owner_uid)) {
-                        code = command_usage_error("folder", "folder " + id->second + " belongs to uid " +
+                        code = command_usage_error("folder", "folder " + record->id + " belongs to uid " +
                                                                 std::to_string(record->owner_uid) +
                                                                 ", not to the caller (uid " + std::to_string(caller) + ")");
                     } else {
