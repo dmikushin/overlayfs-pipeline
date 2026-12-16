@@ -5806,9 +5806,10 @@ int dispatch_main(int argc, char **argv) {
                                             code = fail_with(walked.error().text.empty() ? IoError{walked.error().errno_value}.to_string() : walked.error().text);
                                         } else {
                                             std::string base = folder.values.count("base") != 0 ? folder.values.at("base") : "";
-                                            if (!base.empty()) {
-                                                code = fail_with("folder rechain not implemented");
-                                            } else {
+                                            bool ready = true;
+                                            std::string failure;
+                                            int failure_code = 1;
+                                            if (base.empty()) {
                                                 // base from kindOf(p).Generation (folder.go:1205-1218).
                                                 std::expected<std::string, std::string> generated =
                                                     std::unexpected(std::string("folder: project " + project->name +
@@ -5839,14 +5840,85 @@ int dispatch_main(int argc, char **argv) {
                                                     else generated = *computed;
                                                 }
                                                 if (!generated) {
-                                                    code = fail_with(generated.error());
+                                                    ready = false;
+                                                    failure = generated.error();
                                                 } else if (generated->empty()) {
-                                                    code = fail_with("folder: project " + project->name +
-                                                                     " has no generation on its published line");
+                                                    ready = false;
+                                                    failure = "folder: project " + project->name +
+                                                              " has no generation on its published line";
                                                 } else {
                                                     const std::string prefix =
                                                         project->name + "." + std::to_string(project->epoch) + ".git-";
                                                     base = generated->starts_with(prefix) ? generated->substr(prefix.size()) : *generated;
+                                                }
+                                            }
+                                            // The base is on the published line, descends from the
+                                            // folder's base and has a snapshot (folder.go:1221-1232).
+                                            if (ready) {
+                                                const GitCaptured on_line =
+                                                    git_capture({"-C", project->repo, "merge-base", "--is-ancestor", base,
+                                                                 std::string(kPublishedRef)});
+                                                if (on_line.code != 0) {
+                                                    ready = false;
+                                                    failure_code = 2;
+                                                    failure = "folder rechain: " + base + " is not on the published line of " + project->name;
+                                                }
+                                            }
+                                            if (ready) {
+                                                if (!record->git) {
+                                                    ready = false;
+                                                    failure = "folder " + record->id + ": no git part";
+                                                } else {
+                                                    const GitCaptured descends =
+                                                        git_capture({"-C", project->repo, "merge-base", "--is-ancestor",
+                                                                     record->git->base, base});
+                                                    if (descends.code != 0 && record->git->sent_objects.empty()) {
+                                                        ready = false;
+                                                        failure_code = 2;
+                                                        failure = "folder rechain: " + base +
+                                                                  " does not descend from the folder's base " + record->git->base;
+                                                    }
+                                                }
+                                            }
+                                            const std::string gen =
+                                                project->name + "." + std::to_string(project->epoch) + ".git-" + base;
+                                            if (ready) {
+                                                const auto committed = [&](const std::string &name) {
+                                                    const auto found = overlay_records.find(name);
+                                                    return found != overlay_records.end() && found->second == "Committed";
+                                                };
+                                                if (!committed(gen) && !committed("flat-" + gen)) {
+                                                    ready = false;
+                                                    failure_code = 2;
+                                                    failure = "folder rechain: " + base + " has no snapshot " + gen;
+                                                }
+                                            }
+                                            if (!ready) {
+                                                code = failure_code == 2 ? command_usage_error("folder", failure) : fail_with(failure);
+                                            } else if (record->git && base == record->git->base) {
+                                                // printFolder (folder.go:1233-1235, 1599-1645).
+                                                const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                                                if (as_json) {
+                                                    write_fd(STDOUT_FILENO, folder_view_json(*cfg, layout, *record).dump() + "\n");
+                                                } else {
+                                                    folder_print_text(*cfg, layout, *record);
+                                                }
+                                                code = 0;
+                                            } else {
+                                                // The journal names the new view before it exists
+                                                // (folder.go:1236-1243).
+                                                FolderRechainJournal journal;
+                                                journal.base = base;
+                                                journal.old_base = record->git ? record->git->base : std::string();
+                                                journal.generation = gen;
+                                                journal.view = "folder-" + record->id + "-" + std::to_string(record->views + 1);
+                                                journal.old_view = record->view;
+                                                journal.started = folder_now_rfc3339();
+                                                auto wrote = write_folder_rechain_journal(layout, record->id, journal);
+                                                if (!wrote) {
+                                                    code = fail_with(wrote.error().text.empty() ? wrote.error().to_string() : wrote.error().text);
+                                                } else {
+                                                    WS_KILL_POINT("folder-journaled");
                                                     code = fail_with("folder rechain not implemented");
                                                 }
                                             }
