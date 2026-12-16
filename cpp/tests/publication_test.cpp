@@ -224,6 +224,23 @@ TEST(Publication, ResolveBuildMatchesGoParentRules) {
     EXPECT_EQ(missing.error().text, "inspect parent \"absent\": snapshot: not found");
 }
 
+TEST(Publication, AdmissionMaintenanceRequestMatchesGoTouch) {
+    ws::test::TempDir dir;
+    const std::string state = dir("state");
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_TRUE(ws::request_maintenance(state));
+    const std::string request = state + "/maintenance.request";
+    struct stat st {};
+    ASSERT_EQ(::stat(request.c_str(), &st), 0);
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(st.st_mode & 07777, 0600u);
+    EXPECT_TRUE(ws::test::read_file(request).empty());
+    // Go's touch takes the existing-file Chtimes branch: its inode and bytes
+    // survive a second request rather than an admission writing a payload.
+    ASSERT_TRUE(ws::request_maintenance(state));
+    EXPECT_TRUE(ws::test::read_file(request).empty());
+}
+
 TEST(Publication, CounterAfterEveryAdmissionMatchesGoGolden) {
     ws::test::TempDir dir;
     // The state does not exist yet: countAdmission's MkdirAll of the lock

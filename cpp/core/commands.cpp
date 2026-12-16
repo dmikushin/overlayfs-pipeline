@@ -3713,12 +3713,17 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     auto due = count_admission(cfg.state, cfg.maintenance_every, std::chrono::seconds(cfg.lock_timeout_seconds));
     if (!due) return fail_with(due.error().text);
-    // Maintenance is requested by the daemon, never run in this request child.
-    // The port has no requestMaintenance peer yet; space still gates this build.
     auto headroom = archive_headroom(cfg, *store);
     if (!headroom) return archive_restore_error(headroom.error());
     const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
-    if (const std::string shortfall = archive_shortfall(*headroom, admission, 0); !shortfall.empty()) {
+    const std::string shortfall = archive_shortfall(*headroom, admission, 0);
+    // Go asks the daemon's maintenance loop before its final space refusal;
+    // scheduled admissions proceed without waiting, while low-space waiting is
+    // composed once maintenance.ran is ported with the serving loop.
+    if (*due || !shortfall.empty()) {
+        (void)request_maintenance(cfg.state);
+    }
+    if (!shortfall.empty()) {
         g_last_error = "admission refused (space): " + shortfall;
         return kExitTemporary;
     }

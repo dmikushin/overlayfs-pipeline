@@ -241,6 +241,21 @@ std::expected<bool, IoError> count_admission(std::string_view state, int mainten
     return due;
 }
 
+std::expected<void, IoError> request_maintenance(std::string_view state) {
+    const std::string path = join_path(state, "maintenance.request");
+    // maintenance.go:touch: first try Chtimes, then OpenFile(O_CREATE|O_WRONLY,
+    // 0600). Do not write a payload: the Go request is an inode and its mtime.
+    if (::utimensat(AT_FDCWD, path.c_str(), nullptr, 0) == 0) {
+        return {};
+    }
+    auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_WRONLY, 0600);
+    if (!opened) {
+        return std::unexpected(IoError{opened.error(), "automatic maintenance: touch " + path + ": " +
+                                                         ovl::sys::stdfs::io_error_text(opened.error())});
+    }
+    return {};
+}
+
 std::expected<void, IoError> publish_head(std::string_view state, std::string_view expected,
                                           std::string_view next) {
     const std::string lock_path = publish_lock_path(state);

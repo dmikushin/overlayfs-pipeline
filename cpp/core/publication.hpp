@@ -72,6 +72,12 @@ std::expected<std::string, IoError> read_head(std::string_view state);
 std::expected<bool, IoError> count_admission(std::string_view state, int maintenance_every,
                                              std::chrono::milliseconds lock_timeout);
 
+/// admit's durable request to startStoreMaintenance: touch
+/// state/maintenance.request (maintenance.go:45-48). REASON is intentionally
+/// not persisted: Go accepts it only for logging. A serving daemon consumes the
+/// inode and owns the sweep; an admission never sweeps directly.
+std::expected<void, IoError> request_maintenance(std::string_view state);
+
 /// publishHead is a compare-and-swap of <state>/head under <state>/publish.lock:
 /// the head must be EXPECTED, then it becomes NEXT and a newline. A different
 /// head is the stale refusal, Go's sentence on IoError::text:
