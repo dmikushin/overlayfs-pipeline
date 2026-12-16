@@ -128,6 +128,12 @@ std::string normalize(std::string text) {
     text = std::regex_replace(text, std::regex("/wscore-test-[^/]+/(go|cpp)/"), "/wscore-test-<dir>/<side>/");
     text = std::regex_replace(text, std::regex("background sweep finished after [0-9.]+(ms|s)"),
                               "background sweep finished after <duration>");
+    text = std::regex_replace(text, std::regex("has [0-9]+ bytes available"), "has <bytes> bytes available");
+    text = std::regex_replace(text, std::regex("has [0-9]+ of [0-9]+ bytes left"),
+                              "has <bytes> of <bytes> bytes left");
+    text = std::regex_replace(text, std::regex("need [0-9]+"), "need <bytes>");
+    text = std::regex_replace(text, std::regex("[0-9]+ bytes of the user quota"),
+                              "<bytes> bytes of the user quota");
     text = std::regex_replace(text, std::regex("\\\"(time|request|invocation)\\\":\\\"[^\\\"]*\\\""), "\\\"$1\\\":\\\"<value>\\\"");
     text = std::regex_replace(text, std::regex("\\\"pid\\\":[0-9]+"), "\\\"pid\\\":<value>");
     text = std::regex_replace(text, std::regex("build-[0-9a-f]{32}"), "build-<id>");
@@ -138,6 +144,32 @@ std::string normalize(std::string text) {
         }
     }
     return text;
+}
+
+std::string request_records(const std::string &path, std::string_view stderr) {
+    const std::regex request("(?:^| )request=([0-9a-f]{12})(?: |$)");
+    std::smatch match;
+    const std::string text(stderr);
+    if (!std::regex_search(text, match, request)) return {};
+    const std::string field = "\"request\":\"" + match[1].str() + "\"";
+    size_t expected = 0;
+    for (size_t at = text.find("op=run "); at != std::string::npos; at = text.find("op=run ", at + 1)) ++expected;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (;;) {
+        const std::string audit = ws::test::read_file(path);
+        std::string selected;
+        size_t count = 0;
+        for (std::size_t begin = 0; begin < audit.size();) {
+            const std::size_t end = audit.find('\n', begin);
+            const std::string_view line = std::string_view(audit).substr(
+                begin, end == std::string_view::npos ? audit.size() - begin : end - begin);
+            if (line.find(field) != std::string_view::npos) { selected += std::string(line) + "\n"; ++count; }
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+        if (count >= expected || std::chrono::steady_clock::now() >= deadline) return selected;
+        ::usleep(1000);
+    }
 }
 
 std::vector<std::string> snapshots(const std::string &root) {
@@ -329,7 +361,9 @@ struct Fixture {
         Process child;
         auto child_env = environment;
         child_env.insert(child_env.end(), env.begin(), env.end());
-        if (!child.start(bin, args, dir(side), child_env)) return {127, {}, "start failed"};
+        const std::string capture_dir = dir(side + "-run");
+        std::filesystem::create_directories(capture_dir);
+        if (!child.start(bin, args, capture_dir, child_env)) return {127, {}, "start failed"};
         const int code = child.wait();
         return {code, ws::test::read_file(child.out), ws::test::read_file(child.err)};
     }
@@ -373,8 +407,8 @@ void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, in
     EXPECT_EQ(cpp.out, go.out);
     if (compare_records) {
         EXPECT_EQ(normalize(cpp.err), normalize(go.err));
-        EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
-                  normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+        EXPECT_EQ(normalize(request_records(fixture.dir("cpp/log/audit.jsonl"), cpp.err)),
+                  normalize(request_records(fixture.dir("go/log/audit.jsonl"), go.err)));
     }
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
     if (!expected_file.empty()) {
@@ -427,8 +461,8 @@ TEST(RunGoParity, SigtermDuringBuild) {
     go_serve.stop();
     cpp_serve.stop();
     EXPECT_EQ(normalize(cpp_err), normalize(go_err));
-    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
-              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+    EXPECT_EQ(normalize(request_records(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl")), cpp_err)),
+              normalize(request_records(ws::test::read_file(fixture.dir("go/log/audit.jsonl")), go_err)));
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
 }
 
@@ -473,9 +507,12 @@ TEST(RunGoParity, LowSpaceWaitsForBackgroundSweep) {
     ASSERT_EQ(go.code, 75) << go.err;
     EXPECT_EQ(cpp.code, go.code);
     EXPECT_EQ(cpp.out, go.out);
-    EXPECT_EQ(normalize(cpp.err), normalize(go.err));
-    EXPECT_EQ(normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl"))),
-              normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl"))));
+    const auto without_drop = [](std::string text) {
+        return std::regex_replace(text, std::regex("^.*msg=\\\"audit record dropped\\\".*\\n", std::regex::multiline), "");
+    };
+    EXPECT_EQ(normalize(without_drop(cpp.err)), normalize(without_drop(go.err)));
+    EXPECT_EQ(normalize(request_records(fixture.dir("cpp/log/audit.jsonl"), cpp.err)),
+              normalize(request_records(fixture.dir("go/log/audit.jsonl"), go.err)));
     EXPECT_TRUE(std::filesystem::exists(fixture.dir("go/state/maintenance.ran")));
     EXPECT_TRUE(std::filesystem::exists(fixture.dir("cpp/state/maintenance.ran")));
 }

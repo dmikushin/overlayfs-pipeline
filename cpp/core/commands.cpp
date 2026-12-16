@@ -2032,10 +2032,12 @@ void log_error(int exit_code) {
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    if (g_audit_session) {
-        g_audit_session->record(Level::Error, g_last_error, {Attr::integer("exit", exit_code)});
-        g_audit_session->flush();
-    }
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Error, g_last_error, {Attr::integer("exit", exit_code)});
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
 }
 
 
@@ -3820,6 +3822,9 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         g_last_error = "admission refused (space): " + shortfall + "; " +
                        admission_space_account(cfg, *store, *headroom);
         if (!waited.empty()) g_last_error += "; " + waited;
+        log_error(kExitTemporary);
+        g_audit_session.reset();
+        g_recorded = true;
         return kExitTemporary;
     }
     auto active = ArchiveTransient::create(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, "build",
@@ -3889,24 +3894,28 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     if (status != 0) {
-        std::string exit = "exit status " + std::to_string(status);
-        if (status >= 128) {
-            std::string signal = ::strsignal(status - 128);
-            std::transform(signal.begin(), signal.end(), signal.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            exit = "signal: " + signal;
-        }
-        g_last_error = "build command: " + exit;
-        // publication.go reports a signalled command with exit status one even
-        // though the worker preserves its signal text for the client logger.
+        // mount-worker has already reported a terminating command as Go's
+        // exec.ExitError. Run itself receives its normalized exit code.
         const int code = status >= 128 ? kExitFailure : status;
+        const std::string exit = "exit status " + std::to_string(code);
+        g_last_error = "build command: " + exit;
         write_fd(STDERR_FILENO, slog_text_line("build command failed",
                                                {{"component", std::string(kProgramName)}, {"op", g_op},
                                                 {"request", g_request_id}, {"invocation", g_invocation},
                                                 {"pid", std::to_string(sysx::get_pid())}, {"build", active->id()},
                                                 {"error", exit}}, "WARN"));
-        logger_warn("build command failed", {{"build", active->id()}, {"error", exit}});
+        if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
+            const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, sysx::get_pid(), true};
+            const std::string line = audit_json_record(identity, Level::Warn, "build command failed",
+                                                       {Attr::str("build", active->id()), Attr::str("error", exit)});
+            auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                         static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                         std::chrono::milliseconds{5000});
+            if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+        }
+        log_error(code);
+        g_audit_session.reset();
+        g_recorded = true;
         return code;
     }
     maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
@@ -4611,6 +4620,8 @@ int dispatch_main(int argc, char **argv) {
     if (code != 0 && !g_recorded) {
         if (g_pin_cancelled != 0 || g_run_cancelled != 0) {
             log_cancelled(code);
+            g_audit_session.reset();
+            g_recorded = true;
             return code;
         }
         // A command that failed without naming its error leaves main.go's
