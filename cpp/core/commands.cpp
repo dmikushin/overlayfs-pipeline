@@ -3782,8 +3782,46 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     g_run_cancelled = 0;
     g_run_child = -1;
-    int status = forked ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd(),
-                                            &g_run_child) : 1;
+    const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
+        std::vector<std::pair<std::string, json::Value>> fields{{"dir", json::Value::string(std::string(dir))},
+                                                                  {"writable", json::Value::boolean(writable)}};
+        if (single) fields.emplace_back("single", json::Value::boolean(true));
+        return json::Value::object(std::move(fields));
+    };
+    std::vector<json::Value> covers;
+    for (const std::string *dir : {&cfg.root, &cfg.state}) covers.push_back(cover_json(*dir));
+    const auto parent_dir = [](const std::string &path) {
+        const std::size_t slash = path.rfind('/');
+        return slash == 0 ? std::string("/") : path.substr(0, slash);
+    };
+    covers.push_back(cover_json(parent_dir(cfg.socket)));
+    if (!cfg.log_file.empty()) covers.push_back(cover_json(parent_dir(cfg.log_file)));
+    if (!cfg.projects.empty()) covers.push_back(cover_json(cfg.projects));
+    if (!cfg.control.empty() && cfg.control.front() == '/') covers.push_back(cover_json(parent_dir(cfg.control)));
+    std::vector<json::Value> exposes{cover_json(active->mountpoint(), true)};
+    std::sort(covers.begin(), covers.end(), [](const json::Value &a, const json::Value &b) {
+        return a.field("dir")->str() < b.field("dir")->str();
+    });
+    std::vector<json::Value> normalized_covers;
+    for (const json::Value &cover : covers) {
+        const std::string &dir = cover.field("dir")->str();
+        if (!normalized_covers.empty() && normalized_covers.back().field("dir")->str() == dir) continue;
+        bool nested = false;
+        for (const json::Value &parent : normalized_covers) {
+            const std::string &parent_dir = parent.field("dir")->str();
+            nested = nested || (dir.size() > parent_dir.size() && dir.starts_with(parent_dir) && dir[parent_dir.size()] == '/');
+        }
+        if (!nested) normalized_covers.push_back(cover);
+    }
+    const std::string isolation_json = json::Value::object({
+        {"covers", json::Value::array(std::move(normalized_covers))},
+        {"exposes", json::Value::array(std::move(exposes))},
+        {"network", json::Value::boolean(true)},
+        {"forbidden", json::Value::array({})},
+        {"minimal_root", json::Value::boolean(false)},
+    }).dump();
+    int status = forked ? run_mount_worker(active->mountpoint(), *forked, flags.positional, isolation_json,
+                                            active->lease_fd(), &g_run_child) : 1;
     g_run_child = -1;
     (void)::sigaction(SIGTERM, &old_term, nullptr);
     restore_workdirs(*mounts);

@@ -8,10 +8,13 @@
 
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/openat2.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,6 +24,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -74,7 +78,172 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
     return 1;
 }
 
-int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const std::vector<std::string> &argv) {
+struct Cover {
+    std::string dir;
+    bool writable = false;
+    bool single = false;
+};
+
+struct Isolation {
+    std::vector<Cover> covers;
+    std::vector<Cover> exposes;
+    bool network = false;
+    bool minimal_root = false;
+};
+
+bool path_under(std::string_view path, std::string_view parent) {
+    return path.size() > parent.size() && path.starts_with(parent) && path[parent.size()] == '/';
+}
+
+bool parse_cover(const json::Value &value, Cover &cover) {
+    if (!value.is_object()) return false;
+    const json::Value *dir = value.field("dir");
+    if (dir == nullptr || dir->kind() != json::Value::Kind::String) return false;
+    cover.dir = dir->str();
+    if (const json::Value *writable = value.field("writable")) {
+        if (writable->kind() != json::Value::Kind::Bool) return false;
+        cover.writable = writable->boolean();
+    }
+    if (const json::Value *single = value.field("single")) {
+        if (single->kind() != json::Value::Kind::Bool) return false;
+        cover.single = single->boolean();
+    }
+    return true;
+}
+
+bool parse_isolation(std::string_view text, Isolation &isolation) {
+    auto parsed = json::parse(text);
+    if (!parsed || !parsed->is_object()) return false;
+    const json::Value *network = parsed->field("network");
+    const json::Value *minimal_root = parsed->field("minimal_root");
+    if (network == nullptr || minimal_root == nullptr || network->kind() != json::Value::Kind::Bool ||
+        minimal_root->kind() != json::Value::Kind::Bool) return false;
+    isolation.network = network->boolean();
+    isolation.minimal_root = minimal_root->boolean();
+    for (const auto &[key, into] : std::initializer_list<std::pair<const char *, std::vector<Cover> *>>{
+             {"covers", &isolation.covers}, {"exposes", &isolation.exposes}}) {
+        const json::Value *items = parsed->field(key);
+        if (items == nullptr || !items->is_array()) return false;
+        for (const json::Value &item : items->array()) {
+            Cover cover;
+            if (!parse_cover(item, cover)) return false;
+            into->push_back(std::move(cover));
+        }
+    }
+    return true;
+}
+
+int open_path_directory_no_symlinks(const std::string &path) {
+    open_how how{};
+    how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+    how.resolve = RESOLVE_NO_SYMLINKS;
+    return static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how)));
+}
+
+bool remount_read_only(const std::string &path) {
+    struct statfs st {};
+    if (::statfs(path.c_str(), &st) != 0) return false;
+    constexpr unsigned long locked = MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME;
+    return ::mount("", path.c_str(), "", MS_BIND | MS_REMOUNT | MS_RDONLY | (st.f_flags & locked), "") == 0;
+}
+
+bool make_directories(const std::string &path) {
+    std::error_code error;
+    std::filesystem::create_directories(path, error);
+    return !error;
+}
+
+bool bind_source(int fd, const Cover &cover, const std::string &target) {
+    if (!make_directories(target)) return false;
+    const std::string source = "/proc/self/fd/" + std::to_string(fd);
+    const unsigned long flags = MS_BIND | (cover.single ? 0UL : static_cast<unsigned long>(MS_REC));
+    if (::mount(source.c_str(), target.c_str(), "", flags, "") != 0) return false;
+    return cover.writable || remount_read_only(target);
+}
+
+bool apply_minimal_root(const Isolation &isolation) {
+    struct Source { Cover cover; int fd; bool file; };
+    std::vector<Source> sources;
+    const std::vector<std::string> system_dirs{"/usr", "/etc", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/lib32"};
+    for (const std::string &path : system_dirs) {
+        int fd = ::open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) sources.push_back({{path}, fd, false});
+        else if (errno != ENOENT) return false;
+    }
+    for (const Cover &cover : isolation.exposes) {
+        int fd = open_path_directory_no_symlinks(cover.dir);
+        if (fd >= 0) sources.push_back({cover, fd, false});
+        else if (errno != ENOENT) return false;
+    }
+    for (const char *device : {"null", "zero", "full", "random", "urandom", "tty"}) {
+        const std::string path = std::string("/dev/") + device;
+        int fd = ::open(path.c_str(), O_PATH | O_CLOEXEC);
+        if (fd >= 0) sources.push_back({{path, true}, fd, true});
+        else if (errno != ENOENT) return false;
+    }
+    const std::string root = "/tmp";
+    if (::mount("build-snapshotter-root", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) return false;
+    const auto at = [&](const std::string &path) { return root + path; };
+    for (const auto &[path, mode] : std::initializer_list<std::pair<const char *, const char *>>{{"/tmp", "1777"}, {"/run", "0755"}, {"/dev/shm", "1777"}}) {
+        const std::string target = at(path);
+        if (!make_directories(target)) return false;
+        if (::mount("build-snapshotter-private", target.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, (std::string("mode=") + mode).c_str()) != 0) return false;
+    }
+    for (const Source &source : sources) {
+        const std::string target = at(source.cover.dir);
+        const std::size_t slash = target.rfind('/');
+        if (slash != std::string::npos && !make_directories(target.substr(0, slash))) return false;
+        if (source.file && ::close(::open(target.c_str(), O_CREAT | O_CLOEXEC, 0666)) != 0) return false;
+        if (!source.file && !make_directories(target)) return false;
+        if (!bind_source(source.fd, source.cover, target)) return false;
+    }
+    for (const Source &source : sources) ::close(source.fd);
+    if (!make_directories(at("/dev/pts"))) return false;
+    (void)::mount("devpts", at("/dev/pts").c_str(), "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620");
+    (void)::symlink("pts/ptmx", at("/dev/ptmx").c_str());
+    for (const auto &[link, target] : std::initializer_list<std::pair<const char *, const char *>>{{"/dev/fd", "/proc/self/fd"}, {"/dev/stdin", "/proc/self/fd/0"}, {"/dev/stdout", "/proc/self/fd/1"}, {"/dev/stderr", "/proc/self/fd/2"}}) {
+        (void)::symlink(target, at(link).c_str());
+    }
+    if (!make_directories(at("/proc"))) return false;
+    if (::mount("proc", at("/proc").c_str(), "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") != 0) return false;
+    if (!make_directories(at("/.oldroot"))) return false;
+    if (::syscall(SYS_pivot_root, root.c_str(), at("/.oldroot").c_str()) != 0 || ::chdir("/") != 0) return false;
+    if (::umount2("/.oldroot", MNT_DETACH) != 0) return false;
+    (void)::rmdir("/.oldroot");
+    return ::mount("", "/", "", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "") == 0;
+}
+
+bool apply_isolation(const Isolation &isolation) {
+    if (isolation.minimal_root) return apply_minimal_root(isolation);
+    std::vector<std::pair<Cover, int>> exposes;
+    for (const Cover &cover : isolation.exposes) {
+        bool covered = false;
+        for (const Cover &parent : isolation.covers) covered = covered || path_under(cover.dir, parent.dir);
+        if (!covered) continue;
+        const int fd = ::open(cover.dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) exposes.emplace_back(cover, fd);
+        else if (errno != ENOENT) return false;
+    }
+    if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") != 0) return false;
+    std::vector<Cover> covered;
+    for (const Cover &cover : isolation.covers) {
+        if (::access(cover.dir.c_str(), F_OK) != 0) { if (errno == ENOENT) continue; return false; }
+        const char *mode = cover.dir == "/tmp" ? "mode=1777" : "mode=0755";
+        if (::mount("build-snapshotter-cover", cover.dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, mode) != 0) return false;
+        covered.push_back(cover);
+    }
+    for (const auto &[cover, fd] : exposes) {
+        if (!bind_source(fd, cover, cover.dir)) return false;
+        ::close(fd);
+    }
+    for (const Cover &cover : covered) {
+        if (!cover.writable && ::mount("", cover.dir.c_str(), "", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "") != 0) return false;
+    }
+    return true;
+}
+
+int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const Isolation *isolation,
+           const std::vector<std::string> &argv) {
     if (::mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) {
         std::fprintf(stderr, "mount worker: make mounts private: %s\n", std::strerror(errno));
         return 1;
@@ -139,6 +308,10 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             if (::mount(mount.source.c_str(), target.c_str(), "overlay", 0, options.c_str()) != 0) return 1;
         } else return 1;
     }
+    if (isolation != nullptr && !apply_isolation(*isolation)) {
+        std::fprintf(stderr, "mount worker: apply isolation: %s\n", std::strerror(errno));
+        return 1;
+    }
     close_on_exec_above2();
     return run_command(argv, target);
 }
@@ -146,7 +319,8 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
 } // namespace
 
 int run_mount_worker(const std::string &target, const std::vector<SnapMount> &snapshot,
-                     const std::vector<std::string> &argv, int lease_fd, volatile sig_atomic_t *child_pid) {
+                     const std::vector<std::string> &argv, std::string isolation_json, int lease_fd,
+                     volatile sig_atomic_t *child_pid) {
     if (argv.empty()) return 1;
     char self[4096];
     const ssize_t self_n = ::readlink("/proc/self/exe", self, sizeof self - 1);
@@ -182,7 +356,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
             ::_exit(127);
         }
         close_on_exec_above2();
-        std::vector<std::string> words{"mount-worker", target, mounts, "null"};
+        std::vector<std::string> words{"mount-worker", target, mounts, std::move(isolation_json)};
         words.insert(words.end(), argv.begin(), argv.end());
         std::vector<char *> exec_argv;
         exec_argv.reserve(words.size() + 1);
@@ -219,8 +393,6 @@ int mount_worker_main(int argc, char **argv) {
     if (argc < 4 || argv[0][0] != '/') {
         std::fprintf(stderr, "invalid mount-worker arguments\n");
         status = 2;
-    } else if (std::string_view(argv[2]) != "null") {
-        std::fprintf(stderr, "invalid character in isolation JSON\n");
     } else if (auto parsed = json::parse(argv[1]); !parsed || !parsed->is_array()) {
         std::fprintf(stderr, "invalid mount JSON\n");
     } else {
@@ -246,10 +418,17 @@ int mount_worker_main(int argc, char **argv) {
             if (!valid) break;
             mounts.push_back(std::move(mount));
         }
+        Isolation isolation;
+        const Isolation *applied = nullptr;
+        if (valid && std::string_view(argv[2]) != "null") {
+            valid = parse_isolation(argv[2], isolation);
+            if (!valid) std::fprintf(stderr, "invalid character in isolation JSON\n");
+            else applied = &isolation;
+        }
         if (valid) {
             std::vector<std::string> command;
             for (int i = 3; i < argc; ++i) command.emplace_back(argv[i]);
-            status = worker(argv[0], mounts, command);
+            status = worker(argv[0], mounts, applied, command);
         }
     }
     if (status != 0) {
