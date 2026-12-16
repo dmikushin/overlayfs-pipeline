@@ -37,7 +37,7 @@ std::string config(const ws::test::TempDir &dir) {
       << ",\"user_quota\":\"off\",\"maintenance_every\":1,\"maintenance_min_interval_seconds\":3600,\"maintenance_interval_seconds\":0"
       << ",\"lock_timeout_seconds\":1,\"publication_wait_seconds\":5,\"cleanup_timeout_seconds\":1,\"protect\":null"
       << ",\"projects\":\"" << dir("projects") << "\",\"control\":\"" << dir("control.sock")
-      << "\",\"project_paths\":[\"" << dir.path() << "\"],\"shadow_root\":\"\",\"folders\":[],\"fuse_overlayfs\":[]"
+      << "\",\"project_paths\":[\"" << dir.path() << "\"],\"shadow_root\":\"\",\"folders\":\"\",\"fuse_overlayfs\":\"\""
       << ",\"max_clients\":8,\"max_clients_per_uid\":0,\"read_only_clients\":0,\"request_timeout_seconds\":5"
       << ",\"reap_interval_seconds\":3600,\"sweep_timeout_seconds\":5,\"readonly_plugin_timeout_seconds\":0,\"restore_timeout_seconds\":0,\"quota_bytes\":0}\n";
     return path;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/sysx.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -190,7 +191,8 @@ std::expected<pid_t, int> spawn_inherited_session(std::string_view program,
 
 std::expected<ovl::sys::Spawned, int>
 spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
-                    const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd) {
+                    const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd,
+                    bool merge_stderr) {
     int stdin_pipe[2] = {-1, -1};
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
@@ -254,7 +256,7 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
         }
         ::dup2(stdin_pipe[0], 0);
         ::dup2(stdout_pipe[1], 1);
-        ::dup2(stderr_pipe[1], 2);
+        ::dup2(merge_stderr ? stdout_pipe[1] : stderr_pipe[1], 2);
         close_if_not_std(stdin_pipe[0]);
         close_if_not_std(stdin_pipe[1]);
         close_if_not_std(stdout_pipe[0]);
@@ -418,6 +420,9 @@ std::expected<ovl::sys::Spawned, int> spawn_scrubbed_session(const std::vector<s
     }
     if (pid == 0) {
         child_setsid_or_exit();
+        sigset_t empty;
+        ::sigemptyset(&empty);
+        (void)::pthread_sigmask(SIG_SETMASK, &empty, nullptr);
         // dup2 before close_range. close_range first would close the pipes.
         if (::dup2(out_pipe[1], STDOUT_FILENO) < 0 || ::dup2(err_pipe[1], STDERR_FILENO) < 0) {
             ::_exit(127);
@@ -430,11 +435,13 @@ std::expected<ovl::sys::Spawned, int> spawn_scrubbed_session(const std::vector<s
         // still execs; the fork's daemonize redirects 0, 1 and 2 itself.
         ::syscall(SYS_close_range, 3, ~0U, 0);
         if (::chdir("/") != 0) {
-            std::fprintf(stderr, "folder_fuse: chdir / failed (%s)\n", std::strerror(errno));
+            const std::string error = ws::go_errno_text(errno);
+            std::fprintf(stderr, "folder_fuse: chdir / failed (%s)\n", error.c_str());
             ::_exit(127);
         }
         ::execve(program.c_str(), args.data(), envp.data());
-        std::fprintf(stderr, "folder_fuse: execve %s failed (%s)\n", program.c_str(), std::strerror(errno));
+        const std::string error = ws::go_errno_text(errno);
+        std::fprintf(stderr, "folder_fuse: execve %s failed (%s)\n", program.c_str(), error.c_str());
         ::_exit(127);
     }
 

@@ -28,6 +28,7 @@
 #pragma once
 
 #include <string>
+#include <functional>
 #include <string_view>
 
 namespace ws {
@@ -83,6 +84,13 @@ void die_store(std::string_view point) noexcept;
 /// call; unset, empty or not a positive decimal is no delay, and the release
 /// is always no delay.
 void publish_delay();
+
+/// The two serve-only Go test hooks. Their implementations are selected with
+/// the existing hook source, so a release contains neither hook name.
+bool snapserve_silent();
+/// Delays after the caller holds boot.lock exclusively. Returns false when STOP
+/// becomes true while waiting, matching serveOn's ctx.Done branch.
+bool snapserve_open_delay(std::string_view config_path, const std::function<bool()> &stop);
 
 } // namespace testhook
 } // namespace ws

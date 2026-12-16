@@ -6,6 +6,7 @@
 // format-migrations.golden).
 
 #include "core/identity.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -41,31 +42,10 @@ struct Fail {
 
 Fail fail(int errno_value, std::string text = {}) { return Fail{errno_value, std::move(text)}; }
 
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
-}
-
 Fail wrap(const IoError &err, std::string prefix) {
     std::string text = std::move(prefix);
     text.append(err.to_string());
     return fail(err.errno_value, std::move(text));
-}
-
-std::string join_path(std::string_view dir, std::string_view name) {
-    if (dir.empty()) {
-        return std::string(name);
-    }
-    std::string out(dir);
-    if (out.back() != '/') {
-        out.push_back('/');
-    }
-    out.append(name);
-    return out;
 }
 
 /// unsupportedFormat (identity.go:74-78): the refusal a state format this
@@ -201,7 +181,7 @@ std::expected<int, std::string> read_state_format(const Layout &layout) {
         if (errno == EINTR) {
             continue;
         }
-        return std::unexpected("state format: read " + path + ": " + errno_text(errno));
+        return std::unexpected("state format: read " + path + ": " + go_errno_text(errno));
     }
     const auto first = data.find_first_not_of(" \t\n\v\f\r");
     const auto last = data.find_last_not_of(" \t\n\v\f\r");

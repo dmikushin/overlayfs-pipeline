@@ -18,7 +18,10 @@
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
+#include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/snapserve.hpp"
+#include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
@@ -36,6 +39,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <charconv>
 #include <cctype>
 #include <climits>
 #include <cerrno>
@@ -120,15 +124,6 @@ void log_stopping(char signal, std::string_view invocation) {
 void log_stopped(std::string_view invocation) {
     const std::string line = slog_daemon_text_line(Level::Info, "daemon stopped", invocation, sysx::get_pid());
     std::fputs(line.c_str(), stderr);
-}
-
-std::string errno_text(int err) {
-    const char *raw = std::strerror(err);
-    std::string text = raw == nullptr ? "unknown error" : raw;
-    if (!text.empty() && text[0] >= 'A' && text[0] <= 'Z') {
-        text[0] = static_cast<char>(text[0] - 'A' + 'a');
-    }
-    return text;
 }
 
 // syscall_linux.go anyToSockaddr: a leading NUL is an abstract or unnamed
@@ -286,7 +281,7 @@ ReadResult read_request(int fd, const std::string &socket_path, int timeout_seco
                             "): connection reset by peer";
                 return out;
             }
-            out.error = read_op_error(fd, socket_path, errno_text(errno));
+            out.error = read_op_error(fd, socket_path, go_errno_text(errno));
             return out;
         }
         if (msg.msg_controllen > 0) {
@@ -491,7 +486,7 @@ std::string peer_cmdline(int pid) {
     const std::string path = "/proc/" + std::to_string(pid) + "/cmdline";
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return "unreadable: open " + path + ": " + errno_text(errno);
+        return "unreadable: open " + path + ": " + go_errno_text(errno);
     }
     std::string data;
     char buf[4096];
@@ -502,7 +497,7 @@ std::string peer_cmdline(int pid) {
                 continue;
             }
             ::close(fd);
-            return "unreadable: read " + path + ": " + errno_text(errno);
+            return "unreadable: read " + path + ": " + go_errno_text(errno);
         }
         if (n == 0) {
             break;
@@ -793,7 +788,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         if (report[1] >= 0) ::close(report[1]);
         if (exec_error[0] >= 0) ::close(exec_error[0]);
         if (exec_error[1] >= 0) ::close(exec_error[1]);
-        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(errno)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + go_errno_text(errno)};
     }
     set("BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD", std::to_string(static_cast<int>(fds.size())));
     std::vector<char *> env_p;
@@ -809,7 +804,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         ::close(report[1]);
         ::close(exec_error[0]);
         ::close(exec_error[1]);
-        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + go_errno_text(err)};
     }
     if (pid == 0) {
         ::close(exec_error[0]);
@@ -847,7 +842,7 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
         ::close(report[0]);
         int status = 0;
         ::waitpid(pid, &status, 0);
-        return {-1, -1, "fork/exec " + options.stub_path + ": " + errno_text(err)};
+        return {-1, -1, "fork/exec " + options.stub_path + ": " + go_errno_text(err)};
     }
     track_child(pid);
     return {pid, report[0], {}};
@@ -975,7 +970,7 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
 }
 
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
-                       const StartGate &start_gate) {
+                       const StartGate &start_gate, SnapshotReaper *reaper) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -1034,7 +1029,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         if (sink != nullptr) {
             sink->request_flush();
         }
-        reply(Reply{code, std::move(error), {}});
+        reply(Reply{code, std::move(error), {}, {}});
     };
     // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
     // Consequently a gated daemon returns 75 even for garbage or no descriptors.
@@ -1106,7 +1101,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     close_fds(read.fds);
     if (child.pid < 0) {
         // The child never started, so no "client request started" record.
-        reply_admitted(Reply{kExitFailure, child.error, {}});
+        reply_admitted(Reply{kExitFailure, child.error, {}, {}});
         return;
     }
     // daemon.go:1279. The message is: one process now serves the request.
@@ -1118,7 +1113,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         int status = 0;
         ::waitpid(child.pid, &status, 0);
         untrack_child(child.pid);
-        reply_admitted(Reply{kExitFailure, "pipe: " + errno_text(errno), {}});
+        reply_admitted(Reply{kExitFailure, "pipe: " + go_errno_text(errno), {}, {}});
         return;
     }
     std::thread killer([&] {
@@ -1188,11 +1183,15 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
               Attr::str("supervisor_signal", supervisor_signal)});
-    reply_admitted(Reply{code, {}, {}});
+    reply_admitted(Reply{code, {}, {}, {}});
     // The records this request produced (started/finished, the argv ref) are
     // on disk before a reader can observe the reply's effect (daemon.go:1338).
     if (sink != nullptr) {
         sink->request_flush();
+    }
+    // daemon.go triggers the shared reaper after the request process ends.
+    if (reaper != nullptr) {
+        reaper->trigger();
     }
     // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
     replied.store(true);
@@ -1205,7 +1204,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
 int listen_socket(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
-        error = "control: socket: " + errno_text(errno);
+        error = "control: socket: " + go_errno_text(errno);
         return -1;
     }
     sockaddr_un addr {};
@@ -1218,18 +1217,18 @@ int listen_socket(const std::string &path, std::string &error) {
     std::memcpy(addr.sun_path, path.data(), path.size());
     ::unlink(path.c_str());
     if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
-        error = "control: bind " + path + ": " + errno_text(errno);
+        error = "control: bind " + path + ": " + go_errno_text(errno);
         ::close(fd);
         return -1;
     }
     if (::fchmod(fd, 0660) != 0 || ::chmod(path.c_str(), 0660) != 0) {
-        error = "control: chmod " + path + ": " + errno_text(errno);
+        error = "control: chmod " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
     }
     if (::listen(fd, 128) != 0) {
-        error = "control: listen " + path + ": " + errno_text(errno);
+        error = "control: listen " + path + ": " + go_errno_text(errno);
         ::close(fd);
         ::unlink(path.c_str());
         return -1;
@@ -1341,11 +1340,15 @@ int serve(const ServerOptions &options) {
         if (pipes[1] >= 0) ::close(pipes[1]);
         if (starter_stop[0] >= 0) ::close(starter_stop[0]);
         if (starter_stop[1] >= 0) ::close(starter_stop[1]);
-        std::fprintf(stderr, "control: pipe: %s\n", errno_text(err).c_str());
+        std::fprintf(stderr, "control: pipe: %s\n", go_errno_text(err).c_str());
         return 1;
     }
     g_stop_pipe.store(pipes[1], std::memory_order_release);
     const std::string daemon_invocation = new_short_id();
+    set_daemon_log_identity(daemon_invocation, sysx::get_pid());
+    struct ClearDaemonLogIdentity {
+        ~ClearDaemonLogIdentity() { clear_daemon_log_identity(); }
+    } clear_daemon_log_identity;
     struct sigaction action {};
     action.sa_handler = on_stop_signal;
     ::sigaction(SIGTERM, &action, nullptr);
@@ -1368,14 +1371,14 @@ int serve(const ServerOptions &options) {
     instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (instance_lock.fd < 0) {
         // os.OpenFile's PathError: "open <path>: <errno>".
-        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), errno_text(errno).c_str());
+        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
         return 1;
     }
     if (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
         const ws::Holders held = ws::lock_holders(instance_lock.fd);
         const std::string pids = !held.why.empty() ? held.why : (held.pids.empty() ? "none-visible" : held.pids);
         std::fprintf(stderr, "daemon: another daemon holds %s (pids %s): %s\n", lock_path.c_str(), pids.c_str(),
-                     errno_text(errno).c_str());
+                     go_errno_text(errno).c_str());
         return 1;
     }
 
@@ -1391,6 +1394,28 @@ int serve(const ServerOptions &options) {
             return 1;
         }
         serving_config = std::move(*cfg);
+    }
+
+    // daemon.go calls setupJobCgroups only after the Config is available; a
+    // configuration refusal therefore never moves the process.
+    supervisor::killable_by_oom();
+    const commands::JobCgroups cgroups = commands::setup_job_cgroups();
+    if (serving_config) {
+        if (cgroups.error.empty()) {
+            if (auto capped = commands::limit_daemon_leaf(cgroups.service, serving_config->service_memory_max_bytes); !capped) {
+                const std::string line = ws::slog_text_line("daemon memory limit not applied",
+                                                            {{"component", std::string(kProgramName)}, {"op", "daemon"},
+                                                             {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())},
+                                                             {"error", capped.error()}});
+                std::fputs(line.c_str(), stderr);
+            }
+        } else {
+            const std::string line = ws::slog_text_line(
+                "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+                {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                 {"pid", std::to_string(sysx::get_pid())}, {"error", cgroups.error}});
+            std::fputs(line.c_str(), stderr);
+        }
     }
 
     // daemon.go writes daemon.json and its reserve after state-format migration
@@ -1458,7 +1483,7 @@ int serve(const ServerOptions &options) {
                            !refusing->count.compare_exchange_weak(held, held + 1)) {
                     }
                     if (held >= serving_config->max_clients) {
-                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
                         ::close(fd);
                         continue;
                     }
@@ -1468,7 +1493,7 @@ int serve(const ServerOptions &options) {
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
-                        write_reply(fd, Reply{kExitTempfail, reason, {}}, 1);
+                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
                         pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
                         const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
                         while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
@@ -1499,6 +1524,15 @@ int serve(const ServerOptions &options) {
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
+    }
+    // Go logs the listener before its asynchronous start attempt, while every
+    // request remains behind the gate until that attempt completes.
+    if (serving_config) {
+        const std::string line = ws::slog_text_line(
+            "control socket open; refusing requests until the start completes",
+            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+             {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
+        std::fputs(line.c_str(), stderr);
     }
     // A daemon without a config has no start attempt; it starts serving as
     // soon as its listener is ready. Configured daemons publish readiness only
@@ -1566,6 +1600,9 @@ int serve(const ServerOptions &options) {
     // gate. Keep its owner in serve() so shutdown joins it before the audit
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
+    std::unique_ptr<SnapshotReaper> reaper;
+    std::thread plugin_server;
+    std::atomic<bool> plugin_stop{false};
     std::atomic<bool> start_stop{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
@@ -1646,12 +1683,79 @@ int serve(const ServerOptions &options) {
                     return;
                 }
                 if (failure.empty()) {
+                    // daemon.go starts the reaper after a successful start and
+                    // before recoveryPass opens the request gate.
+                    Layout reaper_layout;
+                    reaper_layout.root = serving_config->root;
+                    reaper_layout.state = serving_config->state;
+                    reaper = std::make_unique<SnapshotReaper>(
+                        std::move(reaper_layout), period,
+                        [&daemon_invocation](Level level, std::string_view message, std::vector<Attr> attrs) {
+                            std::vector<std::pair<std::string, std::string>> fields;
+                            fields.emplace_back("component", kProgramName);
+                            fields.emplace_back("op", "daemon");
+                            fields.emplace_back("invocation", daemon_invocation);
+                            fields.emplace_back("pid", std::to_string(sysx::get_pid()));
+                            for (const Attr &attr : attrs) {
+                                switch (attr.kind) {
+                                case Attr::Kind::String:
+                                case Attr::Kind::Json:
+                                    fields.emplace_back(attr.key, attr.text);
+                                    break;
+                                case Attr::Kind::Int:
+                                case Attr::Kind::Duration:
+                                    fields.emplace_back(attr.key, std::to_string(attr.i));
+                                    break;
+                                case Attr::Kind::Uint:
+                                    fields.emplace_back(attr.key, std::to_string(attr.u));
+                                    break;
+                                case Attr::Kind::Float: {
+                                    char value[64];
+                                    const auto [end, error] = std::to_chars(value, value + sizeof value, attr.f,
+                                                                             std::chars_format::general);
+                                    fields.emplace_back(attr.key, error == std::errc{} ? std::string(value, end)
+                                                                                       : std::to_string(attr.f));
+                                    break;
+                                }
+                                case Attr::Kind::Bool:
+                                    fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                                    break;
+                                case Attr::Kind::List:
+                                    break;
+                                }
+                            }
+                            std::fputs(slog_text_line(message, fields,
+                                                      level == Level::Info ? "INFO" : level == Level::Warn ? "WARN" : "ERROR")
+                                           .c_str(),
+                                       stderr);
+                            std::fflush(stderr);
+                        });
+                    const std::string serving_line = ws::slog_text_line(
+                        "serving", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                                    {"pid", std::to_string(sysx::get_pid())}, {"root", serving_config->root},
+                                    {"socket", serving_config->socket}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
+                    std::fputs(serving_line.c_str(), stderr);
+                    reaper->start();
+                    plugin_stop.store(false);
+                    plugin_server = std::thread([config = *serving_config, &plugin_stop] {
+                        (void)ws::serve_plugin(config.root, config.socket, config.path,
+                                               [&plugin_stop] { return plugin_stop.load(); });
+                    });
+                    for (int i = 0; i < 500 && ::access(serving_config->socket.c_str(), F_OK) != 0; ++i) {
+                        ::usleep(2000);
+                    }
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
-                    space_loop = commands::start_space_loop(*serving_config);
+                    space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
+                    const std::string listening_line = ws::slog_text_line(
+                        "daemon listening", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                                            {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path},
+                                            {"socket", serving_config->socket}, {"max_clients", std::to_string(serving_config->max_clients)},
+                                            {"pid", std::to_string(sysx::get_pid())}}, "INFO");
+                    std::fputs(listening_line.c_str(), stderr);
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
                         if (ready >= 0) {
@@ -1771,7 +1875,7 @@ int serve(const ServerOptions &options) {
             if (errno == EINTR) {
                 continue;
             }
-            std::fprintf(stderr, "control: stopping: poll: %s\n", errno_text(errno).c_str());
+            std::fprintf(stderr, "control: stopping: poll: %s\n", go_errno_text(errno).c_str());
             rc = 1;
             break;
         }
@@ -1826,7 +1930,7 @@ int serve(const ServerOptions &options) {
         release_closed_unread();
         Admission::Hold unread = admission.connect(cred->uid);
         if (!unread.why.empty()) {
-            write_reply(fd, Reply{kExitTempfail, unread.why, {}}, 1);
+            write_reply(fd, Reply{kExitTempfail, unread.why, {}, {}}, 1);
             ::close(fd);
             continue;
         }
@@ -1842,7 +1946,7 @@ int serve(const ServerOptions &options) {
         try {
             std::lock_guard lock(threads_mu);
             threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate);
+                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get());
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {
@@ -1882,9 +1986,21 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     start_stop.store(true);
+    plugin_stop.store(true);
     start_wait.notify_all();
+    if (plugin_server.joinable()) {
+        plugin_server.join();
+    }
     if (starter.joinable()) {
         starter.join();
+    }
+    // Go cancels its background context then returns from daemon without
+    // joining startReaper's goroutine. Keep the object alive until process exit
+    // while its detached pass observes cancellation; waiting here would permit
+    // another slow Remove before shutdown completes.
+    if (reaper != nullptr) {
+        reaper->abandon();
+        (void)reaper.release();
     }
     recovery.reset();
     if (rc == 0) {

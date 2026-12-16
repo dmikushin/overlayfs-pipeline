@@ -80,7 +80,8 @@ std::expected<std::vector<std::string>, IoError> touch_upper_files(const std::st
 std::expected<void, IoError> empty_dir(const std::string &dir);
 
 /// fuse-overlayfs -o OPTS TARGET. The parent exits when the mount is up.
-std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &target, const std::string &opts);
+std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &folder_id,
+                                        const std::string &target, const std::string &opts);
 
 /// One path of a -z diff-tree: the mode and blob before and after, and the
 /// status letter. Go has a rechainEntry for both the rechain's plan and the

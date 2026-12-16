@@ -11,6 +11,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +31,7 @@
 namespace ws {
 class AuditRecordSink;
 struct ControlConfig;
+class SnapshotStore;
 }
 
 namespace ws::commands {
@@ -62,12 +64,16 @@ struct EngineConfig {
     int64_t request_timeout_seconds = 0;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
+    uint64_t quota_bytes = 0;
     /// log_max_bytes truncates the audit log and one request transcript (Go's
     /// LogMaxBytes); log_keep is how many rotated logs (and, multiplied by
     /// log_max_bytes, the budget of the request transcripts) the reader walks
     /// (Go's LogKeep).
     uint64_t log_max_bytes = 0;
     uint64_t log_keep = 0;
+    /// service_memory_max_bytes (0: Go's 16 GiB default): memory.max of the
+    /// daemon leaf that setup_job_cgroups creates.
+    uint64_t service_memory_max_bytes = 0;
     /// reap_interval_seconds and lock_timeout_seconds (config.go): how often
     /// the recovery pass runs after the start, and the up lock and state lock
     /// its steps wait. 0 is a key the file does not name, which validate
@@ -75,6 +81,11 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    /// readonly_plugin_timeout_seconds (0: Go's 10-second default).
+    int64_t readonly_plugin_timeout_seconds = 0;
+    int maintenance_interval_seconds = 0;
+    int sweep_timeout_seconds = 0;
+    std::vector<std::string> protect;
     int max_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
@@ -96,6 +107,10 @@ struct EngineConfig {
 /// other command stays the stub.
 bool domain_command(std::string_view name);
 
+/// State-format gate shared by all operator request children. The caller maps a
+/// format refusal to exit 75 and a state read error to exit 1.
+std::optional<std::string> state_format_error(const EngineConfig &cfg);
+
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
 /// Convert the validated config decoder's document into request-command fields.
@@ -108,6 +123,10 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
 /// The retryable portion of a start attempt. It opens the snapshot store,
 /// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
+
+/// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
+/// fillReserve does. A full filesystem leaves the pool short.
+void fill_reserve(const EngineConfig &cfg);
 
 /// The operator and client commands this slice added to main.go's dispatch:
 /// pause, resume, generation, project, check-state and journal-points. Each
@@ -122,21 +141,36 @@ int run_project(const std::vector<std::string> &args);
 int run_check_state(const std::vector<std::string> &args);
 int run_journal_points(const std::vector<std::string> &args);
 
+/// `folder-mount` and `folder-job`: the two service-manager unit commands.
+/// They parse the direct invocation flags, load the folder record, and dispatch
+/// its FUSE mount or pending operation without contacting the control socket.
+int run_folder_unit(std::string_view command, const std::vector<std::string> &args,
+                    std::string_view self_path);
+
 /// `init`: the flag set of config.go initPipeline with every Config default,
 /// the private directories it makes, and one JSON object written atomically.
 /// Returns the process exit code.
 int run_init(const std::vector<std::string> &args);
 
-/// startSpaceLoop's inputs (spaceloop.go:1039-1079): the engine paths, the
-/// store and its quota, the folder records' directory, the delegated service,
-/// setupJobCgroups' refusal (read under inputs.cgroup_paths, the cgroup root a
-/// caller may stand in for /sys/fs/cgroup) and the document's
-/// service_memory_max_bytes.
-ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg);
+/// jobcgroup.go's daemon setup result. An empty error means the daemon joined
+/// SERVICE/daemon and memory was enabled for children.
+struct JobCgroups {
+    std::string service;
+    std::string error;
+};
+
+/// setupJobCgroups and limitDaemonLeaf. setup_job_cgroups reads precisely the
+/// host paths that Go reads: /proc/self/cgroup and /sys/fs/cgroup.
+JobCgroups setup_job_cgroups();
+std::expected<void, std::string> limit_daemon_leaf(const std::string &service, uint64_t limit);
+
+/// startSpaceLoop's inputs (spaceloop.go:1039-1079): engine paths, store
+/// quota, folder records, and the daemon setup result supplied by daemon start.
+ws::SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgroups);
 
 /// startSpaceLoop (spaceloop.go:1039): publish once, then run the ticker until
 /// its owner destroys the returned runner during daemon shutdown.
-std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
+std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const JobCgroups &cgroups);
 
 // --- the recovery pass (journal.go recoveryPass) -----------------------------
 //
@@ -147,11 +181,9 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
 // recoverFolders.
 //
 // Registered here: finish_purges, finish_archives, finish_ups,
-// finish_releases, sweep_atomic_temps, sweep_incoming, sweep_quarantines --
-// this port has those (project.cpp, overlay_base.cpp, journal.cpp,
-// git_source.cpp) and they run in Go's positions. NOT registered, so they
-// stay no-ops: sweepMountPoints, sweepGitLocks and recoverFolders have no
-// C++ counterpart yet.
+// finish_releases, sweep_mount_points, sweep_atomic_temps, sweep_git_locks,
+// sweep_incoming, sweep_quarantines and recoverFolders. They run in Go's
+// positions; recoverFolders re-execs the engine's `folder -op recover` child.
 
 /// One pass over the config's layout. AUDIT is Go's auditLogger's sink (the
 /// daemon's AuditSession); NEEDS_AUDIT is whether the start set this pass's
@@ -162,7 +194,13 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg);
 /// (project.cpp) would refuse and every pass would re-warn and leave the
 /// journal. Go's step order keeps finish_ups before finishArchives; skipping
 /// one step moves nothing else. Every other step runs exactly as Go's does.
-void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit);
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit,
+                       const std::atomic_bool *cancelled = nullptr);
+
+/// checkRuntimes' first operation, dropStaleLeases (storeloss.go): remove an
+/// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
+/// Go's auditLogger; the daemon log is written to stderr alongside it.
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, ws::SnapshotStore *store = nullptr);
 
 /// The pass the daemon runs: at the start attempt and every reap interval,
 /// until PANIC returns (the server's stop pipe). It runs one pass at once,
@@ -170,7 +208,7 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
 /// it starts the ticker. Join it before the AuditSession it writes to closes.
 class RecoveryRunner {
 public:
-    RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit);
+    RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit, ws::SnapshotStore *store = nullptr);
     ~RecoveryRunner();
     RecoveryRunner(const RecoveryRunner &) = delete;
     RecoveryRunner &operator=(const RecoveryRunner &) = delete;
@@ -184,11 +222,13 @@ private:
     EngineConfig cfg_;
     AuditRecordSink *audit_ = nullptr;
     bool needs_audit_ = false;
+    ws::SnapshotStore *store_ = nullptr;
     std::function<bool()> panic_;
     std::chrono::seconds interval_{0};
     std::mutex mu_;
     std::condition_variable wake_;
     bool stop_ = false;
+    std::atomic_bool cancelled_{false};
     std::thread thread_;
 };
 

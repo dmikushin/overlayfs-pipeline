@@ -2,6 +2,7 @@
 
 #include "core/folder_overlay.hpp"
 
+#include "core/path_util.hpp"
 #include "sys/dir.hpp"
 #include "sys/stdfs.hpp"
 #include "sys/xattr.hpp"
@@ -13,8 +14,12 @@
 
 #include <cerrno>
 #include <cstring>
+#include <algorithm>
 #include <optional>
+#include <set>
 #include <utility>
+
+#include "core/json_go.hpp"
 
 namespace ws {
 namespace {
@@ -224,7 +229,7 @@ std::expected<std::string, IoError> readlink_nofollow(const std::string &root, s
     return std::string(buf, static_cast<std::size_t>(n));
 }
 
-std::expected<std::string, IoError> layer_lookup(const std::string &layer, const std::vector<std::string> &parts) {
+[[maybe_unused]] std::expected<std::string, IoError> layer_lookup(const std::string &layer, const std::vector<std::string> &parts) {
     Fd fd(::open(layer.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.fd < 0) {
         if (errno == ENOENT) {
@@ -360,6 +365,123 @@ std::expected<void, IoError> remove_tree_at(int fd, const std::string &name) {
         return std::unexpected(io_errno(errno));
     }
     return {};
+}
+
+std::expected<void, IoError> restore_file_nofollow(const std::string &root, std::string_view rel,
+                                                   std::string_view data, const struct stat &source) {
+    auto parent = open_parent_nofollow(root, rel, 0755);
+    if (!parent) return std::unexpected(parent.error());
+    struct stat current {};
+    if (fstatat_nofollow(parent->first.fd, parent->second.c_str(), &current) == 0 && is_kind(current, S_IFLNK)) {
+        auto parts = split_rel(rel);
+        return std::unexpected(refused(join_root(root, parts ? *parts : std::vector<std::string>{}), "a symlink"));
+    }
+    const std::string temporary = parent->second + ".undelete";
+    if (fstatat_nofollow(parent->first.fd, temporary.c_str(), &current) == 0) {
+        if (is_kind(current, S_IFLNK)) {
+            auto parts = split_rel(rel);
+            if (parts) parts->back() = temporary;
+            return std::unexpected(refused(join_root(root, parts ? *parts : std::vector<std::string>{}), "a symlink"));
+        }
+        if (::unlinkat(parent->first.fd, temporary.c_str(), 0) != 0) return std::unexpected(io_errno(errno));
+    }
+    const int raw = ::openat(parent->first.fd, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                             source.st_mode & 0777);
+    if (raw < 0) return std::unexpected(refuse_at(parent->first.fd, temporary, root, {}, errno));
+    Fd file(raw);
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t wrote = ::write(file.fd, data.data() + offset, data.size() - offset);
+        if (wrote < 0) {
+            if (errno == EINTR) continue;
+            return std::unexpected(io_errno(errno));
+        }
+        offset += static_cast<std::size_t>(wrote);
+    }
+    if (::fchmod(file.fd, source.st_mode & 0777) != 0) return std::unexpected(io_errno(errno));
+    const timespec times[] = {source.st_mtim, source.st_mtim};
+    if (::futimens(file.fd, times) != 0) return std::unexpected(io_errno(errno));
+    if (::fsync(file.fd) != 0) return std::unexpected(io_errno(errno));
+    file.reset();
+    if (::renameat(parent->first.fd, temporary.c_str(), parent->first.fd, parent->second.c_str()) != 0) {
+        return std::unexpected(io_errno(errno));
+    }
+    if (::fsync(parent->first.fd) != 0) return std::unexpected(io_errno(errno));
+    return {};
+}
+
+struct TrashEntry { std::string stamp; std::string path; };
+
+std::expected<void, IoError> list_trash_tree(int fd, std::string_view prefix, const std::string &stamp,
+                                             std::vector<TrashEntry> &out) {
+    const int listed = ::dup(fd);
+    if (listed < 0) return std::unexpected(io_errno(errno));
+    auto stream = ovl::sys::DirStream::from_fd(ovl::sys::UniqueFd(listed));
+    if (!stream) return std::unexpected(io_errno(stream.error().err));
+    for (;;) {
+        auto entry = stream->next_entry();
+        if (!entry) break;
+        if (entry->name == "." || entry->name == "..") continue;
+        struct stat st {};
+        if (fstatat_nofollow(fd, entry->name.c_str(), &st) != 0) return std::unexpected(io_errno(errno));
+        const std::string rel = prefix.empty() ? entry->name : std::string(prefix) + "/" + entry->name;
+        if (!is_kind(st, S_IFDIR)) {
+            out.push_back({stamp, rel});
+            continue;
+        }
+        const int child = ::openat(fd, entry->name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) return std::unexpected(refuse_at(fd, entry->name, "", {}, errno));
+        Fd child_fd(child);
+        auto nested = list_trash_tree(child_fd.fd, rel, stamp, out);
+        if (!nested) return nested;
+    }
+    return {};
+}
+
+std::expected<std::vector<TrashEntry>, IoError> trash_entries(const FolderRecord &record) {
+    Fd root(::open((record.store + "/trash").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (root.fd < 0) {
+        if (errno == ENOENT) return std::vector<TrashEntry>{};
+        const int err = errno;
+        return std::unexpected(IoError(err, "open " + record.store + "/trash: " + go_errno_text(err)));
+    }
+    const int listed = ::dup(root.fd);
+    if (listed < 0) return std::unexpected(io_errno(errno));
+    auto stream = ovl::sys::DirStream::from_fd(ovl::sys::UniqueFd(listed));
+    if (!stream) return std::unexpected(io_errno(stream.error().err));
+    std::vector<TrashEntry> out;
+    for (;;) {
+        auto entry = stream->next_entry();
+        if (!entry) break;
+        if (entry->name == "." || entry->name == "..") continue;
+        struct stat st {};
+        if (fstatat_nofollow(root.fd, entry->name.c_str(), &st) != 0) return std::unexpected(io_errno(errno));
+        if (!is_kind(st, S_IFDIR)) continue;
+        const int stamp_fd = ::openat(root.fd, entry->name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (stamp_fd < 0) return std::unexpected(refuse_at(root.fd, entry->name, record.store + "/trash", {}, errno));
+        Fd held(stamp_fd);
+        auto listed_tree = list_trash_tree(held.fd, "", entry->name, out);
+        if (!listed_tree) return std::unexpected(listed_tree.error());
+    }
+    const auto parse_uint = [](std::string_view text) {
+        uint64_t value = 0;
+        const auto [at, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        return error == std::errc{} && at == text.data() + text.size() ? value : uint64_t{0};
+    };
+    const auto stamp_after = [&](const std::string &a, const std::string &b) {
+        const auto dash_a = a.find('-'), dash_b = b.find('-');
+        const uint64_t an = parse_uint(dash_a == std::string::npos ? std::string_view(a) : std::string_view(a).substr(0, dash_a));
+        const uint64_t bn = parse_uint(dash_b == std::string::npos ? std::string_view(b) : std::string_view(b).substr(0, dash_b));
+        if (an != bn) return an > bn;
+        const uint64_t as = parse_uint(dash_a == std::string::npos ? std::string_view() : std::string_view(a).substr(dash_a + 1));
+        const uint64_t bs = parse_uint(dash_b == std::string::npos ? std::string_view() : std::string_view(b).substr(dash_b + 1));
+        return as > bs;
+    };
+    std::stable_sort(out.begin(), out.end(), [&](const TrashEntry &a, const TrashEntry &b) {
+        if (a.stamp == b.stamp) return a.path < b.path;
+        return stamp_after(a.stamp, b.stamp);
+    });
+    return out;
 }
 
 std::expected<Fd, IoError> upper_dirs(const std::string &upper, const std::vector<std::string> &lowers,
@@ -703,6 +825,83 @@ std::expected<void, IoError> check_puts(const std::string &upper, const std::vec
         }
     }
     return {};
+}
+
+// folder_agent.go shown: undelete asks its own visibility question. Unlike
+// lower_shown, it does not interpret opaque attributes or whiteouts in parent
+// components; it checks PATH then the leaf's whiteout in each layer.
+std::expected<bool, IoError> undelete_shown(const FolderRecord &record, std::string_view rel) {
+    auto parts = split_rel(rel);
+    if (!parts) return std::unexpected(parts.error());
+    const std::string parent = parts->size() == 1 ? "." : join_slash(std::vector<std::string>(parts->begin(), parts->end() - 1));
+    const std::string whiteout = parent + "/.wh." + parts->back();
+    std::vector<std::string> layers{record.store + "/upper"};
+    layers.insert(layers.end(), record.lowers.begin(), record.lowers.end());
+    for (const std::string &layer : layers) {
+        auto current = lstat_nofollow(layer, rel);
+        if (current) return !is_whiteout_stat(*current);
+        // Go stops only on a refusedPathError (encoded as ELOOP by refused()); any
+        // other error falls through to the whiteout check (folder_agent.go shown).
+        if (current.error().errno_value == ELOOP && layer == record.store + "/upper") {
+            return std::unexpected(current.error());
+        }
+        if (lstat_nofollow(layer, whiteout)) return false;
+    }
+    return false;
+}
+
+std::expected<std::string, IoError> folder_undelete(const FolderRecord &record) {
+    auto entries = trash_entries(record);
+    if (!entries) return std::unexpected(entries.error());
+    std::set<std::string> wanted(record.pending->paths.begin(), record.pending->paths.end());
+    std::set<std::string> seen;
+    std::vector<std::string> restored;
+    std::vector<std::string> exists;
+    for (const TrashEntry &entry : *entries) {
+        if (seen.contains(entry.path) || (!wanted.empty() && !wanted.contains(entry.path)) || entry.path == ".git") continue;
+        seen.insert(entry.path);
+        auto shown = undelete_shown(record, entry.path);
+        if (!shown) return std::unexpected(shown.error());
+        if (*shown) {
+            exists.push_back(entry.path);
+            continue;
+        }
+        auto parts = split_rel(entry.path);
+        if (!parts) return std::unexpected(parts.error());
+        auto dropped = open_parent_nofollow(record.store + "/upper", entry.path, 0);
+        if (dropped) {
+            auto clear = drop_whiteout(dropped->first.fd, dropped->second);
+            if (!clear) return std::unexpected(clear.error());
+        } else if (dropped.error().errno_value != ENOENT) {
+            return std::unexpected(dropped.error());
+        }
+        const std::string source = entry.stamp + "/" + entry.path;
+        auto source_stat = lstat_nofollow(record.store + "/trash", source);
+        if (!source_stat) return std::unexpected(source_stat.error());
+        if (is_kind(*source_stat, S_IFLNK)) {
+            auto target = readlink_nofollow(record.store + "/trash", source);
+            if (!target) return std::unexpected(target.error());
+            auto destination = open_parent_nofollow(record.store + "/upper", entry.path, 0755);
+            if (!destination) return std::unexpected(destination.error());
+            if (::symlinkat(target->c_str(), destination->first.fd, destination->second.c_str()) != 0) {
+                return std::unexpected(io_errno(errno));
+            }
+        } else {
+            auto data = read_file_nofollow(record.store + "/trash", source);
+            if (!data) return std::unexpected(data.error());
+            auto copied = restore_file_nofollow(record.store + "/upper", entry.path, *data, *source_stat);
+            if (!copied) return std::unexpected(copied.error());
+        }
+        restored.push_back(entry.path);
+    }
+    std::vector<std::string> missing;
+    for (const std::string &path : wanted) {
+        if (!seen.contains(path)) missing.push_back(path);
+    }
+    std::sort(missing.begin(), missing.end());
+    return json::Value::object({{"exists", json::Value::strings(exists)},
+                                {"not_in_trash", json::Value::strings(missing)},
+                                {"restored", json::Value::strings(restored)}}).dump() + "\n";
 }
 
 std::expected<bool, IoError> same_as_lower(const std::string &upper, std::string_view rel, const std::string &lower) {

@@ -4,6 +4,7 @@
 
 #include "core/child_env.hpp"
 #include "core/folder_rechain.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 
 #include <dirent.h>
@@ -35,8 +36,6 @@ namespace ws {
 namespace {
 
 IoError fail(int err, std::string text) { return IoError(err, std::move(text)); }
-
-std::string errno_text(int err) { return std::strerror(err); }
 
 std::string go_clean(const std::string &path);
 
@@ -179,7 +178,7 @@ std::expected<std::uint64_t, IoError> proc_start(pid_t pid) {
     const std::string path = "/proc/" + std::to_string(pid) + "/stat";
     std::ifstream in(path);
     if (!in) {
-        return std::unexpected(fail(errno, "folder_fuse: read " + path + " failed (" + errno_text(errno) +
+        return std::unexpected(fail(errno, "folder_fuse: read " + path + " failed (" + go_errno_text(errno) +
                                                 "); the process is gone or /proc is unreadable"));
     }
     std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -205,7 +204,7 @@ std::string proc_stack(pid_t pid) {
     const std::string path = "/proc/" + std::to_string(pid) + "/stack";
     std::ifstream in(path);
     if (!in) {
-        return "folder_fuse: read " + path + " failed (" + errno_text(errno) + ")";
+        return "folder_fuse: read " + path + " failed (" + go_errno_text(errno) + ")";
     }
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
@@ -305,7 +304,7 @@ std::expected<LockfileView, IoError> read_locks(std::string_view lockfile) {
     const int alive_fd = ::open(alive.c_str(), O_RDWR | O_CLOEXEC);
     if (alive_fd < 0) {
         if (errno != ENOENT) {
-            return std::unexpected(fail(errno, "folder_fuse: open " + alive + " failed (" + errno_text(errno) +
+            return std::unexpected(fail(errno, "folder_fuse: open " + alive + " failed (" + go_errno_text(errno) +
                                                     "); liveness of this mount is unknown"));
         }
     } else {
@@ -315,7 +314,7 @@ std::expected<LockfileView, IoError> read_locks(std::string_view lockfile) {
                 const int err = errno;
                 ::close(alive_fd);
                 return std::unexpected(fail(err, "folder_fuse: flock LOCK_SH of " + alive + " failed (" +
-                                                      errno_text(err) + ")"));
+                                                      go_errno_text(err) + ")"));
             }
             view.alive_held = true;
         } else {
@@ -325,7 +324,7 @@ std::expected<LockfileView, IoError> read_locks(std::string_view lockfile) {
                 const int err = errno;
                 ::close(alive_fd);
                 return std::unexpected(fail(err, "folder_fuse: flock LOCK_UN of " + alive + " failed (" +
-                                                      errno_text(err) + "); the probe would hold the lock"));
+                                                      go_errno_text(err) + "); the probe would hold the lock"));
             }
         }
         ::close(alive_fd);
@@ -333,7 +332,7 @@ std::expected<LockfileView, IoError> read_locks(std::string_view lockfile) {
     const int busy_fd = ::open(busy.c_str(), O_RDWR | O_CLOEXEC);
     if (busy_fd < 0) {
         if (errno != ENOENT) {
-            return std::unexpected(fail(errno, "folder_fuse: open " + busy + " failed (" + errno_text(errno) +
+            return std::unexpected(fail(errno, "folder_fuse: open " + busy + " failed (" + go_errno_text(errno) +
                                                     "); the busy query is unknown"));
         }
     } else {
@@ -347,7 +346,7 @@ std::expected<LockfileView, IoError> read_locks(std::string_view lockfile) {
             const int err = errno;
             ::close(busy_fd);
             return std::unexpected(fail(err, "folder_fuse: F_OFD_GETLK on " + busy + " failed (" +
-                                                  errno_text(err) + ")"));
+                                                  go_errno_text(err) + ")"));
         }
         view.busy = query.l_type != F_UNLCK;
         ::close(busy_fd);
@@ -378,13 +377,14 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
     if (!spawned) {
         const int err = spawned.error();
         const char *what = (err == ENOMEM || err == EAGAIN) ? "fork" : "pipe2";
-        return std::unexpected(fail(err, std::string("folder_fuse: ") + what + " failed (" + errno_text(err) + ")"));
+        return std::unexpected(fail(err, std::string("folder_fuse: ") + what + " failed (" + go_errno_text(err) + ")"));
     }
     const pid_t child = static_cast<pid_t>(spawned->pid);
     SpawnResult result;
     int status = 0;
-    // Read both pipes. A single-pipe read deadlocks if the other fills.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    // Read both pipes. A single-pipe read deadlocks if the other fills. Go's
+    // startFolderFuseDaemon uses CombinedOutput and waits for the child; its
+    // folder-job SIGTERM handler owns cancellation, rather than a spawn timeout.
     for (;;) {
         // spawned's descriptors are released here: the child's end of each only
         // closes if this process drops it, and both EOFs mark the child's exit.
@@ -402,22 +402,7 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
         if (n == 0) {
             break;
         }
-        const int left = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
-                .count());
-        if (left <= 0) {
-            const std::string stack = proc_stack(child);
-            ::kill(child, SIGKILL);
-            ::waitpid(child, &status, 0);
-            spawned->stdout_read.reset();
-            spawned->stderr_read.reset();
-            return std::unexpected(fail(
-                ETIMEDOUT, "folder_fuse: pid " + std::to_string(child) +
-                               " did not exit within 3s. The fork's daemonize parent exits once the mount "
-                               "is up; this process did not. stack:\n" +
-                               stack));
-        }
-        const int pr = ::poll(pfds, n, left);
+        const int pr = ::poll(pfds, n, -1);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
@@ -594,7 +579,7 @@ std::expected<void, IoError> stop_folder_mount(const SupervisedMount &mount) {
         }
         if (::kill(mount.pid, SIGTERM) != 0 && errno != ESRCH) {
             return std::unexpected(fail(errno, "folder_fuse: SIGTERM of pid " + std::to_string(mount.pid) +
-                                                    " failed (" + errno_text(errno) + ")"));
+                                                    " failed (" + go_errno_text(errno) + ")"));
         }
         // Measured: SIGTERM of this fork's daemon clears the pid in 20 ms.
         // 1 s is the bound after which the stack is read and that pid is
@@ -608,7 +593,7 @@ std::expected<void, IoError> stop_folder_mount(const SupervisedMount &mount) {
             if (::kill(mount.pid, SIGKILL) != 0 && errno != ESRCH) {
                 return std::unexpected(fail(errno, "folder_fuse: pid " + std::to_string(mount.pid) +
                                                         " ignored SIGTERM. stack:\n" + stack +
-                                                        "SIGKILL failed (" + errno_text(errno) + ")"));
+                                                        "SIGKILL failed (" + go_errno_text(errno) + ")"));
             }
             const auto kill_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             while (proc_alive(mount.pid) && std::chrono::steady_clock::now() < kill_deadline) {

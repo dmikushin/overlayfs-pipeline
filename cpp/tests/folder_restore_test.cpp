@@ -15,11 +15,10 @@
 // (record-without-modes): the Python died in apply with KeyError after
 // writing the plan; the port refuses the record before planning (exit 3).
 //
-// The kill points (journalPoints() folder-rechain at runRestoreGoWith and
-// applyRestore, journalpoints.go:76, :79) are covered by KillPointsConverge:
-// a child killed at each is finished by the recovery a next daemon start runs,
-// which resumes the plan; its upper is the clean run's, its commits reach the
-// shadow repository the view reads, and no journal is left behind.
+// KillPointsConverge drives the real restore job and recovery through the
+// existing lifecycle child. Go owns all four folder-rechain points in
+// runRestoreGoWith/applyRestore (journalpoints.go:76,79); a SIGKILL at each
+// must converge through the next recovery pass.
 
 #include <signal.h>
 #include <sys/stat.h>
@@ -47,8 +46,8 @@
 #include "sys/process.hpp"
 
 
-#ifndef WS_RESTORE_CHILD
-#error "WS_RESTORE_CHILD"
+#ifndef WS_LIFECYCLE_CHILD
+#error "WS_LIFECYCLE_CHILD"
 #endif
 
 namespace {
@@ -993,8 +992,8 @@ int exec_child(const Seed &seed, const std::string &command, const std::string &
         if (!point.empty()) {
             ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point.c_str(), 1);
         }
-        const char *argv[] = {WS_RESTORE_CHILD, command.c_str(), seed.d.c_str(), nullptr};
-        ::execv(WS_RESTORE_CHILD, const_cast<char **>(argv));
+        const char *argv[] = {WS_LIFECYCLE_CHILD, command.c_str(), seed.d.c_str(), nullptr};
+        ::execv(WS_LIFECYCLE_CHILD, const_cast<char **>(argv));
         ::_exit(127);
     }
     int status = 0;
@@ -1022,8 +1021,8 @@ std::pair<int, std::string> capture_child(const Seed &seed, const std::string &c
         if (!point.empty()) {
             ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point.c_str(), 1);
         }
-        const char *argv[] = {WS_RESTORE_CHILD, command.c_str(), seed.d.c_str(), nullptr};
-        ::execv(WS_RESTORE_CHILD, const_cast<char **>(argv));
+        const char *argv[] = {WS_LIFECYCLE_CHILD, command.c_str(), seed.d.c_str(), nullptr};
+        ::execv(WS_LIFECYCLE_CHILD, const_cast<char **>(argv));
         ::_exit(127);
     }
     ::close(fds[1]);
@@ -1098,7 +1097,7 @@ TEST(FolderRestore, KillPointsConverge) {
         ws::test::TempDir dir;
         const Seed seed = seed_kill_fixture(dir);
         ASSERT_FALSE(seed.d.empty()) << "the fixture seeded";
-        const auto [status, out] = capture_child(seed, "run", "");
+        const auto [status, out] = capture_child(seed, "restore-run", "");
         ASSERT_EQ(status, 0) << out;
         auto report = read_report(out);
         ASSERT_TRUE(report) << out;
@@ -1118,7 +1117,7 @@ TEST(FolderRestore, KillPointsConverge) {
         ws::test::TempDir dir;
         const Seed seed = seed_kill_fixture(dir);
         ASSERT_FALSE(seed.d.empty()) << "the fixture seeded";
-        EXPECT_EQ(exec_child(seed, "run", point), -SIGKILL) << point;
+        EXPECT_EQ(exec_child(seed, "restore-run", point), -SIGKILL) << point;
         // What the kill left: the plan is renamed into place before any write,
         // so it exists at every point; the upper carries the entries written
         // before the kill and nothing at folder-planned.
@@ -1129,7 +1128,7 @@ TEST(FolderRestore, KillPointsConverge) {
             EXPECT_FALSE(upper_snapshot(seed.upper).empty()) << point << ": the plan was applied before the kill";
         }
         // The next daemon start finishes the restore from the plan.
-        const auto [status, out] = capture_child(seed, "recover", "");
+        const auto [status, out] = capture_child(seed, "restore-recover", "");
         ASSERT_EQ(status, 0) << out;
         // The upper converges on the clean run's, file for file.
         EXPECT_TRUE(upper_snapshot(seed.upper) == forward_upper) << point << ": the upper is the clean run's";

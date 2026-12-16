@@ -108,6 +108,65 @@ struct Reply {
     std::string fail;
 };
 
+/// The Go test setup serves the plugin endpoint independently of the control
+/// daemon. This test-only listener is its exact readiness protocol: `stat\n`
+/// receives `notfound\n`, which probeSnapshotter accepts as Stat("readiness")
+/// not-found. It owns and stops only the PID it created.
+class PluginServer {
+public:
+    PluginServer() = default;
+    ~PluginServer() { stop(); }
+    PluginServer(const PluginServer &) = delete;
+    PluginServer &operator=(const PluginServer &) = delete;
+
+    bool start(const std::string &path) {
+        const pid_t parent = ::getpid();
+        pid_ = ::fork();
+        if (pid_ < 0) return false;
+        if (pid_ == 0) {
+            if (!ws::test::set_parent_death_signal(SIGTERM) || ::getppid() != parent) ::_exit(127);
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            sockaddr_un address {};
+            address.sun_family = AF_UNIX;
+            if (fd < 0 || path.size() >= sizeof address.sun_path) ::_exit(127);
+            std::memcpy(address.sun_path, path.data(), path.size());
+            if (::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address) != 0 || ::listen(fd, 8) != 0) {
+                ::_exit(127);
+            }
+            for (;;) {
+                const int client = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (client < 0) continue;
+                char request[5] {};
+                if (::read(client, request, sizeof request) == static_cast<ssize_t>(sizeof request) &&
+                    std::string_view(request, sizeof request) == "stat\n") {
+                    (void)::write(client, "notfound\n", 9);
+                }
+                ::close(client);
+            }
+        }
+        for (int i = 0; i < 1000; ++i) {
+            if (::access(path.c_str(), F_OK) == 0) return true;
+            if (::waitpid(pid_, nullptr, WNOHANG) == pid_) {
+                pid_ = -1;
+                return false;
+            }
+            ::usleep(2000);
+        }
+        stop();
+        return false;
+    }
+
+    void stop() {
+        if (pid_ <= 0) return;
+        ::kill(pid_, SIGTERM);
+        ::waitpid(pid_, nullptr, 0);
+        pid_ = -1;
+    }
+
+private:
+    pid_t pid_ = -1;
+};
+
 class Server {
 public:
     explicit Server(std::string dir) : dir_(std::move(dir)) {}
@@ -120,12 +179,14 @@ public:
             ::kill(pid_, SIGKILL);
             ::waitpid(pid_, nullptr, 0);
         }
+        plugin_.stop();
     }
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;
 
     bool start(const std::string &config) {
         const std::string sock = dir_ + "/s/control.sock";
+        if (!plugin_.start(dir_ + "/s/plugin.sock")) return false;
         const std::string ready = dir_ + "/ready";
         const std::string log = dir_ + "/server.log";
         const pid_t parent = ::getpid();
@@ -289,6 +350,7 @@ private:
     }
 
     std::string dir_;
+    PluginServer plugin_;
     pid_t pid_ = -1;
     // The number the last request() took; the first is 1.
     int requests_ = 0;

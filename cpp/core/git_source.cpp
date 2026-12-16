@@ -86,7 +86,7 @@ struct GitResult {
 // for index-pack. Stdin is STREAM; the write end is closed after it, so
 // index-pack sees EOF.
 GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
-                  const std::vector<std::pair<std::string, std::string>> &env) {
+                  const std::vector<std::pair<std::string, std::string>> &env, bool merge_stderr = false) {
     {
         std::lock_guard<std::mutex> lock(g_argv_mu);
         if (g_argv_on) {
@@ -102,7 +102,7 @@ GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
 
     // R13: a git child is its own session, as Go's sessionCommand Setsid does.
     // spawn_piped does not call setsid; the fork is not edited (R9).
-    auto spawned = sysx::spawn_piped_session("git", args, env, "");
+    auto spawned = sysx::spawn_piped_session("git", args, env, "", merge_stderr);
     if (!spawned) {
         GitResult failed;
         failed.code = 127;
@@ -123,14 +123,17 @@ GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
         }
         out.assign(reinterpret_cast<const char *>(got->data()), got->size());
     });
-    std::thread err_reader([&] {
-        auto got = ovl::sys::stdfs::read_to_end(child.stderr_read);
-        if (!got) {
-            err_errno = got.error();
-            return;
-        }
-        err.assign(reinterpret_cast<const char *>(got->data()), got->size());
-    });
+    std::thread err_reader;
+    if (!merge_stderr) {
+        err_reader = std::thread([&] {
+            auto got = ovl::sys::stdfs::read_to_end(child.stderr_read);
+            if (!got) {
+                err_errno = got.error();
+                return;
+            }
+            err.assign(reinterpret_cast<const char *>(got->data()), got->size());
+        });
+    }
 
     if (!stream.empty()) {
         auto wrote = ovl::sys::stdfs::write_all(child.stdin_write, stream);
@@ -140,7 +143,9 @@ GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
     }
     child.stdin_write.reset();
     out_reader.join();
-    err_reader.join();
+    if (err_reader.joinable()) {
+        err_reader.join();
+    }
     (void)out_errno;
     (void)err_errno;
 
@@ -440,8 +445,8 @@ fast_forward_git_source(const GitSourceProject &project, std::string_view object
 }
 
 GitCaptured git_capture(const std::vector<std::string> &args, std::string_view stream,
-                        const std::vector<std::pair<std::string, std::string>> &env) {
-    GitResult ran = git_run(args, stream, env);
+                        const std::vector<std::pair<std::string, std::string>> &env, bool merge_stderr) {
+    GitResult ran = git_run(args, stream, env, merge_stderr);
     return GitCaptured{ran.code, std::move(ran.out), std::move(ran.err)};
 }
 

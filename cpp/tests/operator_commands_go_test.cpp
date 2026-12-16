@@ -192,6 +192,17 @@ TEST_F(OperatorCommandsGo, PauseRefusesNewerState) { equal_with_format("pause");
 TEST_F(OperatorCommandsGo, ResumeRefusesNewerState) { equal_with_format("resume"); }
 TEST_F(OperatorCommandsGo, GenerationRefusesNewerState) { equal_with_format("generation"); }
 TEST_F(OperatorCommandsGo, ProjectRefusesNewerState) { equal_with_format("project"); }
+TEST_F(OperatorCommandsGo, ConfigOperatorPrintsNoRequestBanner) {
+    ws::test::TempDir dir;
+    const std::string config = config_with_format(dir, 1);
+    const Result expected = invoke({go_bin, "config", "-config", config}, dir("go"));
+    const Result actual = invoke({WS_CONTROL, "config", "-config", config}, dir("cpp"));
+    ASSERT_EQ(expected.code, 0) << expected.err;
+    EXPECT_EQ(expected.err, "");
+    EXPECT_EQ(actual.code, expected.code);
+    EXPECT_EQ(actual.err, expected.err);
+}
+
 TEST_F(OperatorCommandsGo, ProjectStopsConfigScanAtDoubleDash) { equal_command("project", {"--", "-config"}); }
 TEST_F(OperatorCommandsGo, ProjectAcceptsThreeDashConfig) { equal_command("project", {"---config"}); }
 TEST_F(OperatorCommandsGo, PauseFormatGatePrecedesPositionals) {

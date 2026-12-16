@@ -14,6 +14,7 @@
 #include "core/git_source.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
+#include "core/overlay_base.hpp"
 #include "core/snapstore.hpp"
 #include "support.hpp"
 
@@ -477,6 +478,43 @@ TEST(ProjectDown, ReleaseRefusesAHeldMaintenanceLockNamingTheHolder) {
     ASSERT_TRUE(after) << after.error().to_string();
     EXPECT_EQ(*after, 1);
     store->close();
+}
+
+// Go's missingRuntime for an overlay base: a missing landing path and a
+// version whose committed snapshot was lost are named together. Restoring that
+// snapshot changes only the generation half; restoring the path clears both.
+TEST(ProjectRuntime, MissingRuntimeNamesPathAndOverlayGeneration) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    auto cfg = config_of(dir.path());
+    ASSERT_EQ(::mkdir((dir.path() + "/landing").c_str(), 0700), 0);
+    ws::ProjectRecord project;
+    project.name = "ov";
+    project.epoch = 1;
+    project.kind = "overlay";
+    project.file.path = dir.path() + "/landing";
+    ws::OverlayConfig overlay;
+    overlay.layout = cfg.layout;
+    ws::OverlayVersions versions;
+    versions.versions_null = false;
+    versions.versions.push_back({1, "ov.1.dir-1", "", 0});
+    ASSERT_TRUE(ws::save_overlay_versions(overlay, project.name, versions));
+
+    auto absent = ws::missing_runtime(cfg, project);
+    ASSERT_TRUE(absent) << absent.error().to_string();
+    EXPECT_TRUE(absent->generation_missing);
+    EXPECT_EQ(absent->missing, "the snapshot of its published line (epoch 1)");
+
+    auto store = ws::SnapshotStore::open_meta(cfg.layout.root);
+    ASSERT_TRUE(store) << store.error().text;
+    ASSERT_TRUE(store->prepare("seed-ov", ""));
+    ASSERT_TRUE(store->commit("ov.1.dir-1", "seed-ov"));
+    const std::string vanished = project.file.path;
+    ASSERT_EQ(::rmdir(vanished.c_str()), 0);
+    auto path_only = ws::missing_runtime(cfg, project);
+    ASSERT_TRUE(path_only) << path_only.error().to_string();
+    EXPECT_FALSE(path_only->generation_missing);
+    EXPECT_EQ(path_only->missing, "its path " + vanished);
 }
 
 TEST(ProjectRecovery, FinishExistingUpClearsDown) {
