@@ -5832,6 +5832,9 @@ int dispatch_main(int argc, char **argv) {
                                 LifecycleWorld world;
                                 world.layout = layout;
                                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                                // Go's folderCommand sets folderJobWait = lockTimeout for
+                                // every op except recover and tick (folder.go:429-430).
+                                world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
                                 world.config_path = cfg->path;
                                 world.cancel = folder_cancel.get();
                                 {
