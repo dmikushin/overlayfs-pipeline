@@ -116,6 +116,8 @@ std::optional<std::string> state_format_error(const EngineConfig &cfg);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+/// Config.isolation() serialized exactly as the mount worker receives it for an operator run.
+std::string run_isolation_json(const EngineConfig &cfg);
 /// Convert the validated config decoder's document into request-command fields.
 EngineConfig engine_config(const ControlConfig &source);
 

@@ -3592,7 +3592,7 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store);
 int archive_restore_error(const IoError &error);
 
-std::string run_isolation_json(const EngineConfig &cfg) {
+std::string run_isolation_json_impl(const EngineConfig &cfg) {
     // Port Config.isolation() for an operator run. Project builds set
     // OVERLAY_LAND_PROJECT and require the later minimal-root/fork-helper path.
     const auto cover_json = [](std::string_view dir, bool writable = false, bool single = false) {
@@ -3654,7 +3654,7 @@ std::string run_isolation_json(const EngineConfig &cfg) {
     }
     return json::Value::object({
         {"covers", json::Value::array(std::move(covers))},
-        {"exposes", json::Value::array({cover_json(cfg.view, true)})},
+        {"exposes", json::Value::null()},
         {"network", json::Value::boolean(true)},
         {"forbidden", [&] { std::vector<json::Value> values; for (const std::string &dir : forbidden) values.push_back(json::Value::string(dir)); return json::Value::array(std::move(values)); }()},
         {"minimal_root", json::Value::boolean(false)},
@@ -4197,6 +4197,8 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 }
 
 } // namespace
+
+std::string run_isolation_json(const EngineConfig &cfg) { return run_isolation_json_impl(cfg); }
 
 // `--request <command> [flags...]`: the request child of the control server,
 // the engine's first process of a daemon request (setupLogging). Its stderr is
