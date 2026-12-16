@@ -44,15 +44,17 @@ std::expected<std::string, IoError> eval_symlinks(std::string_view path) {
 
 // workspaceStatSocket (workspace.go:254-280): SOCK is a Unix socket and none
 // of the control sockets, compared by resolved path or device+inode. WHERE is
-// the caller's context in Go's sentences ("cache create", "<file>: cache NAME").
+// the caller's context in Go's sentences ("cache create", "<file>: cache NAME",
+// "bridge NAME: cache NAME").
 std::expected<struct stat, IoError> cache_socket_stat(std::string_view socket, std::string_view where) {
+    const std::string prefix = "workspace: " + std::string(where) + ": ";
     struct stat st {};
     if (::stat(std::string(socket).c_str(), &st) != 0) {
-        return std::unexpected(IoError{errno, "workspace: " + std::string(where) + ": socket " + std::string(socket) +
+        return std::unexpected(IoError{errno, prefix + "socket " + std::string(socket) +
                                                  " is unavailable: " + go_errno_text(errno)});
     }
     if (!S_ISSOCK(st.st_mode)) {
-        return std::unexpected(IoError{0, "workspace: " + std::string(where) + ": " + std::string(socket) + " is not a Unix socket"});
+        return std::unexpected(IoError{0, prefix + std::string(socket) + " is not a Unix socket"});
     }
     auto real = eval_symlinks(socket);
     if (!real) {
@@ -71,14 +73,10 @@ std::expected<struct stat, IoError> cache_socket_stat(std::string_view socket, s
         bool same = other && *real == *other;
         struct stat control_st {};
         if (!same && ::stat(std::string(control).c_str(), &control_st) == 0) same = st.st_dev == control_st.st_dev && st.st_ino == control_st.st_ino;
-        if (same) return std::unexpected(IoError{0, "workspace: " + std::string(where) + ": " + std::string(socket) +
+        if (same) return std::unexpected(IoError{0, prefix + std::string(socket) +
             " is the storage service's control socket " + std::string(control) + "; a cache must be a separate service's socket"});
     }
     return st;
-}
-
-std::expected<struct stat, IoError> cache_socket_stat_create(std::string_view socket) {
-    return cache_socket_stat(socket, "cache create");
 }
 
 // The uint64 text strconv.ParseUint(text, 10, 64) reads: digits only.
@@ -178,7 +176,7 @@ std::expected<std::string, IoError> workspace_cache_create(std::string_view name
     if (!folder_id_ok(name)) return std::unexpected(IoError{0, "workspace: cache name " + go_quote(name) + " must match " + std::string(kFolderIdPattern)});
     auto path = workspace_cache_path(name);
     if (!path) return std::unexpected(path.error());
-    auto st = cache_socket_stat_create(socket);
+    auto st = cache_socket_stat(socket, "cache create");
     if (!st) return std::unexpected(st.error());
     auto resolved = eval_symlinks(socket);
     if (!resolved) return std::unexpected(resolved.error());
