@@ -45,13 +45,22 @@ struct FolderPass::State {
     std::mutex mu;
     std::condition_variable wake;
     bool stopped = false;
+    /// Go's context is done when stopped turns true: watchCtx starts
+    /// Cancel immediately and its WaitDelay timer from this moment.
+    std::chrono::steady_clock::time_point stopped_at{};
     bool kicked = false;
     pid_t child = -1;
+    /// Go's Cmd.Cancel is called once; cancel_err is ctx.Err()'s error
+    /// ("context canceled") when that signal reached the process.
+    bool term_sent = false;
+    bool cancel_err = false;
     std::thread thread;
 };
 
-FolderPass::FolderPass(std::string self, std::string config, std::string state, Log log, Sync sync)
-    : self_(std::move(self)), config_(std::move(config)), state_(std::move(state)), log_(std::move(log)), sync_(std::move(sync)), state_impl_(new State) {}
+FolderPass::FolderPass(std::string self, std::string config, std::string state, Log log, Sync sync,
+                       std::chrono::milliseconds wait_delay)
+    : self_(std::move(self)), config_(std::move(config)), state_(std::move(state)), log_(std::move(log)),
+      sync_(std::move(sync)), wait_delay_(wait_delay), state_impl_(new State) {}
 
 FolderPass::~FolderPass() { stop(); delete state_impl_; }
 
@@ -67,8 +76,16 @@ void FolderPass::stop() {
     if (!state_impl_) return;
     {
         std::lock_guard lock(state_impl_->mu);
-        state_impl_->stopped = true;
-        if (state_impl_->child > 0) (void)::kill(state_impl_->child, SIGTERM);
+        if (!state_impl_->stopped) {
+            state_impl_->stopped = true;
+            state_impl_->stopped_at = std::chrono::steady_clock::now();
+        }
+        if (state_impl_->child > 0 && !state_impl_->term_sent) {
+            // exec.Cmd's watchCtx calls Cancel (SIGTERM) when the context is
+            // done; the Cancelled error only follows a delivered signal.
+            if (::kill(state_impl_->child, SIGTERM) == 0) state_impl_->cancel_err = true;
+            state_impl_->term_sent = true;
+        }
         state_impl_->wake.notify_one();
     }
     if (state_impl_->thread.joinable()) state_impl_->thread.join();
@@ -78,8 +95,14 @@ void FolderPass::abandon() {
     if (!state_impl_) return;
     {
         std::lock_guard lock(state_impl_->mu);
-        state_impl_->stopped = true;
-        if (state_impl_->child > 0) (void)::kill(state_impl_->child, SIGTERM);
+        if (!state_impl_->stopped) {
+            state_impl_->stopped = true;
+            state_impl_->stopped_at = std::chrono::steady_clock::now();
+        }
+        if (state_impl_->child > 0 && !state_impl_->term_sent) {
+            if (::kill(state_impl_->child, SIGTERM) == 0) state_impl_->cancel_err = true;
+            state_impl_->term_sent = true;
+        }
         state_impl_->wake.notify_one();
     }
     // daemon.go cancels its context and returns without waiting for this
@@ -126,42 +149,125 @@ void FolderPass::one_pass() {
     }
     {
         std::lock_guard lock(state_impl_->mu);
-        if (state_impl_->stopped) (void)::kill(pid, SIGTERM);
+        state_impl_->term_sent = false;
+        state_impl_->cancel_err = false;
         state_impl_->child = pid;
+        if (state_impl_->stopped) {
+            if (::kill(pid, SIGTERM) == 0) state_impl_->cancel_err = true;
+            state_impl_->term_sent = true;
+        }
     }
     ::close(pipefd[1]);
     std::string output;
     std::array<char, 4096> buffer{};
-    std::optional<std::chrono::steady_clock::time_point> cancelled;
-    for (;;) {
-        pollfd pfd{pipefd[0], POLLIN | POLLHUP, 0};
-        const int ready = ::poll(&pfd, 1, 100);
-        if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
-            const ssize_t got = ::read(pipefd[0], buffer.data(), buffer.size());
-            if (got > 0) { output.append(buffer.data(), static_cast<size_t>(got)); continue; }
-            break;
+    bool pipe_open = true;
+    bool reaped = false;
+    int status = 0;
+    bool timer_started = false;
+    std::chrono::steady_clock::time_point deadline{};
+    bool wait_delay_expired = false;
+    bool cancelled = false;
+    bool cancel_err = false;
+    const auto start_timer = [&](std::chrono::steady_clock::time_point at) {
+        if (!timer_started) {
+            timer_started = true;
+            deadline = at + wait_delay_;
         }
-        if (ready < 0 && errno != EINTR) break;
-        std::lock_guard lock(state_impl_->mu);
-        if (state_impl_->stopped) {
-            (void)::kill(pid, SIGTERM);
-            if (!cancelled) cancelled = std::chrono::steady_clock::now();
-            // roundCancel sets WaitDelay to folderJobCancelBound + 10 s:
-            // SIGKILL the command leader after exactly that 15-second bound.
-            if (std::chrono::steady_clock::now() - *cancelled >= std::chrono::seconds(15)) (void)::kill(pid, SIGKILL);
+    };
+    // exec.Cmd.Wait's two WaitDelay sources (os/exec/exec.go watchCtx and
+    // awaitGoroutines): (1) on context cancellation the timer runs from
+    // Cancel (SIGTERM at stopped_at), SIGKILLs the child at expiry and closes
+    // the pipes; (2) with no cancellation it starts when the child has
+    // exited and a grandchild still holds stdout/stderr open, closing the
+    // pipes (the EOF the pass thread waits for) after WaitDelay.
+    for (;;) {
+        if (!reaped) {
+            int checked = 0;
+            const pid_t done = ::waitpid(pid, &checked, WNOHANG);
+            if (done == pid) {
+                reaped = true;
+                status = checked;
+            } else if (done < 0 && errno == ECHILD) {
+                reaped = true;
+            }
+        }
+        {
+            std::lock_guard lock(state_impl_->mu);
+            if (state_impl_->stopped && !cancelled) {
+                cancelled = true;
+                if (!state_impl_->term_sent && !reaped) {
+                    if (::kill(pid, SIGTERM) == 0) state_impl_->cancel_err = true;
+                    state_impl_->term_sent = true;
+                }
+                cancel_err = state_impl_->cancel_err;
+                start_timer(state_impl_->stopped_at);
+            }
+        }
+        if (reaped && !pipe_open) break;
+        if (reaped && pipe_open && !timer_started) start_timer(std::chrono::steady_clock::now());
+        if (timer_started && std::chrono::steady_clock::now() >= deadline) {
+            if (!reaped) (void)::kill(pid, SIGKILL);
+            if (pipe_open) {
+                ::close(pipefd[0]);
+                pipe_open = false;
+                wait_delay_expired = true;
+            }
+            if (reaped) break;
+            ::usleep(10000);
+            continue;
+        }
+        if (!pipe_open) {
+            if (reaped) break;
+            ::usleep(10000);
+            continue;
+        }
+        int timeout_ms = 10;
+        if (timer_started) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            timeout_ms = remaining <= 0 ? 0 : remaining < timeout_ms ? static_cast<int>(remaining) : timeout_ms;
+        }
+        pollfd pfd{pipefd[0], POLLIN | POLLHUP, 0};
+        const int ready = ::poll(&pfd, 1, timeout_ms);
+        if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            const ssize_t got = ::read(pipefd[0], buffer.data(), buffer.size());
+            if (got > 0) {
+                output.append(buffer.data(), static_cast<size_t>(got));
+            } else if (got == 0 || (errno != EINTR && errno != EAGAIN)) {
+                ::close(pipefd[0]);
+                pipe_open = false;
+            }
+        } else if (ready < 0 && errno != EINTR) {
+            ::close(pipefd[0]);
+            pipe_open = false;
         }
     }
-    ::close(pipefd[0]);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (pipe_open) ::close(pipefd[0]);
+    if (!reaped) {
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
     {
         std::lock_guard lock(state_impl_->mu);
-        if (state_impl_->child == pid) state_impl_->child = -1;
+        if (state_impl_->child == pid) {
+            state_impl_->child = -1;
+            state_impl_->term_sent = false;
+        }
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    // exec.Cmd.Wait reports the process's own failure first, then watchCtx's
+    // context error (when Cancel reached the process), then ErrWaitDelay.
+    std::string error;
+    if (WIFSIGNALED(status)) {
+        error = signal_text(WTERMSIG(status));
+    } else if (WEXITSTATUS(status) != 0) {
+        error = "exit status " + std::to_string(WEXITSTATUS(status));
+    } else if (cancel_err) {
+        error = "context canceled";
+    } else if (wait_delay_expired) {
+        error = "exec: WaitDelay expired before I/O complete";
+    }
+    if (!error.empty()) {
         while (!output.empty() && (output.back() == '\n' || output.back() == '\r')) output.pop_back();
         if (output.size() > 2000) output.erase(0, output.size() - 2000);
-        std::string error = WIFSIGNALED(status) ? signal_text(WTERMSIG(status)) : "exit status " + std::to_string(WEXITSTATUS(status));
         log_("folder pass failed; retried next period", error, output);
     }
 }
