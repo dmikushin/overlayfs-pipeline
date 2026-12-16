@@ -1199,7 +1199,7 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
     ASSERT_NE(expected_reply, nullptr);
     EXPECT_EQ(reply.exit, oracle_int(*expected_reply, "exit"));
     const std::string expected_error = oracle_string(*expected_reply, "error");
-    const std::string release = ws::release_id(WS_RELEASE_COMMIT);
+    const std::string release = ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0);
     const std::size_t release_at = expected_error.find("<release>");
     ASSERT_NE(release_at, std::string::npos);
     EXPECT_EQ(reply.error, expected_error.substr(0, release_at) + release + expected_error.substr(release_at + 9));

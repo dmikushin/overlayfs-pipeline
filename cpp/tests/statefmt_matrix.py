@@ -28,7 +28,7 @@ def norm_text(text, root):
     text = re.sub(r"time=[^ ]+", "time=<time>", text)
     text = re.sub(r"pid=[^ ]+", "pid=<pid>", text)
     text = re.sub(r"(?:invocation|request)=[^ ]+", lambda m: m.group(0).split("=")[0] + "=<id>", text)
-    text = re.sub(r"[0-9a-f]{12}(?:\+dirty)?", "<release>", text)
+    text = re.sub(r"[0-9a-f]{12}", "<release>", text)
     text = re.sub(r"pids [0-9,]+", "pids <pids>", text)
     text = re.sub(r"has not returned for [0-9.]+s", "has not returned for <elapsed>", text)
     text = re.sub(r'"ref":"[0-9a-f]+"', '"ref":"<ref>"', text)

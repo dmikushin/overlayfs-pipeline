@@ -1423,7 +1423,7 @@ int serve(const ServerOptions &options) {
             migrated = std::unexpected(bounded_format->error);
         } else if (bounded_format->value > kStateFormatVersion) {
             migrated = std::unexpected("state format " + std::to_string(bounded_format->value) +
-                                       " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
+                                       " is not supported by this release (" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
                                        " reads format " + std::to_string(kStateFormatVersion) +
                                        " and migrates older ones at the daemon's start): activate a release that supports format " +
                                        std::to_string(bounded_format->value));

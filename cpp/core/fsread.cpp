@@ -468,7 +468,7 @@ int main() {
                 const bool numeric = end != text.c_str() && *end == '\0' && errno != ERANGE && parsed >= 1;
                 if (!numeric || parsed != kStateFormatVersion) {
                     const std::string shown = numeric ? std::to_string(parsed) : json::Value::string(text).dump();
-                    error = "state format " + shown + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
+                    error = "state format " + shown + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
                             " reads format " + std::to_string(kStateFormatVersion) +
                             " and migrates older ones at the daemon's start): activate a release that supports format " + shown;
                     value = json::Value::integer(numeric ? parsed : 0);
