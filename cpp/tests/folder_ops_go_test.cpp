@@ -106,6 +106,158 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
     return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, ws::test::read_file(out_path), ws::test::read_file(err_path)};
 }
 
+// Go's probe2 rechain-no-base output, recorded by Go's workspaced on the
+// overlay project/folder fixture with no plugin socket (folder.go:1176-1200:
+// lock, loadFolder, folderKindOf, folderAllowed, loadProject, dial).
+std::string python_repr_unquote(std::string_view literal) {
+    if (literal.size() < 2 || literal.front() != '\'' || literal.back() != '\'') {
+        return std::string(literal);
+    }
+    std::string out;
+    for (std::size_t i = 1; i + 1 < literal.size(); ++i) {
+        if (literal[i] == '\\' && i + 2 < literal.size()) {
+            const char next = literal[++i];
+            out.push_back(next == 'n' ? '\n' : next == 't' ? '\t' : next);
+        } else {
+            out.push_back(literal[i]);
+        }
+    }
+    return out;
+}
+
+std::string normalize_no_base(std::string text, const std::string &dir) {
+    const auto replace_all = [](std::string &s, const std::string &from, const std::string &to) {
+        for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) {
+            s.replace(at, from.size(), to);
+        }
+    };
+    replace_all(text, dir, "<fx>");
+    text = std::regex_replace(text, std::regex(R"re((^|[[:space:]])time=[^ ]+)re"), "$1time=<t>");
+    text = std::regex_replace(text, std::regex(R"re("time":"[^"]+")re"), "\"time\":\"<t>\"");
+    text = std::regex_replace(text, std::regex(R"re((^|[[:space:]])(request|invocation)=[0-9a-f]+)re"), "$1$2=<id>");
+    text = std::regex_replace(text, std::regex(R"re("(request|invocation)":"[0-9a-f]+")re"), "\"$1\":\"<id>\"");
+    text = std::regex_replace(text, std::regex(R"re((^|[[:space:]])pid=[0-9]+)re"), "$1pid=<pid>");
+    text = std::regex_replace(text, std::regex(R"re("pid":[0-9]+)re"), "\"pid\":<pid>");
+    text = std::regex_replace(text, std::regex(R"re("owner_(uid|gid)": [0-9]+)re"), "\"owner_$1\": <n>");
+    return text;
+}
+
+std::string state_snapshot(const std::string &fx) {
+    std::vector<std::string> lines;
+    std::error_code ec;
+    const std::filesystem::path state = std::filesystem::path(fx) / "state";
+    for (std::filesystem::recursive_directory_iterator it(state, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::filesystem::path p = it->path();
+        const std::string rel = std::filesystem::relative(p, fx, ec).generic_string();
+        if (ec) break;
+        const bool is_dir = it->is_directory(ec);
+        if (is_dir && p.filename() == ".reserve") {
+            it.disable_recursion_pending();
+        }
+        if (rel.find("/.reserve") != std::string::npos || rel.ends_with("/.reserve")) {
+            continue;
+        }
+        std::string line = rel + (is_dir ? "/" : "");
+        if (!is_dir && p.parent_path().filename() != "locks") {
+            std::ifstream in(p);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            while (!body.empty() && (body.back() == '\n' || body.back() == '\r')) body.pop_back();
+            line += " " + body;
+        }
+        lines.push_back(line);
+    }
+    std::sort(lines.begin(), lines.end());
+    std::string out;
+    for (const std::string &line : lines) {
+        if (!out.empty()) out.push_back('\n');
+        out += line;
+    }
+    return out;
+}
+
+TEST(FolderOpsGo, RechainNoBaseMatchesRecordedGo) {
+    ws::test::TempDir dir;
+    const std::string fx = dir.path();
+    const std::string state = dir("state");
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir((state + "/folders").c_str(), 0700), 0);
+    std::ofstream(state + "/format_version") << "1\n";
+    const std::string config = dir("config.json");
+    {
+        std::ofstream file(config);
+        file << "{\"root\":\"" << dir("root") << "\",\"state\":\"" << state
+             << "\",\"view\":\"" << dir("view") << "\",\"projects\":\"" << dir("projects")
+             << "\",\"socket\":\"" << dir("socket") << "\",\"control\":\"" << dir("control.sock")
+             << "\",\"log_file\":\"" << dir("audit.jsonl")
+             << "\",\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\",\"project_paths\":[\"/source\"]}\n";
+    }
+    ASSERT_EQ(::mkdir(dir("projects").c_str(), 0700), 0);
+    std::ofstream(dir("projects/p.json"))
+        << "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n";
+    // The probe fixture's record bytes (compact, probe2.py fixture).
+    {
+        std::ofstream record(state + "/folders/leased.json");
+        record << "{\"project\": \"p\", \"owner_gid\": " << ::getegid()
+               << ", \"kind\": \"overlay\", \"generation\": \"\", \"lowers\": [], \"view\": \"\", \"views\": 0, \"mount\": \"\", \"parent\": \"\", \"path_in_container\": \"\", \"store\": \"\", \"max_upper_bytes\": 0, \"trash_max_bytes\": 0, \"created\": \"\", \"git\": null, \"id\": \"leased\", \"owner_uid\": "
+               << ::geteuid() << "}\n";
+    }
+    const std::string out_path = dir("stdout"), err_path = dir("stderr");
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    ASSERT_NE(pid, -1);
+    if (pid == 0) {
+        const int out = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        const int err = ::open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (out < 0 || err < 0 || ::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent ||
+            ::dup2(out, 1) < 0 || ::dup2(err, 2) < 0) {
+            ::_exit(127);
+        }
+        ::clearenv();
+        ::setenv("PATH", "/usr/bin:/bin", 1);
+        std::vector<std::string> arguments = {WS_CONTROL, "folder", "-config", config,
+                                              "-op", "rechain", "-id", "leased"};
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        ::execv(WS_CONTROL, argv.data());
+        ::_exit(127);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::string stdout_text = normalize_no_base(ws::test::read_file(out_path), fx);
+    std::string stderr_text = normalize_no_base(ws::test::read_file(err_path), fx);
+    std::string audit_text = normalize_no_base(ws::test::read_file(dir("audit.jsonl")), fx);
+    std::string disk_text = normalize_no_base(state_snapshot(fx), fx);
+
+    const std::string golden = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-rechain-no-base.golden");
+    std::istringstream in(golden);
+    std::string line, want_exit, want_stdout, want_stderr, want_audit, want_disk;
+    bool in_disk = false;
+    while (std::getline(in, line)) {
+        if (in_disk) {
+            want_disk += line;
+            want_disk.push_back('\n');
+        } else if (line.starts_with("exit=")) {
+            want_exit = line.substr(5);
+        } else if (line.starts_with("stdout=")) {
+            want_stdout = python_repr_unquote(line.substr(7));
+        } else if (line.starts_with("stderr=")) {
+            want_stderr = python_repr_unquote(line.substr(7));
+        } else if (line.starts_with("audit=")) {
+            want_audit = python_repr_unquote(line.substr(6));
+        } else if (line == "disk:") {
+            in_disk = true;
+        }
+    }
+    ASSERT_FALSE(want_stderr.empty()) << "Go recording missing in " << WS_PROTOCOL;
+    EXPECT_EQ(std::to_string(code), want_exit);
+    EXPECT_EQ(stdout_text, want_stdout);
+    EXPECT_EQ(stderr_text, want_stderr) << "Go golden:\n" << golden;
+    EXPECT_EQ(audit_text, want_audit) << "Go golden:\n" << golden;
+    EXPECT_EQ(disk_text + "\n", want_disk) << "Go golden:\n" << golden;
+}
+
 TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
     const std::vector<std::pair<std::string, std::vector<std::string>>> cases{
         {"lease-no-pid", {"-op", "lease", "-id", "missing"}},

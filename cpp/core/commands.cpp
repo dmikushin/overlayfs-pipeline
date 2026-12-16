@@ -5757,18 +5757,46 @@ int dispatch_main(int argc, char **argv) {
                     }
                 }
             } else if (op->second == "rechain") {
+                // folderRechain (folder.go:1176-1200): lock, load, kind, owner,
+                // project, dial. The base and journal steps follow.
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
                 if (!held) code = folder_lock_failure(held.error());
                 else {
-                    auto record = load_folder_record(layout, id->second);
+                    auto record = ws::load_folder(layout, id->second);
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
-                    else if (!record) code = fail_with("folder: " + record.error().text);
-                    else {
+                    else if (!record) code = fail_with(record.error().text);
+                    else if (record->kind != "" && record->kind != "git" && record->kind != kOverlayKind) {
+                        // folderKindOf (folder_kind.go:42-50).
+                        code = fail_with("folder " + record->id + ": its record names kind " +
+                                         go_quote(clip_client(record->kind)) +
+                                         ", and this release knows only \"git\" and \"overlay\"");
+                    } else {
                         const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
                             code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
-                        } else code = fail_with("folder rechain not implemented");
+                        } else {
+                            auto project = ws::load_project(project_config_of(*cfg), record->project);
+                            if (!project) {
+                                // loadProject's only usageError is its name rule
+                                // (project.go:424-426).
+                                if (!ws::project_name_ok(record->project)) code = command_usage_error("folder", project.error().text);
+                                else code = fail_with(project.error().text);
+                            } else {
+                                // dial (main.go:596-617): the plugin's socket
+                                // and readiness probe, then the store.
+                                const int64_t plugin_timeout = cfg->readonly_plugin_timeout_seconds == 0 ? 10 : cfg->readonly_plugin_timeout_seconds;
+                                auto plugin = dial_snapshot_plugin(cfg->socket, plugin_timeout);
+                                if (!plugin) code = fail_with(plugin.error());
+                                else {
+                                    auto store = SnapshotStore::open_shared(cfg->root);
+                                    if (!store) {
+                                        const std::string detail = store.error().text.empty() ? IoError{store.error().errno_value}.to_string() : store.error().text;
+                                        code = fail_with("open snapshot store " + cfg->root + ": " + detail);
+                                    } else code = fail_with("folder rechain not implemented");
+                                }
+                            }
+                        }
                     }
                 }
             } else if (op->second == "undelete") {
