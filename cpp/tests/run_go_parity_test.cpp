@@ -45,10 +45,10 @@ Result invoke(const char *bin, const std::vector<std::string>& words, const std:
     return {WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status), ws::test::read_file(out), ws::test::read_file(err)};
 }
 std::string config(const ws::test::TempDir& d) {
-    std::filesystem::create_directories(d("s"));
+    std::filesystem::create_directories(d("service/socket"));
     std::filesystem::create_directories(d("view"));
     const std::string c=d("c.json"); std::ofstream f(c);
-    f << "{\"root\":\""<<d("root")<<"\",\"socket\":\""<<d("s/p.sock")<<"\",\"state\":\""<<d("state")<<"\",\"view\":\""<<d("view")<<"\",\"projects\":\""<<d("projects")<<"\",\"log_file\":\""<<d("audit")<<"\",\"control\":\""<<d("s/c.sock")<<"\",\"project_paths\":[\""<<d("src")<<"\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"log_max_bytes\":4096,\"log_keep\":1}";
+    f << "{\"root\":\""<<d("service/root")<<"\",\"socket\":\""<<d("service/socket/p.sock")<<"\",\"state\":\""<<d("service/state")<<"\",\"view\":\""<<d("view")<<"\",\"projects\":\""<<d("service/projects")<<"\",\"log_file\":\""<<d("service/audit/log")<<"\",\"control\":\""<<d("service/socket/c.sock")<<"\",\"project_paths\":[\""<<d("src")<<"\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"log_max_bytes\":4096,\"log_keep\":1}";
     return c;
 }
 
@@ -161,7 +161,7 @@ WorkerProbe mount_worker_available(const ws::test::TempDir &dir, std::string *er
     }
     const std::string cfg = config(dir);
     ws::PluginServer plugin;
-    if (!plugin.start(dir("s/p.sock"))) {
+    if (!plugin.start(dir("service/socket/p.sock"))) {
         *error = "mount-worker probe: start plugin";
         return WorkerProbe::LaunchFailed;
     }
@@ -245,7 +245,7 @@ struct Fixture {
         const std::vector<std::string> flags{
             "init", "-config", path, "-root", base + "/backend", "-socket", base + "/run/plugin.sock",
             "-state", base + "/state", "-view", base + "/view", "-log-file", base + "/log/audit.jsonl",
-            "-min-free-bytes", "1048576", "-lock-timeout", "5", "-control", base + "/run-control/control.sock"};
+            "-projects", base + "/projects", "-min-free-bytes", "1048576", "-lock-timeout", "5", "-control", base + "/run-control/control.sock"};
         Process init;
         if (!init.start(bin, flags, base, environment)) return {};
         if (init.wait() != 0) {

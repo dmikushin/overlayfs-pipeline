@@ -296,6 +296,11 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             const pid_t fuse = ::fork();
             if (fuse < 0) return 1;
             if (fuse == 0) {
+                // Go mountFork uses sessionCommand then sets Cmd.Dir = "/".
+                // The verification daemon must not keep the request's directory
+                // as its cwd when it daemonizes, because the namespace's covers
+                // may subsequently hide that path.
+                if (::setsid() < 0 || ::chdir("/") != 0) ::_exit(127);
                 ::execl(mount.source.c_str(), mount.source.c_str(), "-o", options.c_str(), target.c_str(), nullptr);
                 ::_exit(127);
             }
