@@ -4,6 +4,7 @@
 // the descriptors the client sent, and the exit code is the reply's exit.
 
 #include "core/commands.hpp"
+#include "core/folder_overlay.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <array>
+#include <dirent.h>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +47,10 @@
 #include "core/folder_restore_state.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
+#include "core/folder_lifecycle.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/folder_repo.hpp"
+#include "core/folder_restore.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -95,6 +101,7 @@ constexpr int kExitTemporary = 75;
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
 volatile sig_atomic_t g_pin_child = -1;
+volatile sig_atomic_t g_folder_job_cancel_signal = 0;
 volatile sig_atomic_t g_pin_cancelled = 0;
 
 void pin_cancel(int) {
@@ -4389,6 +4396,296 @@ int request_main(int argc, char **argv) {
         log_error(code);
     }
     return code;
+}
+
+namespace {
+
+constexpr auto kFolderJobGrace = std::chrono::seconds{3};
+constexpr auto kFolderJobKillWait = std::chrono::seconds{2};
+
+std::vector<std::string> strings_fields(const std::string &text);
+
+std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    const pid_t self = ::getpid();
+    const std::string own = self_cgroup(EnginePaths{});
+    const std::string service = std::filesystem::path(cfg.control).parent_path().filename().string();
+    const std::string unit = std::filesystem::path(own).filename().string();
+    const std::string prefix = service + "-folder-job@" + std::string(id) + ".";
+    if (!own.empty() && unit.starts_with(prefix) && unit.ends_with(".service")) {
+        std::vector<pid_t> pids;
+        if (const auto data = ovl::sys::stdfs::read(own + "/cgroup.procs")) {
+            for (const std::string &word : strings_fields(std::string(data->begin(), data->end()))) {
+                int pid = 0;
+                const auto [at, error] = std::from_chars(word.data(), word.data() + word.size(), pid);
+                if (error == std::errc{} && at == word.data() + word.size() && pid > 0 && pid != self) {
+                    pids.push_back(static_cast<pid_t>(pid));
+                }
+            }
+        }
+        return pids;
+    }
+
+    std::map<pid_t, pid_t> parents;
+    if (DIR *proc = ::opendir("/proc")) {
+        while (dirent *entry = ::readdir(proc)) {
+            int pid = 0;
+            const std::string name(entry->d_name);
+            const auto [at, error] = std::from_chars(name.data(), name.data() + name.size(), pid);
+            if (error != std::errc{} || at != name.data() + name.size() || pid <= 0) continue;
+            if (const auto stat = ovl::sys::stdfs::read("/proc/" + name + "/stat")) {
+                const std::string text(stat->begin(), stat->end());
+                const std::size_t close = text.rfind(')');
+                if (close == std::string::npos) continue;
+                const std::vector<std::string> fields = strings_fields(text.substr(close + 1));
+                int parent = 0;
+                if (fields.size() >= 2 && fields[0] != "Z") {
+                    const auto [parent_at, parent_error] = std::from_chars(fields[1].data(), fields[1].data() + fields[1].size(), parent);
+                    if (parent_error == std::errc{} && parent_at == fields[1].data() + fields[1].size() && parent > 0) {
+                        parents.emplace(static_cast<pid_t>(pid), static_cast<pid_t>(parent));
+                    }
+                }
+            }
+        }
+        ::closedir(proc);
+    }
+    std::vector<pid_t> pids;
+    for (const auto &[pid, parent] : parents) {
+        for (pid_t ancestor = parent; ancestor > 1;) {
+            if (ancestor == self) { pids.push_back(pid); break; }
+            const auto it = parents.find(ancestor);
+            if (it == parents.end()) break;
+            ancestor = it->second;
+        }
+    }
+    return pids;
+}
+
+std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    int signal = SIGTERM;
+    auto deadline = std::chrono::steady_clock::now() + kFolderJobGrace;
+    for (;;) {
+        std::vector<pid_t> pids = folder_job_children(cfg, id);
+        if (pids.empty()) return {};
+        if (std::chrono::steady_clock::now() > deadline) {
+            if (signal == SIGKILL) return pids;
+            signal = SIGKILL;
+            deadline = std::chrono::steady_clock::now() + kFolderJobKillWait;
+        }
+        for (pid_t pid : pids) (void)::kill(pid, signal);
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+}
+
+void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
+    // Go's signal.NotifyContext cancels Main while this worker ends its
+    // children. The main path owns the resulting slog record and exit status.
+    g_folder_job_cancel_signal = signal;
+    (void)end_folder_job_children(cfg, id);
+}
+
+void cancel_folder_job_on_signal(const ControlConfig &cfg, std::string id) {
+    sigset_t signals;
+    ::sigemptyset(&signals);
+    ::sigaddset(&signals, SIGTERM);
+    ::sigaddset(&signals, SIGINT);
+    (void)::pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+    std::thread([cfg, id = std::move(id), signals] mutable {
+        int signal = 0;
+        if (::sigwait(&signals, &signal) == 0) cancel_folder_job(cfg, std::move(id), signal);
+    }).detach();
+}
+
+} // namespace
+
+int run_folder_unit(std::string_view command, const std::vector<std::string> &args, std::string_view self_path) {
+    const auto refuse = [](const std::string &message, int code) {
+        write_fd(STDERR_FILENO, slog_text_line(message,
+                                               {{"component", std::string(kProgramName)}, {"exit", std::to_string(code)}}));
+        return code;
+    };
+    const RequestFlagSet flags = parse_flags(args, {"config", "id", "git"}, {"git"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return refuse("flag: help requested", kExitUsage);
+    }
+    if (!flags.error.empty()) {
+        write_fd(STDERR_FILENO, flags.error + "\nUsage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return refuse(flags.error, kExitUsage);
+    }
+    const std::string id = flags.values.count("id") != 0 ? flags.values.at("id") : std::string();
+    if (!folder_id_ok(id)) {
+        return refuse(std::string(command) + ": -id " + control::go_quote(id) + " must match " +
+                      std::string(kFolderIdPattern), kExitUsage);
+    }
+    const std::string config_path = flags.values.count("config") != 0 ? flags.values.at("config") : std::string();
+    auto cfg = load_control_config(config_path);
+    if (!cfg) {
+        return refuse(cfg.error(), cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure);
+    }
+    Layout layout;
+    layout.state = cfg->state;
+    std::expected<FolderLock, IoError> held = std::unexpected(IoError(0));
+    if (command == "folder-job") {
+        cancel_folder_job_on_signal(*cfg, id);
+        held = lock_folder_job(layout, id, std::chrono::milliseconds{0});
+        if (!held) {
+            return refuse("folder-job: " + held.error().to_string(), kExitFailure);
+        }
+    }
+    auto record = load_folder(layout, id);
+    if (!record) {
+        return refuse(record.error().to_string(), record.error().errno_value == ENOENT ? kExitUsage : kExitFailure);
+    }
+    std::string fuse = cfg->fuse_overlayfs;
+    if (fuse.empty()) {
+        fuse = (std::filesystem::path(self_path).parent_path() / "bin/fuse-overlayfs").string();
+        struct stat st {};
+        if (::stat(fuse.c_str(), &st) != 0) {
+            return refuse("folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat " + fuse + ": " + ws::go_errno_text(errno), kExitFailure);
+        }
+    }
+    if (command == "folder-mount") {
+        const bool git_mount = flags.bools.count("git") != 0 && flags.bools.at("git");
+        if (record->pending && ((!git_mount && record->pending->op != "shadow") ||
+                                (git_mount && record->pending->op != "undelete" && record->pending->op != "shadow"))) {
+            return refuse("folder-mount: folder " + record->id + " has an unfinished " + record->pending->op +
+                          "; not mounting", kExitFailure);
+        }
+        if (auto dirs = folder_dirs(*record); !dirs) {
+            return refuse(dirs.error().to_string(), kExitFailure);
+        }
+        std::vector<std::string> argv;
+        if (git_mount) {
+            if (!record->git) {
+                return refuse("folder-mount: folder " + record->id + " has no repository", kExitFailure);
+            }
+            if (auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks); !sanitized) {
+                return refuse(sanitized.error().to_string(), kExitFailure);
+            }
+            const std::string work = record->store + "/git-work";
+            if (auto emptied = empty_dir(work); !emptied) {
+                return refuse(emptied.error().to_string(), kExitFailure);
+            }
+            std::string options = "lowerdir=" + record->store + "/git-lower,upperdir=" + record->git->repo + ",workdir=" + work;
+            options += ",allow_other,squash_to_uid=" + std::to_string(record->owner_uid);
+            options += ",squash_to_gid=" + std::to_string(record->owner_gid);
+            options += ",lockfile=" + record->store + "/git-lock,protect=";
+            const auto protect = folder_git_protect();
+            for (std::size_t i = 0; i < protect.size(); ++i) options += (i == 0 ? "" : ":") + protect[i];
+            options += ",max_upper_bytes=" + std::to_string(record->max_upper_bytes);
+            argv = {fuse, "-o", std::move(options), record->git->repo_mount};
+        } else {
+            if (auto emptied = empty_dir(record->store + "/work"); !emptied) {
+                return refuse(emptied.error().to_string(), kExitFailure);
+            }
+            FolderMountRequest request;
+            request.id = record->id; request.store = record->store; request.lowers = record->lowers;
+            request.mountpoint = record->mount; request.owner_uid = static_cast<int>(record->owner_uid);
+            request.owner_gid = static_cast<int>(record->owner_gid); request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
+            request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes); request.build_dirs = record->build_dirs;
+            if (record->git) request.git_repo = record->git->repo;
+            argv = folder_mount_argv(fuse, request);
+        }
+        std::vector<char *> raw; raw.reserve(argv.size() + 1);
+        for (const std::string &word : argv) raw.push_back(const_cast<char *>(word.c_str()));
+        raw.push_back(nullptr);
+        ::execve(fuse.c_str(), raw.data(), environ);
+        return refuse(ws::go_errno_text(errno), kExitFailure);
+    }
+    if (!record->pending) {
+        return refuse("folder-job: folder " + record->id + " has no pending operation", kExitFailure);
+    }
+    const std::string &op = record->pending->op;
+    const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
+        const std::string after = error.to_string();
+        if (g_folder_job_cancel_signal != 0) {
+            write_fd(STDERR_FILENO, slog_text_line("cancelled",
+                                                   {{"component", std::string(kProgramName)}, {"after", after},
+                                                    {"exit", std::to_string(code)}}, "INFO"));
+        } else {
+            return refuse(after, code);
+        }
+        return code;
+    };
+    if (op == "prepare") {
+        std::string object_store;
+        if (record->kind == "git") {
+            ProjectConfig project_cfg;
+            project_cfg.layout.root = cfg->root;
+            project_cfg.layout.state = cfg->state;
+            project_cfg.layout.projects = cfg->projects;
+            project_cfg.project_paths = cfg->project_paths;
+            project_cfg.config_path = cfg->path;
+            auto project = load_project(project_cfg, record->project);
+            if (!project) {
+                return refuse(project.error().to_string(), kExitFailure);
+            }
+            object_store = project->repo + "/objects";
+        }
+        auto done = folder_prepare_job(*record, fuse, object_store);
+        if (!done) {
+            return refuse(done.error().to_string(), kExitFailure);
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
+    if (op == "rechain") {
+        ProjectConfig project_cfg;
+        project_cfg.layout.root = cfg->root;
+        project_cfg.layout.state = cfg->state;
+        project_cfg.layout.projects = cfg->projects;
+        project_cfg.project_paths = cfg->project_paths;
+        project_cfg.config_path = cfg->path;
+        auto project = load_project(project_cfg, record->project);
+        if (!project) {
+            return refuse(project.error().to_string(), kExitFailure);
+        }
+        if (record->git && !record->git->repo.empty()) {
+            auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks);
+            if (!sanitized) {
+                return refuse(sanitized.error().to_string(), kExitFailure);
+            }
+        }
+        auto ran = run_rechain(*record, fuse, "rechain", project->repo + "/objects", record->lowers,
+                               record->pending->new_lowers, record->pending->base);
+        if (!ran) {
+            return job_failure(ran.error());
+        }
+        write_fd(STDOUT_FILENO, ran->json);
+        return 0;
+    }
+    if (op == "remove") {
+        auto done = folder_remove_job(*record);
+        if (!done) return refuse(done.error().to_string(), kExitFailure);
+        return 0;
+    }
+    if (op == "restore") {
+        auto done = run_restore_job(*record, record->pending->old_base);
+        if (!done) return refuse(done.error().text, done.error().status);
+        write_fd(STDOUT_FILENO, *done); return 0;
+    }
+    if (op == "undelete") {
+        auto done = folder_undelete(*record);
+        if (!done) {
+            return refuse(done.error().to_string(), kExitFailure);
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
+    if (op == "settle") {
+        const std::string scratch = record->store + "/scratch";
+        (void)unmount_quiet(scratch + "/view");
+        (void)unmount_quiet(scratch + "/mnt");
+        for (const std::string &path : {scratch, record->store + "/rechain-plan.tmp", record->store + "/rechain-plan"}) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            if (ec) {
+                return refuse("folder-job: remove " + path + ": " + ec.message(), kExitFailure);
+            }
+        }
+        return 0;
+    }
+    return refuse("folder-job: unknown operation " + control::go_quote(op), kExitFailure);
 }
 
 bool domain_command(std::string_view name) {

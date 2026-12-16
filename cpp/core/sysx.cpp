@@ -420,6 +420,9 @@ std::expected<ovl::sys::Spawned, int> spawn_scrubbed_session(const std::vector<s
     }
     if (pid == 0) {
         child_setsid_or_exit();
+        sigset_t empty;
+        ::sigemptyset(&empty);
+        (void)::pthread_sigmask(SIG_SETMASK, &empty, nullptr);
         // dup2 before close_range. close_range first would close the pipes.
         if (::dup2(out_pipe[1], STDOUT_FILENO) < 0 || ::dup2(err_pipe[1], STDERR_FILENO) < 0) {
             ::_exit(127);
