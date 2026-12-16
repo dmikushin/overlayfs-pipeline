@@ -178,6 +178,40 @@ TEST(SpaceLoop, FolderPassSyncRemovesBookingsWhenNoRecordsRemain) {
     EXPECT_EQ(runner.live_jobs(), 0u);
 }
 
+// Go's syncFolders broadcasts and publishes after every folder pass
+// (spaceloop.go syncFolders ends in l.cond.Broadcast(); l.mu.Unlock();
+// l.publish()), so a booking a reaped folder dropped is in the status view
+// at once rather than after the next 5 s sample.
+TEST(SpaceLoop, FolderPassSyncPublishesTheViewImmediately) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    const std::string path = f.root + "/state/space.json";
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    auto before = ws::space_loop_once(state, f.inputs, f.sampler, path);
+    ASSERT_TRUE(before.has_value());
+    ASSERT_EQ(ws::parse_space_view(before->view)->field("jobs")->array().size(), 2u);
+    ASSERT_EQ(::unlink((f.root + "/state/folders/f1.json").c_str()), 0);
+    ws::SpaceLoopRunner runner(std::move(state), f.inputs, f.sampler, path);
+    runner.sync_folders();
+    const std::string published = read_text(path);
+    EXPECT_NE(published, before->view) << "sync_folders published a new view without another sample";
+    auto parsed = ws::parse_space_view(published);
+    ASSERT_TRUE(parsed.has_value()) << published;
+    EXPECT_EQ(parsed->field("at")->str(), before->sample.at);
+    const ws::json::Value &jobs = *parsed->field("jobs");
+    ASSERT_TRUE(jobs.is_array());
+    // f1's booking is gone; f2 keeps its booking and gains the shadow
+    // repository booking Go's syncFolders adds for a git folder whose shadow
+    // no booking covers yet (its record names "repo":"r").
+    ASSERT_EQ(jobs.array().size(), 2u);
+    bool saw_shadow_booking = false;
+    for (const auto &job : jobs.array()) {
+        EXPECT_EQ(job.field("Key")->str(), "f2");
+        if (job.field("Basis")->str() == "folder shadow cap") saw_shadow_booking = true;
+    }
+    EXPECT_TRUE(saw_shadow_booking);
+}
+
 TEST(SpaceLoop, StartSaysWhyTheLeafIsNotCapped) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);

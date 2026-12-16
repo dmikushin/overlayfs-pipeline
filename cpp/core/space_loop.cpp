@@ -149,35 +149,50 @@ void SpaceLoopRunner::sync_folders() {
                 dir_bytes(repo), sampler_.stat_device(private_dir).value_or(0)});
         }
     }
-    std::lock_guard lock(mu_);
-    std::map<std::string, bool> booked;
-    for (auto it = state_.ledger.live.begin(); it != state_.ledger.live.end();) {
-        if (it->kind != "folder" || !it->created) {
-            ++it;
-            continue;
-        }
-        const auto charge = charged.find(it->key);
-        if (charge == charged.end()) {
-            it = state_.ledger.live.erase(it);
-            continue;
-        }
-        if (it->shadow) {
-            booked[it->key] = true;
-            if (const auto shadow = shadows.find(it->key); shadow != shadows.end()) {
-                it->upper = shadow->second.bytes;
-                it->reserve = shadow->second.cap;
+    std::string view_bytes;
+    {
+        std::lock_guard lock(mu_);
+        std::map<std::string, bool> booked;
+        for (auto it = state_.ledger.live.begin(); it != state_.ledger.live.end();) {
+            if (it->kind != "folder" || !it->created) {
+                ++it;
+                continue;
             }
-        } else {
-            it->upper = charge->second;
+            const auto charge = charged.find(it->key);
+            if (charge == charged.end()) {
+                it = state_.ledger.live.erase(it);
+                continue;
+            }
+            if (it->shadow) {
+                booked[it->key] = true;
+                if (const auto shadow = shadows.find(it->key); shadow != shadows.end()) {
+                    it->upper = shadow->second.bytes;
+                    it->reserve = shadow->second.cap;
+                }
+            } else {
+                it->upper = charge->second;
+            }
+            ++it;
         }
-        ++it;
+        uint64_t next_id = 0;
+        for (const SpaceJob &job : state_.ledger.live) next_id = std::max(next_id, job.id);
+        for (const auto &[id, shadow] : shadows) {
+            if (!charged.contains(id) || booked.contains(id)) continue;
+            state_.ledger.live.push_back(SpaceJob{++next_id, "folder", shadow.project, id, shadow.cap,
+                                                  "folder shadow cap", shadow.dev, true, shadow.bytes, true});
+        }
+        // Go's syncFolders ends with l.cond.Broadcast() under l.mu and then
+        // l.publish() outside it: waiters wake to the new bookings and the
+        // status view carries them at once instead of at the next 5 s sample.
+        wake_.notify_all();
+        view_bytes = space_view_bytes(state_.ledger, state_.ledger.sample.at, state_.delegation,
+                                      state_.running, state_.episodes);
     }
-    uint64_t next_id = 0;
-    for (const SpaceJob &job : state_.ledger.live) next_id = std::max(next_id, job.id);
-    for (const auto &[id, shadow] : shadows) {
-        if (!charged.contains(id) || booked.contains(id)) continue;
-        state_.ledger.live.push_back(SpaceJob{++next_id, "folder", shadow.project, id, shadow.cap,
-                                              "folder shadow cap", shadow.dev, true, shadow.bytes, true});
+    if (!state_path_.empty()) {
+        if (auto wrote = atomic_write(state_path_, view_bytes); !wrote) {
+            // Go's publish logs its write failure and the loop goes on.
+            std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+        }
     }
 }
 
@@ -200,14 +215,13 @@ void SpaceLoopRunner::run() {
             next += kSpaceSampleInterval;
         }
         buffered_tick = false;
-        lock.unlock();
-        // The sample is the loop's own reads of the host: not a member's.
+        // Go's observe and view hold l.mu; holding it across the sample
+        // serializes a folder pass's sync_folders() with the published view.
         auto once = space_loop_once(state_, inputs_, sampler_, state_path_);
         if (!once) {
             // publish logs its write failure and the daemon goes on (Go).
             std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
         }
-        lock.lock();
         const auto now = std::chrono::steady_clock::now();
         while (next <= now) {
             next += kSpaceSampleInterval;
