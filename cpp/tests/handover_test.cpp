@@ -1095,6 +1095,12 @@ TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
         }
         std::vector<std::string> out = records(slurp(log));
         for (std::string &line : out) line = mask(std::move(line));
+        // Go writes these records from several goroutines (the signal
+        // goroutine's "daemon stopping", daemon()'s deferred "daemon stopped",
+        // the reaper's "reaper: run finished" vs "daemon listening"); their
+        // interleaving is not Go behaviour to pin. Compare the set of records
+        // with multiplicity: every Go record and no other.
+        std::sort(out.begin(), out.end());
         return out;
     };
     for (const auto &[signal, name] : std::vector<std::pair<int, std::string>>{{SIGTERM, "term"}, {SIGINT, "int"}}) {
