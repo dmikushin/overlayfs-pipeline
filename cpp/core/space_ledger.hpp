@@ -24,6 +24,8 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -172,6 +174,64 @@ struct SpaceLedgerState {
     /// LOW broken on bytes or inodes, memory short, or a job waits
     /// (spaceloop.go:404).
     bool short_now(const SpaceSample &s) const;
+};
+
+/// One step of Go's reclaim episode (spaceloop.go:175 reclaimStep).
+struct SpaceReclaimStep {
+    std::string name;
+    std::function<void()> run;
+};
+
+/// The hooks Go's spaceLedger carries for admission (spaceloop.go:181-205):
+/// the sampler, device/warm/ceiling/folder-cap lookups, reclaim steps, the
+/// consumers sentence and publish. Empty hooks are Go's nil hooks.
+struct SpaceAdmissionHooks {
+    std::function<SpaceSample()> measure;
+    std::function<uint64_t(std::string_view kind, std::string_view project)> dev_of;
+    std::function<uint64_t(std::string_view kind, std::string_view project)> warm;
+    std::function<std::optional<std::pair<uint64_t, std::string>>(std::string_view kind,
+                                                                  std::string_view project)>
+        ceiling;
+    std::function<std::optional<uint64_t>(std::string_view project)> folder_cap;
+    std::vector<SpaceReclaimStep> steps;
+    std::function<std::string(const FsView &view, bool inodes)> consumers;
+    std::function<void(const SpaceLedgerState &state, std::string_view at, bool running, uint64_t episodes)> publish;
+    std::string state_path;
+    std::string delegation = "ok";
+};
+
+/// Go's spaceLedger admission and booking (spaceloop.go:436-525, episode
+/// 668-698, observe 654-661). The caller serializes access; admit runs a
+/// reclaim episode inline when a job does not fit, so the outcome is Go's
+/// asynchronous loop without the goroutines.
+class SpaceAdmissionLedger {
+  public:
+    explicit SpaceAdmissionLedger(SpaceAdmissionHooks hooks);
+
+    std::expected<SpaceJob, IoError> admit(std::string_view kind, std::string_view project,
+                                           std::string_view key);
+    void folder_created(uint64_t id, bool ok);
+    void drop_folder(std::string_view id);
+    void book_folder(std::string_view project, std::string_view id, uint64_t cap);
+    void observe(SpaceSample sample);
+    void episode();
+
+    SpaceLedgerState &state() { return state_; }
+    const SpaceLedgerState &state() const { return state_; }
+    uint64_t episodes() const { return episodes_; }
+    uint64_t episode_starts() const { return episode_starts_; }
+
+  private:
+    void dequeue(uint64_t id);
+    void publish();
+
+    SpaceAdmissionHooks hooks_;
+    SpaceLedgerState state_;
+    uint64_t next_id_ = 0;
+    uint64_t episode_starts_ = 0;
+    uint64_t episodes_ = 0;
+    uint64_t exhausted_seq_ = 0;
+    bool running_ = false;
 };
 
 /// The reason reservationCeiling reports (spaceloop.go:290).

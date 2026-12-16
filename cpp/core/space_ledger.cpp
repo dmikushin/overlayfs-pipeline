@@ -473,4 +473,156 @@ std::expected<void, IoError> publish_space_view(std::string_view state_path,
                         space_view_bytes(state, at, delegation, reclaim_running, reclaim_episodes));
 }
 
+SpaceAdmissionLedger::SpaceAdmissionLedger(SpaceAdmissionHooks hooks) : hooks_(std::move(hooks)) {}
+
+void SpaceAdmissionLedger::dequeue(uint64_t id) {
+    state_.queue.erase(
+        std::remove_if(state_.queue.begin(), state_.queue.end(),
+                       [&](const SpaceJob &job) { return job.id == id; }),
+        state_.queue.end());
+}
+
+void SpaceAdmissionLedger::publish() {
+    if (hooks_.publish) {
+        hooks_.publish(state_, state_.sample.at, running_, episodes_);
+        return;
+    }
+    if (!hooks_.state_path.empty()) {
+        (void)publish_space_view(hooks_.state_path, state_, state_.sample.at, hooks_.delegation, running_,
+                                 episodes_);
+    }
+}
+
+void SpaceAdmissionLedger::observe(SpaceSample sample) {
+    state_.sample = std::move(sample);
+}
+
+void SpaceAdmissionLedger::episode() {
+    if (running_) {
+        return;
+    }
+    running_ = true;
+    episode_starts_++;
+    bool reached = false;
+    for (const SpaceReclaimStep &step : hooks_.steps) {
+        const SpaceSample before = hooks_.measure ? hooks_.measure() : state_.sample;
+        state_.sample = before;
+        reached = state_.healthy(before);
+        if (reached) {
+            break;
+        }
+        if (step.run) {
+            step.run();
+        }
+    }
+    const SpaceSample after = hooks_.measure ? hooks_.measure() : state_.sample;
+    state_.sample = after;
+    reached = reached || state_.healthy(after);
+    running_ = false;
+    episodes_++;
+    if (!reached) {
+        exhausted_seq_ = episode_starts_;
+    }
+}
+
+std::expected<SpaceJob, IoError> SpaceAdmissionLedger::admit(std::string_view kind, std::string_view project,
+                                                             std::string_view key) {
+    std::optional<uint64_t> folder_cap;
+    if (kind == "folder" && hooks_.folder_cap) {
+        folder_cap = hooks_.folder_cap(project);
+    }
+    const uint64_t warm = hooks_.warm ? hooks_.warm(kind, project) : 0;
+    uint64_t ceiling = 0;
+    if (hooks_.ceiling) {
+        if (auto capped = hooks_.ceiling(kind, project)) {
+            ceiling = capped->first;
+        }
+    }
+    auto [reserve, basis] =
+        state_.reservation(kind, folder_cap ? &*folder_cap : nullptr, warm, ceiling);
+    SpaceJob job;
+    job.id = ++next_id_;
+    job.kind = std::string(kind);
+    job.project = std::string(project);
+    job.key = std::string(key);
+    job.reserve = reserve;
+    job.basis = basis;
+    job.dev = hooks_.dev_of ? hooks_.dev_of(kind, project) : 0;
+    state_.queue.push_back(job);
+    const uint64_t queued_after = episode_starts_;
+    for (int guard = 0; guard < 1000; ++guard) {
+        const SpaceSample sample = hooks_.measure ? hooks_.measure() : state_.sample;
+        state_.sample = sample;
+        const FitDecision decision = state_.fits(sample, job);
+        if (decision.ok && !state_.queue.empty() && state_.queue.front().id == job.id) {
+            dequeue(job.id);
+            state_.live.push_back(job);
+            publish();
+            return job;
+        }
+        const bool final = decision.why.starts_with("FUSE mount limit");
+        if (!decision.ok && (final || exhausted_seq_ > queued_after)) {
+            dequeue(job.id);
+            std::string consumers;
+            if (decision.short_fs != nullptr && hooks_.consumers) {
+                consumers = "; largest consumers: " +
+                            hooks_.consumers(*decision.short_fs,
+                                             decision.why.starts_with("inode exhaustion"));
+            }
+            std::string what = "space";
+            if (final) {
+                what = "FUSE mounts";
+            } else if (decision.why.starts_with("memory short")) {
+                what = "memory";
+            }
+            IoError refused{EAGAIN,
+                            "admission refused (" + what + "): " + std::string(kind) + " of project " +
+                                std::string(project) + " reserves " + std::to_string(job.reserve) +
+                                " bytes (" + job.basis + "); " + decision.why + consumers};
+            return std::unexpected(std::move(refused));
+        }
+        if (!decision.ok) {
+            episode();
+        }
+    }
+    dequeue(job.id);
+    return std::unexpected(IoError{EAGAIN, "admission ledger did not settle"});
+}
+
+void SpaceAdmissionLedger::folder_created(uint64_t id, bool ok) {
+    auto found = std::find_if(state_.live.begin(), state_.live.end(),
+                              [&](const SpaceJob &job) { return job.id == id; });
+    if (found != state_.live.end()) {
+        if (ok) {
+            found->created = true;
+        } else {
+            state_.live.erase(found);
+        }
+    }
+    publish();
+}
+
+void SpaceAdmissionLedger::drop_folder(std::string_view id) {
+    state_.live.erase(
+        std::remove_if(state_.live.begin(), state_.live.end(),
+                       [&](const SpaceJob &job) {
+                           return job.kind == "folder" && job.key == id && job.created;
+                       }),
+        state_.live.end());
+    publish();
+}
+
+void SpaceAdmissionLedger::book_folder(std::string_view project, std::string_view id, uint64_t cap) {
+    SpaceJob job;
+    job.id = ++next_id_;
+    job.kind = "folder";
+    job.project = std::string(project);
+    job.key = std::string(id);
+    job.reserve = std::max<uint64_t>(cap, 1);
+    job.basis = "folder cap";
+    job.dev = hooks_.dev_of ? hooks_.dev_of("folder", project) : 0;
+    job.created = true;
+    state_.live.push_back(std::move(job));
+}
+
 } // namespace ws
