@@ -902,6 +902,26 @@ TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {
     ::close(held_fd);
 }
 
+TEST(DaemonRecovery, FinishPurgesAndReleasesMatchGoCrashFixtures) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    ws::Layout layout;
+    layout.state = dir("state");
+    layout.projects = dir("projects");
+    const std::string purged = dir("purged");
+    std::filesystem::create_directories(purged);
+    put(purged + "/left", "crash residue");
+    ASSERT_TRUE(ws::write_purge_journal(layout, "purge", {purged}));
+    ASSERT_TRUE(ws::write_release_journal(layout, "released"));
+
+    ws::finish_purges(layout);
+    ws::finish_releases(layout);
+
+    EXPECT_FALSE(exists(purged));
+    EXPECT_FALSE(exists(ws::purge_journal_path(layout, "purge")));
+    EXPECT_FALSE(exists(ws::release_journal_path(layout, "released")));
+}
+
 TEST(DaemonRecovery, SweepGitLocksRemovesOnlyGoEligibleLocks) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());

@@ -50,13 +50,24 @@ func TestRecordRecoveryGoValues(t *testing.T) {
 	logger = slog.New(slog.NewTextHandler(&log, nil))
 	auditLogger = slog.New(slog.NewTextHandler(&log, nil))
 	defer func() { logger, auditLogger = oldLogger, oldAudit; _ = fd.Close() }()
+	// These are the states a kill after purge-removing and after beginRelease
+	// leaves. The pass's first and fourth steps must finish both journals.
+	purged := filepath.Join(root, "purged")
+	must(os.MkdirAll(purged, 0700))
+	must(os.WriteFile(filepath.Join(purged, "left"), []byte("crash residue"), 0600))
+	must(writePurgeJournal(cfg, "purge", []string{purged}))
+	must(beginRelease(cfg, "released"))
+
 	sweepMountPoints(cfg)
 	sweepGitLocks(cfg)
+	finishPurges(cfg)
+	finishReleases(t.Context(), cfg)
 
 	var result strings.Builder
-	for _, name := range []string{"mnt/dead", "mnt/live", "projects/one.git/HEAD.lock", "projects/one.git/refs/heads/main.lock", "projects/one.git/fresh.lock"} {
-		_, err := os.Lstat(filepath.Join(root, "state", name))
-		if strings.HasPrefix(name, "projects/") { _, err = os.Lstat(filepath.Join(root, name)) }
+	for _, name := range []string{"mnt/dead", "mnt/live", "projects/one.git/HEAD.lock", "projects/one.git/refs/heads/main.lock", "projects/one.git/fresh.lock", "purged", "state/purges/purge.json", "state/releases/released"} {
+		path := filepath.Join(root, "state", name)
+		if strings.HasPrefix(name, "projects/") || name == "purged" || strings.HasPrefix(name, "state/") { path = filepath.Join(root, name) }
+		_, err := os.Lstat(path)
 		result.WriteString(name + "=")
 		if os.IsNotExist(err) { result.WriteString("gone\n") } else if err == nil { result.WriteString("kept\n") } else { t.Fatal(err) }
 	}
