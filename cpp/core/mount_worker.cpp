@@ -1000,7 +1000,8 @@ bool open_fork_files(const SnapMount &mount, ForkFiles &out, std::string &error)
 // folder is mounted by fork-mount-helper in a copied mount namespace, its
 // mount shared back into this one; /dev/fuse, the fork binary and the layer
 // binds then leave the build's root.
-bool mount_fork_files(const ForkFiles &f, const std::string &target, std::string &error) {
+bool mount_fork_files(const ForkFiles &f, const std::string &target, std::string &error, int &exit_code) {
+    exit_code = 1;
     constexpr const char *kWorkerBinary = "/.overlayfs-pipeline/workspaced";
     if (::mount("", target.c_str(), "", MS_SHARED, "") != 0) {
         const int saved = errno;
@@ -1035,9 +1036,12 @@ bool mount_fork_files(const ForkFiles &f, const std::string &target, std::string
     while (::waitpid(helper, &status, 0) < 0 && errno == EINTR) {}
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         std::string why;
-        if (WIFEXITED(status)) why = "exit status " + std::to_string(WEXITSTATUS(status));
-        else if (WIFSIGNALED(status)) why = signal_exit(WTERMSIG(status), false);
-        else why = "exit status 1";
+        if (WIFEXITED(status)) {
+            why = "exit status " + std::to_string(WEXITSTATUS(status));
+            if (WEXITSTATUS(status) > 0) exit_code = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            why = signal_exit(WTERMSIG(status), false);
+        } else why = "exit status 1";
         error = "mount worker: the fork did not mount the verification folder at " + target + ": " + why;
         return false;
     }
@@ -1076,21 +1080,24 @@ bool mount_fork_files(const ForkFiles &f, const std::string &target, std::string
 int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const Isolation *isolation,
            const std::vector<std::string> &argv, std::string &error) {
     if (::mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) {
-        std::fprintf(stderr, "mount worker: make mounts private: %s\n", std::strerror(errno));
+        const int saved = errno;
+        error = "mount worker: make mounts private: " + go_errno_text(saved);
         return 1;
     }
     char resolved[PATH_MAX];
     if (::realpath(target.c_str(), resolved) == nullptr) {
-        std::fprintf(stderr, "%s\n", std::strerror(errno));
+        const int saved = errno;
+        error = go_path_error("lstat", target, saved);
         return 1;
     }
     if (target != resolved) {
-        std::fprintf(stderr, "mount path %s cannot contain symlinks (resolves to %s)\n", target.c_str(), resolved);
+        error = "mount path " + target + " cannot contain symlinks (resolves to " + resolved + ")";
         return 1;
     }
     DIR *dir = ::opendir(target.c_str());
     if (dir == nullptr) {
-        std::fprintf(stderr, "%s\n", std::strerror(errno));
+        const int saved = errno;
+        error = go_path_error("open", target, saved);
         return 1;
     }
     bool empty = true;
@@ -1102,7 +1109,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
     }
     ::closedir(dir);
     if (!empty) {
-        std::fprintf(stderr, "mount path %s must be empty\n", target.c_str());
+        error = "mount path " + target + " must be empty";
         return 1;
     }
     std::optional<ForkFiles> deferred;
@@ -1171,8 +1178,9 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         error = isolation_step_error;
         return 1;
     }
-    if (deferred.has_value() && !mount_fork_files(*deferred, target, error)) {
-        return 1;
+    if (deferred.has_value()) {
+        int exit_code = 1;
+        if (!mount_fork_files(*deferred, target, error, exit_code)) return exit_code;
     }
     close_on_exec_above2();
     if (iso != nullptr && !iso->network && !isolate_network()) {
@@ -1262,7 +1270,7 @@ int mount_worker_main(int argc, char **argv) {
     int status = 1;
     std::string error;
     if (argc < 4 || argv[0][0] != '/') {
-        std::fprintf(stderr, "invalid mount-worker arguments\n");
+        error = "invalid mount-worker arguments";
         status = 2;
     } else if (auto parsed = json::parse(argv[1]); !parsed || !parsed->is_array()) {
         std::fprintf(stderr, "invalid mount JSON\n");
@@ -1310,8 +1318,9 @@ int mount_worker_main(int argc, char **argv) {
                                         : "exit status " + std::to_string(status);
         const int exit_code = signalled ? 1 : status;
         std::fputs(slog_text_line(msg, {{"component", "workspaced"}, {"exit", std::to_string(exit_code)}}).c_str(), stderr);
+        return exit_code;
     }
-    return status;
+    return 0;
 }
 
 int mount_worker_wait(int argc, char **argv) {

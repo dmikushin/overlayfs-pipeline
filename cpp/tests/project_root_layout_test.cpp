@@ -310,4 +310,147 @@ TEST(Isolation, WaitRefusalsMatchGoGolden) {
     EXPECT_EQ(rows_equal, rows_total);
 }
 
+namespace {
+
+bool write_fixture_file(const std::string &path, const std::string &body, const mode_t mode, std::string &error) {
+    std::ofstream file(path);
+    if (!file) {
+        error = "create " + path;
+        return false;
+    }
+    file << body;
+    file.close();
+    if (::chmod(path.c_str(), mode) != 0) {
+        error = "chmod " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+bool setup_worker_fixture(const std::string &setup, std::string &error) {
+    const std::string root = "/dev/shm/isolation-golden/err";
+    (void)::chmod(root.c_str(), 0755);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    if (ec) {
+        error = "create " + root + ": " + ec.message();
+        return false;
+    }
+    if (::chmod(root.c_str(), 0755) != 0) {
+        error = "chmod " + root;
+        return false;
+    }
+    const auto mk = [&](const std::string &path) {
+        std::filesystem::create_directories(path, ec);
+        ::chmod(path.c_str(), 0755);
+    };
+    if (setup.empty() || setup == "none") return true;
+    if (setup == "file") return write_fixture_file(root + "/file", "x", 0644, error);
+    mk(root + "/empty");
+    if (setup == "empty" || setup == "missing") return true;
+    if (setup == "symlink") {
+        mk(root + "/target");
+        if (::symlink((root + "/target").c_str(), (root + "/link").c_str()) != 0) {
+            error = "symlink link: " + std::string(std::strerror(errno));
+            return false;
+        }
+        return true;
+    }
+    if (setup == "nonempty") {
+        mk(root + "/nonempty");
+        return write_fixture_file(root + "/nonempty/x", "x", 0644, error);
+    }
+    if (setup == "expose-symlink") {
+        mk(root + "/expose-real");
+        if (::symlink((root + "/expose-real").c_str(), (root + "/expose-link").c_str()) != 0) {
+            error = "symlink expose-link: " + std::string(std::strerror(errno));
+            return false;
+        }
+        return true;
+    }
+    if (setup == "expose-file") return write_fixture_file(root + "/expose-file", "x", 0644, error);
+    if (setup == "covered-file") {
+        mk(root + "/covered");
+        return write_fixture_file(root + "/covered/file", "x", 0644, error);
+    }
+    if (setup == "fork" || setup == "fork-fail-script" || setup == "fork-fail-signal") {
+        mk(root + "/view");
+        mk(root + "/lower");
+        mk(root + "/upper");
+        mk(root + "/work");
+        if (!write_fixture_file(root + "/lower/hello", "from-lower\n", 0644, error)) return false;
+        if (setup == "fork-fail-script") return write_fixture_file(root + "/forkfail", "#!/bin/sh\nexit 3\n", 0755, error);
+        if (setup == "fork-fail-signal") return write_fixture_file(root + "/forksig", "#!/bin/sh\nkill -TERM $$\n", 0755, error);
+        return true;
+    }
+    error = "unknown worker fixture setup " + setup;
+    return false;
+}
+
+} // namespace
+
+TEST(Isolation, MountWorkerRefusalsMatchGoGolden) {
+    const auto golden = ws::json::parse(ws::test::read_file(std::string(WS_GOLDENS) + "/isolation_go.json"));
+    ASSERT_TRUE(golden && golden->is_array());
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    bool needs_namespace = false;
+    for (const ws::json::Value &row : golden->array()) {
+        const auto *worker = row.field("worker");
+        if (worker != nullptr && worker->field("namespace") != nullptr && worker->field("namespace")->boolean()) {
+            needs_namespace = true;
+        }
+    }
+    if (needs_namespace && !namespaces_available(dir)) {
+        GTEST_SKIP() << "user/mount/PID namespaces unavailable";
+    }
+    int rows_equal = 0, rows_total = 0;
+    for (const ws::json::Value &row : golden->array()) {
+        ASSERT_TRUE(row.is_object());
+        const auto *name = row.field("name");
+        const auto *worker = row.field("worker");
+        if (name == nullptr || worker == nullptr || !worker->is_object()) continue;
+        SCOPED_TRACE(name->str());
+        const auto *args_value = worker->field("args");
+        ASSERT_NE(args_value, nullptr);
+        ASSERT_TRUE(args_value->is_array());
+        const auto *space_value = worker->field("namespace");
+        const bool in_namespace = space_value != nullptr && space_value->boolean();
+        const auto *setup_value = worker->field("setup");
+        const std::string setup =
+            setup_value != nullptr && setup_value->kind() == ws::json::Value::Kind::String ? setup_value->str() : "";
+        const auto *want_exit = worker->field("exit");
+        const auto *want_error = worker->field("error");
+        ASSERT_NE(want_exit, nullptr);
+        ASSERT_NE(want_error, nullptr);
+        std::string error;
+        ASSERT_TRUE(setup_worker_fixture(setup, error)) << error;
+        std::vector<std::string> args{"-w"};
+        if (in_namespace) args.insert(args.end(), {"/usr/bin/unshare", "-Ur", "-m", "-p", "--fork"});
+        args.push_back(WS_CONTROL);
+        const std::string placeholder = "@FUSE_BIN@";
+        for (const ws::json::Value &arg : args_value->array()) {
+            std::string text = arg.str();
+            for (std::size_t at = text.find(placeholder); at != std::string::npos;
+                 at = text.find(placeholder, at + std::strlen(WS_FUSE_BIN))) {
+                text.replace(at, placeholder.size(), WS_FUSE_BIN);
+            }
+            args.push_back(text);
+        }
+        const std::string log = dir(name->str() + ".log");
+        ws::test::Exec child("/usr/bin/setsid", args, {}, ws::test::ExecEnv::Inherit, log);
+        const int code = child.wait();
+        const std::string got = normalize_wait(ws::test::read_file(log));
+        const int expected_exit = static_cast<int>(want_exit->integer());
+        EXPECT_EQ(code, expected_exit) << got;
+        EXPECT_EQ(got, want_error->str());
+        ++rows_total;
+        if (code == expected_exit && got == want_error->str()) ++rows_equal;
+    }
+    ASSERT_GT(rows_total, 0);
+    std::cout << "isolation worker-refusal rows=" << rows_equal << "/" << rows_total << std::endl;
+    EXPECT_EQ(rows_equal, rows_total);
+}
+
 } // namespace

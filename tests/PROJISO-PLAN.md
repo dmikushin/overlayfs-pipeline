@@ -287,11 +287,20 @@ Landed:
   layers, and checks FUSE statfs; `fork_mount_helper` execs the bound fork.
   Go-recorded `layout-fork-helper` row (9 lines, fork probe) and Go-vs-C++
   fork folder/error/helper-refusal tests.
+- item 8 (`projiso5`): Go-recorded worker-refusal table (`worker` rows in
+  `cpp/tests/goldens/isolation_go.json`) covering mounted lifecycle errors
+  (usage, private, missing/symlink/nonempty/file target), pivot refusals
+  (symlinked/non-directory expose, missing layer/fork, too many verification
+  folders), fork-helper exit/signal/statfs/usage/exec, gate usage, isolation
+  decode and operator cover/expose refusals. Mismatches fixed in
+  `cpp/core/mount_worker.cpp`: single slog record with Go's text for usage,
+  private, lstat/open/symlink/empty target errors; helper exit status
+  propagated as the worker's exit code; `mount_worker_main` returns the
+  logged exit code. `Isolation.MountWorkerRefusalsMatchGoGolden` compares all
+  21 rows.
 
 Remaining:
 
-- item 8: differential table of the remaining Go error texts (pivot/open/bind/
-  nsenter/gate/helper rows in `MountWorker.IsolationStepErrorsMatchGo`).
 - last: remove the R23 `cmd_run` refusal (`commands.cpp:3912-3914`), let
   `run` pass a project isolation payload through the mount-worker path, replace
   `RunGoParity.RefusesProjectBuildIsolationUntilProjectPathSlice` with a

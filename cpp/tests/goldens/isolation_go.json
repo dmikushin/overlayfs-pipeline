@@ -1035,5 +1035,342 @@
       "exit": 1,
       "error": " level=ERROR msg=\"mount-worker-wait: open the build's gate: write gate: bad file descriptor\" component=workspaced exit=1"
     }
+  },
+  {
+    "name": "worker-invalid-args",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"invalid mount-worker arguments\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-relative-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "relative",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"invalid mount-worker arguments\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-make-private",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: make mounts private: operation not permitted\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-missing-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/missing",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "missing",
+      "exit": 1,
+      "error": " level=ERROR msg=\"lstat /dev/shm/isolation-golden/err/missing: no such file or directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-symlink-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/link",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "symlink",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount path /dev/shm/isolation-golden/err/link cannot contain symlinks (resolves to /dev/shm/isolation-golden/err/target)\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-nonempty-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/nonempty",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "nonempty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount path /dev/shm/isolation-golden/err/nonempty must be empty\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-file-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/file",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"open /dev/shm/isolation-golden/err/file: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-expose-symlink",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/expose-link\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "expose-symlink",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: /dev/shm/isolation-golden/err/expose-link for the build: /dev/shm/isolation-golden/err/expose-link runs through a symlink; symlinks are refused in declared paths: too many levels of symbolic links\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-expose-notdir",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/expose-file\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "expose-file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: /dev/shm/isolation-golden/err/expose-file for the build: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-too-many-forks",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/x\",\"Target\":\"\",\"Options\":[]},{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/x\",\"Target\":\"\",\"Options\":[]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/empty\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: more than one verification folder for /dev/shm/isolation-golden/err/empty\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-missing-layer",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/x\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/missing\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/empty\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: open the layer /dev/shm/isolation-golden/err/missing: no such file or directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-missing-source",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/dev/shm/isolation-golden/err/no-such-fork\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: open the fork /dev/shm/isolation-golden/err/no-such-fork: no such file or directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-helper-exit",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/dev/shm/isolation-golden/err/forkfail\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork-fail-script",
+      "exit": 3,
+      "error": " level=ERROR msg=\"mount worker: the fork did not mount the verification folder at /dev/shm/isolation-golden/err/view: exit status 3\" component=workspaced exit=3"
+    }
+  },
+  {
+    "name": "worker-fork-helper-signal",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/dev/shm/isolation-golden/err/forksig\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork-fail-signal",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: the fork did not mount the verification folder at /dev/shm/isolation-golden/err/view: signal: terminated\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-statfs",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/bin/true\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: /dev/shm/isolation-golden/err/view is not the fork's mount after the helper (statfs type 0x1021994, \u003cnil\u003e)\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-gate-usage",
+    "validation": "",
+    "worker": {
+      "args": [
+        "build-exec-gate"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"build-exec-gate -- COMMAND [ARG...]\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-bad-isolation",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"network\":1}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"json: cannot unmarshal number into Go struct field .network of type bool\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-operator-cover-file",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[{\"dir\":\"/dev/shm/isolation-golden/err/covered/file\",\"writable\":false}],\"exposes\":[],\"network\":true,\"forbidden\":[],\"minimal_root\":false}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "covered-file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: cover /dev/shm/isolation-golden/err/covered/file: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-operator-expose-file",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[{\"dir\":\"/dev/shm/isolation-golden/err/covered\"}],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/covered/file\"}],\"network\":true,\"forbidden\":[],\"minimal_root\":false}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "covered-file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: open /dev/shm/isolation-golden/err/covered/file to bind it back: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-helper-usage",
+    "validation": "",
+    "worker": {
+      "args": [
+        "fork-mount-helper"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"fork-mount-helper TARGET OPTIONS\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-fork-helper-exec",
+    "validation": "",
+    "worker": {
+      "args": [
+        "fork-mount-helper",
+        "T",
+        "verify_cost"
+      ],
+      "setup": "none",
+      "exit": 1,
+      "error": " level=ERROR msg=\"fork-mount-helper: exec the fork: no such file or directory\" component=workspaced exit=1"
+    }
   }
 ]

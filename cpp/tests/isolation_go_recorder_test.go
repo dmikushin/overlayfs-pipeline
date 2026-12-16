@@ -21,6 +21,14 @@ type waitGoldenCase struct {
 	Error     string   `json:"error,omitempty"`
 }
 
+type workerGoldenCase struct {
+	Args      []string `json:"args"`
+	Namespace bool     `json:"namespace,omitempty"`
+	Setup     string   `json:"setup,omitempty"`
+	Exit      int      `json:"exit,omitempty"`
+	Error     string   `json:"error,omitempty"`
+}
+
 type isolationGoldenCase struct {
 	Name       string            `json:"name"`
 	Config     json.RawMessage   `json:"config,omitempty"`
@@ -34,6 +42,138 @@ type isolationGoldenCase struct {
 	Mounts      json.RawMessage   `json:"mounts,omitempty"`
 	ProbeScript string            `json:"probe_script,omitempty"`
 	Wait        *waitGoldenCase   `json:"wait,omitempty"`
+	Worker      *workerGoldenCase `json:"worker,omitempty"`
+}
+
+const workerFixtureRoot = "/dev/shm/isolation-golden/err"
+
+// setupWorkerFixture builds the case's fixture directory; the C++ test builds
+// the same layout.
+func setupWorkerFixture(t *testing.T, setup string) {
+	t.Helper()
+	mk := func(path string) {
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A previous case can leave a root-owned read-only file; restoring the
+	// fixture root's mode makes RemoveAll possible.
+	if err := os.Chmod(workerFixtureRoot, 0755); err == nil {
+		if err := os.RemoveAll(workerFixtureRoot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(workerFixtureRoot)
+	if setup == "" || setup == "none" {
+		return
+	}
+	if setup == "file" {
+		path := filepath.Join(workerFixtureRoot, "file")
+		if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	mk(filepath.Join(workerFixtureRoot, "empty"))
+	switch setup {
+	case "empty", "missing":
+	case "symlink":
+		mk(filepath.Join(workerFixtureRoot, "target"))
+		if err := os.Symlink(filepath.Join(workerFixtureRoot, "target"), filepath.Join(workerFixtureRoot, "link")); err != nil {
+			t.Fatal(err)
+		}
+	case "nonempty":
+		mk(filepath.Join(workerFixtureRoot, "nonempty"))
+		if err := os.WriteFile(filepath.Join(workerFixtureRoot, "nonempty", "x"), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	case "expose-symlink":
+		mk(filepath.Join(workerFixtureRoot, "expose-real"))
+		if err := os.Symlink(filepath.Join(workerFixtureRoot, "expose-real"), filepath.Join(workerFixtureRoot, "expose-link")); err != nil {
+			t.Fatal(err)
+		}
+	case "expose-file":
+		path := filepath.Join(workerFixtureRoot, "expose-file")
+		if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+	case "covered-file":
+		mk(filepath.Join(workerFixtureRoot, "covered"))
+		if err := os.WriteFile(filepath.Join(workerFixtureRoot, "covered", "file"), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	case "fork", "fork-fail-script", "fork-fail-signal":
+		mk(filepath.Join(workerFixtureRoot, "view"))
+		mk(filepath.Join(workerFixtureRoot, "lower"))
+		mk(filepath.Join(workerFixtureRoot, "upper"))
+		mk(filepath.Join(workerFixtureRoot, "work"))
+		hello := filepath.Join(workerFixtureRoot, "lower", "hello")
+		if err := os.WriteFile(hello, []byte("from-lower\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(hello, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if setup == "fork-fail-script" || setup == "fork-fail-signal" {
+			body := "#!/bin/sh\nexit 3\n"
+			name := "forkfail"
+			if setup == "fork-fail-signal" {
+				body = "#!/bin/sh\nkill -TERM $$\n"
+				name = "forksig"
+			}
+			script := filepath.Join(workerFixtureRoot, name)
+			if err := os.WriteFile(script, []byte(body), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(script, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	default:
+		t.Fatalf("unknown worker fixture setup %q", setup)
+	}
+}
+
+// recordWorker runs Go's binary with the case's full CLI arguments under the
+// case's fixture setup and records its exit status and error record.
+func recordWorker(t *testing.T, item *isolationGoldenCase) {
+	t.Helper()
+	worker := os.Getenv("ISOLATION_GO_WORKER")
+	if worker == "" {
+		t.Fatalf("%s: ISOLATION_GO_WORKER is required to record the worker refusal", item.Name)
+	}
+	setupWorkerFixture(t, item.Worker.Setup)
+	args := []string{"-w"}
+	if item.Worker.Namespace {
+		args = append(args, "/usr/bin/unshare", "-Ur", "-m", "-p", "--fork")
+	}
+	args = append(args, worker)
+	for _, arg := range item.Worker.Args {
+		args = append(args, strings.ReplaceAll(arg, "@FUSE_BIN@", os.Getenv("WS_FUSE_BIN")))
+	}
+	cmd := exec.Command("/usr/bin/setsid", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("%s: %v", item.Name, err)
+		}
+		code = exit.ExitCode()
+	}
+	item.Worker.Exit = code
+	item.Worker.Error = normalizeWait(stderr.String())
 }
 
 // normalizeWait strips the varying time= and the process's own pid from Go's
@@ -236,6 +376,10 @@ func TestIsolationGoRecorder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range cases {
+		if cases[i].Worker != nil {
+			recordWorker(t, &cases[i])
+			continue
+		}
 		if cases[i].Wait != nil {
 			recordWait(t, &cases[i])
 			continue
