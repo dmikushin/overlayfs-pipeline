@@ -418,7 +418,7 @@ bool go_type_of(std::string_view key, std::string_view &out) {
         {"max_clients", kInt}, {"max_clients_per_uid", kInt}, {"read_only_clients", kInt},
         {"request_timeout_seconds", kInt}, {"reap_interval_seconds", kInt}, {"sweep_timeout_seconds", kInt},
         {"readonly_plugin_timeout_seconds", kInt}, {"restore_timeout_seconds", kInt}, {"quota_bytes", kUint64},
-        {"project_paths", kStrings}, {"protect", kStrings}, {"folders", kStrings}, {"fuse_overlayfs", kStrings},
+        {"project_paths", kStrings}, {"protect", kStrings}, {"folders", kString}, {"fuse_overlayfs", kString},
     };
     // A field whose Go type is a struct or a map refuses every JSON value of
     // another JSON kind with its own type name; none of them is read here.
@@ -1030,7 +1030,7 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
     cfg.protect = strings_of("protect");
     cfg.protect_present = last("protect") != nullptr;
     cfg.folders = text_of("folders");
-    cfg.fuse_overlayfs = strings_of("fuse_overlayfs");
+    cfg.fuse_overlayfs = text_of("fuse_overlayfs");
     // A key the file does not name is the struct's zero: config.go declares
     // no tag defaults (600 and 60 are initPipeline's write, not the struct's),
     // and validate judges an unnamed key's zero like any other value
