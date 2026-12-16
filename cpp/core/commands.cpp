@@ -4994,15 +4994,43 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
                 }
             }
         }
-        auto tail = ovl::sys::stdfs::read_to_end(child.stdout_read);
-        if (tail) {
-            output.insert(output.end(), tail->begin(), tail->end());
+        // exec.Cmd.CombinedOutput waits for pipe readers after the direct child
+        // exits; WaitDelay starts at that exit, so an inherited pipe cannot
+        // keep this recovery round blocked indefinitely.
+        const auto pipe_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+        bool pipe_eof = false;
+        while (!pipe_eof && std::chrono::steady_clock::now() < pipe_deadline) {
+            struct pollfd pfd { output_fd, POLLIN | POLLHUP, 0 };
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(pipe_deadline - std::chrono::steady_clock::now());
+            const int polled = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(0, remaining.count())));
+            if (polled <= 0 || !(pfd.revents & (POLLIN | POLLHUP))) {
+                continue;
+            }
+            std::array<unsigned char, 4096> bytes {};
+            const ssize_t n = ::read(output_fd, bytes.data(), bytes.size());
+            if (n > 0) {
+                output.insert(output.end(), bytes.begin(), bytes.begin() + n);
+            } else if (n == 0) {
+                pipe_eof = true;
+            }
         }
         if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             const std::string text = trim_space(std::string(reinterpret_cast<const char *>(output.data()), output.size()));
-            const std::string error = status == -1 ? "wait folder: " + go_errno_text(errno)
-                                      : WIFSIGNALED(status) ? "signal: " + std::string(WTERMSIG(status) == SIGKILL ? "killed" : ::strsignal(WTERMSIG(status)))
-                                                            : "exit status " + std::to_string(WEXITSTATUS(status));
+            std::string error;
+            if (status == -1) {
+                error = "wait folder: " + go_errno_text(errno);
+            } else if (WIFSIGNALED(status)) {
+                std::string signal = WTERMSIG(status) == SIGKILL ? "killed" : ::strsignal(WTERMSIG(status));
+                std::transform(signal.begin(), signal.end(), signal.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                error = "signal: " + signal;
+#ifdef WCOREDUMP
+                if (WCOREDUMP(status)) {
+                    error += " (core dumped)";
+                }
+#endif
+            } else {
+                error = "exit status " + std::to_string(WEXITSTATUS(status));
+            }
             std::fputs(slog_text("folder recovery failed; retried next pass", {{"error", error}, {"output", text}}, "WARN").c_str(), stderr);
         }
     });
