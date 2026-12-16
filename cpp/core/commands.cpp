@@ -3798,7 +3798,11 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     if (!cfg.log_file.empty()) covers.push_back(cover_json(parent_dir(cfg.log_file)));
     if (!cfg.projects.empty()) covers.push_back(cover_json(cfg.projects));
     if (!cfg.control.empty() && cfg.control.front() == '/') covers.push_back(cover_json(parent_dir(cfg.control)));
-    std::vector<json::Value> exposes{cover_json(active->mountpoint(), true)};
+    // publication.go:275 mounts and executes the verification folder at
+    // cfg.View.  The active transient's state/mnt directory is lifecycle
+    // bookkeeping only; using it here changed both the worker's CWD and the
+    // isolation payload from Go's execute(cfg.View, ...).
+    std::vector<json::Value> exposes{cover_json(cfg.view, true)};
     std::sort(covers.begin(), covers.end(), [](const json::Value &a, const json::Value &b) {
         return a.field("dir")->str() < b.field("dir")->str();
     });
@@ -3820,7 +3824,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         {"forbidden", json::Value::array({})},
         {"minimal_root", json::Value::boolean(false)},
     }).dump();
-    int status = forked ? run_mount_worker(active->mountpoint(), *forked, flags.positional, isolation_json,
+    int status = forked ? run_mount_worker(cfg.view, *forked, flags.positional, isolation_json,
                                             active->lease_fd(), &g_run_child) : 1;
     g_run_child = -1;
     (void)::sigaction(SIGTERM, &old_term, nullptr);
