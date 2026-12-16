@@ -1422,8 +1422,20 @@ int serve(const ServerOptions &options) {
         inherited_plugin.emplace();
         inherited_plugin->socket.reset(adopted.plugin);
         inherited_plugin->lock.reset(adopted.plugin_lock);
-        inherited_ready.reset(adopted.ready);
+        const int inherited_ready_fd = adopted.ready;
         adopted.control = adopted.control_lock = adopted.plugin = adopted.plugin_lock = adopted.ready = -1;
+        // fd 7 is below the ordinary client range and accept4 may reuse it
+        // before startup reports readiness. Move this owner before the control
+        // loop can admit a client, then close the inherited number exactly once.
+        const int ready_copy = ::fcntl(inherited_ready_fd, F_DUPFD_CLOEXEC, handover::kReadyFd + 1);
+        if (ready_copy < 0) {
+            const int saved = errno;
+            ::close(inherited_ready_fd);
+            std::fprintf(stderr, "daemon: handover: duplicate readiness descriptor: %s\n", go_errno_text(saved).c_str());
+            return 1;
+        }
+        ::close(inherited_ready_fd);
+        inherited_ready.reset(ready_copy);
     } else {
         instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (instance_lock.fd < 0) {
