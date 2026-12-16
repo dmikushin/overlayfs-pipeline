@@ -20,8 +20,11 @@
 #include "core/workspace_record.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -29,10 +32,13 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -2273,6 +2279,743 @@ int workspace_agent_command(const std::vector<std::string> &args) {
     return outcome.exit_code;
 }
 
+// ------------------------------------------------------------------ run-container
+//
+// `workspace run-container --up-pid PID [--bwrap BIN] NAME` (the hidden
+// command that is the container unit's ExecStart, internal/engine/
+// workspace_bridge.go:36-440): the bridge holds the container's folders on
+// its own pid, writes the run document the record and the folders describe,
+// launches bwrap with that document, reports READY and waits for the sandbox.
+// Part 1 of tests/WSCRC-PLAN.md: the flags and usage, bwrap resolution, the
+// record and handshake, the leases, the document for a simple record, the
+// markers and the bwrap launch. The cache socket binds are a later step of
+// that plan.
+
+struct BridgeResult {
+    bool error = false;
+    std::string message;
+    int exit = 0;
+};
+
+BridgeResult bridge_error(std::string message) {
+    BridgeResult result;
+    result.error = true;
+    result.message = std::move(message);
+    return result;
+}
+
+BridgeResult bridge_exit(int code) {
+    BridgeResult result;
+    result.exit = code;
+    return result;
+}
+
+struct ScopedFd {
+    int fd = -1;
+    ScopedFd() = default;
+    explicit ScopedFd(int value) : fd(value) {}
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
+    ~ScopedFd() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+};
+
+// workspaceBwrapBin (workspace_up.go:59-83): the flag, then $BWRAP_BIN, then
+// the release's bin/bwrap beside this executable when it is executable and not
+// a directory, then PATH.
+std::string workspace_bwrap_bin(const std::string &flag_value) {
+    if (!flag_value.empty()) {
+        return flag_value;
+    }
+    const std::string configured = ws::sysx::get_env("BWRAP_BIN");
+    if (!configured.empty()) {
+        return configured;
+    }
+    char buffer[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buffer, sizeof buffer - 1);
+    if (n > 0) {
+        const std::string self(buffer, static_cast<std::size_t>(n));
+        const std::size_t slash = self.rfind('/');
+        const std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : self.substr(0, slash));
+        const std::string bin = ws::clean_path(ws::join_path(ws::clean_path(ws::join_path(dir, "bin")), "bwrap"));
+        struct stat st {};
+        if (::stat(bin.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && (st.st_mode & 0111) != 0) {
+            return bin;
+        }
+    }
+    return "bwrap";
+}
+
+// workspaceWaitGo (workspace_bridge.go:107-150): the fifo <runtime>/NAME.go is
+// read until its text starts with "go\n"; the up pid is watched through a
+// pidfd and its exit is a refusal.
+BridgeResult workspace_wait_go(const std::string &name, int64_t up_pid) {
+    std::string mkdir_error;
+    const std::string dir = workspace_runtime_dir(&mkdir_error);
+    if (!mkdir_error.empty()) {
+        return bridge_error(mkdir_error);
+    }
+    const std::string fifo = ws::clean_path(ws::join_path(dir, name + ".go"));
+    ScopedFd go_fd(::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (go_fd.fd < 0) {
+        return bridge_error("workspace: bridge " + name + ": the handshake fifo " + fifo + ": " +
+                            ws::go_errno_text(errno));
+    }
+    ScopedFd pid_fd(static_cast<int>(::syscall(SYS_pidfd_open, static_cast<pid_t>(up_pid), 0)));
+    if (pid_fd.fd < 0) {
+        return bridge_error("workspace: bridge " + name + ": workspace up (pid " + std::to_string(up_pid) +
+                            ") is gone before the start");
+    }
+    std::string seen;
+    char buffer[16];
+    for (;;) {
+        pollfd fds[2];
+        fds[0] = {go_fd.fd, POLLIN, 0};
+        fds[1] = {pid_fd.fd, POLLIN, 0};
+        const int rc = ::poll(fds, 2, 1000);
+        if (rc < 0 && errno != EINTR) {
+            return bridge_error("workspace: bridge " + name + ": waiting for the start: " + ws::go_errno_text(errno));
+        }
+        if (fds[1].revents != 0) {
+            return bridge_error("workspace: bridge " + name + ": workspace up (pid " + std::to_string(up_pid) +
+                                ") exited before it released the start");
+        }
+        if ((fds[0].revents & POLLIN) != 0) {
+            const ssize_t n = ::read(go_fd.fd, buffer, sizeof buffer);
+            if (n > 0) {
+                seen.append(buffer, static_cast<std::size_t>(n));
+                if (seen.rfind("go\n", 0) == 0) {
+                    return {};
+                }
+            } else if (n < 0 && errno != EAGAIN) {
+                return bridge_error("workspace: bridge " + name + ": the handshake fifo: " + ws::go_errno_text(errno));
+            }
+        }
+    }
+}
+
+// workspaceLeaseNow (workspace_bridge.go:201-215): lease FOLDER on this pid and
+// return the lease's idle_seconds.
+BridgeResult workspace_lease_now(const std::string &folder, const std::string &label, double &idle_out) {
+    const ServiceResult service =
+        workspace_service({"lease", "-id", folder, "-pid", std::to_string(::getpid()), "-label", label, "-json"});
+    if (service.failure) {
+        return bridge_error("workspace: folder " + folder + ": lease refused: " + service.failure->message);
+    }
+    const auto parsed = ws::json::parse(service.raw);
+    if (!parsed) {
+        return bridge_error("workspace: folder " + folder + ": the lease reply: " + parsed.error());
+    }
+    idle_out = 0;
+    if (!parsed->is_object()) {
+        return bridge_error(
+            "workspace: folder " + folder + ": the lease reply: json: cannot unmarshal " + json_type_name(*parsed) +
+            " into Go value of type struct { Lease struct { Idle float64 \"json:\\\"idle_seconds\\\"\" } "
+            "\"json:\\\"lease\\\"\" }");
+    }
+    const ws::json::Value *lease = parsed->field("lease");
+    if (lease == nullptr || lease->is_null()) {
+        return {};
+    }
+    if (!lease->is_object()) {
+        return bridge_error("workspace: folder " + folder + ": the lease reply: json: cannot unmarshal " +
+                            json_unmarshal_kind(*lease) +
+                            " into Go struct field .lease of type struct { Idle float64 "
+                            "\"json:\\\"idle_seconds\\\"\" }");
+    }
+    const ws::json::Value *idle = lease->field("idle_seconds");
+    if (idle == nullptr || idle->is_null()) {
+        return {};
+    }
+    if (idle->kind() != ws::json::Value::Kind::Int) {
+        return bridge_error("workspace: folder " + folder + ": the lease reply: json: cannot unmarshal " +
+                            json_unmarshal_kind(*idle) +
+                            " into Go struct field .lease.idle_seconds of type float64");
+    }
+    idle_out = std::strtod(idle->number_text().c_str(), nullptr);
+    return {};
+}
+
+// workspaceLeaseHold (workspace_bridge.go:152-224): one folder leased on this
+// pid, re-leased at a third of the lease's idle_seconds while the bridge lives.
+struct BridgeLease {
+    std::string folder;
+    std::string label;
+    bool renewing = false;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop = false;
+    std::thread worker;
+};
+
+BridgeResult workspace_hold_folder(const std::string &folder, const std::string &label, BridgeLease &hold) {
+    double idle = 0;
+    BridgeResult leased = workspace_lease_now(folder, label, idle);
+    if (leased.error) {
+        return leased;
+    }
+    hold.folder = folder;
+    hold.label = label;
+    if (idle > 0) {
+        hold.renewing = true;
+        int64_t every_ns = static_cast<int64_t>(idle / 3.0 * 1e9);
+        if (every_ns < 500000000) {
+            every_ns = 500000000;
+        }
+        BridgeLease *self = &hold;
+        const std::string leased_folder = folder;
+        const std::string leased_label = label;
+        self->worker = std::thread([self, leased_folder, leased_label, every_ns] {
+            std::unique_lock<std::mutex> lock(self->mu);
+            while (!self->stop) {
+                if (self->cv.wait_for(lock, std::chrono::nanoseconds(every_ns), [&] { return self->stop; })) {
+                    break;
+                }
+                lock.unlock();
+                double ignored = 0;
+                const BridgeResult renewed = workspace_lease_now(leased_folder, leased_label, ignored);
+                if (renewed.error) {
+                    write_stderr_text("workspace: folder " + leased_folder + ": lease renewal failed: " +
+                                      renewed.message + "\n");
+                }
+                lock.lock();
+            }
+        });
+    }
+    return {};
+}
+
+void workspace_release_folder(BridgeLease &hold) {
+    if (hold.renewing) {
+        {
+            std::lock_guard<std::mutex> lock(hold.mu);
+            hold.stop = true;
+        }
+        hold.cv.notify_all();
+        hold.worker.join();
+    }
+    const WorkspaceCallResult unlease =
+        workspace_call({"folder", "-op", "unlease", "-id", hold.folder, "-pid", std::to_string(::getpid())});
+    if (unlease.error) {
+        write_stderr_text("workspace: folder " + hold.folder + ": unlease: " + unlease.error->message + "\n");
+    }
+}
+
+// workspaceRunView (workspace_bridge.go:229-239): what the bridge reads of a
+// `folder ls --json` entry.
+struct RunView {
+    std::string id;
+    std::string mount;
+    std::string repo;
+    std::string repo_mount;
+    std::string git_source;
+    std::string git_target;
+    bool has_lease = false;
+    int64_t lease_pid = 0;
+    bool lease_live = false;
+};
+
+// workspaceRunViews (workspace_bridge.go:243-259): the caller's folders by id.
+BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
+    const ServiceResult service = workspace_service({"ls", "-json"});
+    if (service.failure) {
+        return bridge_error(service.failure->message);
+    }
+    const auto parsed = ws::json::parse(service.raw);
+    if (!parsed) {
+        return bridge_error(parsed.error());
+    }
+    if (parsed->is_null()) {
+        return {};
+    }
+    if (!parsed->is_object()) {
+        return bridge_error("json: cannot unmarshal " + json_type_name(*parsed) +
+                            " into Go value of type struct { Folders []*engine.workspaceRunView "
+                            "\"json:\\\"folders\\\"\" }");
+    }
+    const ws::json::Value *list = parsed->field("folders");
+    if (list == nullptr || list->is_null()) {
+        return {};
+    }
+    if (!list->is_array()) {
+        return bridge_error("json: cannot unmarshal " + json_type_name(*list) +
+                            " into Go struct field .folders of type []*engine.workspaceRunView");
+    }
+    const std::vector<ws::json::Value> &items = list->array();
+    for (std::size_t index = 0; index < items.size(); ++index) {
+        const ws::json::Value &item = items[index];
+        if (item.is_null()) {
+            continue;
+        }
+        if (!item.is_object()) {
+            return bridge_error("json: cannot unmarshal " + json_type_name(item) +
+                                " into Go value of type engine.workspaceRunView");
+        }
+        RunView view;
+        const std::string prefix = ".folders." + std::to_string(index) + ".";
+        for (const auto &[key, target] : {std::pair{"id", &view.id}, std::pair{"mount", &view.mount},
+                                          std::pair{"repo", &view.repo}, std::pair{"repo_mount", &view.repo_mount}}) {
+            const ws::json::Value *value = item.field(key);
+            if (value == nullptr || value->is_null()) {
+                continue;
+            }
+            if (value->kind() != ws::json::Value::Kind::String) {
+                return bridge_error("json: cannot unmarshal " + json_type_name(*value) +
+                                    " into Go struct field " + prefix + key + " of type string");
+            }
+            *target = value->str();
+        }
+        if (const ws::json::Value *lease = item.field("lease"); lease != nullptr && !lease->is_null()) {
+            if (!lease->is_object()) {
+                return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*lease) +
+                                    " into Go struct field " + prefix + "lease of type engine.workspaceFolderLease");
+            }
+            view.has_lease = true;
+            if (const ws::json::Value *pid = lease->field("pid"); pid != nullptr && !pid->is_null()) {
+                if (!json_number_fits_int64(*pid)) {
+                    return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*pid) +
+                                        " into Go struct field " + prefix + "lease.pid of type int");
+                }
+                view.lease_pid = pid->integer();
+            }
+            if (const ws::json::Value *live = lease->field("live"); live != nullptr && !live->is_null()) {
+                if (live->kind() != ws::json::Value::Kind::Bool) {
+                    return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*live) +
+                                        " into Go struct field " + prefix + "lease.live of type bool");
+                }
+                view.lease_live = live->boolean();
+            }
+        }
+        if (const ws::json::Value *store = item.field("git_store"); store != nullptr && !store->is_null()) {
+            if (!store->is_object()) {
+                return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*store) +
+                                    " into Go struct field " + prefix +
+                                    "git_store of type struct { Source string \"json:\\\"source\\\"\"; Target "
+                                    "string \"json:\\\"target\\\"\" }");
+            }
+            for (const auto &[key, target] : {std::pair{"source", &view.git_source},
+                                              std::pair{"target", &view.git_target}}) {
+                const ws::json::Value *value = store->field(key);
+                if (value == nullptr || value->is_null()) {
+                    continue;
+                }
+                if (value->kind() != ws::json::Value::Kind::String) {
+                    return bridge_error("json: cannot unmarshal " + json_type_name(*value) + " into Go struct field " +
+                                        prefix + "git_store." + key + " of type string");
+                }
+                *target = value->str();
+            }
+        }
+        views[view.id] = std::move(view);
+    }
+    return {};
+}
+
+// Go's json.Marshal of a map sorts object keys; a map also keeps the last of
+// duplicate keys, as the native document's json.Unmarshal into map[string]any
+// does.
+ws::json::Value sorted_json_object(const ws::json::Value &value) {
+    switch (value.kind()) {
+    case ws::json::Value::Kind::Object: {
+        std::map<std::string, ws::json::Value> fields;
+        for (const auto &entry : value.object()) {
+            fields[entry.first] = sorted_json_object(entry.second);
+        }
+        std::vector<std::pair<std::string, ws::json::Value>> pairs;
+        for (const auto &entry : fields) {
+            pairs.emplace_back(entry.first, entry.second);
+        }
+        return ws::json::Value::object(std::move(pairs));
+    }
+    case ws::json::Value::Kind::Array: {
+        std::vector<ws::json::Value> items;
+        for (const auto &item : value.array()) {
+            items.push_back(sorted_json_object(item));
+        }
+        return ws::json::Value::array(std::move(items));
+    }
+    default:
+        return value;
+    }
+}
+
+// workspaceRunDocument (workspace_bridge.go:266-330,342-376): the recorded
+// native document with the Workspace mounts appended. Part 1 builds the
+// options for the attachments, the git worktree's repository bind and the
+// read-only /git-store objects; the cache socket binds are a later step.
+BridgeResult workspace_run_document(const ws::WorkspaceRecord &rec, const std::string &name, std::string &out) {
+    ws::json::Value doc = ws::json::Value::object({});
+    if (!rec.native.empty()) {
+        const auto parsed = ws::json::parse(rec.native);
+        if (!parsed) {
+            return bridge_error("workspace: bridge " + name + ": the recorded native document: " + parsed.error());
+        }
+        if (!parsed->is_object()) {
+            return bridge_error("workspace: bridge " + name + ": the recorded native document: json: cannot unmarshal " +
+                                json_type_name(*parsed) + " into Go value of type map[string]interface {}");
+        }
+        doc = *parsed;
+    }
+    std::vector<ws::json::Value> options;
+    bool options_present = false;
+    if (const ws::json::Value *found = doc.field("options"); found != nullptr && found->is_array()) {
+        options = found->array();
+        options_present = true;
+    }
+
+    std::map<std::string, RunView> views;
+    BridgeResult views_result = workspace_run_views(views);
+    if (views_result.error) {
+        return views_result;
+    }
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        const auto found = views.find(attachment.folder);
+        const RunView *view = found == views.end() ? nullptr : &found->second;
+        if (view == nullptr || view->mount.empty()) {
+            return bridge_error("workspace: bridge " + name + ": " + attachment.effective_kind() + " " +
+                                attachment.base_name() + ": folder " + attachment.folder + " has no mount");
+        }
+        if (!view->has_lease || view->lease_pid != static_cast<int64_t>(::getpid()) || !view->lease_live) {
+            const std::string lease_text =
+                view->has_lease ? ("&{PID:" + std::to_string(view->lease_pid) + " Live:" +
+                                   (view->lease_live ? "true" : "false") + "}")
+                                : "<nil>";
+            return bridge_error("workspace: bridge " + name + ": folder " + attachment.folder +
+                                " is not leased by this bridge: " + lease_text);
+        }
+        options.push_back(ws::json::Value::object(
+            {{"bind", ws::json::Value::array({ws::json::Value::string(view->mount),
+                                               ws::json::Value::string(attachment.target)})}}));
+        options_present = true;
+    }
+
+    // The folder's gitfile names its protected repository at an absolute path;
+    // its alternates use the single /git-store mount. Only a GIT attachment
+    // has one: an overlay folder is bound as its upper's mount alone.
+    std::vector<const ws::WorkspaceAttachment *> git_attachments;
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        if (attachment.effective_kind() == ws::kAttachmentGit) {
+            git_attachments.push_back(&attachment);
+        }
+    }
+    std::string chdir;
+    for (const ws::json::Value &option : options) {
+        if (!option.is_object()) {
+            continue;
+        }
+        const ws::json::Value *value = option.field("chdir");
+        if (value == nullptr || !value->is_array() || value->array().empty()) {
+            continue;
+        }
+        if (value->array().front().kind() == ws::json::Value::Kind::String) {
+            chdir = value->array().front().str();
+        }
+    }
+    const std::string normalized = ws::clean_path(chdir);
+    const ws::WorkspaceAttachment *worktree = nullptr;
+    for (const ws::WorkspaceAttachment *attachment : git_attachments) {
+        if (git_attachments.size() == 1 || normalized == attachment->target ||
+            normalized.starts_with(attachment->target + "/")) {
+            worktree = attachment;
+            break;
+        }
+    }
+    if (worktree != nullptr) {
+        const RunView &view = views.at(worktree->folder);
+        const std::string objects = view.git_target + "/objects";
+        if (view.repo.empty() || view.git_source.empty() || view.git_target.empty() || view.repo_mount.empty()) {
+            return bridge_error("workspace: bridge " + name + ": folder " + worktree->folder +
+                                " names no repository mount");
+        }
+        for (const ws::WorkspaceAttachment *attachment : git_attachments) {
+            for (const std::string &dest : {view.repo, objects}) {
+                if (dest == attachment->target || dest.starts_with(attachment->target + "/") ||
+                    attachment->target.starts_with(dest + "/")) {
+                    return bridge_error("workspace: bridge " + name + ": git " + attachment->git +
+                                        " overlaps a managed Git mount");
+                }
+            }
+        }
+        options.push_back(ws::json::Value::object(
+            {{"bind", ws::json::Value::array({ws::json::Value::string(view.repo_mount),
+                                               ws::json::Value::string(view.repo)})}}));
+        options.push_back(ws::json::Value::object(
+            {{"ro-bind", ws::json::Value::array(
+                             {ws::json::Value::string(ws::clean_path(ws::join_path(view.git_source, "objects"))),
+                              ws::json::Value::string(objects)})}}));
+        options_present = true;
+    }
+
+    std::map<std::string, ws::json::Value> fields;
+    for (const auto &entry : doc.object()) {
+        fields[entry.first] = entry.second;
+    }
+    fields["options"] = options_present ? ws::json::Value::array(std::move(options)) : ws::json::Value::null();
+    std::vector<std::pair<std::string, ws::json::Value>> pairs;
+    for (const auto &entry : fields) {
+        pairs.emplace_back(entry.first, entry.second);
+    }
+    out = sorted_json_object(ws::json::Value::object(std::move(pairs))).dump();
+    return {};
+}
+
+// os.WriteFile(path, data, 0600): create/truncate and write every byte, the
+// failure as Go's PathError text.
+BridgeResult write_file_0600(const std::string &path, std::string_view data) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return bridge_error(ws::go_path_error("open", path, errno));
+    }
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int err = errno;
+            (void)::close(fd);
+            return bridge_error(ws::go_path_error("write", path, err));
+        }
+        offset += static_cast<std::size_t>(n);
+    }
+    if (::close(fd) != 0) {
+        return bridge_error(ws::go_path_error("close", path, errno));
+    }
+    return {};
+}
+
+int bridge_signal_write_fd = -1;
+
+void bridge_signal_handler(int sig) {
+    const int saved = errno;
+    if (bridge_signal_write_fd >= 0) {
+        const unsigned char byte = static_cast<unsigned char>(sig);
+        (void)::write(bridge_signal_write_fd, &byte, 1);
+    }
+    errno = saved;
+}
+
+// workspaceRunSandbox (workspace_bridge.go:381-440): bwrap runs with the run
+// document; READY carries this process's pid; SIGINT stays with the sandbox,
+// SIGTERM and SIGHUP are forwarded to it as SIGTERM, and the exit status is
+// the sandbox's, or 128 + N when the bridge was stopped by signal N.
+BridgeResult workspace_run_sandbox(const std::string &bwrap_bin, const std::string &run_file,
+                                   const std::string &ready) {
+    int signal_pipe[2] = {-1, -1};
+    if (::pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        return bridge_error("workspace: spawning " + bwrap_bin + ": " + ws::go_errno_text(errno));
+    }
+    struct sigaction ignore_action {};
+    ignore_action.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_action.sa_mask);
+    struct sigaction handler_action {};
+    handler_action.sa_handler = bridge_signal_handler;
+    sigemptyset(&handler_action.sa_mask);
+    struct sigaction old_int {}, old_term {}, old_hup {};
+    (void)::sigaction(SIGINT, &ignore_action, &old_int);
+    (void)::sigaction(SIGTERM, &handler_action, &old_term);
+    (void)::sigaction(SIGHUP, &handler_action, &old_hup);
+    bridge_signal_write_fd = signal_pipe[1];
+    const auto restore = [&]() {
+        bridge_signal_write_fd = -1;
+        (void)::sigaction(SIGINT, &old_int, nullptr);
+        (void)::sigaction(SIGTERM, &old_term, nullptr);
+        (void)::sigaction(SIGHUP, &old_hup, nullptr);
+        if (signal_pipe[0] >= 0) {
+            ::close(signal_pipe[0]);
+            signal_pipe[0] = -1;
+        }
+        if (signal_pipe[1] >= 0) {
+            ::close(signal_pipe[1]);
+            signal_pipe[1] = -1;
+        }
+    };
+    auto spawned = ws::sysx::spawn_inherited_session(bwrap_bin, {run_file});
+    if (!spawned) {
+        const int err = spawned.error();
+        restore();
+        std::string detail;
+        if (bwrap_bin.find('/') == std::string::npos) {
+            if (err == ENOENT) {
+                detail = "exec: \"" + bwrap_bin + "\": executable file not found in $PATH";
+            } else {
+                detail = "exec: \"" + bwrap_bin + "\": " + ws::go_errno_text(err);
+            }
+        } else {
+            detail = "fork/exec " + bwrap_bin + ": " + ws::go_errno_text(err);
+        }
+        return bridge_error("workspace: spawning " + bwrap_bin + ": " + detail);
+    }
+    const pid_t child = *spawned;
+    const BridgeResult ready_result = write_file_0600(ready, std::to_string(::getpid()) + "\n");
+    if (ready_result.error) {
+        (void)::kill(child, SIGKILL);
+        int status = 0;
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        }
+        restore();
+        return bridge_error("workspace: reporting READY in " + ready + ": " + ready_result.message);
+    }
+    const ScopedFd child_pid_fd(static_cast<int>(::syscall(SYS_pidfd_open, child, 0)));
+    int stopped = 0;
+    int status = 0;
+    bool exited = false;
+    for (;;) {
+        pollfd fds[2];
+        fds[0] = {signal_pipe[0], POLLIN, 0};
+        nfds_t count = 1;
+        if (child_pid_fd.fd >= 0) {
+            fds[1] = {child_pid_fd.fd, POLLIN, 0};
+            count = 2;
+        }
+        const int rc = ::poll(fds, count, child_pid_fd.fd >= 0 ? -1 : 50);
+        if (rc > 0 && (fds[0].revents & POLLIN) != 0) {
+            unsigned char got = 0;
+            while (::read(signal_pipe[0], &got, 1) == 1) {
+                if (stopped == 0) {
+                    stopped = static_cast<int>(got);
+                }
+                (void)::kill(child, SIGTERM);
+            }
+        }
+        if (child_pid_fd.fd >= 0) {
+            if (rc > 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                const pid_t got = ::waitpid(child, &status, WNOHANG);
+                if (got == child) {
+                    exited = true;
+                    break;
+                }
+            }
+        } else {
+            const pid_t got = ::waitpid(child, &status, WNOHANG);
+            if (got == child) {
+                exited = true;
+                break;
+            }
+        }
+    }
+    restore();
+    if (!exited) {
+        return bridge_error("workspace: wait for bwrap: " + ws::go_errno_text(errno));
+    }
+    if (stopped != 0) {
+        return bridge_exit(128 + stopped);
+    }
+    if (WIFEXITED(status)) {
+        return bridge_exit(WEXITSTATUS(status));
+    }
+    if (WIFSIGNALED(status)) {
+        return bridge_exit(-1);
+    }
+    return bridge_exit(0);
+}
+
+BridgeResult workspace_bridge(const std::string &name, int64_t up_pid, const std::string &bwrap_bin) {
+    const auto loaded = ws::load_workspace_record(name);
+    if (!loaded) {
+        std::string text = loaded.error().text;
+        if (text.empty()) {
+            std::string state_dir;
+            if (const auto home = ws::workspace_state_home(); home) {
+                state_dir = ws::join_path(ws::join_path(*home, "overlayfs-pipeline"), "workspaces");
+            }
+            text = ws::go_path_error(loaded.error().errno_value == EISDIR ? "read" : "open",
+                                     ws::join_path(state_dir, name + ".json"), loaded.error().errno_value);
+        }
+        return bridge_error(text);
+    }
+    if (!loaded->has_value()) {
+        return bridge_error("workspace: bridge " + name + ": no record of this caller");
+    }
+    const ws::WorkspaceRecord &rec = loaded->value();
+    if (rec.uid != static_cast<int64_t>(::getuid())) {
+        return bridge_error("workspace: bridge " + name + ": no record of this caller");
+    }
+    if (!rec.control_socket.empty()) {
+        (void)::setenv("BUILD_SNAPSHOTTER_CONTROL", rec.control_socket.c_str(), 1);
+    }
+    BridgeResult waited = workspace_wait_go(name, up_pid);
+    if (waited.error) {
+        return waited;
+    }
+
+    std::vector<std::unique_ptr<BridgeLease>> held;
+    const auto release_all = [&]() {
+        for (auto it = held.rbegin(); it != held.rend(); ++it) {
+            workspace_release_folder(**it);
+        }
+        held.clear();
+    };
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        auto hold = std::make_unique<BridgeLease>();
+        BridgeResult held_result = workspace_hold_folder(attachment.folder, "workspace:" + name, *hold);
+        if (held_result.error) {
+            release_all();
+            return held_result;
+        }
+        held.push_back(std::move(hold));
+    }
+
+    std::string runtime_error;
+    const std::string runtime = workspace_runtime_dir(&runtime_error);
+    if (!runtime_error.empty()) {
+        release_all();
+        return bridge_error(runtime_error);
+    }
+    const std::string run_file = ws::clean_path(ws::join_path(runtime, name + ".yml"));
+    const std::string ready = ws::clean_path(ws::join_path(runtime, name + ".ready"));
+    const auto finish = [&](BridgeResult result) {
+        if (::unlink(run_file.c_str()) != 0 && errno != ENOENT) {
+            write_stderr_text("workspace: removing " + run_file + ": " +
+                              ws::go_path_error("remove", run_file, errno) + "\n");
+        }
+        release_all();
+        return result;
+    };
+
+    std::string document;
+    BridgeResult doc_result = workspace_run_document(rec, name, document);
+    if (doc_result.error) {
+        return finish(doc_result);
+    }
+    document.push_back('\n');
+    BridgeResult written = write_file_0600(run_file, document);
+    if (written.error) {
+        return finish(bridge_error("workspace: bridge " + name + ": writing " + run_file + ": " + written.message));
+    }
+    return finish(workspace_run_sandbox(bwrap_bin, run_file, ready));
+}
+
+// `workspace run-container` (workspace_bridge.go:36-51).
+int workspace_run_container_command(const std::vector<std::string> &args) {
+    ws::goflag::FlagSet flags("workspace run-container", ws::goflag::ErrorHandling::ContinueOnError);
+    flags.Int("up-pid", 0, "the pid of the up that started this bridge");
+    flags.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)");
+    if (!flags.Parse(args)) {
+        const std::string text = flag_failure_output(flags);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        report_workspace_error(flags.error(), 2);
+        return 2;
+    }
+    const std::vector<std::string> &positional = flags.args();
+    const int64_t up_pid = flags.Int64Value("up-pid");
+    if (positional.size() != 1 || up_pid <= 0) {
+        report_workspace_error("workspace run-container needs --up-pid PID and one container name", 2);
+        return 2;
+    }
+    const std::string bwrap_bin = workspace_bwrap_bin(flags.StringValue("bwrap"));
+    const BridgeResult result = workspace_bridge(positional[0], up_pid, bwrap_bin);
+    if (result.error) {
+        report_workspace_error(result.message, 1);
+        return 1;
+    }
+    return result.exit;
+}
+
 int workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
     const std::vector<std::string> args = tail(request.argv);
@@ -2440,11 +3183,7 @@ int workspace_frontend(ws::control::Call &request) {
     } else if (command == "agent") {
         return workspace_agent_command(args);
     } else if (command == "run-container") {
-        // Local container front-end word (tests/WSCLI-PLAN.md item 14) is
-        // excluded from this control-client slice; say so rather than claim
-        // the word does not exist.
-        report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);
-        return workspace_error_exit;
+        return workspace_run_container_command(args);
     } else if (command != "cache" && command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
         report_workspace_error("unknown workspace command " + ws::go_quote(command), 2);
         return workspace_error_exit;

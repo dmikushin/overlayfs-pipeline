@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -378,6 +379,28 @@ CASES = [
     ("rm-remove-two-folders", ["rm", "c1"]),
     ("rm-release-fails", ["rm", "c1"]),
     ("rm-release-refused", ["rm", "c1"]),
+    # `workspace run-container` (internal/engine/workspace_bridge.go): flags
+    # and usage, record and handshake refusals, and the simple bridge path with
+    # a fake bwrap in case_root/bin that records its argv, environment and the
+    # run document it was handed. The recorder answers the bridge's folder
+    # lease, ls and unlease calls with its own socket; @HARNESS_PID@ is the
+    # recorder process, which the bridge polls as the up pid, and the folder
+    # lease pid in the script is filled from SO_PEERCRED.
+    ("rc-empty", ["run-container"]),
+    ("rc-help", ["run-container", "-h"]),
+    ("rc-unknown-flag", ["run-container", "--bogus"]),
+    ("rc-flag-novalue", ["run-container", "--up-pid"]),
+    ("rc-up-pid-zero", ["run-container", "--up-pid", "0", "c1"]),
+    ("rc-two-names", ["run-container", "--up-pid", "@HARNESS_PID@", "c1", "c2"]),
+    ("rc-no-record", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-other-uid", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-fifo", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-bwrap", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-simple", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-simple-exit", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-bwrap-flag", ["run-container", "--up-pid", "@HARNESS_PID@", "--bwrap", "ROOT/bin/bwrap", "c1"]),
+    ("rc-bwrap-env", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-control-socket", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -467,6 +490,86 @@ def install_systemctl(case_root, units):
     with open(script_path, "w", encoding="utf-8") as stream:
         stream.write(script)
     os.chmod(script_path, 0o755)
+
+
+# The fake bwrap of `workspace run-container` cases: it writes each argument,
+# the environment of the child (sorted) and the contents of the file it was
+# handed (the run document) to its log, then exits with the case's status.
+BWRAP_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+exit @EXIT@
+"""
+
+
+def install_bwrap(case_root, exit_code=0):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    log_path = os.path.join(bin_dir, "bwrap.log")
+    script = BWRAP_FIXTURE.replace("@LOG@", shlex.quote(log_path)).replace("@EXIT@", str(exit_code))
+    script_path = os.path.join(bin_dir, "bwrap")
+    with open(script_path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(script_path, 0o755)
+
+
+def write_rc_record(case_root, uid=None, native=None, attachments=None, caches=None, control_socket=None):
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+    os.makedirs(directory, exist_ok=True)
+    record = {"name": "c1", "uid": os.getuid() if uid is None else uid,
+              "unit": "overlayfs-workspace-c1.service",
+              "attachments": [] if attachments is None else attachments,
+              "caches": [] if caches is None else caches}
+    if native is not None:
+        record["native"] = native
+    if control_socket is not None:
+        record["control_socket"] = control_socket
+    with open(os.path.join(directory, "c1.json"), "w", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=1)
+        stream.write("\n")
+
+
+def rc_setup(has_record=True, uid=None, native=None, attachments=None, go_marker=True,
+             bwrap_exit=0, control_socket=None, extra=None):
+    def setup(case_root, root, repo):
+        install_bwrap(case_root, bwrap_exit)
+        if has_record:
+            write_rc_record(case_root, uid=uid, native=native, attachments=attachments,
+                            control_socket=control_socket)
+        if go_marker:
+            runtime = os.path.join(case_root, "run", "overlayfs-workspace")
+            os.makedirs(runtime, exist_ok=True)
+            with open(os.path.join(runtime, "c1.go"), "w", encoding="utf-8") as stream:
+                stream.write("go\n")
+        if extra is not None:
+            extra(case_root)
+    return setup
+
+
+RC_NATIVE = {"options": [{"ro-bind": ["/usr", "/usr"]}, {"chdir": ["/work"]}]}
+RC_ATTACHMENT = [{"git": "p", "target": "/work", "folder": "folder-1"}]
+RC_FOLDER_LS = json.dumps({"folders": [{
+    "id": "folder-1", "mount": "/mnt/upper",
+    "lease": {"pid": "@PEER_PID@", "live": True},
+    "repo": "/srv/canon/repo.git", "repo_mount": "/mnt/repo",
+    "git_store": {"source": "/srv/canon", "target": "/git-store"}}]})
+
+
+def rc_script():
+    return [
+        {"prefix": ["folder", "-op", "lease"],
+         "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+        {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+    ]
+
+
+def rc_control_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+             control_socket=os.path.join(root, "rc-control-socket.sock"))(case_root, root, repo)
 
 
 def logs_setup(units=(), records=(), log=None, log_name="c1", extra=None):
@@ -1214,6 +1317,41 @@ CASE_CONFIG = {
             records=[("c1", [rm_attachment()], None, None)]),
         "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True}))),
                    rm_release("folder-1", exit=2, error="busy", request="r2")]},
+    # `workspace run-container` cases (internal/engine/workspace_bridge.go).
+    "rc-empty": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-help": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-unknown-flag": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-flag-novalue": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-up-pid-zero": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-two-names": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-no-record": {"setup": rc_setup(has_record=False)},
+    "rc-other-uid": {
+        "setup": rc_setup(uid=os.getuid() + 1, native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-no-fifo": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, go_marker=False),
+        "script": rc_script()},
+    "rc-no-bwrap": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "env": {"PATH": "ROOT/tmp"},
+        "script": rc_script()},
+    "rc-simple": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-simple-exit": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, bwrap_exit=3),
+        "script": rc_script()},
+    "rc-bwrap-flag": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-bwrap-env": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "env": {"BWRAP_BIN": "ROOT/bin/bwrap"},
+        "script": rc_script()},
+    "rc-control-socket": {
+        "setup": rc_control_setup,
+        "env": {"BUILD_SNAPSHOTTER_CONTROL": "ROOT/other.sock"},
+        "script": rc_script()},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -1373,6 +1511,8 @@ def handle_request(listener, root, case_root, script):
     conn, _ = listener.accept()
     try:
         line, ancillary, _, _ = conn.recvmsg(1 << 20, socket.CMSG_SPACE(16 * 4))
+        peer = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid = struct.unpack("3i", peer)[0]
         while line and not line.endswith(b"\n"):
             more = conn.recv(1 << 20)
             if not more:
@@ -1411,6 +1551,10 @@ def handle_request(listener, root, case_root, script):
                 break
         output = rule.get("stdout", "")
         if output:
+            # The bridge checks the folder lease's pid against its own pid; the
+            # recorder answers a request sent by that same process, so the
+            # caller's pid from SO_PEERCRED is the pid the reply must carry.
+            output = output.replace('"@PEER_PID@"', str(peer_pid))
             write_all(fds[1], output.encode())
         reply = {"exit": rule.get("exit", 0)}
         if rule.get("error"):
@@ -1500,8 +1644,9 @@ def run_case(program, cpp, name, args, root, repo, env):
     down_case = name == "down" or name.startswith("down-")
     rm_case = name.startswith("rm-")
     logs_case = name.startswith("logs-")
+    rc_case = name.startswith("rc-")
     local_case = (name.startswith("git-") or name.startswith("overlay-") or
-                  logs_case or rm_case or ps_case or down_case or agent_case)
+                  logs_case or rm_case or ps_case or down_case or agent_case or rc_case)
     systemctl_case = logs_case or rm_case or ps_case or down_case
     config = CASE_CONFIG.get(name, {})
     case_root = os.path.join(root, "cases", name)
@@ -1514,7 +1659,7 @@ def run_case(program, cpp, name, args, root, repo, env):
         execution_env.update({"TMPDIR": os.path.join(case_root, "tmp"),
                               "XDG_STATE_HOME": os.path.join(case_root, "state"),
                               "XDG_RUNTIME_DIR": os.path.join(case_root, "run")})
-    if systemctl_case:
+    if systemctl_case or rc_case:
         execution_env["PATH"] = os.path.join(case_root, "bin") + os.pathsep + execution_env["PATH"]
     for key, value in config.get("env", {}).items():
         if value is None:
@@ -1528,7 +1673,8 @@ def run_case(program, cpp, name, args, root, repo, env):
             os.unlink(os.path.join(repo, ".git", "overlayfs-pipeline-folder-head"))
         except FileNotFoundError:
             pass
-    resolved_args = [item.replace("ROOT", case_root) for item in args] if local_case else args
+    resolved_args = [item.replace("ROOT", case_root).replace("@HARNESS_PID@", str(os.getpid()))
+                     for item in args] if local_case else args
     with open(os.path.join(root, "project.yml"), "wb") as project:
         project.write(b"project: alpha\n")
     command = [program]
@@ -1622,6 +1768,21 @@ def run_case(program, cpp, name, args, root, repo, env):
                 with open(call_log, "rb") as stream:
                     text = stream.read().decode("utf-8", errors="surrogateescape")
             observed["systemctl"] = normalize(text, root, case_root)
+        if rc_case:
+            bwrap_log = os.path.join(case_root, "bin", "bwrap.log")
+            if os.path.exists(bwrap_log):
+                with open(bwrap_log, "rb") as stream:
+                    observed["bwrap"] = normalize(
+                        stream.read().decode("utf-8", errors="surrogateescape"), root, case_root)
+            else:
+                observed["bwrap"] = None
+            ready_path = os.path.join(case_root, "run", "overlayfs-workspace", "c1.ready")
+            if os.path.exists(ready_path):
+                with open(ready_path, "rb") as stream:
+                    ready_text = stream.read().decode("utf-8", errors="surrogateescape")
+                observed["ready"] = normalize(ready_text.replace(str(process.pid), "PID"), root, case_root)
+            else:
+                observed["ready"] = None
         return observed
     finally:
         listener.close()
