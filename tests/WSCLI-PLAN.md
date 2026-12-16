@@ -41,8 +41,9 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    words to the control harness rather than dispatching this table, so this is
    **not ported** as a front end.  Record each word's request and result.
 6. **`service-logs`** — Go calls `client("logs", tail)`, preserving the
-   container meaning of `logs`.  C++ does not dispatch this alias: **not
-   ported**.  Port and record direct request-id and project-positionals.
+   container meaning of `logs`.  **Ported and Go-recorded**: the front end
+   dispatches the alias before the generic relay; `service-logs` with a request
+   id, project positional, and flags is byte-equal to Go's `logs` request.
 7. **`sweep` with `-apply` before a `--` separator** — Go refuses locally with
    its exact usage error and sends no request.  C++ has no front-end refusal:
    **not ported**.  Port and record both `-apply` spellings accepted by Go's
