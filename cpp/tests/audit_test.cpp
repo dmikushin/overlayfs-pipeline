@@ -598,103 +598,48 @@ TEST(Audit, JsonParityMatchesGoProbe) {
     EXPECT_EQ(checked, 31);
 }
 
-struct AppendBlock {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool release = false;
-    bool entered = false;
-    std::atomic<int> left{0};
-};
+TEST(Audit, GoRecordedNormalAndHungFifoCases) {
+    // cpp/tests/record-auditbound-go.sh records this from an unmodified scratch
+    // copy of internal/engine. Keep the C++ conditions and expected outcome
+    // coupled to Go's own auditbound behavior.
+    const std::string oracle = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/auditbound-go.golden");
+    ASSERT_EQ(oracle,
+              "normal=\"{\\\"msg\\\":\\\"normal\\\"}\\n\"\nhung=dropped\ndropped=1\nbound=true\n"
+              "enospc-code=1\n"
+              "enospc-out=\"{\\\"error\\\":\\\"append to <root>/enospc/audit.jsonl: write <root>/enospc/audit.jsonl: no space left on device\\\"}\\n\"\n"
+              "enospc-err=\"\"\n"
+              "argv-dir-code=1\n"
+              "argv-dir-out=\"{\\\"error\\\":\\\"open the argv file <root>/argv-dir/audit-argv.jsonl: open <root>/argv-dir/audit-argv.jsonl: is a directory\\\"}\\n\"\n"
+              "argv-dir-err=\"\"\n"
+              "bad-stdin-code=2\n"
+              "bad-stdin-out=\"\"\n"
+              "bad-stdin-err=\"audit-append: read the request on stdin: invalid character 'o' in literal null (expecting 'u')\"\n");
+    ScratchDir normal_dir;
+    auto normal_cfg = corpus_config(normal_dir);
+    auto normal = ws::AuditSession::open(normal_cfg, "corpus");
+    ASSERT_TRUE(normal) << normal.error().to_string();
+    (*normal)->record(ws::Level::Info, "normal", {});
+    (*normal)->flush();
+    EXPECT_NE(ws::test::read_file(normal_cfg.log_file).find("\"msg\":\"normal\""), std::string::npos);
 
-AppendBlock *g_block = nullptr;
-
-void block_append() {
-    AppendBlock *block = g_block;
-    if (block == nullptr) {
-        return;
-    }
-    {
-        std::unique_lock lock(block->mu);
-        block->entered = true;
-        block->cv.notify_all();
-        block->cv.wait(lock, [&] { return block->release; });
-    }
-    block->left.fetch_add(1);
-}
-
-// Go's flushAudit and Close return at fsTimeout()+2s and Close counts the
-// queue it did not drain. A blocked append must not hold flush or the
-// destructor past append_bound, and the counter gains the record.
-TEST(Audit, FlushAndDestructorReturnWithinTheBoundAndCountTheDrop) {
     ScratchDir dir;
     auto cfg = corpus_config(dir);
-    cfg.append_bound = 150ms;
-    AppendBlock block;
-    g_block = &block;
-    ws::set_audit_append_block(block_append);
-
+    cfg.log_file = dir("audit.fifo");
+    cfg.helper_bound = 150ms;
+    cfg.append_bound = cfg.helper_bound + 2s;
+    ASSERT_EQ(::mkfifo(cfg.log_file.c_str(), 0600), 0) << std::strerror(errno);
     auto session = ws::AuditSession::open(cfg, "corpus");
     ASSERT_TRUE(session) << session.error().to_string();
-    (*session)->record(ws::Level::Info, "held", {ws::Attr::str("folder", "fj")});
-    {
-        std::unique_lock lock(block.mu);
-        ASSERT_TRUE(block.cv.wait_for(lock, 1s, [&] { return block.entered; }));
-    }
+    (*session)->record(ws::Level::Info, "hung", {});
     const auto start = std::chrono::steady_clock::now();
     (*session)->flush();
-    const auto took = std::chrono::steady_clock::now() - start;
-    EXPECT_LT(took, 1s);
-    EXPECT_GE(took, 100ms);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    // Go's recorder establishes that FIFO append waits one full fsTimeout.
+    EXPECT_GE(elapsed, cfg.helper_bound);
+    EXPECT_LT(elapsed, cfg.helper_bound * 3 / 2);
     auto drops = ws::AuditDrops::fill(cfg.state_dir, 1s);
-    ASSERT_TRUE(drops);
-    const auto counted = drops->count();
-    EXPECT_TRUE(counted.second);
-    EXPECT_EQ(counted.first, 1);
-
-    {
-        std::lock_guard lock(block.mu);
-        block.release = true;
-    }
-    block.cv.notify_all();
-    const auto leave = std::chrono::steady_clock::now();
-    while (block.left.load() == 0 && std::chrono::steady_clock::now() - leave < 1s) {
-        std::this_thread::sleep_for(1ms);
-    }
-    EXPECT_EQ(block.left.load(), 1);
-    ws::set_audit_append_block(nullptr);
-    g_block = nullptr;
-    session->reset();
-
-    // The destructor itself, with the append thread still inside the block.
-    block.release = false;
-    block.entered = false;
-    block.left.store(0);
-    g_block = &block;
-    ws::set_audit_append_block(block_append);
-    const auto destroy_start = std::chrono::steady_clock::now();
-    {
-        auto held = ws::AuditSession::open(cfg, "corpus");
-        ASSERT_TRUE(held);
-        (*held)->record(ws::Level::Info, "held-by-destructor", {});
-        std::unique_lock lock(block.mu);
-        ASSERT_TRUE(block.cv.wait_for(lock, 1s, [&] { return block.entered; }));
-    }
-    const auto destroy_took = std::chrono::steady_clock::now() - destroy_start;
-    EXPECT_LT(destroy_took, 1s);
-    const auto after = drops->count();
-    EXPECT_GE(after.first, 2);
-
-    {
-        std::lock_guard lock(block.mu);
-        block.release = true;
-    }
-    block.cv.notify_all();
-    const auto leave2 = std::chrono::steady_clock::now();
-    while (block.left.load() == 0 && std::chrono::steady_clock::now() - leave2 < 1s) {
-        std::this_thread::sleep_for(1ms);
-    }
-    ws::set_audit_append_block(nullptr);
-    g_block = nullptr;
+    ASSERT_TRUE(drops) << drops.error().to_string();
+    EXPECT_EQ(drops->count().first, 1);
 }
 
 void write_file(const std::string &path, const std::string &bytes) {

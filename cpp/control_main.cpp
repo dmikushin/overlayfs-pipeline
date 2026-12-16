@@ -105,7 +105,11 @@ int main(int argc, char **argv) {
             ::umask(0027);
             ws::Layout layout;
             layout.state = cfg->state;
-            ws::LogConfig logging{cfg->log_file, cfg->state};
+            ws::LogConfig logging;
+            logging.config_path = cfg->path;
+            logging.config_json = cfg->config_json;
+            logging.log_file = cfg->log_file;
+            logging.state_dir = cfg->state;
             auto audit = ws::AuditSession::open(logging, "serve");
             if (!audit) {
                 std::fprintf(stderr, "serve: setup logging: %s\n", audit.error().to_string().c_str());
@@ -181,6 +185,9 @@ int main(int argc, char **argv) {
         }
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
+        }
+        if (mode == "audit-append") {
+            return ws::audit_append_main();
         }
         if (mode == "fs-read") {
             return ws::fsread::main();

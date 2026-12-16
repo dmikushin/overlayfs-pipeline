@@ -1028,6 +1028,7 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
     };
     ControlConfig cfg;
     cfg.path = at;
+    cfg.config_json = std::string(data);
     auto text_of = [&](std::string_view key) {
         const DocValue *v = last(key);
         return v != nullptr && v->kind == Kind::String ? v->text : std::string();

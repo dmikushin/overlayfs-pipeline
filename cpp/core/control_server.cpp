@@ -1556,9 +1556,14 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<AuditSession> session;
     if (!options.log_file.empty()) {
         LogConfig log_config;
+        log_config.config_path = options.config_path;
+        log_config.config_json = serving_config->config_json;
         log_config.log_file = options.log_file;
         log_config.state_dir = options.state_dir;
-        log_config.append_bound = options.audit_bound;
+        // auditbound.go gives audit-append cfg.fsTimeout(), exactly
+        // RequestTimeoutSeconds, while flush/Close retain its +2s outer wait.
+        log_config.helper_bound = std::chrono::seconds(options.request_timeout_seconds);
+        log_config.append_bound = log_config.helper_bound + std::chrono::seconds(2);
         auto opened = AuditSession::open(log_config, "daemon");
         if (!opened) {
             std::fprintf(stderr, "control: audit log %s: %s\n", options.log_file.c_str(),
