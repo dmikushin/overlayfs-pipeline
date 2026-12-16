@@ -2556,6 +2556,96 @@
     "stdout": "",
     "systemctl": ""
   },
+  "logs-rv-dup-uid": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "line\nexit: result=success status=0 state=active\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "logs-rv-dup-unit-num-then-str": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.unit of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "logs-rv-dup-unit-str-then-num": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.unit of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "logs-rv-dup-unit-two-str": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "line\nexit: result=success status=0 state=active\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
   "logs-rv-esc": {
     "disk": [
       "bin/",
@@ -3065,6 +3155,118 @@
     "stderr": "",
     "stdout": "line\nexit: result=success status=0 state=active\n",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "logs-rv-x-dup-attachments": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "line\nexit: result=success status=0 state=active\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "logs-rv-x-dup-attachments-wrong": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.attachments of type []engine.workspaceAttachment\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "logs-rv-x-dup-name": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "line\nexit: result=success status=0 state=active\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "logs-rv-x-dup-uid-string": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal string into Go struct field workspaceRecord.uid of type int\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "logs-rv-x-dup-unit-num-mid": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.unit of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
   },
   "logs-rv-x-invalid-utf8-key": {
     "disk": [
@@ -4446,6 +4648,96 @@
     "stdout": "",
     "systemctl": ""
   },
+  "ps-rv-dup-uid": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tactive\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "ps-rv-dup-unit-num-then-str": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.unit of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-rv-dup-unit-str-then-num": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.unit of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-rv-dup-unit-two-str": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tactive\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
   "ps-rv-esc": {
     "disk": [
       "bin/",
@@ -4958,6 +5250,118 @@
     "stderr": "",
     "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tactive\t\t-\n",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "ps-rv-x-dup-attachments": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tactive\tb:/b=fb\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "ps-rv-x-dup-attachments-wrong": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.attachments of type []engine.workspaceAttachment\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-rv-x-dup-name": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc2\tactive\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "ps-rv-x-dup-uid-string": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal string into Go struct field workspaceRecord.uid of type int\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-rv-x-dup-unit-num-mid": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal number into Go struct field workspaceRecord.unit of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
   },
   "ps-rv-x-invalid-utf8-key": {
     "disk": [
