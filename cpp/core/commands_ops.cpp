@@ -255,7 +255,7 @@ public:
         // isZeroValue of a stringValue: the empty string; anything else prints
         // quoted (%q).
         spec.has_default = !dest->empty();
-        spec.default_text = go_rune_quote(*dest);
+        spec.default_text = go_quote(*dest);
         flags.push_back(std::move(spec));
         return flags.size() - 1;
     }
@@ -431,7 +431,7 @@ public:
                 return fail("flag needs an argument: -" + flag_name);
             }
             if (const std::string err = set_value(*spec, value); !err.empty()) {
-                return fail("invalid value " + go_rune_quote(value) + " for flag -" + flag_name + ": " + err);
+                return fail("invalid value " + go_quote(value) + " for flag -" + flag_name + ": " + err);
             }
         }
         positional.assign(args.begin() + static_cast<std::ptrdiff_t>(at), args.end());
@@ -581,7 +581,7 @@ std::optional<std::string> check_state_format(const EngineConfig &cfg) {
         return format.error;
     }
     if (format.unsupported) {
-        return unsupported_format(go_rune_quote(format.shown));
+        return unsupported_format(go_quote(format.shown));
     }
     if (format.version > kStateFormatVersion) {
         return unsupported_format(std::to_string(format.version));
@@ -845,7 +845,7 @@ int run_check_state(const std::vector<std::string> &args) {
         return kExitFailure;
     }
     if (format.unsupported) {
-        session.failure(unsupported_format(go_rune_quote(format.shown)), kExitRefused);
+        session.failure(unsupported_format(go_quote(format.shown)), kExitRefused);
         return kExitRefused;
     }
     if (format.version > kStateFormatVersion) {
@@ -970,7 +970,7 @@ int run_generation(const std::vector<std::string> &args) {
     const ProjectRecord &record = *loaded;
     // kindOf (base_kind.go:41): a record without a kind is a git base.
     if (!record.kind.empty() && record.kind != "git" && record.kind != "overlay") {
-        session.failure("project " + record.name + ": its record names kind " + go_rune_quote(clip_client(record.kind)) +
+        session.failure("project " + record.name + ": its record names kind " + go_quote(clip_client(record.kind)) +
                             ", and this release knows \"git\" and \"overlay\"",
                         kExitFailure);
         return kExitFailure;
@@ -1072,22 +1072,22 @@ std::string validate(const InitConfig &c) {
     const Named paths[] = {{"root", &c.root}, {"socket", &c.socket}, {"state", &c.state}, {"view", &c.view}};
     for (const Named &p : paths) {
         if (!absolute_path(*p.value)) {
-            add(std::string(p.key) + " must be an absolute canonical path other than /, got " + go_rune_quote(*p.value));
+            add(std::string(p.key) + " must be an absolute canonical path other than /, got " + go_quote(*p.value));
         }
     }
     if (!absolute_path(c.control)) {
-        add("control must be an absolute canonical path other than /, got " + go_rune_quote(c.control));
+        add("control must be an absolute canonical path other than /, got " + go_quote(c.control));
     }
     for (const std::string &prefix : c.project_paths) {
         if (!absolute_path(prefix)) {
-            add("project_paths entry " + go_rune_quote(prefix) + " must be an absolute canonical path other than /");
+            add("project_paths entry " + go_quote(prefix) + " must be an absolute canonical path other than /");
         }
     }
     if (!c.projects.empty() && !absolute_path(c.projects)) {
-        add("projects must be absolute or empty, got " + go_rune_quote(c.projects));
+        add("projects must be absolute or empty, got " + go_quote(c.projects));
     }
     if (!c.log_file.empty() && !absolute_path(c.log_file)) {
-        add("log_file must be absolute or empty, got " + go_rune_quote(c.log_file));
+        add("log_file must be absolute or empty, got " + go_quote(c.log_file));
     }
     // No configured path may lie inside (or equal) another configured
     // directory (config.go:330-350).
@@ -1119,8 +1119,8 @@ std::string validate(const InitConfig &c) {
                 continue;
             }
             if (*a == *b || a->starts_with(*b + "/")) {
-                add(std::string(inner) + " " + go_rune_quote(*a) + " must not be inside or equal to " + outer + " " +
-                    go_rune_quote(*b));
+                add(std::string(inner) + " " + go_quote(*a) + " must not be inside or equal to " + outer + " " +
+                    go_quote(*b));
             }
         }
     }
@@ -1140,7 +1140,7 @@ std::string validate(const InitConfig &c) {
         add("checkpoint_depth must be at least 2");
     }
     if (c.user_quota != "auto" && c.user_quota != "required" && c.user_quota != "off") {
-        add("user_quota must be auto, required or off, got " + go_rune_quote(c.user_quota));
+        add("user_quota must be auto, required or off, got " + go_quote(c.user_quota));
     }
     if (c.maintenance_every < 1) {
         add("maintenance_every must be at least 1");
@@ -1514,7 +1514,7 @@ int run_init(const std::vector<std::string> &args) {
         if (!format.error.empty()) {
             error = format.error;
         } else if (format.unsupported) {
-            error = unsupported_format(go_rune_quote(format.shown));
+            error = unsupported_format(go_quote(format.shown));
             code = kExitRefused;
         } else if (format.version > kStateFormatVersion) {
             error = unsupported_format(std::to_string(format.version));

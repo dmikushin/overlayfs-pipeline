@@ -168,6 +168,9 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_plan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapclient.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapserve.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/store_maintenance.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapshot_chain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
@@ -177,6 +180,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_rechain.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_gitstate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_shadow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_lifecycle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
@@ -185,6 +189,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/fsread.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/supervisor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/commands.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/request_updown.cpp"
@@ -213,6 +218,13 @@ add_executable(wscore_client "${CMAKE_CURRENT_SOURCE_DIR}/client_main.cpp")
 target_link_libraries(wscore_client PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 add_executable(wscore_snap_helper "${CMAKE_CURRENT_SOURCE_DIR}/snapstore_helper.cpp")
 target_link_libraries(wscore_snap_helper PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# The JSON differential driver links only the production shared decoder.
+add_executable(wscore_jsondiff "${CMAKE_CURRENT_SOURCE_DIR}/jsondiff_main.cpp")
+target_link_libraries(wscore_jsondiff PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+add_executable(wscore_quote "${CMAKE_CURRENT_SOURCE_DIR}/quote_main.cpp")
+target_link_libraries(wscore_quote PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
 # The same link group the fork's own daemon uses for its two static libraries
@@ -369,6 +381,7 @@ endif()
 # format refusal: "<commit> reads format 1", identity.go:74-78), so the request
 # child needs the same stamp the tests assert against.
 target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
+target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
@@ -384,6 +397,14 @@ add_test(NAME Workspace.GoFrontEndGolden
         --golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/wscli-go.golden.json")
 set_tests_properties(Workspace.GoFrontEndGolden PROPERTIES
     ENVIRONMENT "OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+add_test(NAME JsonDiff.MatchesGo
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/verify.py"
+        "$<TARGET_FILE:wscore_jsondiff>" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/corpus.jsonl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/go.golden.jsonl")
+add_test(NAME Quote.MatchesGo
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote_verify.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote_reference.go" "$<TARGET_FILE:wscore_quote>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote.corpus.hex")
 # The refusal: a test binary started with no TMPDIR must fail the test that asks
 # for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
 # is replaced here, which is also how a caller's TMPDIR stops mattering.

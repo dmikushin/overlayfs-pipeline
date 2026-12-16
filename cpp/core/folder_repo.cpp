@@ -39,6 +39,9 @@
 extern char **environ;
 
 namespace ws {
+
+std::string trim_space(std::string_view text);
+
 namespace {
 
 IoError fail(int err, std::string text) { return IoError(err, std::move(text)); }
@@ -89,20 +92,6 @@ bool is_oid(std::string_view v) {
     return std::all_of(v.begin(), v.end(), [](unsigned char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
-}
-
-std::string trim_space(std::string s) {
-    const auto not_space = [](unsigned char c) {
-        return c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\v' && c != '\f';
-    };
-    while (!s.empty() && !not_space(static_cast<unsigned char>(s.back()))) {
-        s.pop_back();
-    }
-    std::size_t i = 0;
-    while (i < s.size() && !not_space(static_cast<unsigned char>(s[i]))) {
-        ++i;
-    }
-    return s.substr(i);
 }
 
 int openat2_how(int dirfd, const char *path, const open_how &how) {

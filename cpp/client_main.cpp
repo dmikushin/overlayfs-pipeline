@@ -96,7 +96,7 @@ int workspace_cache_command(const std::vector<std::string> &argv) {
             return 2;
         }
         if (argv.size() > 4) {
-            report_workspace_error("unexpected argument " + ws::control::go_quote(argv[4]), 2);
+            report_workspace_error("unexpected argument " + ws::go_quote(argv[4]), 2);
             return 2;
         }
         auto result = ws::workspace_cache_create(argv[2], argv[3]);
@@ -113,7 +113,7 @@ int workspace_cache_command(const std::vector<std::string> &argv) {
             return 2;
         }
         if (argv.size() > 3) {
-            report_workspace_error("unexpected argument " + ws::control::go_quote(argv[3]), 2);
+            report_workspace_error("unexpected argument " + ws::go_quote(argv[3]), 2);
             return 2;
         }
         auto result = ws::workspace_cache_rm(argv[2]);
@@ -124,7 +124,7 @@ int workspace_cache_command(const std::vector<std::string> &argv) {
         std::fputs(result->c_str(), stdout);
         return 0;
     }
-    report_workspace_error("unknown cache command " + ws::control::go_quote(argv[1]), 2);
+    report_workspace_error("unknown cache command " + ws::go_quote(argv[1]), 2);
     return 2;
 }
 

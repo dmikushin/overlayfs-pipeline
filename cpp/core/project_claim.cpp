@@ -17,6 +17,7 @@
 
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 #include "sys/stdfs.hpp"
 
 namespace ws {
@@ -33,7 +34,7 @@ struct Fail {
 
 Fail fail(int errno_value, std::string text = {}) { return Fail{errno_value, std::move(text)}; }
 
-std::string join_path(std::string_view dir, std::string_view name) {
+std::string claim_join_path(std::string_view dir, std::string_view name) {
     if (dir.empty()) {
         return std::string(name);
     }
@@ -46,7 +47,7 @@ std::string join_path(std::string_view dir, std::string_view name) {
 }
 
 // Go's os.MkdirAll(dir, 0700): the mode is applied before umask.
-std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
+std::expected<void, IoError> claim_mkdir_all_0700(const std::string &path) {
     if (path.empty() || path == ".") {
         return {};
     }
@@ -164,74 +165,6 @@ std::string cut_utf8(std::string_view s, std::size_t n) {
         --n;
     }
     return valid.substr(0, n);
-}
-
-// Go's %q for a string (strconv.Quote): the whole value in double quotes.
-// ASCII is itself, with Go's escapes for \a \b \f \n \r \t \v \\ \" and \xXX
-// for other bytes below 0x20 and 0x7f. A Latin-1 rune stays raw when Go's
-// unicode.IsPrint keeps it (measured: U+00E9 in "café"); U+0080..U+009F,
-// U+00A0 and U+00AD are \uXXXX. A rune above U+00FF is kept raw, which matches
-// IsPrint for letters and punctuation; format characters (U+2028, U+FEFF) are
-// not IsPrint and are not what the claim-entry probe quoted.
-std::string go_quote(std::string_view s) {
-    std::string out = "\"";
-    for (std::size_t i = 0; i < s.size();) {
-        const std::size_t n = utf8_len(s, i);
-        if (n == 0) {
-            out += "\\x";
-            char buf[3];
-            std::snprintf(buf, sizeof buf, "%02x", static_cast<unsigned char>(s[i]));
-            out += buf;
-            ++i;
-            continue;
-        }
-        const auto c = static_cast<unsigned char>(s[i]);
-        if (n > 1) {
-            // Decode the rune: the valid form of this sequence is itself.
-            char32_t cp = n == 2 ? (c & 0x1fu) : n == 3 ? (c & 0x0fu) : (c & 0x07u);
-            for (std::size_t k = 1; k < n; ++k) {
-                cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3fu);
-            }
-            // unicode.IsPrint on Latin-1, measured via strconv.Quote on go1.27.1.
-            const bool keep = (cp >= 0xA1 && cp <= 0xAC) || (cp >= 0xAE && cp <= 0xFF) || cp > 0xFF;
-            if (keep) {
-                out.append(s.substr(i, n));
-                i += n;
-                continue;
-            }
-            char buf[16];
-            if (cp > 0xffff) {
-                std::snprintf(buf, sizeof buf, "\\U%08x", static_cast<unsigned>(cp));
-            } else {
-                std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(cp));
-            }
-            out += buf;
-            i += n;
-            continue;
-        }
-        switch (c) {
-        case '\a': out += "\\a"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        case '\v': out += "\\v"; break;
-        case '\\': out += "\\\\"; break;
-        case '"': out += "\\\""; break;
-        default:
-            if (c >= 0x20 && c < 0x7f) {
-                out.push_back(static_cast<char>(c));
-            } else {
-                char buf[5];
-                std::snprintf(buf, sizeof buf, "\\x%02x", c);
-                out += buf;
-            }
-        }
-        ++i;
-    }
-    out.push_back('"');
-    return out;
 }
 
 // The decoder of parse_claim: a port of encoding/json's checkValid plus the
@@ -813,7 +746,7 @@ std::string clip_client(std::string_view text) {
 }
 
 std::string claim_path(const Layout &layout, std::string_view name) {
-    return join_path(layout.projects, std::string(name) + ".claim");
+    return claim_join_path(layout.projects, std::string(name) + ".claim");
 }
 
 std::vector<std::string> claim_claims(std::string_view path) {
@@ -970,16 +903,16 @@ std::expected<std::vector<std::string>, IoError> claim_overlaps(
 std::expected<void, IoError> claim(const Layout &layout, const std::vector<ClaimedProject> &js,
                                    std::string_view project, std::string_view path,
                                    std::chrono::milliseconds lock_timeout) {
-    const std::string locks = join_path(layout.state, "locks");
-    if (auto made = mkdir_all_0700(locks); !made) {
+    const std::string locks = claim_join_path(layout.state, "locks");
+    if (auto made = claim_mkdir_all_0700(locks); !made) {
         return std::unexpected(made.error());
     }
-    auto lock = ovl::sys::stdfs::open(join_path(locks, "projects.lock"), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    auto lock = ovl::sys::stdfs::open(claim_join_path(locks, "projects.lock"), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (!lock) {
         return fail(lock.error(), "open projects lock: " + ovl::sys::stdfs::io_error_text(lock.error()));
     }
     if (auto held = lock_within(lock->as_raw_fd(), LockMode::Exclusive, lock_timeout, "projects",
-                                join_path(locks, "projects.lock"));
+                                claim_join_path(locks, "projects.lock"));
         !held) {
         return std::unexpected(held.error());
     }

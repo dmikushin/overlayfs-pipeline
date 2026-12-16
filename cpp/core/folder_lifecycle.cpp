@@ -289,7 +289,7 @@ std::expected<void, IoError> chain_lowers(LifecycleWorld &world, std::string_vie
     return {};
 }
 
-std::expected<void, IoError> prepare_dirs(const FolderRecord &record) {
+std::expected<void, IoError> folder_dirs_impl(const FolderRecord &record) {
     for (const std::string &dir : {join_path(record.store, "upper"), join_path(record.store, "work"),
                                    join_path(record.store, "trash")}) {
         if (auto made = mkdir_mode(dir, 0700, true); !made) {
@@ -330,6 +330,17 @@ std::expected<void, IoError> prepare_dirs(const FolderRecord &record) {
     return {};
 }
 
+std::expected<void, IoError> prepare_dirs(const FolderRecord &record) {
+    for (const std::string &dir : {join_path(record.store, "upper"), join_path(record.store, "work"),
+                                   join_path(record.store, "trash")}) {
+        if (auto made = mkdir_mode(dir, 0700, true); !made) return made;
+        if (::chmod(dir.c_str(), 0700) != 0) {
+            return std::unexpected(fail(errno, "folder_lifecycle: chmod " + dir + " failed (" + std::strerror(errno) + ")"));
+        }
+    }
+    return folder_dirs_impl(record);
+}
+
 std::expected<void, IoError> sweep_request_views(const FolderRecord &record) {
     const std::string view = git_view_path(record);
     if (view.empty()) {
@@ -353,6 +364,10 @@ std::expected<void, IoError> sweep_request_views(const FolderRecord &record) {
 }
 
 } // namespace
+
+std::expected<void, IoError> folder_dirs(const FolderRecord &record) {
+    return folder_dirs_impl(record);
+}
 
 bool folder_id_ok(std::string_view id) {
     if (id.empty() || id.size() > 48) {
@@ -566,6 +581,39 @@ std::expected<void, IoError> forget_folder(const Layout &layout, std::string_vie
 }
 
 } // namespace
+
+std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
+                                                        const std::string &object_store) {
+    if (record.kind == "overlay") {
+        if (auto prepared = prepare_dirs(record); !prepared) {
+            return std::unexpected(prepared.error());
+        }
+        return std::string("{\"mode\":\"prepare\",\"written\":[]}\n");
+    }
+    if (record.kind != "git" || !record.git || !record.pending) {
+        return std::unexpected(fail(EINVAL, "folder " + record.id + ": prepare needs a pending git record"));
+    }
+    if (auto prepared = prepare_dirs(record); !prepared) {
+        return std::unexpected(prepared.error());
+    }
+    if (auto built = build_folder_repo(record, record.git->head); !built) {
+        return std::unexpected(built.error());
+    }
+    if (record.git->head == record.pending->base) {
+        return std::string("{\"mode\":\"prepare\",\"written\":[]}\n");
+    }
+    auto ran = run_rechain(record, fuse_bin, "materialize", object_store, record.lowers, record.lowers,
+                           record.pending->base);
+    if (!ran) {
+        return std::unexpected(ran.error());
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(join_path(record.store, "rechain-plan"), ec);
+    if (ec) {
+        return std::unexpected(fail(ec.value(), "folder " + record.id + ": remove rechain-plan: " + ec.message()));
+    }
+    return ran->json;
+}
 
 std::expected<void, IoError> folder_remove_job(const FolderRecord &record) {
     if (auto detached = detach_and_remove_store(record); !detached) {

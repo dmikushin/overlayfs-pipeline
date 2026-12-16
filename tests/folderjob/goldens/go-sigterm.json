@@ -1,0 +1,7 @@
+{
+  "exit": 1,
+  "stderr": "time=<time> level=INFO msg=cancelled component=workspaced after=\"folder fj: mount <work>/root/folders/fj/scratch/view: signal: killed: \" exit=1\n",
+  "children_before": [true],
+  "survivors": 0,
+  "timing_bound": true
+}
