@@ -164,6 +164,25 @@ std::string tail_from(const std::string &data, std::size_t from) {
 // The daemon's records about the agent channel and the requests it forwarded;
 // the daemon's own maintenance and stop records (which the control audit test
 // also leaves out) are not part of this comparison.
+std::vector<std::string> lifecycle_audit_lines(const std::string &data) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    while (at < data.size()) {
+        std::size_t end = data.find('\n', at);
+        if (end == std::string::npos) end = data.size();
+        const std::string line = data.substr(at, end - at);
+        if (line.find("\"msg\":\"agent channel open\"") != std::string::npos ||
+            line.find("\"msg\":\"agent channel closed: the folder is gone\"") != std::string::npos ||
+            line.find("\"msg\":\"agent channel not opened; retried at the next sync\"") != std::string::npos ||
+            line.find("\"msg\":\"agent channel accept failed; the channel is reopened at the next sync\"") !=
+                std::string::npos) {
+            out.push_back(line);
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
 std::vector<std::string> agent_audit_lines(const std::string &data) {
     std::vector<std::string> out;
     std::size_t at = 0;
@@ -440,13 +459,13 @@ struct RunResult {
 
 RunResult run_client(const std::string &client, const std::vector<std::string> &args, const std::string &cwd,
                      const std::string &scripts, const std::string &socket, const std::string &out_dir,
-                     const std::string &tag) {
+                     const std::string &tag, const std::string &control_socket = "/never-used") {
     const std::string out_path = out_dir + "/" + tag + ".out";
     const std::string err_path = out_dir + "/" + tag + ".err";
     ::unlink(out_path.c_str());
     ::unlink(err_path.c_str());
     std::vector<std::string> env = {base_env(scripts), std::string("HOME=") + (std::getenv("HOME") ? std::getenv("HOME") : ""),
-                                    "BUILD_SNAPSHOTTER_CONTROL=/never-used", "BUILD_SNAPSHOTTER_AGENT=" + socket};
+                                    "BUILD_SNAPSHOTTER_CONTROL=" + control_socket, "BUILD_SNAPSHOTTER_AGENT=" + socket};
     std::vector<std::string> words{client};
     words.insert(words.end(), args.begin(), args.end());
     const pid_t pid = run_process(words, env,
@@ -464,7 +483,7 @@ std::size_t file_size_of(const std::string &path) {
 }
 
 void write_record(const std::string &root, const std::string &id, int64_t owner_uid, bool with_trash,
-                  int64_t max_upper_bytes = 4096) {
+                  int64_t max_upper_bytes = 4096, const std::string &repo_parent_override = "", bool lost = false) {
     const std::string parent = root + "/folders/" + id;
     make_dir(parent);
     const std::string store = root + "/store/" + id;
@@ -477,7 +496,8 @@ void write_record(const std::string &root, const std::string &id, int64_t owner_
         write_file(store + "/trash/2-1/a.txt", "z");
         write_file(store + "/trash/2-1/dir/file.txt", "abc");
     }
-    const std::string repo_parent = root + "/projects/p/folders";
+    const std::string repo_parent =
+        repo_parent_override.empty() ? root + "/projects/p/folders" : repo_parent_override;
     const std::string repo = repo_parent + "/" + id + ".git";
     const std::string canonical = root + "/projects/p";
     const Value git = Value::object({
@@ -492,7 +512,7 @@ void write_record(const std::string &root, const std::string &id, int64_t owner_
         {"canonical", Value::string(canonical)},
         {"rechains", Value::integer(0)},
     });
-    const Value record = Value::object({
+    std::vector<std::pair<std::string, Value>> record_fields{
         {"id", Value::string(id)},
         {"project", Value::string("p")},
         {"owner_uid", Value::integer(owner_uid)},
@@ -510,9 +530,15 @@ void write_record(const std::string &root, const std::string &id, int64_t owner_
         {"trash_max_bytes", Value::integer(1024)},
         {"created", Value::string("2026-12-16T00:00:00Z")},
         {"pending", Value::object({{"op", Value::string("prepare")}})},
-        {"git", git},
-    });
-    write_file(root + "/state/folders/" + id + ".json", record.dump() + "\n");
+    };
+    if (lost) {
+        record_fields.emplace_back(
+            "lost", Value::object({{"at", Value::string("2026-12-16T00:00:00Z")},
+                                   {"reason", Value::string("test lost")},
+                                   {"store", Value::string(store)}}));
+    }
+    record_fields.emplace_back("git", git);
+    write_file(root + "/state/folders/" + id + ".json", Value::object(std::move(record_fields)).dump() + "\n");
 }
 
 std::string git_trim(std::string text) {
@@ -579,15 +605,17 @@ std::string make_pack_repo(const std::string &root, const std::string &id) {
     return commit;
 }
 
-std::string prepare_side(const std::string &root, const std::string &workspaced, const std::string &scripts) {
+std::string prepare_side(const std::string &root, const std::string &workspaced, const std::string &scripts,
+                         int reap_interval = 3600) {
     make_dir(root);
     const std::vector<std::string> init{
         workspaced, "init", "-config", root + "/config.json", "-root", root + "/root", "-socket",
         root + "/s/plugin.sock", "-state", root + "/state", "-view", root + "/view", "-projects",
         root + "/projects", "-project-path", "/source", "-control", root + "/s/control.sock", "-log-file",
         root + "/audit.jsonl", "-user-quota", "off", "-min-free-bytes", "0", "-request-timeout", "5", "-cleanup-timeout",
-        "1", "-readonly-plugin-timeout", "5", "-reap-interval", "3600", "-maintenance-interval", "3600",
-        "-maintenance-min-interval", "3600", "-max-clients", "4", "-max-clients-per-uid", "4", "-read-only-clients", "4"};
+        "1", "-readonly-plugin-timeout", "5", "-reap-interval", std::to_string(reap_interval), "-maintenance-interval",
+        "3600", "-maintenance-min-interval", "3600", "-max-clients", "4", "-max-clients-per-uid", "4",
+        "-read-only-clients", "4"};
     const std::vector<std::string> env = {base_env(scripts),
                                           std::string("HOME=") + (std::getenv("HOME") ? std::getenv("HOME") : "")};
     if (wait_code(run_process(init, env, {{STDOUT_FILENO, root + "/init.log"}, {STDERR_FILENO, root + "/init.log"}}),
@@ -614,6 +642,7 @@ std::string prepare_side(const std::string &root, const std::string &workspaced,
     write_record(root, "foreign", static_cast<int64_t>(::geteuid()) + 1, false);
     write_record(root, "fpack", static_cast<int64_t>(::geteuid()), false, 64 << 20);
     write_record(root, "fcap", static_cast<int64_t>(::geteuid()), false, 1);
+    write_record(root, "frel", static_cast<int64_t>(::geteuid()), false, 4096, root + "/projects/p/frel/folders", true);
     std::string commit = make_pack_repo(root, "fpack");
     if (commit.empty()) return {};
     if (make_pack_repo(root, "fcap") != commit) {
@@ -672,6 +701,33 @@ bool probe_ready(const Daemon &daemon, const std::string &workspace, const std::
     }
     ADD_FAILURE() << daemon.root << ": the daemon did not serve:\n" << ws::test::read_file(daemon.root + "/daemon.log");
     return false;
+}
+
+bool wait_until(const std::function<bool()> &ready, std::chrono::milliseconds bound) {
+    const auto deadline = std::chrono::steady_clock::now() + bound;
+    for (;;) {
+        if (ready()) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        ::usleep(50000);
+    }
+}
+
+void write_fake_systemd(const std::string &scripts) {
+    write_file(scripts + "/systemd-run",
+               "#!/bin/bash\n"
+               "args=(\"$@\")\n"
+               "for ((i=0; i<${#args[@]}; i++)); do\n"
+               "  if [ \"${args[i]}\" = \"folder-job\" ]; then\n"
+               "    exec \"${args[@]:$((i-1))}\"\n"
+               "  fi\n"
+               "done\n"
+               "printf 'active\\n'\n"
+               "exit 0\n");
+    (void)::chmod((scripts + "/systemd-run").c_str(), 0755);
 }
 
 void settle(const std::vector<const Daemon *> &daemons) {
@@ -832,11 +888,41 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
         EXPECT_EQ(shadow_head, go_commit + "\n") << daemon->root << " shadow head file";
     }
 
+    // Releasing frel (a lost git folder: its shadow is not taken, the fake
+    // systemd-run executes the remove job) closes its channel in the request's
+    // post-reply sync (daemon.go:1389-1390).
+    const RunResult go_release = run_client(workspace, {"folder", "release", "frel"}, go.root, scripts,
+                                            go.agent_sock("frel"), out_dir, "go-release", go.control_sock());
+    const RunResult cpp_release = run_client(workspace, {"folder", "release", "frel"}, cpp.root, scripts,
+                                             cpp.agent_sock("frel"), out_dir, "cpp-release", cpp.control_sock());
+    EXPECT_EQ(go_release.code, 0) << "Go release: " << go_release.err;
+    EXPECT_EQ(cpp_release.code, go_release.code) << "release exit: " << cpp_release.err;
+    EXPECT_EQ(normalize_output(go_release.out, go.root), "released frel\n");
+    EXPECT_EQ(normalize_output(cpp_release.out, cpp.root), normalize_output(go_release.out, go.root));
+    EXPECT_EQ(normalize_output(cpp_release.err, cpp.root), normalize_output(go_release.err, go.root));
+    const auto closed_logged = [&](const Daemon &daemon) {
+        const std::string audit = ws::test::read_file(daemon.audit());
+        return audit.find("\"msg\":\"agent channel closed: the folder is gone\"") != std::string::npos &&
+               audit.find("\"folder\":\"frel\"") != std::string::npos;
+    };
+    ASSERT_TRUE(wait_until([&] { return closed_logged(go) && closed_logged(cpp); }, 5000ms))
+        << "release did not close frel's channel: " << ws::test::read_file(go.root + "/daemon.log") << "\n"
+        << ws::test::read_file(cpp.root + "/daemon.log");
+    for (const Daemon *daemon : {&go, &cpp}) {
+        EXPECT_NE(::access((daemon->root + "/state/folders/frel.json").c_str(), F_OK), 0);
+        EXPECT_NE(::access(daemon->agent_sock("frel").c_str(), F_OK), 0);
+        EXPECT_NE(::access((daemon->root + "/state/folders/frel.requests").c_str(), F_OK), 0);
+    }
+
     go.stop();
     cpp.stop();
 
     const std::string go_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(go.audit()), go_audit_mark), go.root);
     const std::string cpp_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.audit()), cpp_audit_mark), cpp.root);
+    const std::vector<std::string> go_lifecycle = lifecycle_audit_lines(go_audit_tail);
+    const std::vector<std::string> cpp_lifecycle = lifecycle_audit_lines(cpp_audit_tail);
+    EXPECT_EQ(cpp_lifecycle, go_lifecycle) << "lifecycle audit";
+    EXPECT_EQ(go_lifecycle.size(), 1u) << go_audit_tail;
     const std::vector<std::string> go_lines = agent_audit_lines(go_audit_tail);
     const std::vector<std::string> cpp_lines = agent_audit_lines(cpp_audit_tail);
     EXPECT_EQ(cpp_lines, go_lines) << "audit.jsonl";
@@ -853,6 +939,7 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
             expected_audit_lines += 1;
         }
     }
+    expected_audit_lines += 2; // the control request `folder -op release frel`: started + finished
     EXPECT_EQ(go_lines.size(), expected_audit_lines) << go_audit_tail;
 
     const std::string go_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(go.argv_audit()), go_argv_mark), go.root);
@@ -872,6 +959,149 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
     check_requests("f1", expected_requests_f1);
     check_requests("fpack", expected_requests_fpack);
     check_requests("fcap", 0);
+}
+
+TEST(AgentServer, ChannelLifecycleMatchesGoAfterPeriodicSyncAndReopen) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+    const std::string scripts = make_dir(dir("scripts"));
+    ASSERT_FALSE(scripts.empty());
+    write_fake_systemd(scripts);
+
+    Daemon go{dir("go"), workspaced, scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
+    const std::string go_commit = prepare_side(go.root, workspaced, scripts, 1);
+    ASSERT_FALSE(go_commit.empty());
+    ASSERT_EQ(prepare_side(cpp.root, workspaced, scripts, 1), go_commit);
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+
+    const std::size_t go_audit_mark = file_size_of(go.audit());
+    const std::size_t cpp_audit_mark = file_size_of(cpp.audit());
+    const std::size_t go_argv_mark = file_size_of(go.argv_audit());
+    const std::size_t cpp_argv_mark = file_size_of(cpp.argv_audit());
+    const std::string out_dir = make_dir(dir("out"));
+    ASSERT_FALSE(out_dir.empty());
+
+    const auto compare_results = [&](const char *name, const RunResult &go_result, const RunResult &cpp_result,
+                                     int expected_exit, bool expect_stdout) {
+        EXPECT_EQ(go_result.code, expected_exit) << name << " Go exit";
+        EXPECT_EQ(cpp_result.code, go_result.code) << name << " exit";
+        const std::string go_out = normalize_output(go_result.out, go.root);
+        const std::string cpp_out = normalize_output(cpp_result.out, cpp.root);
+        EXPECT_EQ(cpp_out, go_out) << name << " stdout";
+        const std::string go_err = normalize_output(go_result.err, go.root);
+        const std::string cpp_err = normalize_output(cpp_result.err, cpp.root);
+        EXPECT_EQ(cpp_err, go_err) << name << " stderr";
+        EXPECT_EQ(!go_out.empty(), expect_stdout) << name << " stdout presence";
+    };
+
+    // A folder added after the daemon started gets its channel at the next
+    // periodic sync (daemon.go:863, reap_interval_seconds=1 here).
+    write_record(go.root, "flate", static_cast<int64_t>(::geteuid()), false, 4096);
+    write_record(cpp.root, "flate", static_cast<int64_t>(::geteuid()), false, 4096);
+    const auto flate_sock_ready = [&] {
+        struct stat st {};
+        return ::lstat(go.agent_sock("flate").c_str(), &st) == 0 &&
+               ::lstat(cpp.agent_sock("flate").c_str(), &st) == 0;
+    };
+    ASSERT_TRUE(wait_until(flate_sock_ready, 10000ms))
+        << "periodic sync did not open flate: " << ws::test::read_file(go.root + "/daemon.log") << "\n"
+        << ws::test::read_file(cpp.root + "/daemon.log");
+    const RunResult go_flate =
+        run_client(workspace, {"agent", "status"}, go.root, scripts, go.agent_sock("flate"), out_dir, "go-flate");
+    const RunResult cpp_flate =
+        run_client(workspace, {"agent", "status"}, cpp.root, scripts, cpp.agent_sock("flate"), out_dir, "cpp-flate");
+    compare_results("flate-status", go_flate, cpp_flate, 0, true);
+
+    // A socket removed while the channel is open is recreated by the next
+    // sync (folder_agent.go:97-104).
+    struct stat go_before {};
+    struct stat cpp_before {};
+    ASSERT_EQ(::lstat(go.agent_sock("f1").c_str(), &go_before), 0);
+    ASSERT_EQ(::lstat(cpp.agent_sock("f1").c_str(), &cpp_before), 0);
+    ASSERT_EQ(::unlink(go.agent_sock("f1").c_str()), 0);
+    ASSERT_EQ(::unlink(cpp.agent_sock("f1").c_str()), 0);
+    const auto f1_reopened = [&] {
+        struct stat go_now {};
+        struct stat cpp_now {};
+        return ::lstat(go.agent_sock("f1").c_str(), &go_now) == 0 &&
+               ::lstat(cpp.agent_sock("f1").c_str(), &cpp_now) == 0 &&
+               go_now.st_ino != go_before.st_ino && cpp_now.st_ino != cpp_before.st_ino;
+    };
+    ASSERT_TRUE(wait_until(f1_reopened, 10000ms))
+        << "channel not reopened: " << ws::test::read_file(go.root + "/daemon.log") << "\n"
+        << ws::test::read_file(cpp.root + "/daemon.log");
+    const RunResult go_reopen =
+        run_client(workspace, {"agent", "status"}, go.root, scripts, go.agent_sock("f1"), out_dir, "go-reopen");
+    const RunResult cpp_reopen =
+        run_client(workspace, {"agent", "status"}, cpp.root, scripts, cpp.agent_sock("f1"), out_dir, "cpp-reopen");
+    compare_results("reopen-status", go_reopen, cpp_reopen, 0, true);
+
+    // A folder whose record is gone has its channel closed at the next sync.
+    ASSERT_EQ(::unlink((go.root + "/state/folders/flate.json").c_str()), 0);
+    ASSERT_EQ(::unlink((cpp.root + "/state/folders/flate.json").c_str()), 0);
+    const auto closed_logged = [&](const Daemon &daemon) {
+        const std::string audit = ws::test::read_file(daemon.audit());
+        return audit.find("\"msg\":\"agent channel closed: the folder is gone\"") != std::string::npos &&
+               audit.find("\"folder\":\"flate\"") != std::string::npos;
+    };
+    ASSERT_TRUE(wait_until([&] { return closed_logged(go) && closed_logged(cpp); }, 10000ms))
+        << "channel not closed: " << ws::test::read_file(go.root + "/daemon.log") << "\n"
+        << ws::test::read_file(cpp.root + "/daemon.log");
+    // The socket file is left behind (Go's SetUnlinkOnClose(false)); the
+    // connection is refused by both clients with the same text.
+    EXPECT_EQ(::access(go.agent_sock("flate").c_str(), F_OK), 0);
+    EXPECT_EQ(::access(cpp.agent_sock("flate").c_str(), F_OK), 0);
+    const RunResult go_closed =
+        run_client(workspace, {"agent", "status"}, go.root, scripts, go.agent_sock("flate"), out_dir, "go-closed");
+    const RunResult cpp_closed =
+        run_client(workspace, {"agent", "status"}, cpp.root, scripts, cpp.agent_sock("flate"), out_dir, "cpp-closed");
+    compare_results("closed-status", go_closed, cpp_closed, 1, false);
+
+    go.stop();
+    cpp.stop();
+
+    const std::string go_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(go.audit()), go_audit_mark), go.root);
+    const std::string cpp_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.audit()), cpp_audit_mark), cpp.root);
+    const std::vector<std::string> go_lifecycle = lifecycle_audit_lines(go_audit_tail);
+    const std::vector<std::string> cpp_lifecycle = lifecycle_audit_lines(cpp_audit_tail);
+    EXPECT_EQ(cpp_lifecycle, go_lifecycle) << "lifecycle audit";
+    EXPECT_EQ(go_lifecycle.size(), 3u) << go_audit_tail;
+    const std::vector<std::string> go_lines = agent_audit_lines(go_audit_tail);
+    const std::vector<std::string> cpp_lines = agent_audit_lines(cpp_audit_tail);
+    EXPECT_EQ(cpp_lines, go_lines) << "audit.jsonl";
+    EXPECT_EQ(go_lines.size(), 6u) << go_audit_tail;
+
+    const std::string go_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(go.argv_audit()), go_argv_mark), go.root);
+    const std::string cpp_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.argv_audit()), cpp_argv_mark), cpp.root);
+    EXPECT_EQ(cpp_argv_tail, go_argv_tail) << "audit-argv.jsonl";
+    EXPECT_FALSE(go_argv_tail.empty());
+
+    for (const char *folder : {"f1", "flate"}) {
+        const std::string go_requests =
+            normalize_output(ws::test::read_file(go.root + "/state/folders/" + folder + ".requests"), go.root);
+        const std::string cpp_requests =
+            normalize_output(ws::test::read_file(cpp.root + "/state/folders/" + folder + ".requests"), cpp.root);
+        EXPECT_EQ(cpp_requests, go_requests) << folder << ".requests";
+        EXPECT_EQ(static_cast<std::size_t>(std::count(go_requests.begin(), go_requests.end(), '\n')), 1u)
+            << folder << ": " << go_requests;
+    }
 }
 
 } // namespace

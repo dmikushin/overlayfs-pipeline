@@ -1097,9 +1097,33 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
     signal_group(pid, SIGKILL);
 }
 
+std::string request_option_value(const std::vector<std::string> &argv, std::string_view name) {
+    for (std::size_t i = 1; i < argv.size(); ++i) {
+        const std::string &arg = argv[i];
+        if (arg == "--") {
+            break;
+        }
+        if (arg.size() < 2 || arg[0] != '-') {
+            continue;
+        }
+        std::string bare = arg;
+        while (!bare.empty() && bare.front() == '-') {
+            bare.erase(bare.begin());
+        }
+        if (bare == name && i + 1 < argv.size()) {
+            return argv[i + 1];
+        }
+        if (bare.starts_with(std::string(name) + "=")) {
+            return bare.substr(name.size() + 1);
+        }
+    }
+    return {};
+}
+
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
                        const StartGate &start_gate, SnapshotReaper *reaper, AuditRecordSink *daemon_audit,
-                       const commands::EngineConfig *serving) {
+                       const commands::EngineConfig *serving,
+                       const std::function<void()> &sync_agent_channels) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -1478,6 +1502,14 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // on disk before a reader can observe the reply's effect (daemon.go:1338).
     if (sink != nullptr) {
         sink->request_flush();
+    }
+    // daemon.go:1388-1390: the folder's agent channel opens with a create and
+    // closes with a release, in this request's post-reply phase.
+    if (!read.request.argv.empty() && read.request.argv[0] == "folder" && code == 0) {
+        const std::string op = request_option_value(read.request.argv, "op");
+        if ((op == "create" || op == "release") && sync_agent_channels) {
+            sync_agent_channels();
+        }
     }
     // daemon.go triggers the shared reaper after the request process ends.
     if (reaper != nullptr) {
@@ -1876,7 +1908,29 @@ public:
 
     ~AgentChannels() { close_all(); }
 
+    void start_periodic() {
+        sync_thread_ = std::thread([this] {
+            std::unique_lock lock(sync_wait_mu_);
+            const auto period = std::chrono::seconds(std::max(1, config_.reap_interval_seconds));
+            while (!sync_stop_) {
+                if (sync_cv_.wait_for(lock, period, [this] { return sync_stop_; })) {
+                    break;
+                }
+                lock.unlock();
+                sync();
+                lock.lock();
+            }
+        });
+    }
+
     void sync() {
+        std::lock_guard sync_lock(sync_mu_);
+        {
+            std::lock_guard lock(mu_);
+            if (closing_) {
+                return;
+            }
+        }
         std::vector<std::string> ids;
         if (auto entries = ovl::sys::stdfs::read_dir(folder_state_dir(layout_)); entries) {
             std::sort(entries->begin(), entries->end(),
@@ -1975,6 +2029,15 @@ public:
     }
 
     void close_all() {
+        {
+            std::lock_guard lock(sync_wait_mu_);
+            sync_stop_ = true;
+        }
+        sync_cv_.notify_all();
+        if (sync_thread_.joinable()) {
+            sync_thread_.join();
+        }
+        std::lock_guard sync_lock(sync_mu_);
         std::vector<std::shared_ptr<AgentListener>> listeners;
         {
             std::lock_guard lock(mu_);
@@ -2901,6 +2964,11 @@ private:
     SnapshotReaper *reaper_;
     std::mutex mu_;
     bool closing_ = false;
+    std::mutex sync_mu_;
+    std::mutex sync_wait_mu_;
+    std::condition_variable sync_cv_;
+    bool sync_stop_ = false;
+    std::thread sync_thread_;
     std::map<std::string, std::shared_ptr<AgentListener>> open_;
     std::vector<std::shared_ptr<AgentListener>> all_listeners_;
     int active_workers_ = 0;
@@ -3766,6 +3834,7 @@ int serve(const ServerOptions &options) {
                         auto channels = std::make_shared<AgentChannels>(options, *serving_config, admission, sink,
                                                                         reaper.get());
                         channels->sync();
+                        channels->start_periodic();
                         std::lock_guard lock(agent_channels_mu);
                         agent_channels = std::move(channels);
                     }
@@ -4043,6 +4112,16 @@ int serve(const ServerOptions &options) {
     // which is before stop() closes the pipes the panic callback writes to and
     // before the session the pass records into is destroyed.
     int rc = 0;
+    const auto sync_agent_channels = [&]() {
+        std::shared_ptr<AgentChannels> channels;
+        {
+            std::lock_guard lock(agent_channels_mu);
+            channels = agent_channels;
+        }
+        if (channels) {
+            channels->sync();
+        }
+    };
     for (;;) {
         pollfd pfds[2] {};
         pfds[0].fd = listen_fd;
@@ -4154,7 +4233,8 @@ int serve(const ServerOptions &options) {
                 std::lock_guard lock(threads_mu);
                 threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
                     handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get(),
-                                      session.get(), serving_config ? &*serving_config : nullptr);
+                                      session.get(), serving_config ? &*serving_config : nullptr,
+                                      sync_agent_channels);
                     // Removed from the stop list before close, so stop() cannot
                     // shut down an fd number a new connection already holds.
                     {

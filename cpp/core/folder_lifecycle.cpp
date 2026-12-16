@@ -1934,6 +1934,7 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
         return std::unexpected(stopped.error());
     }
     const bool has_repo = record->git && !record->git->repo.empty();
+    std::string shadow;
     if (!record->lost && has_repo && folder_lost_reason(*record).empty()) {
         if (!world.take_shadow) {
             auto remounted = start_folder_mount(world.fuse_bin, mount_request_of(*record));
@@ -1954,10 +1955,18 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
             }
             return std::unexpected(fail(took.error().errno_value, text));
         }
+        if (record->git && record->git->shadow) {
+            shadow = record->git->shadow->commit;
+        }
     }
     if (auto removed = finish_remove(world, *record); !removed) {
         return std::unexpected(removed.error());
     }
+    folder_info_record(world, "folder released",
+                       {{"folder", std::string(id)},
+                        {"project", record->project},
+                        {"owner_uid", std::to_string(record->owner_uid)},
+                        {"shadow", shadow}});
     return "released " + std::string(id) + "\n";
 }
 

@@ -5935,6 +5935,10 @@ int dispatch_main(int argc, char **argv) {
                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
                     log_info(message, attrs, "WARN");
                 };
+                world.info_log = [](std::string_view message,
+                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                    log_info(message, attrs);
+                };
                 auto released = folder_release(world, caller, id->second);
                 if (!released) {
                     const IoError &error = released.error();
