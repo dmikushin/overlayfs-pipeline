@@ -1738,7 +1738,8 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
     // One PluginRun owns one server thread. Its stop bit is monotonic and the
-    // mutex serializes assignment and its sole join between starter/shutdown.
+    // mutex serializes assignment and its sole join between the starter and an
+    // attempt's readiness-failure path.
     struct PluginRun {
         std::atomic<bool> stop{false};
         std::atomic<bool> stopped{false};
@@ -1779,10 +1780,11 @@ int serve(const ServerOptions &options) {
             bool attempt_inflight = false;
             std::shared_ptr<AttemptState> attempt;
             std::thread attempt_thread;
-            // The starter exclusively owns the attempt it spawned. Its exit
-            // joins that attempt before the thread object is destroyed, except
-            // on the abandoned path, which _exit()s right after.
-            const auto stop_and_join_plugin = [&] {
+            // The starter exclusively owns the attempt it spawned. On the
+            // normal path it joins that attempt and its plugin thread before
+            // they are destroyed; only the abandoned path detaches them, and
+            // serve() _exit()s right after this starter returns.
+            const auto stop_plugin = [&](bool detach) {
                 std::shared_ptr<PluginRun> run;
                 {
                     std::lock_guard run_lock(plugin_run_mu);
@@ -1794,15 +1796,23 @@ int serve(const ServerOptions &options) {
                 // Never hold plugin_run_mu while joining: serve_plugin_on may
                 // need this state to report its stop and wake the starter.
                 if (run != nullptr && run->thread.joinable()) {
-                    run->thread.detach();
+                    if (detach) {
+                        run->thread.detach();
+                    } else {
+                        run->thread.join();
+                    }
                 }
             };
+            const auto stop_and_join_plugin = [&] { stop_plugin(false); };
             const auto cancel_and_join_attempt = [&] {
                 // A completed attempt is owned and joined by this starter.
                 stop_and_join_plugin();
                 if (attempt_thread.joinable()) {
                     attempt_thread.join();
                 }
+                // The attempt may have published its plugin after the first
+                // look; stop and join that one too, exactly once.
+                stop_and_join_plugin();
                 attempt_inflight = false;
                 attempt.reset();
             };
@@ -1811,7 +1821,7 @@ int serve(const ServerOptions &options) {
                 // goroutine is blocked in the kernel. serve() _exit()s right
                 // after this starter returns, so no state is destroyed while
                 // the detached threads still execute.
-                stop_and_join_plugin();
+                stop_plugin(true);
                 if (attempt_thread.joinable()) {
                     attempt_thread.detach();
                 }
@@ -1912,11 +1922,20 @@ int serve(const ServerOptions &options) {
                                     });
                                     auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
                                     if (!ready) {
-                                        run->stop.store(true);
-                                        run->thread.join();
+                                        bool owns_thread = false;
                                         {
                                             std::lock_guard lock(plugin_run_mu);
-                                            plugin_run.reset();
+                                            run->stop.store(true);
+                                            // The mutex serializes the sole join:
+                                            // if the starter already took the
+                                            // run, it joins or detaches it.
+                                            if (plugin_run == run) {
+                                                plugin_run.reset();
+                                                owns_thread = true;
+                                            }
+                                        }
+                                        if (owns_thread && run->thread.joinable()) {
+                                            run->thread.join();
                                         }
                                         if (run->stopped.load()) {
                                             std::lock_guard lock(plugin_failure_mu);
@@ -2474,8 +2493,9 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     start_stop.store(true);
-    // The starter owns its active attempt and PluginRun. Wake its poll even
-    // when serve() reached shutdown through an error rather than SIGTERM.
+    // The starter owns its active attempt and PluginRun and joins both on the
+    // normal path. Wake its poll even when serve() reached shutdown through an
+    // error rather than SIGTERM.
     const char starter_cancel = 1;
     const ssize_t starter_woke = ::write(starter_stop[1], &starter_cancel, 1);
     (void)starter_woke;
