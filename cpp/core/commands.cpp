@@ -3388,6 +3388,29 @@ int command_usage_error(std::string_view command, std::string_view message) {
 }
 
 std::optional<std::pair<std::uint64_t, uid_t>> folder_proc_identity(pid_t pid) {
+    // folderHostProcs gives a request child the host namespace's observed
+    // identity. A direct operator invocation has no table and reads /proc.
+    const std::string host_procs = sysx::get_env("BUILD_SNAPSHOTTER_HOST_PROCS");
+    if (!host_procs.empty()) {
+        std::size_t begin = 0;
+        while (begin <= host_procs.size()) {
+            const std::size_t end = host_procs.find(',', begin);
+            const std::string entry = host_procs.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+            std::istringstream fields(entry);
+            std::string pid_text;
+            std::string start_text;
+            std::string uid_text;
+            if (std::getline(fields, pid_text, ':') && std::getline(fields, start_text, ':') && std::getline(fields, uid_text, ':')) {
+                try {
+                    if (std::stoll(pid_text) == pid) return std::pair{std::stoull(start_text), static_cast<uid_t>(std::stoul(uid_text))};
+                } catch (const std::exception &) {
+                }
+            }
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+        return std::nullopt;
+    }
     std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
     std::ifstream status("/proc/" + std::to_string(pid) + "/status");
     if (!stat || !status) return std::nullopt;
@@ -3411,6 +3434,25 @@ std::optional<std::pair<std::uint64_t, uid_t>> folder_proc_identity(pid_t pid) {
     return std::nullopt;
 }
 
+std::optional<pid_t> folder_pid(const RequestFlagSet &flags) {
+    const auto it = flags.values.find("pid");
+    if (it == flags.values.end() || it->second.empty()) return std::nullopt;
+    pid_t value = 0;
+    const auto parsed = std::from_chars(it->second.data(), it->second.data() + it->second.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != it->second.data() + it->second.size() || value <= 0) return std::nullopt;
+    return value;
+}
+
+int folder_caller() {
+    // daemon.go caller(): PEER_UID has meaning only together with PEER_PID.
+    const std::string peer_pid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_PID");
+    if (peer_pid.empty()) return static_cast<int>(::geteuid());
+    const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
+    int uid = 0;
+    const auto parsed = std::from_chars(peer_uid.data(), peer_uid.data() + peer_uid.size(), uid);
+    return parsed.ec == std::errc{} && parsed.ptr == peer_uid.data() + peer_uid.size() ? uid : 0;
+}
+
 std::string folder_lease_holder(const FolderLease &lease) {
     return "pid " + std::to_string(lease.pid) + " (uid " + std::to_string(lease.uid) + ", label \"" + lease.label +
            "\", leased " + lease.at + ")";
@@ -3419,14 +3461,12 @@ std::string folder_lease_holder(const FolderLease &lease) {
 std::string folder_now_rfc3339() {
     const auto now = std::chrono::system_clock::now();
     const auto seconds = std::chrono::floor<std::chrono::seconds>(now);
-    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(now - seconds).count();
     std::time_t value = std::chrono::system_clock::to_time_t(seconds);
     std::tm utc {};
     gmtime_r(&value, &utc);
     char text[32];
     std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%S", &utc);
-    return std::string(text) + "." + (milliseconds < 100 ? "0" : "") + (milliseconds < 10 ? "0" : "") +
-           std::to_string(milliseconds) + "Z";
+    return std::string(text) + "Z";
 }
 
 /// parse_flags implements flag.RequestFlagSet.Parse with ContinueOnError for the
@@ -4083,6 +4123,30 @@ int request_main(int argc, char **argv) {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    // folderCommand performs its syntax and admission boundary before loading
+    // config or setting up its audit logger.
+    if (command == "folder" && early_flags.error.empty()) {
+        const auto pid = early_flags.values.find("pid");
+        if (pid != early_flags.values.end()) {
+            int parsed = 0;
+            const auto result = std::from_chars(pid->second.data(), pid->second.data() + pid->second.size(), parsed);
+            if (result.ec != std::errc{} || result.ptr != pid->second.data() + pid->second.size()) {
+                early_flags.error = "invalid value " + control::go_quote(pid->second) + " for flag -pid: parse error";
+            }
+        }
+        const auto op = early_flags.values.find("op");
+        const bool valid_op = op != early_flags.values.end() &&
+            (op->second == "ls" || op->second == "status" || op->second == "lease" || op->second == "unlease" ||
+             op->second == "create" || op->second == "release" || op->second == "rechain" || op->second == "undelete" ||
+             (sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() && (op->second == "recover" || op->second == "shadow" || op->second == "tick")));
+        const bool id_required = op != early_flags.values.end() &&
+            (op->second == "status" || op->second == "lease" || op->second == "unlease" || op->second == "undelete");
+        if (early_flags.error.empty() && (!valid_op || (op->second != "undelete" && !early_flags.positional.empty()))) {
+            early_flags.error = "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]";
+        } else if (early_flags.error.empty() && id_required && (!early_flags.values.contains("id") || early_flags.values.at("id").empty())) {
+            early_flags.error = "folder -op " + op->second + " needs -id";
+        }
+    }
     if (!early_usage.empty() && early_flags.help) {
         write_fd(STDERR_FILENO, early_usage);
         return 0;
@@ -4167,20 +4231,21 @@ int request_main(int argc, char **argv) {
     } else if (command == "project") {
         return run_project(args);
     } else if (command == "folder") {
-        const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
+        RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
         if (!folder.error.empty() || (op != folder.values.end() && op->second != "undelete" && !folder.positional.empty()) || op == folder.values.end() ||
-            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create" && op->second != "release" && op->second != "recover" && op->second != "undelete" && op->second != "rechain")) {
+            (op->second != "ls" && op->second != "status" && op->second != "lease" && op->second != "unlease" && op->second != "create" && op->second != "release" && op->second != "recover" && op->second != "shadow" && op->second != "tick" && op->second != "undelete" && op->second != "rechain")) {
             code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
         } else {
+            // Go passes an omitted -id as the empty string to release/rechain,
+            // which then reports `folder  does not exist`; it is not a crash.
+            if (!folder.values.contains("id")) folder.values.emplace("id", "");
             const auto id = folder.values.find("id");
             if ((op->second == "status" || op->second == "lease" || op->second == "unlease" || op->second == "undelete") &&
                 (id == folder.values.end() || id->second.empty())) {
                 code = command_usage_error("folder", "folder -op " + op->second + " needs -id");
-            } else if (op->second == "lease" &&
-                       (folder.values.find("pid") == folder.values.end() || folder.values.at("pid").empty() ||
-                        std::strtol(folder.values.at("pid").c_str(), nullptr, 10) <= 0)) {
-                code = command_usage_error("folder", "folder lease " + id->second + " needs -pid");
+            } else if (op->second == "lease" && !folder_pid(folder).has_value()) {
+                code = command_usage_error("folder", "folder lease " + (id == folder.values.end() ? "" : id->second) + " needs -pid");
             } else if (op->second == "create") {
                 const auto project = folder.values.find("project");
                 if (project == folder.values.end() || project->second.empty() || id == folder.values.end() || id->second.empty()) {
@@ -4207,26 +4272,45 @@ int request_main(int argc, char **argv) {
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
                     else if (!record) code = fail_with("folder: " + record.error().text);
                     else {
-                        const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
-                            std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
+                        const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
                             code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else {
-                            const pid_t holder = std::strtol(folder.values.at("pid").c_str(), nullptr, 10);
+                            const pid_t holder = *folder_pid(folder);
                             auto identity = folder_proc_identity(holder);
                             if (!identity) code = command_usage_error("folder", "folder lease " + id->second + " refused: holder pid " + std::to_string(holder) + " does not exist");
                             else if (caller != static_cast<int>(::geteuid()) && identity->second != static_cast<uid_t>(caller)) {
                                 code = command_usage_error("folder", "folder lease " + id->second + " refused: holder pid " + std::to_string(holder) + " belongs to uid " + std::to_string(identity->second) + ", not to the caller (uid " + std::to_string(caller) + ")");
                             } else {
-                                record->lease = FolderLease{holder, static_cast<int64_t>(identity->first), static_cast<int64_t>(identity->second), folder.values.contains("label") ? folder.values.at("label") : "", folder_now_rfc3339(), std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()};
-                                auto saved = save_folder(layout, *record);
-                                if (!saved) code = fail_with("folder: " + saved.error().text);
-                                else {
-                                    log_info("folder leased", {{"folder", id->second}, {"holder_pid", std::to_string(holder)},
-                                                               {"holder_uid", std::to_string(identity->second)},
-                                                               {"label", record->lease->label}});
-                                    write_fd(STDOUT_FILENO, "leased " + id->second + " by " + folder_lease_holder(*record->lease) + "\n");
-                                    code = 0;
+                                const int64_t renewed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                                LifecycleWorld lease_world;
+                                lease_world.layout = layout;
+                                lease_world.lease_idle_seconds = 300;
+                                const std::string live = record->lease ? live_lease_holder(lease_world, *record) : "";
+                                if (!live.empty() && (record->lease->pid != holder || record->lease->start != static_cast<int64_t>(identity->first))) {
+                                    code = command_usage_error("folder", "folder lease " + id->second + " refused: it is leased by " + folder_lease_holder(*record->lease));
+                                } else {
+                                    const bool renewing = !live.empty();
+                                    if (renewing) {
+                                        record->lease->renewed = renewed;
+                                        if (folder.values.contains("label") && !folder.values.at("label").empty()) record->lease->label = folder.values.at("label");
+                                    } else {
+                                        if (record->lease) {
+                                            log_info("folder lease: previous lease is free", {{"folder", id->second},
+                                                                                               {"holder_pid", std::to_string(record->lease->pid)},
+                                                                                               {"reason", "previous holder is no longer live"}});
+                                        }
+                                        record->lease = FolderLease{holder, static_cast<int64_t>(identity->first), static_cast<int64_t>(identity->second), folder.values.contains("label") ? folder.values.at("label") : "", folder_now_rfc3339(), renewed};
+                                        log_info("folder leased", {{"folder", id->second}, {"holder_pid", std::to_string(holder)},
+                                                                   {"holder_uid", std::to_string(identity->second)},
+                                                                   {"label", record->lease->label}});
+                                    }
+                                    auto saved = save_folder(layout, *record);
+                                    if (!saved) code = fail_with("folder: " + saved.error().text);
+                                    else {
+                                        write_fd(STDOUT_FILENO, "leased " + id->second + " by " + folder_lease_holder(*record->lease) + "\n");
+                                        code = 0;
+                                    }
                                 }
                             }
                         }
@@ -4241,8 +4325,7 @@ int request_main(int argc, char **argv) {
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
                     else if (!record) code = fail_with("folder: " + record.error().text);
                     else {
-                        const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
-                            std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
+                        const int caller = folder_caller();
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
                             code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else code = fail_with("folder rechain not implemented");
@@ -4261,25 +4344,25 @@ int request_main(int argc, char **argv) {
                         if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
                         else if (!record) code = fail_with("folder: " + record.error().text);
                         else {
-                            const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
-                                std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
+                            const int caller = folder_caller();
                             if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
                                 code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                             } else code = fail_with("folder undelete not implemented");
                         }
                     }
                 }
-            } else if (op->second == "recover") {
+            } else if (op->second == "recover" || op->second == "shadow" || op->second == "tick") {
                 if (!sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty()) {
                     code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
+                } else if (op->second != "recover") {
+                    code = fail_with("folder " + op->second + " not implemented");
                 } else {
                     // With no journals, Go's service-only recovery succeeds without requiring systemd or FUSE.
                     code = 0;
                 }
             } else if (op->second == "release") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-                const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
-                    std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
+                const int caller = folder_caller();
                 LifecycleWorld world;
                 world.layout = layout;
                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
@@ -4298,9 +4381,8 @@ int request_main(int argc, char **argv) {
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
                     else if (!record) code = fail_with("folder: " + record.error().text);
                     else {
-                        const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
-                            std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
-                        const pid_t holder = folder.values.contains("pid") ? std::strtol(folder.values.at("pid").c_str(), nullptr, 10) : 0;
+                        const int caller = folder_caller();
+                        const pid_t holder = folder_pid(folder).value_or(0);
                         if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
                             code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
                         } else if (!record->lease) {
