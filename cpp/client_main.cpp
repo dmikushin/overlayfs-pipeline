@@ -19,6 +19,8 @@
 #include "core/workspace_cache.hpp"
 #include "core/workspace_record.hpp"
 
+#include <yaml.h>
+
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -2273,6 +2275,727 @@ int workspace_agent_command(const std::vector<std::string> &args) {
     return outcome.exit_code;
 }
 
+// ------------------------------------------------------------------ workspace up --name
+//
+// The container form of `workspace up` (internal/engine/workspace_up.go:308-404):
+// the container file, its native document check, the record and the folders it
+// reserves. The unit start and the bridge handshake are Part 2 of
+// tests/WSCLIUP-PLAN.md.
+
+struct ContainerValue {
+    enum class Kind { Scalar, Sequence, Mapping };
+    Kind kind = Kind::Scalar;
+    std::string text;
+    std::vector<ContainerValue> items;
+    std::vector<std::pair<std::string, ContainerValue>> members;
+};
+
+const ContainerValue *container_member(const ContainerValue &object, std::string_view key) {
+    for (const auto &member : object.members) {
+        if (member.first == key) {
+            return &member.second;
+        }
+    }
+    return nullptr;
+}
+
+// yaml.v3's parser failure text: the scanner/parser problem with the 1-based
+// line Go reports (the mapping project_yaml.cpp:318-336 uses for project
+// files, without its "project file: " prefix).
+std::string container_yaml_error(const yaml_parser_t &parser) {
+    int line = 0;
+    if (parser.context_mark.line != 0) {
+        line = static_cast<int>(parser.context_mark.line);
+        if (parser.error == YAML_SCANNER_ERROR) {
+            ++line;
+        }
+    } else if (parser.problem_mark.line != 0) {
+        line = static_cast<int>(parser.problem_mark.line);
+        if (parser.error == YAML_SCANNER_ERROR) {
+            ++line;
+        }
+    }
+    const char *problem = parser.problem != nullptr ? parser.problem : "unknown problem parsing YAML content";
+    if (line != 0) {
+        return "yaml: line " + std::to_string(line) + ": " + problem;
+    }
+    return std::string("yaml: ") + problem;
+}
+
+struct YamlEventHolder {
+    yaml_event_t event{};
+    bool valid = false;
+    bool parse_failed = false;
+    ~YamlEventHolder() {
+        if (valid) {
+            yaml_event_delete(&event);
+        }
+    }
+    bool next(yaml_parser_t &parser) {
+        if (valid) {
+            yaml_event_delete(&event);
+            valid = false;
+        }
+        event = yaml_event_t{};
+        parse_failed = false;
+        if (!yaml_parser_parse(&parser, &event)) {
+            parse_failed = true;
+            return false;
+        }
+        valid = true;
+        return true;
+    }
+};
+
+// workspaceYAMLValue (workspace_up.go:172-208): every scalar is its text, a
+// sequence an array, a mapping an object; anchors, aliases and explicit tags
+// are refused (libyaml's event API keeps them visible where the document API
+// resolves them away), as are non-scalar and repeated mapping keys.
+bool container_node(yaml_parser_t &parser, YamlEventHolder &ev, ContainerValue &out, std::string &error) {
+    constexpr std::string_view kRefused = "YAML aliases, anchors and explicit tags are not supported";
+    switch (ev.event.type) {
+    case YAML_ALIAS_EVENT:
+        error = std::string(kRefused);
+        return false;
+    case YAML_SCALAR_EVENT: {
+        const yaml_event_t &event = ev.event;
+        if ((event.data.scalar.anchor != nullptr && *event.data.scalar.anchor != 0) || event.data.scalar.tag != nullptr) {
+            error = std::string(kRefused);
+            return false;
+        }
+        out.kind = ContainerValue::Kind::Scalar;
+        out.text.assign(reinterpret_cast<const char *>(event.data.scalar.value), event.data.scalar.length);
+        return true;
+    }
+    case YAML_SEQUENCE_START_EVENT: {
+        const yaml_event_t &event = ev.event;
+        if ((event.data.sequence_start.anchor != nullptr && *event.data.sequence_start.anchor != 0) ||
+            event.data.sequence_start.tag != nullptr) {
+            error = std::string(kRefused);
+            return false;
+        }
+        out.kind = ContainerValue::Kind::Sequence;
+        for (;;) {
+            if (!ev.next(parser)) {
+                return false;
+            }
+            if (ev.event.type == YAML_SEQUENCE_END_EVENT) {
+                return true;
+            }
+            ContainerValue child;
+            if (!container_node(parser, ev, child, error)) {
+                return false;
+            }
+            out.items.push_back(std::move(child));
+        }
+    }
+    case YAML_MAPPING_START_EVENT: {
+        const yaml_event_t &event = ev.event;
+        if ((event.data.mapping_start.anchor != nullptr && *event.data.mapping_start.anchor != 0) ||
+            event.data.mapping_start.tag != nullptr) {
+            error = std::string(kRefused);
+            return false;
+        }
+        out.kind = ContainerValue::Kind::Mapping;
+        for (;;) {
+            if (!ev.next(parser)) {
+                return false;
+            }
+            if (ev.event.type == YAML_MAPPING_END_EVENT) {
+                return true;
+            }
+            std::string key;
+            if (ev.event.type == YAML_SCALAR_EVENT) {
+                key.assign(reinterpret_cast<const char *>(ev.event.data.scalar.value), ev.event.data.scalar.length);
+            } else if (ev.event.type == YAML_ALIAS_EVENT) {
+                key.assign(reinterpret_cast<const char *>(ev.event.data.alias.anchor));
+            }
+            bool duplicate = false;
+            for (const auto &member : out.members) {
+                if (member.first == key) {
+                    duplicate = true;
+                }
+            }
+            if (ev.event.type != YAML_SCALAR_EVENT || duplicate) {
+                error = "invalid or duplicate mapping key " + ws::go_quote(key);
+                return false;
+            }
+            if (!ev.next(parser)) {
+                return false;
+            }
+            ContainerValue value;
+            if (!container_node(parser, ev, value, error)) {
+                return false;
+            }
+            out.members.emplace_back(std::move(key), std::move(value));
+        }
+    }
+    default:
+        error = "configuration must be a mapping";
+        return false;
+    }
+}
+
+// Go's json.Marshal of workspaceYAMLValue's map[string]any: object keys sorted
+// at every level, strings HTML-escaped (ws::json::Value::dump).
+ws::json::Value container_json_value(const ContainerValue &value) {
+    switch (value.kind) {
+    case ContainerValue::Kind::Scalar:
+        return ws::json::Value::string(value.text);
+    case ContainerValue::Kind::Sequence: {
+        std::vector<ws::json::Value> items;
+        items.reserve(value.items.size());
+        for (const ContainerValue &item : value.items) {
+            items.push_back(container_json_value(item));
+        }
+        return ws::json::Value::array(std::move(items));
+    }
+    case ContainerValue::Kind::Mapping: {
+        std::vector<std::pair<std::string, ws::json::Value>> members;
+        members.reserve(value.members.size());
+        for (const auto &member : value.members) {
+            members.emplace_back(member.first, container_json_value(member.second));
+        }
+        std::sort(members.begin(), members.end(),
+                  [](const auto &left, const auto &right) { return left.first < right.first; });
+        return ws::json::Value::object(std::move(members));
+    }
+    }
+    return ws::json::Value::null();
+}
+
+struct MountsResult {
+    bool ok = true;
+    std::string error;
+    std::vector<std::pair<std::string, std::string>> entries;
+};
+
+// workspaceMounts (workspace_up.go:215-256). KIND is Go's singular word
+// ("git", "overlay", "cache"); TARGETS is shared by every list.
+MountsResult workspace_mounts(const std::string &kind, bool (*name_ok_fn)(std::string_view),
+                              const ContainerValue *value, std::vector<std::string> &targets,
+                              const std::string &file) {
+    MountsResult result;
+    if (value == nullptr) {
+        return result;
+    }
+    const auto fail = [&](std::string text) {
+        result.ok = false;
+        result.error = "workspace: " + file + ": " + std::move(text);
+        return result;
+    };
+    if (value->kind != ContainerValue::Kind::Sequence) {
+        return fail(kind + "s must be a list");
+    }
+    for (const ContainerValue &element : value->items) {
+        if (element.kind != ContainerValue::Kind::Mapping || element.members.size() != 2) {
+            return fail("each " + kind + " has exactly name and target");
+        }
+        const ContainerValue *name_value = container_member(element, "name");
+        const ContainerValue *target_value = container_member(element, "target");
+        if (name_value == nullptr || target_value == nullptr || name_value->kind != ContainerValue::Kind::Scalar ||
+            target_value->kind != ContainerValue::Kind::Scalar) {
+            return fail("each " + kind + " has exactly name and target");
+        }
+        const std::string &name = name_value->text;
+        const std::string &target = target_value->text;
+        bool repeated = false;
+        for (const auto &prev : result.entries) {
+            if (prev.first == name) {
+                repeated = true;
+            }
+        }
+        if (!name_ok_fn(name) || repeated) {
+            return fail("invalid or repeated " + kind + " name " + ws::go_quote(name));
+        }
+        const bool canonical = !target.empty() && target.front() == '/' && !target.starts_with("//") &&
+                               target != "/" && ws::clean_path(target) == target &&
+                               target.find('\0') == std::string::npos;
+        if (!canonical) {
+            return fail(kind + " " + name + ": target must be a canonical absolute path other than /");
+        }
+        for (const std::string &other : targets) {
+            if (other == target || target.starts_with(other + "/") || other.starts_with(target + "/")) {
+                return fail(kind + " " + name + ": overlapping mount target " + ws::go_quote(target));
+            }
+        }
+        targets.push_back(target);
+        result.entries.emplace_back(name, target);
+    }
+    return result;
+}
+
+bool workspace_container_git_name_ok(std::string_view name) {
+    return name_ok(name, 64); // projectName (project.go:56-58)
+}
+
+bool workspace_container_cache_name_ok(std::string_view name) {
+    return name_ok(name, 48); // workspaceName (workspace.go:30)
+}
+
+struct ContainerLoad {
+    std::string native;
+    std::vector<ws::WorkspaceAttachment> attachments;
+    std::vector<ws::WorkspaceCache> caches;
+    std::string error;
+};
+
+// loadWorkspaceContainer (workspace_up.go:113-166).
+ContainerLoad load_workspace_container(const std::string &file) {
+    ContainerLoad out;
+    auto bytes = ovl::sys::stdfs::read(file);
+    if (!bytes) {
+        const int err = bytes.error();
+        out.error = "workspace: cannot read container YAML " + file + ": " +
+                    ws::go_path_error(err == EISDIR ? "read" : "open", file, err);
+        return out;
+    }
+    const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+    yaml_parser_t parser;
+    if (yaml_parser_initialize(&parser) == 0) {
+        out.error = "workspace: cannot read container YAML " + file + ": yaml: parser initialization failed";
+        return out;
+    }
+    struct ParserGuard {
+        yaml_parser_t *parser;
+        ~ParserGuard() { yaml_parser_delete(parser); }
+    } guard{&parser};
+    yaml_parser_set_input_string(&parser, reinterpret_cast<const unsigned char *>(data.data()), data.size());
+    YamlEventHolder ev;
+    const auto yaml_parse_error = [&]() -> std::string {
+        return "workspace: cannot read container YAML " + file + ": " + container_yaml_error(parser);
+    };
+    if (!ev.next(parser) || ev.event.type != YAML_STREAM_START_EVENT) {
+        out.error = yaml_parse_error();
+        return out;
+    }
+    if (!ev.next(parser)) {
+        out.error = yaml_parse_error();
+        return out;
+    }
+    if (ev.event.type == YAML_STREAM_END_EVENT) {
+        out.error = "workspace: " + file + ": container YAML must be a mapping";
+        return out;
+    }
+    if (ev.event.type != YAML_DOCUMENT_START_EVENT) {
+        out.error = yaml_parse_error();
+        return out;
+    }
+    if (!ev.next(parser)) {
+        out.error = yaml_parse_error();
+        return out;
+    }
+    if (ev.event.type == YAML_DOCUMENT_END_EVENT) {
+        out.error = "workspace: " + file + ": container YAML must be a mapping";
+        return out;
+    }
+    ContainerValue root;
+    std::string value_error;
+    if (!container_node(parser, ev, root, value_error)) {
+        out.error = ev.parse_failed ? yaml_parse_error() : "workspace: " + file + ": " + value_error;
+        return out;
+    }
+    if (!ev.next(parser)) {
+        out.error = yaml_parse_error();
+        return out;
+    }
+    if (ev.event.type != YAML_DOCUMENT_END_EVENT) {
+        out.error = parser.problem != nullptr ? yaml_parse_error()
+                                              : "workspace: cannot read container YAML " + file +
+                                                    ": yaml: did not find expected <document start>";
+        return out;
+    }
+    if (root.kind != ContainerValue::Kind::Mapping) {
+        out.error = "workspace: " + file + ": container YAML must be a mapping";
+        return out;
+    }
+    if (container_member(root, "volumes") != nullptr) {
+        out.error = "workspace: " + file + ": unknown key volumes; use gits";
+        return out;
+    }
+    std::vector<std::string> targets;
+    const MountsResult gits =
+        workspace_mounts("git", workspace_container_git_name_ok, container_member(root, "gits"), targets, file);
+    if (!gits.ok) {
+        out.error = gits.error;
+        return out;
+    }
+    const MountsResult overlays =
+        workspace_mounts("overlay", workspace_container_git_name_ok, container_member(root, "overlays"), targets, file);
+    if (!overlays.ok) {
+        out.error = overlays.error;
+        return out;
+    }
+    const MountsResult caches =
+        workspace_mounts("cache", workspace_container_cache_name_ok, container_member(root, "caches"), targets, file);
+    if (!caches.ok) {
+        out.error = caches.error;
+        return out;
+    }
+    for (const auto &[name, target] : gits.entries) {
+        out.attachments.push_back(ws::WorkspaceAttachment{std::string(ws::kAttachmentGit), name, target, {}});
+    }
+    for (const auto &[name, target] : overlays.entries) {
+        out.attachments.push_back(ws::WorkspaceAttachment{std::string(ws::kAttachmentOverlay), name, target, {}});
+    }
+    for (const auto &[name, target] : caches.entries) {
+        out.caches.push_back(ws::WorkspaceCache{name, target, {}});
+    }
+    std::vector<std::pair<std::string, ws::json::Value>> native;
+    for (const auto &member : root.members) {
+        if (member.first == "gits" || member.first == "overlays" || member.first == "caches") {
+            continue;
+        }
+        native.emplace_back(member.first, container_json_value(member.second));
+    }
+    std::sort(native.begin(), native.end(), [](const auto &left, const auto &right) { return left.first < right.first; });
+    out.native = ws::json::Value::object(std::move(native)).dump();
+    return out;
+}
+
+// workspaceBwrapBin (workspace_up.go:59-83): the flag, then $BWRAP_BIN, then
+// bin/bwrap beside this executable when it is an executable file, else bwrap.
+std::string workspace_bwrap_bin(const std::string &flag_value) {
+    if (!flag_value.empty()) {
+        return flag_value;
+    }
+    const std::string env = ws::sysx::get_env("BWRAP_BIN");
+    if (!env.empty()) {
+        return env;
+    }
+    std::string self;
+    std::vector<char> buffer(256);
+    for (;;) {
+        const ssize_t n = ::readlink("/proc/self/exe", buffer.data(), buffer.size());
+        if (n < 0) {
+            break;
+        }
+        if (static_cast<std::size_t>(n) < buffer.size()) {
+            self.assign(buffer.data(), static_cast<std::size_t>(n));
+            break;
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+    if (!self.empty()) {
+        const std::size_t slash = self.find_last_of('/');
+        std::string dir;
+        if (slash == std::string::npos) {
+            dir = ".";
+        } else if (slash == 0) {
+            dir = "/";
+        } else {
+            dir = self.substr(0, slash);
+        }
+        const std::string bin = ws::join_path(ws::join_path(dir, "bin"), "bwrap");
+        struct stat st {};
+        if (::stat(bin.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && (st.st_mode & 0111) != 0) {
+            return bin;
+        }
+    }
+    return "bwrap";
+}
+
+struct ExecResult {
+    std::string out;
+    int code = -1;
+    std::string error;
+};
+
+// Go's exec start failure text (os/exec): a bare name LookPath cannot find is
+// exec.Error; anything execve refuses is the PathError with op fork/exec.
+std::string go_exec_start_error(const std::string &program, int err) {
+    if (err == ENOENT && program.find('/') == std::string::npos) {
+        return "exec: " + ws::go_quote(program) + ": executable file not found in $PATH";
+    }
+    if (err == EACCES && program.find('/') == std::string::npos) {
+        return "exec: " + ws::go_quote(program) + ": permission denied";
+    }
+    return "fork/exec " + program + ": " + ws::go_errno_text(err);
+}
+
+// workspaceExec (workspace_up.go:295-306): ARGV in its own session with
+// combined stdout/stderr and its exit status; error only when it could not be
+// started at all.
+ExecResult workspace_exec(const std::string &program, const std::vector<std::string> &args) {
+    ExecResult result;
+    auto spawned = ws::sysx::spawn_piped_session(program, args, {}, "", true);
+    if (!spawned) {
+        result.error = go_exec_start_error(program, spawned.error());
+        return result;
+    }
+    ovl::sys::Spawned child = std::move(*spawned);
+    child.stdin_write.reset();
+    result.out = read_fd_all(child.stdout_read.as_raw_fd());
+    child.stdout_read.reset();
+    const auto waited = ovl::sys::wait(child.pid);
+    result.code = waited ? *waited : -1;
+    return result;
+}
+
+struct WorkspaceLock {
+    int fd = -1;
+    ~WorkspaceLock() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+};
+
+// lockWorkspace (workspace.go:213-227): the container's flock on
+// <state>/NAME.lock, refused when another up/down holds it.
+std::optional<Failure> lock_workspace(const std::string &name, const std::string &state_dir, WorkspaceLock &lock) {
+    const std::string lock_path = ws::join_path(state_dir, name + ".lock");
+    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        const int err = errno;
+        return Failure{ws::go_path_error("open", lock_path, err), 1};
+    }
+    lock.fd = fd;
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        return Failure{"workspace: container " + name + ": another workspace up/down holds its lock", 1};
+    }
+    return std::nullopt;
+}
+
+// workspaceFolderID (workspace.go:234-237).
+std::string workspace_folder_id(int uid, const std::string &name, const std::string &git) {
+    const std::string input = std::to_string(uid) + std::string(1, '\0') + name + std::string(1, '\0') + git;
+    ws::Sha256 digest;
+    ws::sha256_update(digest, reinterpret_cast<const uint8_t *>(input.data()), input.size());
+    return "w" + ws::sha256_hex(digest).substr(0, 20);
+}
+
+// controlPath (daemon.go:1539-1544): the recorded control socket; unlike
+// dialControl it has no test-build refusal of the default.
+std::string workspace_control_path() {
+    const std::string env = ws::sysx::get_env(ws::control::kControlEnv);
+    if (!env.empty()) {
+        return env;
+    }
+    return std::string(ws::control::kLiveSocket);
+}
+
+std::string io_error_text(const ws::IoError &error) {
+    return error.text.empty() ? error.to_string() : error.text;
+}
+
+// workspaceCheckNative (workspace_up.go:262-285): `bwrap --check FILE` on the
+// native document before anything is reserved.
+std::optional<Failure> workspace_check_native(const std::string &bwrap_bin, const std::string &native,
+                                              const std::string &name) {
+    std::string mkdir_error;
+    const std::string dir = workspace_runtime_dir(&mkdir_error);
+    if (!mkdir_error.empty()) {
+        return Failure{mkdir_error, 1};
+    }
+    const std::string pattern = ws::join_path(dir, "check-" + name + "-XXXXXX.yml");
+    std::vector<char> template_text(pattern.begin(), pattern.end());
+    template_text.push_back('\0');
+    const int fd = ::mkstemps(template_text.data(), 4);
+    if (fd < 0) {
+        const int err = errno;
+        return Failure{ws::go_path_error("open", ws::join_path(dir, "check-" + name + "-*.yml"), err), 1};
+    }
+    const std::string path(template_text.data());
+    const std::string body = native + "\n";
+    ssize_t wrote = 0;
+    while (static_cast<std::size_t>(wrote) < body.size()) {
+        const ssize_t n = ::write(fd, body.data() + wrote, body.size() - static_cast<std::size_t>(wrote));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        wrote += n;
+    }
+    const int write_err = static_cast<std::size_t>(wrote) == body.size() ? 0 : errno;
+    const int close_err = ::close(fd);
+    struct Remover {
+        std::string path;
+        ~Remover() { ::unlink(path.c_str()); }
+    } remover{path};
+    if (write_err != 0) {
+        return Failure{ws::go_path_error("write", path, write_err), 1};
+    }
+    (void)close_err;
+    const ExecResult run = workspace_exec(bwrap_bin, {"--check", path});
+    if (!run.error.empty()) {
+        return Failure{"workspace: container " + name + ": the native configuration could not be checked with " +
+                           bwrap_bin + ": " + run.error,
+                       1};
+    }
+    if (run.code != 0) {
+        return Failure{"workspace: container " + name + ": the native configuration is refused: " +
+                           ws::trim_space(run.out),
+                       1};
+    }
+    return std::nullopt;
+}
+
+struct UpAttempt {
+    std::vector<std::string> created;
+    std::vector<std::string> leased;
+    bool started = false;
+};
+
+// workspaceUnwind (workspace_up.go:535-558), Part 1 subset: the folders this
+// attempt created are released, then the old record is restored or the new
+// one removed. The unit stop and the lease loops arrive with Part 2.
+Failure workspace_unwind(const std::string &name, const std::optional<ws::WorkspaceRecord> &old,
+                         const UpAttempt &attempt, Failure cause) {
+    for (const std::string &folder : attempt.created) {
+        (void)workspace_call({"folder", "-op", "release", "-id", folder});
+    }
+    auto path = ws::workspace_record_path(name);
+    if (!path) {
+        return cause;
+    }
+    if (!old) {
+        (void)::unlink(path->c_str());
+        return cause;
+    }
+    if (auto saved = ws::save_workspace_record(*old); !saved) {
+        return Failure{cause.message + "; and the previous record could not be restored: " + io_error_text(saved.error()),
+                       cause.exit_code};
+    }
+    return cause;
+}
+
+// workspaceReserve (workspace_up.go:427-446), Part 1: save the record, read
+// the folders, refuse a folder of another project, create the missing ones.
+std::optional<Failure> workspace_reserve(const ws::WorkspaceRecord &rec, UpAttempt &attempt) {
+    if (auto saved = ws::save_workspace_record(rec); !saved) {
+        return Failure{io_error_text(saved.error()), 1};
+    }
+    const FoldersResult folders = workspace_folders();
+    if (folders.failure) {
+        return folders.failure;
+    }
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        const auto found = folders.folders.find(attachment.folder);
+        if (found != folders.folders.end()) {
+            if (found->second.project != attachment.base_name()) {
+                return Failure{"workspace: folder " + attachment.folder + " belongs to project " +
+                                   found->second.project + ", not to " + attachment.effective_kind() + " " +
+                                   attachment.base_name(),
+                               1};
+            }
+            continue;
+        }
+        const ServiceResult service =
+            workspace_service({"create", "-project", attachment.git, "-id", attachment.folder, "-json"});
+        if (service.failure) {
+            return service.failure;
+        }
+        attempt.created.push_back(attachment.folder);
+    }
+    // Part 2 steps 10-11: workspaceRuntimeDir, NAME.go fifo, NAME.log, the
+    // systemd-run unit with `run-container`, MainPID, leases, "go" and READY.
+    return Failure{"workspace: container " + rec.name + ": the unit start is not yet ported", 1};
+}
+
+int workspace_up(const std::string &file, const std::string &name, const std::string &bwrap_flag) {
+    if (!name_ok(name, 48)) {
+        report_workspace_error("workspace: container name " + ws::go_quote(name) +
+                                   " must match ^[a-z0-9][a-z0-9-]{0,47}$",
+                               1);
+        return 1;
+    }
+    const std::string bwrap = workspace_bwrap_bin(bwrap_flag);
+    ContainerLoad container = load_workspace_container(file);
+    if (!container.error.empty()) {
+        report_workspace_error(container.error, 1);
+        return 1;
+    }
+    for (ws::WorkspaceCache &cache : container.caches) {
+        auto sock = ws::workspace_cache_socket(cache.cache, file);
+        if (!sock) {
+            report_workspace_error(io_error_text(sock.error()), 1);
+            return 1;
+        }
+        cache.socket = *sock;
+    }
+    if (const auto refusal = workspace_check_native(bwrap, container.native, name); refusal) {
+        report_workspace_error(refusal->message, refusal->exit_code);
+        return refusal->exit_code;
+    }
+    const std::string unit = "overlayfs-workspace-" + name + ".service";
+    const StateDirResult state = workspace_command_state_dir();
+    if (!state.error.empty()) {
+        report_workspace_error(state.error, 1);
+        return 1;
+    }
+    WorkspaceLock lock;
+    if (const auto refusal = lock_workspace(name, state.dir, lock); refusal) {
+        report_workspace_error(refusal->message, refusal->exit_code);
+        return refusal->exit_code;
+    }
+    const auto loaded = ws::load_workspace_record(name);
+    if (!loaded) {
+        report_workspace_error(workspace_record_read_error(name, state.dir, loaded.error()), 1);
+        return 1;
+    }
+    const std::optional<ws::WorkspaceRecord> old = *loaded;
+    const UnitShowResult unit_state = workspace_unit_show(unit);
+    if (!unit_state.error.empty()) {
+        report_workspace_error(unit_state.error, 1);
+        return 1;
+    }
+    const auto field = [&](const std::string &key) -> std::string {
+        const auto it = unit_state.fields.find(key);
+        return it == unit_state.fields.end() ? std::string() : it->second;
+    };
+    if (workspace_unit_active(field("ActiveState"))) {
+        report_workspace_error("workspace: container " + name + " is already up (unit " + unit + ")", 1);
+        return 1;
+    }
+    (void)workspace_systemctl({"reset-failed", unit});
+
+    ws::WorkspaceRecord rec;
+    rec.name = name;
+    rec.uid = static_cast<int64_t>(::getuid());
+    rec.unit = unit;
+    rec.native = container.native;
+    for (ws::WorkspaceAttachment attachment : container.attachments) {
+        attachment.folder = workspace_folder_id(static_cast<int>(::getuid()), name, attachment.git);
+        rec.attachments.push_back(std::move(attachment));
+    }
+    rec.caches = container.caches;
+    rec.control_socket = workspace_control_path();
+    UpAttempt attempt;
+    if (const auto failure = workspace_reserve(rec, attempt); failure) {
+        const Failure unwound = workspace_unwind(name, old, attempt, *failure);
+        report_workspace_error(unwound.message, unwound.exit_code);
+        return unwound.exit_code;
+    }
+    const std::string line = "container " + name + " is up (unit " + unit + ")\n";
+    (void)write_stdout_all(line);
+    return 0;
+}
+
+int workspace_up_name_command(const std::vector<std::string> &args) {
+    ws::goflag::FlagSet flags("workspace up", ws::goflag::ErrorHandling::ContinueOnError);
+    flags.String("f", "", "the container file");
+    flags.String("name", "", "the container's name");
+    flags.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)");
+    if (!flags.Parse(args)) {
+        const std::string text = flag_failure_output(flags);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        report_workspace_error(flags.error(), 2);
+        return workspace_error_exit;
+    }
+    if (!flags.args().empty()) {
+        report_workspace_error("unexpected argument " + ws::go_quote(flags.args().front()), 2);
+        return workspace_error_exit;
+    }
+    const std::string file = flags.StringValue("f");
+    const std::string name = flags.StringValue("name");
+    if (file.empty() || name.empty()) {
+        report_workspace_error("workspace up needs -f FILE and --name NAME", 2);
+        return workspace_error_exit;
+    }
+    return workspace_up(file, name, flags.StringValue("bwrap"));
+}
+
 int workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
     const std::vector<std::string> args = tail(request.argv);
@@ -2412,18 +3135,7 @@ int workspace_frontend(ws::control::Call &request) {
                 return workspace_error_exit;
             }
         } else {
-            ws::goflag::FlagSet flags("workspace up", ws::goflag::ErrorHandling::ContinueOnError);
-            flags.String("f", "", "the container file");
-            flags.String("name", "", "the container's name");
-            flags.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)");
-            if (!flags.Parse(args)) {
-                const std::string text = flag_failure_output(flags);
-                std::fwrite(text.data(), 1, text.size(), stderr);
-                report_workspace_error(flags.error(), 2);
-                return workspace_error_exit;
-            }
-            report_workspace_error("workspace up container route is excluded from this control-client slice", 2);
-            return workspace_error_exit;
+            return workspace_up_name_command(args);
         }
     } else if (command == "git") {
         return workspace_git_command(request.argv);

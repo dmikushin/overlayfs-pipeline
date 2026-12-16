@@ -189,9 +189,11 @@ record/folder reserve and unwind.
    `"bwrap"`.
    Go-recorded cases: `up-name-bad-name-upper`, `up-name-bad-name-49`,
    `up-name-bad-name-leading-dash`, `up-name-bad-name-slash`;
-   `up-name-bwrap-missing` (`--bwrap ROOT/missing-bwrap`: `fork/exec ...: no
-   such file or directory`); `up-name-bwrap-env` (`BWRAP_BIN=ROOT/bin/bwrap`);
-   `up-name-bwrap-path` (bare `bwrap` found in `PATH`).
+   `up-name-check-missing` (`--bwrap ROOT/missing-bwrap`: `fork/exec ...: no
+   such file or directory`); `up-name-check-bare-missing`
+   (`BWRAP_BIN=nosuchbwrap`); `up-name-check-env-bwrap`
+   (`BWRAP_BIN=ROOT/bin/bwrap`); `up-name-check-path-bwrap` (bare `bwrap`
+   found in `PATH`).
    Go: `TestWorkspaceReleaseBwrap` (`workspace_up_test.go:623-651`); the
    release `<self>/bin/bwrap` candidate itself has no golden case because the
    test binaries have no sibling `bin/bwrap` (unit-level behavior only).
@@ -260,9 +262,10 @@ record/folder reserve and unwind.
    again`); `where` is the container file for `up` (`workspace: FILE: cache
    NAME...`) and `bridge NAME` for the bridge (Part 2).
    Go-recorded cases: `up-name-cache-missing`, `up-name-cache-record-bad`,
-   `up-name-cache-socket-absent`, `up-name-cache-not-socket`,
-   `up-name-cache-control-socket`, `up-name-cache-replaced`,
-   `up-name-cache-ok` (stops at the next refusal).
+   `up-name-cache-record-type`, `up-name-cache-inode-type`,
+   `up-name-cache-top-list`, `up-name-cache-socket-absent`,
+   `up-name-cache-not-socket`, `up-name-cache-control-socket`,
+   `up-name-cache-replaced`, `up-name-cache-ok` (stops at the next refusal).
    Go: `TestWorkspaceCacheRecordGolden` (`workspace_test.go:241-308`),
    `TestWorkspaceCacheRefusesControlSocket` (`:309-347`),
    `TestWorkspaceCacheRegistryCases` (`:348-433`),
@@ -282,11 +285,11 @@ record/folder reserve and unwind.
    <trimmed combined output>`.
    Go-recorded cases: `up-name-check-refused` (multi-line output, trailing
    whitespace trimmed; `bin/bwrap.log` holds argv and the document text),
-   `up-name-check-missing` (flag path does not exist),
-   `up-name-check-bare-missing` (`BWRAP_BIN=nosuchbwrap`),
-   `up-name-check-ok` (exit 0, document captured, then a folder refusal),
-   `up-name-runtime-blocked` (XDG_RUNTIME_DIR is a regular file; MkdirAll
-   PathError).
+   `up-name-check-missing`, `up-name-check-bare-missing`,
+   `up-name-check-env-bwrap`, `up-name-check-path-bwrap`,
+   `up-name-check-ok-then-ls-fails` (exit 0, document captured, then a folder
+   refusal), `up-name-runtime-blocked` (XDG_RUNTIME_DIR is a regular file;
+   MkdirAll PathError).
    Go: `TestWorkspaceUpChecksBeforeReserving`
    (`workspace_up_test.go:361-395`).
 
@@ -344,8 +347,8 @@ record/folder reserve and unwind.
    `up-name-existing-then-refused` (first attachment's folder exists with the
    same project, second attachment's create refused: the first is skipped, not
    created), `up-name-record-restored-other-uid` (old `uid: os.getuid()+1`,
-   **no** uid refusal, old restored with one-space `native`),
-   `up-name-record-removed` (no old record, absent after the failure).
+   **no** uid refusal, old restored; a record with no old one is removed on
+   every failing path, observed by its absence in the disk snapshot).
    Go: `TestWorkspaceUpReservesAndStarts` (`workspace_up_test.go:400-455`),
    `TestWorkspaceUpUnwinds` (`:459-497`), `TestWorkspaceFolderID`
    (`workspace_test.go:528-535`).
