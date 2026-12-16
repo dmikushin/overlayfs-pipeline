@@ -118,6 +118,8 @@ struct Process {
 
 std::string normalize(std::string text) {
     text = std::regex_replace(text, std::regex("/wscore-test-[^/]+/(go|cpp)/"), "/wscore-test-<dir>/<side>/");
+    text = std::regex_replace(text, std::regex("background sweep finished after [0-9.]+(ms|s)"),
+                              "background sweep finished after <duration>");
     text = std::regex_replace(text, std::regex("\\\"(time|request|invocation)\\\":\\\"[^\\\"]*\\\""), "\\\"$1\\\":\\\"<value>\\\"");
     text = std::regex_replace(text, std::regex("\\\"pid\\\":[0-9]+"), "\\\"pid\\\":<value>");
     text = std::regex_replace(text, std::regex("build-[0-9a-f]{32}"), "build-<id>");
@@ -255,6 +257,27 @@ struct Fixture {
         return path;
     }
 
+    void set_min_free_bytes(uint64_t bytes) {
+        for (const std::string *path : {&go_config, &cpp_config}) {
+            std::ifstream input(*path);
+            std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            const std::regex field("\\\"min_free_bytes\\\":[0-9]+");
+            if (std::regex_search(text, field)) {
+                text = std::regex_replace(text, field, "\"min_free_bytes\":" + std::to_string(bytes));
+            } else {
+                ASSERT_FALSE(text.empty());
+                const size_t end = text.find_last_not_of(" \t\r\n");
+                ASSERT_NE(end, std::string::npos);
+                ASSERT_EQ(text[end], '}');
+                text.erase(end);
+                text += ",\"min_free_bytes\":" + std::to_string(bytes) + "}";
+            }
+            std::ofstream output(*path, std::ios::trunc);
+            ASSERT_TRUE(output.good());
+            output << text;
+        }
+    }
+
     Result run(const char *bin, const std::string &cfg, const std::vector<std::string> &tail,
                const std::string &side, bool cpp, const std::vector<std::pair<std::string, std::string>> &env = {}) {
         std::vector<std::string> args;
@@ -334,6 +357,33 @@ TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     assert_equal_run(fixture, {"-commit", "failed", "--", "sh", "-ec", "exit 23"}, 23);
+}
+
+TEST(RunGoParity, LowSpaceWaitsForBackgroundSweep) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    fixture.set_min_free_bytes(UINT64_MAX);
+    Process go_serve, cpp_serve;
+    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, {"-commit", "short", "--", "/bin/true"}, "go", false);
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, {"-commit", "short", "--", "/bin/true"}, "cpp", true);
+    go_serve.stop();
+    cpp_serve.stop();
+    ASSERT_EQ(go.code, 75) << go.err;
+    EXPECT_EQ(cpp.code, go.code);
+    EXPECT_EQ(cpp.out, go.out);
+    for (const Result *result : {&go, &cpp}) {
+        EXPECT_NE(result->err.find("admission waits for the background sweep (low space)"), std::string::npos);
+        EXPECT_NE(result->err.find("admission waited for the background sweep"), std::string::npos);
+        EXPECT_NE(result->err.find("snapshot store holds 0 bytes"), std::string::npos);
+        EXPECT_NE(result->err.find("background sweep finished after"), std::string::npos);
+    }
+    const std::string go_audit = normalize(ws::test::read_file(fixture.dir("go/log/audit.jsonl")));
+    const std::string cpp_audit = normalize(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl")));
+    EXPECT_NE(go_audit.find("\"bound_s\":5"), std::string::npos);
+    EXPECT_NE(cpp_audit.find("\"bound_s\":5"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::exists(fixture.dir("go/state/maintenance.ran")));
+    EXPECT_TRUE(std::filesystem::exists(fixture.dir("cpp/state/maintenance.ran")));
 }
 
 #ifdef WS_TESTHOOKS

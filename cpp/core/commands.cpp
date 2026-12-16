@@ -14,6 +14,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1961,6 +1962,23 @@ void log_info(std::string_view message, std::string_view snapshot) {
     log_info(message, {{"snapshot", std::string(snapshot)}});
 }
 
+void log_info_number(std::string_view message, std::string_view key, int64_t value) {
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, {std::string(key), std::to_string(value)}},
+                                           "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
+    const std::string line = audit_json_record(identity, Level::Info, message,
+                                               {Attr::integer(std::string(key), value)});
+    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
+                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
 void log_cancelled(int exit_code) {
     const int pid = sysx::get_pid();
     write_fd(STDERR_FILENO, slog_text_line("cancelled",
@@ -3590,6 +3608,11 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 // `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
 // stderr_text starts with when the request names an id and is not quiet.
 std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store);
+std::string admission_space_account(const EngineConfig &cfg, SnapshotStore &store, const ArchiveHeadroom &headroom);
+bool maintenance_interval_elapsed(const EngineConfig &cfg);
+bool wait_maintenance(const EngineConfig &cfg, std::chrono::system_clock::time_point asked,
+                      std::chrono::milliseconds bound);
+std::string go_duration(std::chrono::milliseconds duration);
 int archive_restore_error(const IoError &error);
 
 std::expected<std::vector<SnapMount>, IoError> run_fork_mounts(std::vector<SnapMount> mounts) {
@@ -3714,21 +3737,46 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     auto due = count_admission(cfg.state, cfg.maintenance_every, std::chrono::seconds(cfg.lock_timeout_seconds));
     if (!due) return fail_with(due.error().text);
     auto headroom = archive_headroom(cfg, *store);
-    if (!headroom) return archive_restore_error(headroom.error());
     const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
-    const std::string shortfall = archive_shortfall(*headroom, admission, 0);
-    // Go asks the daemon's maintenance loop before its final space refusal;
-    // scheduled admissions proceed without waiting, while low-space waiting is
-    // composed once maintenance.ran is ported with the serving loop.
-    if (*due || !shortfall.empty()) {
-        const std::string reason = shortfall.empty() ? "scheduled" : "low space";
-        // publication.go: admit records the request in the build request's
-        // audit context; StoreMaintenance separately records its own round.
-        log_info("automatic maintenance", {{"reason", reason}, {"where", "background"}});
-        (void)request_maintenance(cfg.state);
+    bool low = !headroom || !archive_shortfall(*headroom, admission, 0).empty();
+    std::string waited;
+    if (*due || low) {
+        const std::string reason = low ? "low space" : "scheduled";
+        if (low && !*due && !maintenance_interval_elapsed(cfg)) {
+            logger_warn("low space; sweep skipped, last sweep is more recent than maintenance_min_interval_seconds",
+                        {{"interval_s", std::to_string(cfg.maintenance_min_interval_seconds)}});
+        } else {
+            const auto asked = std::chrono::system_clock::now();
+            log_info("automatic maintenance", {{"reason", reason}, {"where", "background"}});
+            auto requested = request_maintenance(cfg.state);
+            if (!requested) {
+                logger_warn("automatic maintenance failed; admission continues on the space check",
+                            {{"error", requested.error().to_string()}});
+            } else if (low) {
+                const auto bound = std::min(std::chrono::seconds(5), std::chrono::seconds(cfg.lock_timeout_seconds));
+                log_info_number("admission waits for the background sweep (low space)", "bound_s", bound.count());
+                if (wait_maintenance(cfg, asked, std::chrono::duration_cast<std::chrono::milliseconds>(bound))) {
+                    waited = "background sweep finished after " +
+                             go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now() - asked));
+                } else {
+                    waited = "background sweep not finished within " +
+                             go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(bound)) +
+                             " (admission does not wait longer)";
+                }
+                log_info("admission waited for the background sweep", {{"result", waited}});
+                headroom = archive_headroom(cfg, *store);
+            }
+        }
     }
-    if (!shortfall.empty()) {
-        g_last_error = "admission refused (space): " + shortfall;
+    if (!headroom) {
+        g_last_error = "admission refused: " + headroom.error().text;
+        return kExitTemporary;
+    }
+    if (const std::string shortfall = archive_shortfall(*headroom, admission, 0); !shortfall.empty()) {
+        g_last_error = "admission refused (space): " + shortfall + "; " +
+                       admission_space_account(cfg, *store, *headroom);
+        if (!waited.empty()) g_last_error += "; " + waited;
         return kExitTemporary;
     }
     auto active = ArchiveTransient::create(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, "build",
@@ -3964,6 +4012,65 @@ bool snapshot_name_ok(const std::string &name) {
     static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
     static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
     return std::regex_match(name, snapshot_name) && !std::regex_search(name, managed_name);
+}
+
+std::string go_duration(std::chrono::milliseconds duration) {
+    const int64_t milliseconds = duration.count();
+    if (milliseconds == 0) return "0s";
+    if (milliseconds % 1000 == 0) return std::to_string(milliseconds / 1000) + "s";
+    if (milliseconds >= 1000) {
+        std::string fraction = std::to_string(milliseconds % 1000 + 1000).substr(1);
+        while (!fraction.empty() && fraction.back() == '0') fraction.pop_back();
+        return std::to_string(milliseconds / 1000) + "." + fraction + "s";
+    }
+    return std::to_string(milliseconds) + "ms";
+}
+
+bool maintenance_interval_elapsed(const EngineConfig &cfg) {
+    struct stat stamp {};
+    const std::string path = join_path(cfg.state, "maintenance.stamp");
+    if (::stat(path.c_str(), &stamp) != 0) return true;
+    const auto modified = std::chrono::system_clock::from_time_t(stamp.st_mtim.tv_sec) +
+                          std::chrono::nanoseconds(stamp.st_mtim.tv_nsec);
+    return std::chrono::system_clock::now() - modified >=
+           std::chrono::seconds(cfg.maintenance_min_interval_seconds);
+}
+
+bool wait_maintenance(const EngineConfig &cfg, std::chrono::system_clock::time_point asked,
+                      std::chrono::milliseconds bound) {
+    const auto deadline = std::chrono::system_clock::now() + bound;
+    const std::string path = join_path(cfg.state, "maintenance.ran");
+    for (;;) {
+        struct stat ran {};
+        if (::stat(path.c_str(), &ran) == 0) {
+            const auto modified = std::chrono::system_clock::from_time_t(ran.st_mtim.tv_sec) +
+                                  std::chrono::nanoseconds(ran.st_mtim.tv_nsec);
+            if (modified >= asked) return true;
+        }
+        if (std::chrono::system_clock::now() > deadline) return false;
+        ::usleep(20 * 1000);
+    }
+}
+
+std::string admission_space_account(const EngineConfig &cfg, SnapshotStore &store, const ArchiveHeadroom &headroom) {
+    auto usage = backend_usage(store);
+    if (!usage) return "snapshot store usage unknown: " + usage.error().text;
+    std::string account = "snapshot store holds " + std::to_string(*usage) + " bytes";
+    if (headroom.quota_checked && headroom.quota_used > *usage) {
+        account += ", " + std::to_string(headroom.quota_used - *usage) +
+                   " bytes of the user quota are used outside the store and no sweep can reclaim them";
+    }
+    struct stat stamp {};
+    if (::stat(join_path(cfg.state, "maintenance.stamp").c_str(), &stamp) == 0) {
+        const auto modified = std::chrono::system_clock::from_time_t(stamp.st_mtim.tv_sec) +
+                              std::chrono::nanoseconds(stamp.st_mtim.tv_nsec);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now() - modified + std::chrono::milliseconds(500));
+        account += ", last sweep " + go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)) +
+                   " ago (maintenance_min_interval_seconds=" +
+                   std::to_string(cfg.maintenance_min_interval_seconds) + ")";
+    }
+    return account;
 }
 
 std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store) {
