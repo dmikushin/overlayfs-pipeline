@@ -255,7 +255,11 @@ json::Value record_json(const FolderRecord &r) {
     put_int(f, "owner_gid", r.owner_gid, false);
     put_string(f, "kind", r.kind, true);
     put_string(f, "generation", r.generation, false);
-    put_strings(f, "lowers", r.lowers, false);
+    if (r.lowers_null) {
+        f.emplace_back("lowers", json::Value::null());
+    } else {
+        put_strings(f, "lowers", r.lowers, false);
+    }
     put_string(f, "view", r.view, false);
     put_int(f, "views", r.views, false);
     put_string(f, "mount", r.mount, false);
@@ -513,6 +517,8 @@ std::expected<FolderRecord, IoError> record_from(const json::Value &obj, std::st
     auto owner_gid = take_int(obj, "owner_gid", path);
     auto kind = take_string(obj, "kind", path);
     auto generation = take_string(obj, "generation", path);
+    const json::Value *lowers_field = field(obj, "lowers");
+    const bool lowers_null = lowers_field == nullptr || lowers_field->is_null();
     auto lowers = take_strings(obj, "lowers", path);
     auto view = take_string(obj, "view", path);
     auto views = take_int(obj, "views", path);
@@ -555,6 +561,7 @@ std::expected<FolderRecord, IoError> record_from(const json::Value &obj, std::st
     r.kind = std::move(*kind);
     r.generation = std::move(*generation);
     r.lowers = std::move(*lowers);
+    r.lowers_null = lowers_null;
     r.view = std::move(*view);
     r.views = *views;
     r.mount = std::move(*mount);
