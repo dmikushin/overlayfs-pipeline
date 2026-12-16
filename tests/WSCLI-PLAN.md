@@ -37,9 +37,9 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    cannot change this user's supplementary groups here (`setgroups: Operation
    not permitted`); no test-only product hook was added.
 5. **Client words: `folder`, `status`, `explain`, `config`, `list`, `head`** —
-   Go sets up logging then calls `client(word, tail)`.  C++ currently passes
-   words to the control harness rather than dispatching this table, so this is
-   **not ported** as a front end.  Record each word's request and result.
+   **Ported and Go-recorded.** The recorder covers each generic word and the
+   distinct Go `folderClient` forms; matching includes exact request bytes,
+   stdout, stderr, exit status, and descriptors.
 6. **`service-logs`** — Go calls `client("logs", tail)`, preserving the
    container meaning of `logs`.  **Ported and Go-recorded**: the front end
    dispatches the alias before the generic relay; `service-logs` with a request
