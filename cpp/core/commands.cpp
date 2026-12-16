@@ -3948,7 +3948,7 @@ int dispatch_main(int argc, char **argv) {
                                 command == "logs" || command == "explain" || command == "project" || command == "status" ||
                                 command == "list" || command == "head" || command == "sweep" || command == "folder";
     if (client_command && sysx::get_env(kConfigEnv).empty() && !config_before()) {
-        if (command == "ps" || command == "logs") {
+        if (command == "ps" || command == "down" || command == "logs") {
             control::Call request;
             request.program = control::Program::Workspaced;
             request.argv.push_back(command);
