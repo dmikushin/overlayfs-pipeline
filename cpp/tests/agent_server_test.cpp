@@ -592,6 +592,9 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
         {"status-extra", "f1", {"agent", "status", "extra"}, 2},
         {"status-unknown-op", "f1", {"agent", "frobnicate"}, 2},
         {"status-foreign-owner", "foreign", {"agent", "status"}, 2},
+        {"ls", "f1", {"agent", "ls"}, 0},
+        {"ls-json", "f1", {"agent", "ls", "-json"}, 0},
+        {"ls-bad-arg", "f1", {"agent", "ls", "extra"}, 2},
     };
     for (const Case &test_case : cases) {
         const RunResult go_result =
@@ -623,7 +626,17 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
     const std::vector<std::string> go_lines = agent_audit_lines(go_audit_tail);
     const std::vector<std::string> cpp_lines = agent_audit_lines(cpp_audit_tail);
     EXPECT_EQ(cpp_lines, go_lines) << "audit.jsonl";
-    EXPECT_EQ(go_lines.size(), 6u) << go_audit_tail;
+    std::size_t expected_audit_lines = 0;
+    std::size_t expected_requests = 0;
+    for (const Case &test_case : cases) {
+        if (test_case.exit_code == 0) {
+            expected_audit_lines += 3;
+            if (std::string(test_case.folder) == "f1") ++expected_requests;
+        } else {
+            expected_audit_lines += 1;
+        }
+    }
+    EXPECT_EQ(go_lines.size(), expected_audit_lines) << go_audit_tail;
 
     const std::string go_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(go.argv_audit()), go_argv_mark), go.root);
     const std::string cpp_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.argv_audit()), cpp_argv_mark), cpp.root);
@@ -633,7 +646,8 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
     const std::string go_requests = normalize_output(ws::test::read_file(go.root + "/state/folders/f1.requests"), go.root);
     const std::string cpp_requests = normalize_output(ws::test::read_file(cpp.root + "/state/folders/f1.requests"), cpp.root);
     EXPECT_EQ(cpp_requests, go_requests) << "state/folders/f1.requests";
-    EXPECT_FALSE(go_requests.empty());
+    EXPECT_EQ(static_cast<std::size_t>(std::count(go_requests.begin(), go_requests.end(), '\n')), expected_requests)
+        << go_requests;
 }
 
 } // namespace
