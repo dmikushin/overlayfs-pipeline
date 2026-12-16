@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 
 
 CASES = [
@@ -54,7 +55,10 @@ def receive_request(listener):
                     fd = int.from_bytes(data[offset:offset + 4], byteorder="little", signed=True)
                     if fd >= 0:
                         os.close(fd)
-        conn.sendall(b'{"exit":0}\n')
+        try:
+            conn.sendall(b'{"exit":0}\n')
+        except BrokenPipeError:
+            pass
         return line
     finally:
         conn.close()
@@ -73,11 +77,19 @@ def run_case(program, cpp, name, args, root):
         command += ["--program", "workspace", "--"]
     command += args
     try:
+        received = []
+        def receive():
+            received.append(receive_request(listener))
+        receiver = threading.Thread(target=receive)
+        receiver.start()
         process = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        request = None
-        if name not in {"empty", "help", "unknown", "sweep-apply"}:
-            request = receive_request(listener)
         stdout, stderr = process.communicate()
+        if receiver.is_alive():
+            wake = socket.socket(socket.AF_UNIX)
+            wake.connect(path)
+            wake.close()
+        receiver.join()
+        request = received[0] or None
         if request is not None:
             request = request.decode("utf-8", errors="surrogateescape")
         return {"exit": process.returncode, "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape")),
