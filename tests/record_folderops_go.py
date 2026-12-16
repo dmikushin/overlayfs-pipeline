@@ -44,6 +44,7 @@ def main() -> int:
         "lease-acquire": ["-op", "lease", "-id", "leased", "-pid", str(os.getpid()), "-label", "go-holder"],
         "lease-missing-holder": ["-op", "lease", "-id", "leased", "-pid", "999999999"],
         "unlease-missing": ["-op", "unlease", "-id", "missing"],
+        "unlease-live": ["-op", "unlease", "-id", "leased", "-pid", str(os.getpid())],
         "create-bad-id": ["-op", "create", "-project", "p", "-id", "Bad_Name"],
         "create-exists": ["-op", "create", "-project", "p", "-id", "leased"],
         "release-missing": ["-op", "release", "-id", "missing"],

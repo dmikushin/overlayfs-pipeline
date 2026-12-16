@@ -4289,12 +4289,50 @@ int request_main(int argc, char **argv) {
                     write_fd(STDOUT_FILENO, *released);
                     code = 0;
                 }
-            } else if (op->second == "status" || op->second == "unlease") {
+            } else if (op->second == "unlease") {
+                const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
+                if (!held) code = fail_with("folder: " + held.error().text);
+                else {
+                    auto record = load_folder_record(layout, id->second);
+                    if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
+                    else if (!record) code = fail_with("folder: " + record.error().text);
+                    else {
+                        const int caller = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty() ? static_cast<int>(::geteuid()) :
+                            std::strtol(sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").c_str(), nullptr, 10);
+                        const pid_t holder = folder.values.contains("pid") ? std::strtol(folder.values.at("pid").c_str(), nullptr, 10) : 0;
+                        if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
+                            code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
+                        } else if (!record->lease) {
+                            write_fd(STDOUT_FILENO, id->second + " has no lease\n");
+                            code = 0;
+                        } else {
+                            LifecycleWorld world;
+                            world.layout = layout;
+                            world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                            const std::string live = live_lease_holder(world, *record);
+                            if (!live.empty() && holder != record->lease->pid && caller != static_cast<int>(::geteuid())) {
+                                code = command_usage_error("folder", "folder unlease " + id->second + " refused: it is leased by " + live + ", not by pid " + std::to_string(holder));
+                            } else {
+                                const int64_t leased_pid = record->lease->pid;
+                                record->lease.reset();
+                                auto saved = save_folder(layout, *record);
+                                if (!saved) code = fail_with("folder: " + saved.error().text);
+                                else {
+                                    log_info("folder unleased", {{"folder", id->second}, {"holder_pid", std::to_string(leased_pid)}, {"by_pid", std::to_string(holder)}});
+                                    write_fd(STDOUT_FILENO, "unleased " + id->second + "\n");
+                                    code = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (op->second == "status") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto record = load_folder_record(layout, id->second);
                 if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
                 else if (!record) code = fail_with("folder: " + record.error().text);
-                else code = fail_with("folder " + op->second + " not implemented");
+                else code = fail_with("folder status not implemented");
             } else {
                 code = 0;
             }
