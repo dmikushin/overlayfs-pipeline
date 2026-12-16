@@ -52,10 +52,16 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    agent socket client, not the control socket.  This slice excludes that
    transport, and routing it to the control recorder would invent a Go-absent
    mechanism.
-10. **`git`** — **Excluded local front-end command: local git subcommands need workspace state and
-    source import, not a control-client route.** Go calls `workspaceGitMain`;
-    this slice records only front-end control transport and excludes git
-    subcommands.
+10. **`git`** — **Ported and Go-recorded.** Go calls `workspaceGitMain`
+    (`internal/engine/workspace_git.go`): the manual `--git-root` scan (flag
+    or `$WORKSPACE_GIT_ROOT`), `git ls` (`project` then `folder -op ls -json`,
+    names sorted with attachment counts), `git rm` (name rule, existence,
+    workspace-record scan for attached folders/containers, `down -project
+    NAME -purge`), and `git create` (name/root/directory refusals, project
+    file `version: 1` in `$XDG_RUNTIME_DIR/overlayfs-workspace`, removed after
+    `clientUp` with `--source DIR --dir DIR`). The golden records stdout,
+    stderr, exit, every control request and descriptor payload, and the
+    on-disk state of the runtime/state/TMPDIR directories for 47 cases.
 11. **`overlay`** — **Excluded local front-end command: local overlay subcommands create and transmit
     a tar source descriptor.** Go calls `workspaceOverlayMain`; this slice does
     not add container/base creation beyond the existing tar writer and therefore
