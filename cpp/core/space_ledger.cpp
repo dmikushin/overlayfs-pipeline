@@ -742,7 +742,6 @@ std::vector<ReclaimStep> space_steps(const SpaceReclaimConfig &cfg) {
     // the snapshotter and sweep the store keeping every root and held lease
     // (apply=true, everything=false, no extra roots, no show callback).
     return {ReclaimStep{"garbage", [cfg](const CancelContext *ctx) -> std::string {
-        (void)ctx; // gc_sweep has its own sweep_timeout deadline; see gc_sweep.hpp.
         std::vector<std::string> errs;
         const int64_t plugin_timeout = cfg.readonly_plugin_timeout_seconds == 0
                                            ? 10
@@ -766,7 +765,8 @@ std::vector<ReclaimStep> space_steps(const SpaceReclaimConfig &cfg) {
                     std::chrono::system_clock::now() + std::chrono::seconds(cfg.sweep_timeout_seconds);
                 auto swept = gc_sweep(sweep_cfg, {}, true, false, stop_at, cfg.sweep_timeout_seconds,
                                       std::chrono::milliseconds(
-                                          static_cast<long long>(cfg.lock_timeout_seconds) * 1000));
+                                          static_cast<long long>(cfg.lock_timeout_seconds) * 1000),
+                                      ctx);
                 if (!swept) {
                     errs.push_back("sweep: " + swept.error().to_string());
                 }
