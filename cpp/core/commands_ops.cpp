@@ -66,6 +66,8 @@ constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
 constexpr int kExitRefused = 75;
 constexpr std::string_view kConfigEnv = "BUILD_SNAPSHOTTER_CONFIG";
+constexpr std::string_view kRequestNestedEnv = "BUILD_SNAPSHOTTER_REQUEST_NESTED";
+constexpr std::string_view kRequestQuietEnv = "BUILD_SNAPSHOTTER_REQUEST_QUIET";
 constexpr std::string_view kDefaultControl = "/run/overlayfs-pipeline/control.sock";
 
 void write_fd(int fd, std::string_view bytes) {
@@ -737,6 +739,8 @@ using commands_detail::kExitRefused;
 using commands_detail::write_fd;
 using commands_detail::kDefaultControl;
 using commands_detail::kConfigEnv;
+using commands_detail::kRequestNestedEnv;
+using commands_detail::kRequestQuietEnv;
 using commands_detail::absolute_path;
 using commands_detail::dir_of;
 using commands_detail::config_flag;
@@ -1582,6 +1586,14 @@ std::optional<int> dispatch_operator_command(std::string_view command, const std
         return code;
     }
     Session session{std::string(command), cfg};
+    const bool top_of_request = !session.request.empty() && sysx::get_env(kRequestNestedEnv).empty();
+    if (top_of_request) {
+        ::setenv(std::string(kRequestNestedEnv).c_str(), "1", 1);
+        if (sysx::get_env(kRequestQuietEnv).empty()) {
+            write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + session.request + " (explain: " +
+                                        std::string(kProgramName) + " explain " + session.request + ")\n");
+        }
+    }
     if (const auto format_error = check_state_format(cfg); format_error) {
         const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
         session.failure(*format_error, code);

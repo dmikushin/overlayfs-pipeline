@@ -450,6 +450,8 @@ TEST(ControlSweepGoValues, UnopenableStoreIsRefused) {
     file << "not a directory\n";
     file.close();
     const std::string config = write_config(store_dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, store_dir);
     const ChildRun store_run = request_child({"sweep", "-config", config}, daemon_env());
     EXPECT_EQ(store_run.code, 1) << store_run.err;
     EXPECT_TRUE(contains(store_run.err, "open snapshot store " + store_dir("root") + ": ")) << store_run.err;

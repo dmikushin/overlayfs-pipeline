@@ -21,6 +21,7 @@
 
 #include "core/json_go.hpp"
 #include "core/snapstore.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #ifndef WS_CONTROL
@@ -160,6 +161,9 @@ std::string string_field(const ws::json::Value &object, const char *name) {
 void run_case(const char *name, const std::vector<std::string> &args, bool held) {
     ws::test::TempDir dir;
     const std::string config = config_file(dir);
+    std::filesystem::create_directories(dir("run"));
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(dir("run/plugin.sock")));
     snapshot(dir("root"));
     const std::string lease = dir("state/leases/free.lease");
     int holder = -1;
