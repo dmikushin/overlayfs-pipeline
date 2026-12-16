@@ -173,8 +173,7 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const
 // Registered here: finish_purges, finish_archives, finish_ups,
 // finish_releases, sweep_mount_points, sweep_atomic_temps, sweep_git_locks,
 // sweep_incoming, sweep_quarantines and recoverFolders. They run in Go's
-// positions; the folder step reuses the landed lifecycle, rechain and tick
-// recovery routines.
+// positions; recoverFolders re-execs the engine's `folder -op recover` child.
 
 /// One pass over the config's layout. AUDIT is Go's auditLogger's sink (the
 /// daemon's AuditSession); NEEDS_AUDIT is whether the start set this pass's

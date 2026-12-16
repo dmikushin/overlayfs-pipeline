@@ -42,9 +42,6 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
-#include "core/folder_lifecycle.hpp"
-#include "core/folder_rechain.hpp"
-#include "core/folder_tick.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/gc_plan.hpp"
@@ -4931,36 +4928,24 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
         if (!std::filesystem::exists(dir, ec) || ec) {
             return;
         }
-        LifecycleWorld world;
-        world.layout = l;
-        world.folders_dir = cfg.view;
-        world.fuse_bin = WS_FUSE_BIN;
-        world.lock_timeout = std::chrono::milliseconds{0};
-        world.project_paths = cfg.project_paths;
-        // folder -op recover first resolves killed creates and removes. Its
-        // rechain and restore arms use the same zero-wait folder lock.
-        (void)recover_folder_journals(world, "");
-        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-            const std::string name = it->path().filename().string();
-            const auto dot = name.rfind('.');
-            if (dot == std::string::npos) {
-                continue;
-            }
-            const std::string id = name.substr(0, dot);
-            if (name.ends_with(".rechain")) {
-                auto record = load_folder(l, id);
-                if (!record) {
-                    continue;
-                }
-                RechainWorld rechain;
-                rechain.layout = l;
-                rechain.fuse_bin = WS_FUSE_BIN;
-                rechain.views_root = cfg.view;
-                rechain.object_store = record->git ? record->git->canonical + "/objects" : std::string{};
-                (void)recover_rechain(rechain, id);
-            } else if (name.ends_with(".restore")) {
-                (void)folder_tick_one(world, id, 0, 0);
-            }
+        // Go's recoverFolders re-execs the engine's folder operation. The
+        // child owns every lifecycle/rechain/restore decision; this pass only
+        // detects pending journals and preserves the child's combined output.
+        const std::vector<std::string> argv = {"folder", "-config", cfg.path, "-op", "recover"};
+        auto spawned = sysx::spawn_piped_session("/proc/self/exe", argv, {}, "", true);
+        if (!spawned) {
+            std::fputs(slog_text("folder recovery failed; retried next pass",
+                                 {{"error", "spawn folder: " + go_errno_text(spawned.error())}, {"output", ""}}, "WARN").c_str(), stderr);
+            return;
+        }
+        ovl::sys::Spawned child = std::move(*spawned);
+        child.stdin_write.reset();
+        auto output = ovl::sys::stdfs::read_to_end(child.stdout_read);
+        auto waited = ovl::sys::wait(child.pid);
+        if (!waited || *waited != 0) {
+            const std::string text = output ? trim_space(std::string(reinterpret_cast<const char *>(output->data()), output->size())) : std::string{};
+            const std::string error = waited ? "exit status " + std::to_string(*waited) : "wait folder: " + go_errno_text(waited.error());
+            std::fputs(slog_text("folder recovery failed; retried next pass", {{"error", error}, {"output", text}}, "WARN").c_str(), stderr);
         }
     });
     pass.run();

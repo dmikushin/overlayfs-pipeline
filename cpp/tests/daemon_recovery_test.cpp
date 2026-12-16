@@ -1029,6 +1029,32 @@ TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
     EXPECT_TRUE(exists(f.state() + "/restore/gamma.json"));
 }
 
+TEST(DaemonRecovery, RecoveryPassReexecsFolderRecoverThroughControlBinary) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    mkdirs(f.state() + "/folders");
+    put(f.state() + "/folders/interrupted.create", "incomplete\n");
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    ASSERT_GE(log.fd(), 0);
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(f.s("s/plugin.sock")));
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", f.s("ready"), "--config", f.config,
+                              "--request-timeout-seconds", "20", "--max-clients", "2", "--max-clients-per-uid", "2",
+                              "--read-only-clients", "2", "--cleanup-timeout-seconds", "1"}, log, f.s("ready")))
+        << log.take();
+    ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
+    const std::string records = log.take();
+    EXPECT_NE(records.find("folder recovery failed; retried next pass"), std::string::npos) << records;
+    // STAGEPASS owns the folder dispatcher. Until it lands the current child
+    // is the main binary's refusal, proving this pass re-executes rather than
+    // resolving journals in-process.
+    EXPECT_NE(records.find("no config: pass -config"), std::string::npos) << records;
+}
+
 // The start through the socket: wscore_control --config over the fixture
 // above, one status request, and the leftovers of the wired steps are gone.
 // This is serve()'s wiring of recover_store, load_restores and the first
