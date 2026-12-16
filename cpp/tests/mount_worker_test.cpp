@@ -43,6 +43,19 @@ TEST(MountWorker, ControlBinaryReturnsGoMountFailureStatus) {
     EXPECT_TRUE(std::filesystem::is_empty(target));
 }
 
+TEST(MountWorker, AcceptsGoNullExposesPayload) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string target = dir.walk("target");
+    const std::string isolation = "{\"covers\":[],\"exposes\":null,\"network\":true,\"forbidden\":[],\"minimal_root\":false}";
+    const std::string output = dir("worker.log");
+    ws::test::Exec child(WS_CONTROL, {"mount-worker", target, "[]", isolation, "/bin/true"}, {}, ws::test::ExecEnv::Inherit, output);
+    const int code = child.wait();
+    // The host may reject namespace setup, but the worker must get past JSON parsing.
+    EXPECT_EQ(code, 1);
+    EXPECT_EQ(ws::test::read_file(output).find("invalid character in isolation JSON"), std::string::npos);
+}
+
 TEST(MountWorker, ControlBinaryReturnsGoMountFailureBeforeCommand) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());

@@ -123,7 +123,10 @@ bool parse_isolation(std::string_view text, Isolation &isolation) {
     for (const auto &[key, into] : std::initializer_list<std::pair<const char *, std::vector<Cover> *>>{
              {"covers", &isolation.covers}, {"exposes", &isolation.exposes}}) {
         const json::Value *items = parsed->field(key);
-        if (items == nullptr || !items->is_array()) return false;
+        // Go's nil []cover marshals as null. An operator isolation has no
+        // exposes, so its mount worker must accept that exact payload.
+        if (items == nullptr || (!items->is_array() && items->kind() != json::Value::Kind::Null)) return false;
+        if (items->kind() == json::Value::Kind::Null) continue;
         for (const json::Value &item : items->array()) {
             Cover cover;
             if (!parse_cover(item, cover)) return false;
