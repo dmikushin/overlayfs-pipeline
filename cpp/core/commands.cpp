@@ -1768,6 +1768,11 @@ int fail_with(const std::string &message) {
     return kExitFailure;
 }
 
+int folder_lock_failure(const IoError &error) {
+    g_last_error = error.text;
+    return error.errno_value == ETIMEDOUT ? kExitTemporary : kExitFailure;
+}
+
 // explain.go's Record.str: a string as it is, an integer in decimal, a list or
 // object as fmt's %v, an absent or null field as "".
 [[maybe_unused]] std::string record_str(const json::Value &record, std::string_view key) {
@@ -4369,7 +4374,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "lease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                if (!held) code = fail_with(held.error().text);
+                if (!held) code = folder_lock_failure(held.error());
                 else {
                     auto record = load_folder_record(layout, id->second);
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
@@ -4440,7 +4445,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "rechain") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                if (!held) code = fail_with(held.error().text);
+                if (!held) code = folder_lock_failure(held.error());
                 else {
                     auto record = load_folder_record(layout, id->second);
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
@@ -4459,7 +4464,7 @@ int dispatch_main(int argc, char **argv) {
                 } else {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                    if (!held) code = fail_with("folder: " + held.error().text);
+                    if (!held) code = folder_lock_failure(held.error());
                     else {
                         auto record = load_folder_record(layout, id->second);
                         if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
@@ -4546,7 +4551,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "unlease") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                if (!held) code = fail_with(held.error().text);
+                if (!held) code = folder_lock_failure(held.error());
                 else {
                     auto record = load_folder_record(layout, id->second);
                     if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
