@@ -131,6 +131,34 @@ std::string duration_text(int64_t ns) {
     return neg ? "-" + out : out;
 }
 
+// flag.go UnquoteUsage: a back-quoted word in the usage string replaces the
+// type name and loses its quotes; otherwise the type name is the Value's
+// type, and empty for a bool flag.
+std::pair<std::string, std::string> unquote_usage(const Flag &flag) {
+    std::string usage = flag.usage;
+    for (std::size_t i = 0; i < usage.size(); ++i) {
+        if (usage[i] != '`') continue;
+        for (std::size_t j = i + 1; j < usage.size(); ++j) {
+            if (usage[j] != '`') continue;
+            const std::string name = usage.substr(i + 1, j - i - 1);
+            usage = usage.substr(0, i) + name + usage.substr(j + 1);
+            return {name, usage};
+        }
+        break; // Only one back quote; use the type name.
+    }
+    std::string name = "value";
+    switch (flag.type) {
+    case Type::Bool: name = ""; break;
+    case Type::Duration: name = "duration"; break;
+    case Type::Int:
+    case Type::Int64: name = "int"; break;
+    case Type::String: name = "string"; break;
+    case Type::Uint: name = "uint"; break;
+    case Type::StringList: break;
+    }
+    return {name, usage};
+}
+
 } // namespace
 
 FlagSet::FlagSet(std::string name, ErrorHandling) : name_(std::move(name)) {}
@@ -206,5 +234,40 @@ uint64_t FlagSet::UintValue(std::string_view n, uint64_t fallback) const { auto 
 int64_t FlagSet::DurationValue(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; int64_t v; std::string why; return parse_duration(it->second,v,why)?v:fallback; }
 bool FlagSet::BoolValue(std::string_view n, bool fallback) const { auto v=parse_bool(StringValue(n));return v?*v:fallback; }
 std::vector<std::string> FlagSet::StringListValue(std::string_view n) const { auto it = list_values_.find(std::string(n)); return it == list_values_.end() ? std::vector<std::string>{} : it->second; }
-std::string FlagSet::PrintDefaults() const { std::vector<const Flag*> sorted; for(auto const &f:flags_) sorted.push_back(&f); std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a->name<b->name;}); std::string out="Usage of "+name_+":\n"; for(const Flag *f:sorted) { out+="  -"+f->name; if(f->name.size()>1) { if(f->type==Type::String) out+=" string"; else if(f->type==Type::Int || f->type==Type::Int64) out+=" int"; else if(f->type==Type::Uint) out+=" uint"; else if(f->type==Type::Duration) out+=" duration"; else if(f->type==Type::StringList) out+=" value"; } out+="\n    \t"+f->usage; const auto &value=f->default_value; const bool zero=(f->type==Type::Bool&&value=="false") || (f->type==Type::String&&value.empty()) || ((f->type==Type::Int||f->type==Type::Int64||f->type==Type::Uint||f->type==Type::Duration)&&value=="0") || f->type==Type::StringList; if(!zero) out+=" (default "+(f->type==Type::String?go_quote(value):value)+")"; out+='\n'; } return out; }
+std::string FlagSet::PrintDefaults() const {
+    std::vector<const Flag *> sorted;
+    for (auto const &f : flags_) sorted.push_back(&f);
+    std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) { return a->name < b->name; });
+    std::string out = "Usage of " + name_ + ":\n";
+    for (const Flag *f : sorted) {
+        std::string b = "  -" + f->name;
+        const auto [type_name, usage] = unquote_usage(*f);
+        if (!type_name.empty()) {
+            b += " ";
+            b += type_name;
+        }
+        // A bool flag of one ASCII letter puts its usage on the same line.
+        if (b.size() <= 4) b += "\t";
+        else b += "\n    \t";
+        for (const char c : usage) {
+            if (c == '\n') b += "\n    \t";
+            else b += c;
+        }
+        const std::string &value = f->default_value;
+        bool zero = false;
+        switch (f->type) {
+        case Type::Bool: zero = value == "false"; break;
+        case Type::String: zero = value.empty(); break;
+        case Type::Int:
+        case Type::Int64:
+        case Type::Uint: zero = value == "0"; break;
+        case Type::Duration: zero = value == "0s"; break;
+        case Type::StringList: zero = value.empty(); break;
+        }
+        if (!zero) b += " (default " + (f->type == Type::String ? go_quote(value) : value) + ")";
+        out += b;
+        out += '\n';
+    }
+    return out;
+}
 } // namespace ws::goflag
