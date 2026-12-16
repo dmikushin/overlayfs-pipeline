@@ -373,6 +373,9 @@ TickReport folder_tick(LifecycleWorld &world, std::string_view only, bool as_jso
         if (!entry) {
             const std::string text = "folder " + id + ": " + entry.error().to_string();
             errors.push_back(text);
+            if (entry.error().classification == IoError::Classification::Usage) {
+                report.usage_error = true;
+            }
             row.present = true;
             row.text["id"] = id;
             row.text["error"] = entry.error().to_string();

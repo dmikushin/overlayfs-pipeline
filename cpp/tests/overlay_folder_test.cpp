@@ -560,8 +560,21 @@ TEST(FolderTick, ResolvesEachProjectsIdleReapHours) {
     EXPECT_EQ(failed.error().to_string(), "project p does not exist on this service");
     const ws::TickReport report = ws::folder_tick(world, "g", false, 24, idle_now);
     EXPECT_EQ(report.error, "folder g: project p does not exist on this service");
+    EXPECT_FALSE(report.usage_error) << "a missing project record is exit 1 in Go";
     EXPECT_NE(report.printed.find("\"error\":\"project p does not exist on this service\""), std::string::npos)
         << report.printed;
+
+    // loadProject's usageError refusals (project file problems, invalid name,
+    // no projects dir) keep their class through errors.Join, so Go's tick
+    // exits 2.
+    world.idle_reap_hours_for = [](std::string_view) -> std::expected<double, ws::IoError> {
+        ws::IoError error(EINVAL, "stored file of project p: project file: version must be 1, got 2");
+        error.classification = ws::IoError::Classification::Usage;
+        return std::unexpected(std::move(error));
+    };
+    const ws::TickReport usage = ws::folder_tick(world, "g", false, 24, idle_now);
+    EXPECT_TRUE(usage.usage_error);
+    EXPECT_EQ(usage.error, "folder g: stored file of project p: project file: version must be 1, got 2");
 }
 
 TEST(FolderTick, ReapsACleanIdleGitFolderAndNotAnOverlay) {

@@ -48,6 +48,10 @@ struct TickReport {
     std::vector<TickEntry> folders;
     /// errors.Join of "folder <id>: <cause>", newline-separated. Empty is success.
     std::string error;
+    /// errors.Join keeps a usageError (a project's load refusal) in its chain,
+    /// so Go's exitCode answers 2 for the whole tick; the command exits 1
+    /// otherwise.
+    bool usage_error = false;
     /// as_json: one object {"folders":[...]}. Otherwise one JSON object per line.
     std::string printed;
 };

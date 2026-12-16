@@ -5716,7 +5716,10 @@ int dispatch_main(int argc, char **argv) {
                     const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
                     const TickReport report = folder_tick(world, id->second, as_json, 0, 0);
                     write_fd(STDOUT_FILENO, report.printed);
-                    code = report.error.empty() ? 0 : fail_with(report.error);
+                    code = report.error.empty()
+                               ? 0
+                               : report.usage_error ? command_usage_error("folder", report.error)
+                                                    : fail_with(report.error);
                 } else if (op->second != "recover") {
                     code = fail_with("folder " + op->second + " not implemented");
                 } else {
