@@ -221,10 +221,17 @@ bool one_request(const std::string &path, ClientCount &count) {
     const char req[] = "{\"argv\":[\"status\"]}\n";
     std::string_view left(req, sizeof req - 1);
     while (!left.empty()) {
-        const ssize_t n = ::write(fd, left.data(), left.size());
+        // As Go's client (daemon.go ~1593-1598): EPIPE/ECONNRESET means a
+        // daemon at its connection cap answered and closed before reading;
+        // its answer is still to be read below. MSG_NOSIGNAL keeps the
+        // process-wide SIGPIPE disposition unchanged.
+        const ssize_t n = ::send(fd, left.data(), left.size(), MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
+            }
+            if (errno == EPIPE || errno == ECONNRESET) {
+                break;
             }
             ::close(fd);
             count.cut.fetch_add(1);
@@ -463,7 +470,7 @@ TEST(Handover, UsageLine) {
     // The probe writes its usage line to a file of this test's TempDir, not to
     // this process's stdout, which ctest reads as its pipe.
     const std::string output = dir("handover-usage.log");
-    ws::test::Exec child(WS_HANDOVER, {"handover"}, {}, ws::test::ExecEnv::Inherit, output);
+    ws::test::Exec child(WS_CONTROL, {"handover"}, {}, ws::test::ExecEnv::Inherit, output);
     const pid_t probe = child.pid();
     // Exec does not capture output. The substring is what checkRelease reads;
     // the process must exit rather than serve. Exec takes PR_SET_PDEATHSIG and
@@ -489,8 +496,8 @@ TEST(Handover, ZeroCutAndRecord) {
     std::filesystem::create_directories(release);
     const std::string binary = release + "/workspaced";
     {
-        std::ifstream in(WS_HANDOVER, std::ios::binary);
-        ASSERT_TRUE(in.good()) << WS_HANDOVER;
+        std::ifstream in(WS_CONTROL, std::ios::binary);
+        ASSERT_TRUE(in.good()) << WS_CONTROL;
         std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         write_file(binary, bytes);
     }
@@ -666,7 +673,7 @@ TEST(Handover, GoDaemonHandsToCpp) {
     std::filesystem::copy_file(go_bin, rel_go + "/workspaced");
     ::chmod((rel_go + "/workspaced").c_str(), 0755);
     {
-        std::ifstream in(WS_HANDOVER, std::ios::binary);
+        std::ifstream in(WS_CONTROL, std::ios::binary);
         ASSERT_TRUE(in.good());
         write_file(rel_cpp + "/workspaced", std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
     }
@@ -918,7 +925,7 @@ TEST(Handover, BadReleaseKeepsServing) {
     std::filesystem::create_directories(release);
     const std::string binary = release + "/workspaced";
     {
-        std::ifstream in(WS_HANDOVER, std::ios::binary);
+        std::ifstream in(WS_CONTROL, std::ios::binary);
         std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         write_file(binary, bytes);
     }
