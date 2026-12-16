@@ -5,7 +5,6 @@
 
 #include "core/atomic_write.hpp"
 #include "core/child_env.hpp"
-#include "core/control_config.hpp"
 #include "core/sysx.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_rechain.hpp"
@@ -1193,11 +1192,6 @@ namespace {
 
 // json.Unmarshal into folderRecord: the parse failure in Go's words.
 std::expected<FolderRecord, std::string> parse_journal_record(std::string_view bytes, const std::string &path) {
-    std::vector<std::pair<std::string, JsonMember>> members;
-    std::string decode_error;
-    if (!go_json_members(bytes, "engine.folderRecord", members, decode_error)) {
-        return std::unexpected(decode_error);
-    }
     auto record = parse_folder_record_json(bytes, path);
     if (!record) {
         return std::unexpected(record.error().to_string());
