@@ -4142,7 +4142,7 @@ int dispatch_main(int argc, char **argv) {
             int parsed = 0;
             const auto result = std::from_chars(pid->second.data(), pid->second.data() + pid->second.size(), parsed);
             if (result.ec != std::errc{} || result.ptr != pid->second.data() + pid->second.size()) {
-                early_flags.error = "invalid value " + control::go_quote(pid->second) + " for flag -pid: parse error";
+                early_flags.error = "invalid value " + go_quote(pid->second) + " for flag -pid: parse error";
             }
         }
         const auto op = early_flags.values.find("op");
