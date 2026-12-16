@@ -5758,6 +5758,17 @@ int dispatch_main(int argc, char **argv) {
                         world.folders_dir = cfg->folders;
                         world.shadow_root = cfg->shadow_root;
                         world.default_worktree_reservation_bytes = cfg->default_worktree_reservation_bytes;
+                        world.project_paths = cfg->project_paths;
+                        world.config_path = cfg->path;
+                        world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                        world.fuse_bin = cfg->fuse_overlayfs;
+                        if (world.fuse_bin.empty()) {
+                            std::error_code self_ec;
+                            const std::string self = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                            if (!self_ec) {
+                                world.fuse_bin = (std::filesystem::path(self).parent_path() / "bin/fuse-overlayfs").string();
+                            }
+                        }
                         world.plugin_socket = cfg->socket;
                         world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds == 0
                                                             ? 10
@@ -5776,6 +5787,40 @@ int dispatch_main(int argc, char **argv) {
                         if (!started) {
                             return fail_with(started.error().text.empty() ? started.error().to_string()
                                                                          : started.error().text);
+                        }
+                        const std::string base = folder.values.contains("base") ? folder.values.at("base") : "";
+                        if (plan->kind == "overlay") {
+                            // folder.go:726-764: overlay base resolution, prepare,
+                            // mount and the create journal's removal.
+                            auto created_overlay = ws::folder_create_overlay(world, started->record, base);
+                            if (!created_overlay) {
+                                const IoError &error = created_overlay.error();
+                                if (error.classification == IoError::Classification::Usage) {
+                                    return command_usage_error("folder", error.text);
+                                }
+                                if (error.errno_value == ETIMEDOUT) {
+                                    return folder_lock_failure(error);
+                                }
+                                return fail_with(error.text.empty() ? error.to_string() : error.text);
+                            }
+                            std::vector<Attr> attrs;
+                            attrs.push_back(Attr::str("folder", started->record.id));
+                            attrs.push_back(Attr::str("project", started->record.project));
+                            attrs.push_back(Attr::integer("owner_uid", started->record.owner_uid));
+                            attrs.push_back(Attr::str("base", started->record.generation));
+                            attrs.push_back(Attr::str("generation", started->record.generation));
+                            attrs.push_back(Attr::integer("lowers",
+                                                          static_cast<int64_t>(started->record.lowers.size())));
+                            attrs.push_back(Attr::str("kind", started->record.kind));
+                            log_record_attrs(Level::Info, "folder created", attrs);
+                            const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                            if (as_json) {
+                                write_fd(STDOUT_FILENO,
+                                         folder_view_json(*cfg, layout, started->record).dump() + "\n");
+                            } else {
+                                folder_print_text(*cfg, layout, started->record);
+                            }
+                            return 0;
                         }
                         // Not implemented yet: leave nothing of the started
                         // create behind, as the dial-failure cleanup does.

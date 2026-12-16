@@ -7,7 +7,7 @@ whose Go path reaches no unported create/rechain/shadow/tick body are here.
 transient --user systemd-run unit (folder.go hostCtl). The recover-sock cases
 bind a listening socket that never answers the readiness probe.
 """
-import argparse, fcntl, json, os, pathlib, re, shutil, signal, socket, subprocess, time
+import argparse, fcntl, json, os, pathlib, re, shutil, signal, socket, subprocess, threading, time
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 PID = os.getpid()
@@ -89,13 +89,50 @@ def run(binary, fx, cmd, env, hold=None, silent_socket=False):
         held = open(fx / "state" / "locks" / hold, "a+")
         fcntl.flock(held, fcntl.LOCK_EX)
     server = None
-    if silent_socket:
+    ready_stop = None
+    ready_thread = None
+    if silent_socket == "ready":
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(fx / "socket"))
+        server.listen(8)
+        server.settimeout(0.1)
+        ready_stop = threading.Event()
+
+        def serve_readiness():
+            while not ready_stop.is_set():
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        chunk = conn.recv(64)
+                        if not chunk:
+                            break
+                        data += chunk
+                    if data.startswith(b"stat"):
+                        conn.sendall(b"notfound\n")
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        ready_thread = threading.Thread(target=serve_readiness, daemon=True)
+        ready_thread.start()
+    elif silent_socket:
         server = socket.socket(socket.AF_UNIX)
         server.bind(str(fx / "socket"))
         server.listen(8)
     r = subprocess.run([str(binary), "folder", "-config", str(fx / "config.json"), *cmd], cwd=REPO, env=os.environ | {"GO111MODULE": "on"} | env, text=True, capture_output=True, timeout=30)
+    if ready_stop is not None:
+        ready_stop.set()
     if server:
         server.close()
+    if ready_thread is not None:
+        ready_thread.join(timeout=1)
     if held:
         held.close()
     audit = (fx / "audit.jsonl").read_text() if (fx / "audit.jsonl").exists() else ""
@@ -216,6 +253,8 @@ CASES = [
     ("create-bad-work-rule", ["-op", "create", "-project", "p", "-id", "x"], {}, {"project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  ignored_work:\n    - \"a,b\"\n"}, None, False),
     ("create-no-socket", ["-op", "create", "-project", "p", "-id", "x"], {}, {}, None, False),
     ("create-store-exists", ["-op", "create", "-project", "p", "-id", "x"], {}, {"extra": create_store_exists_extra}, None, False),
+    ("create-overlay-base-flag", ["-op", "create", "-project", "p", "-id", "x", "-base", "a" * 40], lambda fx: {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}, {}, None, "ready"),
+    ("create-overlay-no-version", ["-op", "create", "-project", "p", "-id", "x"], lambda fx: {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}, {}, None, "ready"),
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),
@@ -309,6 +348,10 @@ esac
 exit 0
 """)
     os.chmod(fake / "systemd-run", 0o755)
+    quiet = out / "quietbin"
+    quiet.mkdir()
+    (quiet / "systemd-run").write_text("#!/bin/sh\nexit 0\n")
+    os.chmod(quiet / "systemd-run", 0o755)
     for name, cmd, env, opts, hold, silent in cases:
         fx = out / name
         fx.mkdir()

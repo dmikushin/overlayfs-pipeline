@@ -1760,8 +1760,10 @@ std::expected<std::string, IoError> overlay_create_base(LifecycleWorld &world, c
     }
     const std::string gen = *read;
     if (gen.empty()) {
-        return std::unexpected(
-            fail(EINVAL, "folder: project " + project + " has no version yet; up it with a tar first"));
+        IoError refused =
+            fail(EINVAL, "folder: project " + project + " has no version yet; up it with a tar first");
+        refused.classification = IoError::Classification::Usage;
+        return std::unexpected(refused);
     }
     record.generation = gen;
     if (auto chained = chain_lowers(world, gen, record.view, record.lowers); !chained) {
@@ -1991,6 +1993,61 @@ std::expected<FolderCreateStarted, IoError> folder_create_start(LifecycleWorld &
     started.record = std::move(record);
     started.store = std::move(*store);
     return started;
+}
+
+std::expected<void, IoError> folder_create_overlay(LifecycleWorld &world, FolderRecord &record,
+                                                    std::string_view base) {
+    auto fail_with_undo = [&](IoError error) -> std::expected<void, IoError> {
+        if (auto undone = undo_create(world, record); !undone) {
+            IoError combined = fail(error.errno_value, error.to_string() + "; undoing the create: " +
+                                                             undone.error().to_string() +
+                                                             " (the next recovery pass retries)");
+            combined.classification = error.classification;
+            return std::unexpected(std::move(combined));
+        }
+        return std::unexpected(std::move(error));
+    };
+    if (!base.empty()) {
+        IoError refused =
+            fail(EINVAL, "folder: project " + record.project +
+                             " is an overlay base: its folders pin the base's current version, and --base names a "
+                             "commit, which it has none of");
+        refused.classification = IoError::Classification::Usage;
+        return fail_with_undo(std::move(refused));
+    }
+    auto gen = pin_overlay_folder(world, base, record.path_in_container, record);
+    if (!gen) {
+        return fail_with_undo(gen.error());
+    }
+    WS_KILL_POINT("folder-create-view");
+    auto job = run_folder_job(world, record, *record.pending);
+    if (!job) {
+        return fail_with_undo(job.error());
+    }
+    auto report = json::parse(*job);
+    if (!report || !report->is_object()) {
+        const std::string why = report ? "not an object" : report.error();
+        return fail_with_undo(fail(EIO, "folder " + record.id + ": the prepare job printed no report: " + why +
+                                           ": \"" + *job + "\""));
+    }
+    record.pending.reset();
+    if (auto saved = save_folder(world.layout, record); !saved) {
+        return fail_with_undo(saved.error());
+    }
+    WS_KILL_POINT("folder-create-prepared");
+    if (world.fuse_bin.empty()) {
+        return fail_with_undo(fail(EINVAL, "folder_lifecycle: fuse binary is empty"));
+    }
+    auto mounted = start_folder_mount(world.fuse_bin, mount_request_of(record));
+    if (!mounted) {
+        return fail_with_undo(mounted.error());
+    }
+    WS_KILL_POINT("folder-create-mounted");
+    if (auto cleared = remove_folder_create_journal(world.layout, record.id); !cleared) {
+        (void)stop_folder_mount(*mounted);
+        return fail_with_undo(cleared.error());
+    }
+    return {};
 }
 
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec) {

@@ -327,6 +327,14 @@ struct FolderCreateStarted {
 std::expected<FolderCreateStarted, IoError> folder_create_start(LifecycleWorld &world,
                                                                 const FolderCreatePlan &plan);
 
+/// folderCreate's overlay base branch after the dial (folder.go:726-764): the
+/// --base refusal, pinOverlayFolder under the base's up lock, the prepare job,
+/// the record with pending cleared, the mount start and the create journal
+/// removal. An error after the dial runs undo_create; a failed undo wraps the
+/// error with Go's "; undoing the create: ... (the next recovery pass retries)".
+std::expected<void, IoError> folder_create_overlay(LifecycleWorld &world, FolderRecord &record,
+                                                    std::string_view base);
+
 /// folderCreate. On a returned error the create is undone. A kill leaves the
 /// create journal; recover_create finishes the undo.
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec);
