@@ -42,6 +42,8 @@ namespace ws::commands {
 /// default: init writes the default into the file.
 struct EngineConfig {
     std::string path;
+    /// Complete Config JSON sent to audit-append, as auditbound.go marshals it.
+    std::string config_json;
     std::string root;
     std::string socket;
     std::string state;
