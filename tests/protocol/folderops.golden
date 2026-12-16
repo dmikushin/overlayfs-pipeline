@@ -102,7 +102,7 @@ audit='{"time":"<time>","level":"INFO","msg":"folder leased","component":"worksp
 
 [lease-json]
 exit=0
-stdout='{"id":"leased","lease":{"at":"<time>","idle_seconds":300,"label":"","live":true,"pid":<pid>,"renewed":"<time>","start":12520410,"uid":1000}}\n'
+stdout='{"id":"leased","lease":{"at":"<time>","idle_seconds":300,"label":"","live":true,"pid":<pid>,"renewed":"<time>","start":<pid>,"uid":1000}}\n'
 stderr='time=<time> level=INFO msg="folder leased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=leased holder_pid=<pid> holder_uid=<pid> label=""\n'
 audit='{"time":"<time>","level":"INFO","msg":"folder leased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"leased","holder_pid":<pid>,"holder_uid":<pid>,"label":""}\n'
 
