@@ -581,6 +581,12 @@ CASES = [
     ("up-name-cancel-create", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-cancel-ls", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-start-failed-log-long", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # SIGTERM while the stand-in systemd-run or bwrap --check runs (review r2
+    # probe_midrun.py and probe_midrun_check.py): Go's exec.Cmd.Wait reports the
+    # killed child's own exit -1 and its output, not ctx.Err().
+    ("up-name-sigterm-midrun-exec", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-sigterm-midrun-fork", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-sigterm-mid-check", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
 ]
 
 
@@ -1240,6 +1246,43 @@ def install_cancel_systemctl(case_root):
     path = os.path.join(bin_dir, "systemctl")
     with open(path, "w", encoding="utf-8") as stream:
         stream.write(script)
+    os.chmod(path, 0o755)
+
+
+# The fake systemd-run of the mid-run cancel cases (review r2 probe_midrun.py):
+# it prints partial output and touches run-started, then sleeps so the stop
+# signal kills it while it still runs.  With execs=True the sleep replaces the
+# shell, closing the output pipe with the killed child; otherwise the shell's
+# sleep grandchild holds the pipe open after the shell dies.
+def install_midrun_systemd_run(case_root, execs):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    log = os.path.join(bin_dir, "systemd-run.log")
+    marker = os.path.join(case_root, "run-started")
+    body = ("#!/bin/sh\n"
+            "echo started >> " + shlex.quote(log) + "\n"
+            "echo partial-output\n"
+            ": > " + shlex.quote(marker) + "\n"
+            + ("exec sleep 2\n" if execs else
+               "sleep 2\necho after-sleep >> " + shlex.quote(log) + "\nexit 0\n"))
+    path = os.path.join(bin_dir, "systemd-run")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(body)
+    os.chmod(path, 0o755)
+
+
+# The fake bwrap --check of the mid-run cancel case (probe_midrun_check.py).
+def install_midrun_bwrap_check(case_root):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    marker = os.path.join(case_root, "check-started")
+    body = ("#!/bin/sh\n"
+            "echo check-partial\n"
+            ": > " + shlex.quote(marker) + "\n"
+            "exec sleep 2\n")
+    path = os.path.join(bin_dir, "bwrap")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(body)
     os.chmod(path, 0o755)
 
 
@@ -2576,6 +2619,37 @@ CASE_CONFIG = {
                  {"path": "@CASE@/run/overlayfs-workspace/c1.log",
                   "text": "A" * 1500 + "\n" + "B" * 1500 + "\n"},
              ]},
+        ]},
+    # SIGTERM during the stand-in systemd-run (review r2 probe_midrun.py): Go
+    # reports "failed (exit -1): partial-output", not "context canceled".
+    "up-name-sigterm-midrun-exec": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          extra=lambda case_root: install_midrun_systemd_run(case_root, True)),
+        "signal": {"after": "@CASE@/run-started", "sig": signal.SIGTERM, "delay": 0.2},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    "up-name-sigterm-midrun-fork": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          extra=lambda case_root: install_midrun_systemd_run(case_root, False)),
+        "signal": {"after": "@CASE@/run-started", "sig": signal.SIGTERM, "delay": 0.2},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
+        ]},
+    # SIGTERM during the stand-in `bwrap --check` (probe_midrun_check.py): Go
+    # reports "the native configuration is refused: check-partial".
+    "up-name-sigterm-mid-check": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
+                          extra=install_midrun_bwrap_check),
+        "signal": {"after": "@CASE@/check-started", "sig": signal.SIGTERM, "delay": 0.2},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
+            {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
         ]},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",

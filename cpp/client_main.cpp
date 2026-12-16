@@ -3768,8 +3768,16 @@ std::string go_exec_start_error(const std::string &program, int err) {
 // workspaceExec (workspace_up.go:295-306): ARGV in its own session with
 // combined stdout/stderr and its exit status; error only when it could not be
 // started at all. Go's exec.CommandContext refuses to start a child once ctx is
-// done (exec.Cmd.Start returns ctx.Err()) and kills one that is running, which
-// CombinedOutput reports as ctx.Err() (os/exec watchCtx).
+// done (exec.Cmd.Start returns ctx.Err()); once started, os/exec watchCtx kills
+// it on ctx.Done and Wait returns the child's own *ExitError (exit -1 for a
+// signalled child) in preference to the watcher's ctx.Err(), applying ctx.Err()
+// only when Cancel delivered the kill and Process.Wait reported no error (exit
+// 0). The child is reaped as soon as it exits, independently of the output
+// pipe (Go's CombinedOutput calls Wait immediately; a grandchild may hold the
+// pipe open): measured with a Go probe, exit 3 plus cancel gives ExitError(3),
+// a sleep killed by cancel gives ExitError(-1), and an exit-0 child whose kill
+// lands on its zombie before reaping gives context.Canceled, while one reaped
+// before the signal is a success.
 ExecResult workspace_exec(const std::string &program, const std::vector<std::string> &args) {
     ExecResult result;
     if (command_cancel_requested()) {
@@ -3787,9 +3795,30 @@ ExecResult workspace_exec(const std::string &program, const std::vector<std::str
     const int out_fd = child.stdout_read.as_raw_fd();
     std::string out;
     char buffer[4096];
-    for (;;) {
-        if (command_cancel_requested() && child.pid > 0) {
-            (void)::kill(child.pid, SIGKILL);
+    std::optional<int> status;
+    bool cancel_handled = false;
+    bool kill_delivered = false;
+    bool eof = false;
+    while (!eof || !status) {
+        if (!status && !cancel_handled && command_cancel_requested()) {
+            cancel_handled = true;
+            if (child.pid > 0 && ::kill(child.pid, SIGKILL) == 0) {
+                kill_delivered = true;
+            }
+        }
+        if (!status) {
+            const auto polled = ovl::sys::try_wait(child.pid);
+            if (!polled) {
+                status = -1;
+            } else if (*polled) {
+                status = **polled;
+            }
+        }
+        if (eof) {
+            if (!status) {
+                (void)::poll(nullptr, 0, 20);
+            }
+            continue;
         }
         pollfd fd{out_fd, POLLIN, 0};
         const int ready = ::poll(&fd, 1, 20);
@@ -3797,7 +3826,8 @@ ExecResult workspace_exec(const std::string &program, const std::vector<std::str
             if (errno == EINTR) {
                 continue;
             }
-            break;
+            eof = true;
+            continue;
         }
         if (ready == 0) {
             continue;
@@ -3807,22 +3837,24 @@ ExecResult workspace_exec(const std::string &program, const std::vector<std::str
             if (errno == EINTR) {
                 continue;
             }
-            break;
+            eof = true;
+            continue;
         }
         if (n == 0) {
-            break;
+            eof = true;
+            continue;
         }
         out.append(buffer, static_cast<std::size_t>(n));
     }
     child.stdout_read.reset();
-    const auto waited = ovl::sys::wait(child.pid);
     result.out = std::move(out);
-    if (command_cancel_requested()) {
+    const int code = *status;
+    if (code == 0 && kill_delivered) {
         result.code = -1;
         result.error = "context canceled";
         return result;
     }
-    result.code = waited ? *waited : -1;
+    result.code = code;
     return result;
 }
 
