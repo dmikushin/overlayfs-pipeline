@@ -401,6 +401,16 @@ CASES = [
     ("rc-bwrap-flag", ["run-container", "--up-pid", "@HARNESS_PID@", "--bwrap", "ROOT/bin/bwrap", "c1"]),
     ("rc-bwrap-env", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-control-socket", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 10 (tests/WSCRC-PLAN.md): the lease renewal thread and the
+    # lease error lines. `rc-lease-renew` and `rc-lease-renew-fail` hold the
+    # fake bwrap until the recorder has seen the renewal call and touches
+    # tmp/renewed; idle_seconds 3 then gives a 1 s renew interval and leaves
+    # the sandbox 1 s to exit before a second tick.
+    ("rc-lease-renew", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-renew-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-refused", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-bad-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-unlease-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -504,12 +514,34 @@ BWRAP_FIXTURE = """#!/bin/sh
 exit @EXIT@
 """
 
+# The same fake bwrap, holding until the recorder touches @MARKER@ (the lease
+# renewal cases): after 400 tenths of a second without the marker the sandbox
+# gives up with exit 9 instead of hanging.
+BWRAP_WAIT_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+tries=0
+while [ ! -f @MARKER@ ]; do
+  tries=$((tries + 1))
+  if [ "$tries" -gt 400 ]; then exit 9; fi
+  sleep 0.01
+done
+exit @EXIT@
+"""
 
-def install_bwrap(case_root, exit_code=0):
+
+def install_bwrap(case_root, exit_code=0, wait_marker=None):
     bin_dir = os.path.join(case_root, "bin")
     os.makedirs(bin_dir, exist_ok=True)
     log_path = os.path.join(bin_dir, "bwrap.log")
-    script = BWRAP_FIXTURE.replace("@LOG@", shlex.quote(log_path)).replace("@EXIT@", str(exit_code))
+    if wait_marker is None:
+        script = BWRAP_FIXTURE
+    else:
+        script = BWRAP_WAIT_FIXTURE.replace("@MARKER@", shlex.quote(wait_marker))
+    script = script.replace("@LOG@", shlex.quote(log_path)).replace("@EXIT@", str(exit_code))
     script_path = os.path.join(bin_dir, "bwrap")
     with open(script_path, "w", encoding="utf-8") as stream:
         stream.write(script)
@@ -533,9 +565,10 @@ def write_rc_record(case_root, uid=None, native=None, attachments=None, caches=N
 
 
 def rc_setup(has_record=True, uid=None, native=None, attachments=None, go_marker=True,
-             bwrap_exit=0, control_socket=None, extra=None):
+             bwrap_exit=0, control_socket=None, wait_marker=False, extra=None):
     def setup(case_root, root, repo):
-        install_bwrap(case_root, bwrap_exit)
+        marker_path = os.path.join(case_root, "tmp", "renewed") if wait_marker else None
+        install_bwrap(case_root, bwrap_exit, marker_path)
         if has_record:
             write_rc_record(case_root, uid=uid, native=native, attachments=attachments,
                             control_socket=control_socket)
@@ -1352,6 +1385,40 @@ CASE_CONFIG = {
         "setup": rc_control_setup,
         "env": {"BUILD_SNAPSHOTTER_CONTROL": "ROOT/other.sock"},
         "script": rc_script()},
+    "rc-lease-renew": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, wait_marker=True),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 3}}),
+             "marker": {"at": 2, "path": "@CASE@/tmp/renewed"}},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ]},
+    "rc-lease-renew-fail": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, wait_marker=True),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"], "max_calls": 1,
+             "stdout": json.dumps({"lease": {"idle_seconds": 3}})},
+            {"prefix": ["folder", "-op", "lease"], "stdout": "",
+             "marker": {"at": 1, "path": "@CASE@/tmp/renewed"}},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ]},
+    "rc-lease-refused": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [{"prefix": ["folder", "-op", "lease"], "exit": 2, "stdout": "denied\n"}]},
+    "rc-lease-bad-json": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [{"prefix": ["folder", "-op", "lease"],
+                    "stdout": json.dumps({"lease": {"idle_seconds": "x"}})}]},
+    "rc-lease-unlease-fail": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "drop": True},
+        ]},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -1486,6 +1553,7 @@ def normalize(text, root=None, case_root=None):
     text = re.sub(r"time=[^ ]+", "time=TIME", text)
     text = re.sub(r"(?:request|invocation)=[0-9a-f]+", lambda m: m.group(0).split("=")[0] + "=ID", text)
     text = re.sub(r"pid=[0-9]+", "pid=PID", text)
+    text = re.sub(r"-pid [0-9]+", "-pid PID", text)
     return re.sub(r"\(default [0-9]+\)", "(default PID)", text)
 
 
@@ -1507,7 +1575,9 @@ def write_all(fd, data):
         data = data[written:]
 
 
-def handle_request(listener, root, case_root, script):
+def handle_request(listener, root, case_root, script, counters=None):
+    if counters is None:
+        counters = {}
     conn, _ = listener.accept()
     try:
         line, ancillary, _, _ = conn.recvmsg(1 << 20, socket.CMSG_SPACE(16 * 4))
@@ -1542,13 +1612,29 @@ def handle_request(listener, root, case_root, script):
             data = data.replace(root.encode(), b"ROOT")
             payloads.append(base64.b64encode(data).decode())
         rule = {}
-        for candidate in script:
+        rule_index = None
+        for index, candidate in enumerate(script):
+            matches = False
             if "argv" in candidate and candidate["argv"] == argv:
-                rule = candidate
-                break
+                matches = True
             if "prefix" in candidate and argv[:len(candidate["prefix"])] == candidate["prefix"]:
-                rule = candidate
-                break
+                matches = True
+            if not matches:
+                continue
+            limit = candidate.get("max_calls")
+            if limit is not None and counters.get(index, 0) >= limit:
+                continue
+            rule = candidate
+            rule_index = index
+            break
+        if rule_index is not None:
+            counters[rule_index] = counters.get(rule_index, 0) + 1
+        if rule.get("drop"):
+            # The daemon closes without an exit status (the unlease transport
+            # failure case).
+            for fd in fds:
+                os.close(fd)
+            return {"line": line, "payloads": payloads, "fds": len(fds)}
         output = rule.get("stdout", "")
         if output:
             # The bridge checks the folder lease's pid against its own pid; the
@@ -1569,6 +1655,11 @@ def handle_request(listener, root, case_root, script):
             conn.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode())
         except BrokenPipeError:
             pass
+        marker = rule.get("marker")
+        if marker and counters.get(rule_index) == marker.get("at", 1):
+            marker_path = marker["path"].replace("@CASE@", case_root or root)
+            with open(marker_path, "w", encoding="utf-8") as stream:
+                stream.write("renewed\n")
         return {"line": line, "payloads": payloads, "fds": len(fds)}
     finally:
         conn.close()
@@ -1691,9 +1782,11 @@ def run_case(program, cpp, name, args, root, repo, env):
         if project:
             script.insert(0, {"prefix": ["project"], "stdout": project_reply})
 
+        counters = {}
+
         def receive():
             while True:
-                got = handle_request(listener, root, case_root if local_case else None, script)
+                got = handle_request(listener, root, case_root if local_case else None, script, counters)
                 if got is None:
                     break
                 received.append(got)
@@ -1703,7 +1796,7 @@ def run_case(program, cpp, name, args, root, repo, env):
         if agent_case:
             def receive_agent():
                 while True:
-                    got = handle_request(agent_listener, root, case_root, script)
+                    got = handle_request(agent_listener, root, case_root, script, counters)
                     if got is None:
                         break
                     agent_received.append(got)
