@@ -80,6 +80,31 @@ CASES = [
     ("up-dir-dot", ["up", "-dir", ".", "-f", "nope.yml"]),
     ("up-dashdash", ["up", "--", "-f", "nope.yml"]),
     ("up-container-help", ["up", "-name", "x", "-h"]),
+    # probe3's Go-flag corner cases (c01-c24).
+    ("folder-json-false-separate", ["folder", "ls", "-json", "false"]),
+    ("folder-pid-equals-negative", ["folder", "lease", "folder-123", "-pid=-1"]),
+    ("folder-pid-hex", ["folder", "lease", "folder-123", "-pid", "0x10"]),
+    ("folder-pid-2pow32p1", ["folder", "lease", "folder-123", "-pid", "4294967297"]),
+    ("folder-pid-leading-space", ["folder", "lease", "folder-123", "-pid", " 7"]),
+    ("folder-pid-binary", ["folder", "lease", "folder-123", "-pid", "0b101"]),
+    ("folder-pid-underscore", ["folder", "lease", "folder-123", "-pid", "1_000"]),
+    ("folder-pid-overflow", ["folder", "lease", "folder-123", "-pid", "99999999999999999999"]),
+    ("folder-unlease-pid-plus", ["folder", "unlease", "folder-123", "-pid", "+7"]),
+    ("folder-label-repeat", ["folder", "lease", "folder-123", "-label", "a", "--label=b", "-pid", "3"]),
+    ("folder-release-dash", ["folder", "release", "-"]),
+    ("folder-create-empty-name", ["folder", "create", "--name=", "-project", "alpha"]),
+    ("folder-label-unicode", ["folder", "lease", "folder-123", "-pid", "5", "-label", "naïve-✓-😀"]),
+    ("folder-status-long-id", ["folder", "status", "x" * 100000]),
+    ("folder-json-invalid", ["folder", "ls", "-json=maybe"]),
+    ("up-f-repeat", ["up", "-f", "nope.yml", "-f", "project.yml"]),
+    ("up-source-empty", ["up", "-source=", "-f", "project.yml"]),
+    ("up-dash", ["up", "-"]),
+    ("up-dir-empty", ["up", "-dir=", "-f", "project.yml"]),
+    ("up-bad-syntax", ["up", "--=x"]),
+    ("up-long-f", ["up", "-f", "x" * 100000]),
+    ("up-unicode-f", ["up", "-f", "проект.yml"]),
+    ("up-name-empty-help", ["up", "--name=", "-h"]),
+    ("folder-pid-octal", ["folder", "lease", "folder-123", "-pid", "010"]),
 ]
 
 
@@ -93,8 +118,9 @@ def normalize(text):
 def normalize_request(text):
     request = json.loads(text)
     argv = request.get("argv", [])
+    default_pid = str(os.getpid())
     for index, word in enumerate(argv):
-        if word == "-pid" and index + 1 < len(argv):
+        if word == "-pid" and index + 1 < len(argv) and argv[index + 1] == default_pid:
             argv[index + 1] = "PID"
         elif re.fullmatch(r"alpha-[0-9a-f]{8}", word):
             argv[index] = "alpha-ID"
@@ -105,6 +131,11 @@ def receive_request(listener, project_reply=None):
     conn, _ = listener.accept()
     try:
         line, ancillary, _, _ = conn.recvmsg(1 << 20, socket.CMSG_SPACE(16 * 4))
+        while line and not line.endswith(b"\n"):
+            more = conn.recv(1 << 20)
+            if not more:
+                break
+            line += more
         fds = []
         for level, kind, data in ancillary:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
