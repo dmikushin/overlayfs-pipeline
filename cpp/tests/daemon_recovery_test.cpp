@@ -1199,12 +1199,45 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
     ASSERT_NE(expected_reply, nullptr);
     EXPECT_EQ(reply.exit, oracle_int(*expected_reply, "exit"));
     const std::string expected_error = oracle_string(*expected_reply, "error");
-    const std::string release = ws::release_id(WS_RELEASE_COMMIT);
+    const std::string release = ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0);
     const std::size_t release_at = expected_error.find("<release>");
     ASSERT_NE(release_at, std::string::npos);
     EXPECT_EQ(reply.error, expected_error.substr(0, release_at) + release + expected_error.substr(release_at + 9));
     EXPECT_FALSE(exists(ready));
     EXPECT_FALSE(exists(f.state() + "/daemon.json"));
+}
+
+// A FIFO makes fopen in fs-read block before a descriptor exists. The helper
+// owns that blocked call, so serve must bind its listener and refuse requests
+// instead of directly rereading format_version at daemon start.
+TEST(StateFormat, HungFormatReadIsBoundedThenRefusesEverySocketRequest) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    const std::string format = f.state() + "/format_version";
+    ASSERT_EQ(::unlink(format.c_str()), 0);
+    ASSERT_EQ(::mkfifo(format.c_str(), 0600), 0);
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--config", f.config, "--request-timeout-seconds", "1"}, log, f.s("ready"), false));
+    SocketReply reply;
+    for (int i = 0; i < 400; ++i) {
+        reply = request_reply(sock, f.root, {"status"});
+        if (reply.exit != -1) break;
+        ::usleep(5000);
+    }
+    EXPECT_EQ(reply.exit, 75) << reply.error;
+    // Go's boundedFS sentence; the elapsed time is rounded wall clock.
+    EXPECT_TRUE(reply.error.starts_with("state format: filesystem unresponsive: read the state format " + format +
+                                        " has not returned for "))
+        << reply.error;
+    EXPECT_TRUE(reply.error.ends_with(" (bound 1s)")) << reply.error;
+    EXPECT_FALSE(exists(f.state() + "/daemon.json"));
+    struct stat info {};
+    ASSERT_EQ(::stat(format.c_str(), &info), 0);
+    EXPECT_TRUE(S_ISFIFO(info.st_mode));
 }
 
 // Go oracle: tests/protocol/record_startgate.py makes root a file, records the

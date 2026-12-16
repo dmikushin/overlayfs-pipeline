@@ -329,6 +329,9 @@ std::expected<FormatReply, std::string> read_format_bounded(const std::string &c
     if (const auto *refusal = value->field("refusal"); refusal != nullptr && refusal->kind() == json::Value::Kind::Bool) {
         out.refusal = refusal->boolean();
     }
+    if (const auto *recorded = value->field("recorded"); recorded != nullptr && recorded->kind() == json::Value::Kind::Bool) {
+        out.recorded = recorded->boolean();
+    }
     return out;
 }
 
@@ -415,6 +418,7 @@ int main() {
     json::Value value = json::Value::null();
     std::string error;
     bool refusal = false;
+    bool recorded = false;
     if (group == "config") {
         FILE *file = nullptr;
         if (path.find('\0') != std::string::npos) {
@@ -449,6 +453,7 @@ int main() {
                 value = json::Value::integer(0);
             }
         } else {
+            recorded = true;
             std::string text;
             char buf[128];
             while (const std::size_t n = std::fread(buf, 1, sizeof buf, file)) text.append(buf, n);
@@ -463,7 +468,7 @@ int main() {
                 const bool numeric = end != text.c_str() && *end == '\0' && errno != ERANGE && parsed >= 1;
                 if (!numeric || parsed != kStateFormatVersion) {
                     const std::string shown = numeric ? std::to_string(parsed) : json::Value::string(text).dump();
-                    error = "state format " + shown + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
+                    error = "state format " + shown + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
                             " reads format " + std::to_string(kStateFormatVersion) +
                             " and migrates older ones at the daemon's start): activate a release that supports format " + shown;
                     value = json::Value::integer(numeric ? parsed : 0);
@@ -480,6 +485,7 @@ int main() {
         reply += ",\"error\":" + json::Value::string(error).dump();
         if (refusal) reply += ",\"refusal\":true";
     }
+    if (group == "format" && recorded) reply += ",\"recorded\":true";
     reply += "}\n";
     write_all(STDOUT_FILENO, reply);
     return 0;

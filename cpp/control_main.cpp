@@ -55,8 +55,13 @@ int main(int argc, char **argv) {
     sigemptyset(&start_signals);
     sigaddset(&start_signals, SIGTERM);
     sigaddset(&start_signals, SIGINT);
-    if (argc > 1 && std::string_view(argv[1]) == "--control") {
-        ::sigprocmask(SIG_BLOCK, &start_signals, nullptr);
+    // --control is a flag, not necessarily argv[1]: daemon.go creates the
+    // cancellation context before parsing every daemon invocation shape.
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--control") {
+            ::sigprocmask(SIG_BLOCK, &start_signals, nullptr);
+            break;
+        }
     }
     if (argc >= 2) {
         const std::string mode = argv[1];
@@ -148,7 +153,7 @@ int main(int argc, char **argv) {
             auto format = ws::read_state_format(layout);
             if (!format || *format > ws::kStateFormatVersion) {
                 const std::string error = format ? "state format " + std::to_string(*format) +
-                                                       " is not supported by this release (" + ws::release_id(WS_RELEASE_COMMIT) +
+                                                       " is not supported by this release (" + ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
                                                        " reads format " + std::to_string(ws::kStateFormatVersion) +
                                                        " and migrates older ones at the daemon's start): activate a release that supports format " +
                                                        std::to_string(*format) :
