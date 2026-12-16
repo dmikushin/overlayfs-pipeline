@@ -118,11 +118,14 @@ std::string normalize(std::string text, std::string_view root) {
     json_field("\"request\":\"", true);
     json_field("\"invocation\":\"", true);
     json_field("\"pid\":\"", true);
+    json_field("\"pid\":", false);
     for (std::size_t at = 0; (at = text.find("(", at)) != std::string::npos;) {
         const std::size_t release = at + 1;
+        const std::size_t line_end = text.find('\n', release);
         const std::size_t suffix = text.find(" reads format ", release);
-        if (suffix == std::string::npos) {
-            break;
+        if (suffix == std::string::npos || (line_end != std::string::npos && suffix >= line_end)) {
+            at = release;
+            continue;
         }
         text.replace(release, suffix - release, "<release>");
         at = release + sizeof("<release>") - 1;
