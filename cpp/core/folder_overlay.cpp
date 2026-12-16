@@ -590,6 +590,26 @@ std::expected<std::vector<std::string>, IoError> split_rel(std::string_view rel)
     return parts;
 }
 
+// shown (folder_agent.go) treats an opaque upper parent as hiding the lower
+// tree even when the requested leaf is absent from the upper.
+std::expected<bool, IoError> upper_parent_opaque(const std::string &upper, std::string_view rel) {
+    auto parts = split_rel(rel);
+    if (!parts) return std::unexpected(parts.error());
+    Fd fd(::open(upper.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd.fd < 0) return std::unexpected(io_errno(errno));
+    for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
+        const int child = ::openat(fd.fd, (*parts)[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) {
+            if (errno == ENOENT) return false;
+            std::vector<std::string> done(parts->begin(), parts->begin() + static_cast<std::ptrdiff_t>(i) + 1);
+            return std::unexpected(refuse_at(fd.fd, (*parts)[i], upper, done, errno));
+        }
+        fd = Fd(child);
+        if (opaque_fd(fd.fd)) return true;
+    }
+    return false;
+}
+
 std::expected<std::string, IoError> lower_shown(const std::string &upper, const std::vector<std::string> &lowers,
                                                 std::string_view rel) {
     auto parts = split_rel(rel);
@@ -848,7 +868,9 @@ std::expected<std::string, IoError> folder_undelete(const FolderRecord &record) 
         }
         auto lower = lower_shown(record.store + "/upper", record.lowers, entry.path);
         if (!lower) return std::unexpected(lower.error());
-        if (!lower->empty()) {
+        auto opaque = upper_parent_opaque(record.store + "/upper", entry.path);
+        if (!opaque) return std::unexpected(opaque.error());
+        if (!lower->empty() || *opaque) {
             exists.push_back(entry.path);
             continue;
         }
