@@ -238,6 +238,15 @@ void sweep_atomic_temps(const Layout &layout, std::chrono::system_clock::time_po
 /// age is the only filter. No projects directory means nothing to sweep.
 void sweep_incoming(const Layout &layout, std::chrono::system_clock::time_point now);
 
+/// Removes an empty state/mnt/<id> whose state/leases/<id>.lease flock is
+/// available or absent (journal.go:sweepMountPoints).
+void sweep_mount_points(const Layout &layout);
+
+/// Removes regular *.lock files at repository roots and recursively below
+/// refs/, logs/, and worktrees/ when their mtime is at least one hour old
+/// (journal.go:sweepGitLocks).
+void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point now);
+
 // --- recoveryPass ----------------------------------------------------------
 //
 // The order is journal.go:51-62 and is not configurable. Each step is a

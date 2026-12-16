@@ -4,12 +4,14 @@
 #include "core/project.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 
 #include "core/audit.hpp"
@@ -781,6 +783,83 @@ void sweep_incoming(const Layout &layout, std::chrono::system_clock::time_point 
     sweep_dir(join_path(layout.projects, ".incoming"), now, false);
 }
 
+void sweep_mount_points(const Layout &layout) {
+    const std::string mounts = join_path(layout.state, "mnt");
+    auto entries = ovl::sys::stdfs::read_dir(mounts);
+    if (!entries) {
+        return;
+    }
+    for (const auto &entry : *entries) {
+        if (!entry.ok() || !S_ISDIR(entry.metadata->st_mode)) {
+            continue;
+        }
+        const std::string lease = join_path(join_path(layout.state, "leases"), entry.name + ".lease");
+        const int fd = ::open(lease.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            continue;
+        }
+        std::error_code ec;
+        if (std::filesystem::remove(entry.path, ec)) {
+            std::fputs(slog_text_line("mount point of a dead transient removed", {{"path", entry.path}}, "INFO").c_str(), stderr);
+        }
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+}
+
+void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point now) {
+    if (layout.projects.empty()) {
+        return;
+    }
+    std::vector<std::string> repos;
+    auto projects = ovl::sys::stdfs::read_dir(layout.projects);
+    if (!projects) {
+        return;
+    }
+    for (const auto &entry : *projects) {
+        if (entry.ok() && S_ISDIR(entry.metadata->st_mode) && entry.name.ends_with(".git")) {
+            repos.push_back(entry.path);
+        }
+    }
+    append_module_mirrors(layout, repos);
+    for (const std::string &repo : repos) {
+        auto remove_old = [&](const std::filesystem::path &path) {
+            struct stat st {};
+            if (::stat(path.c_str(), &st) != 0) {
+                return;
+            }
+            const auto age = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() -
+                             static_cast<int64_t>(st.st_mtim.tv_sec);
+            if (age < 3600) {
+                return;
+            }
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            if (!ec) {
+                std::fputs(slog_text_line("stale git lock removed", {{"path", path.string()}, {"age_s", std::to_string(age)}}, "WARN").c_str(), stderr);
+            }
+        };
+        auto top = ovl::sys::stdfs::read_dir(repo);
+        if (top) {
+            for (const auto &entry : *top) {
+                if (is_regular(entry) && entry.name.ends_with(".lock")) {
+                    remove_old(entry.path);
+                }
+            }
+        }
+        for (const char *sub : {"refs", "logs", "worktrees"}) {
+            std::error_code ec;
+            for (std::filesystem::recursive_directory_iterator it(join_path(repo, sub), ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->is_regular_file(ec) && it->path().filename().string().ends_with(".lock")) {
+                    remove_old(it->path());
+                }
+            }
+        }
+    }
+}
+
 RecoveryPass::RecoveryPass(Layout layout, AuditRecordSink *audit)
     : layout_(std::move(layout)), audit_(audit) {
     for (std::size_t i = 0; i < kRecoverySteps; ++i) {
@@ -789,6 +868,8 @@ RecoveryPass::RecoveryPass(Layout layout, AuditRecordSink *audit)
     set_hook("finishPurges", [](const Layout &layout) { finish_purges(layout); });
     set_hook("finishUps", [audit = audit_](const Layout &layout) { finish_ups(layout, audit); });
     set_hook("finishReleases", [](const Layout &layout) { finish_releases(layout); });
+    set_hook("sweepMountPoints", [](const Layout &layout) { sweep_mount_points(layout); });
+    set_hook("sweepGitLocks", [](const Layout &layout) { sweep_git_locks(layout, std::chrono::system_clock::now()); });
     set_hook("sweepAtomicTemps", [](const Layout &layout) {
         sweep_atomic_temps(layout, std::chrono::system_clock::now());
     });

@@ -902,6 +902,46 @@ TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {
     ::close(held_fd);
 }
 
+TEST(DaemonRecovery, SweepGitLocksRemovesOnlyGoEligibleLocks) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string projects = dir("projects");
+    mkdirs(projects);
+    git_repo(projects + "/one.git");
+    mkdirs(projects + "/one.git/refs/heads");
+    put(projects + "/one.git/HEAD.lock", "", 7200);
+    put(projects + "/one.git/refs/heads/main.lock", "", 7200);
+    put(projects + "/one.git/fresh.lock", "");
+    struct stat fresh_stat {};
+    ASSERT_EQ(::stat((projects + "/one.git/fresh.lock").c_str(), &fresh_stat), 0);
+    ASSERT_GE(fresh_stat.st_mtim.tv_sec, ::time(nullptr) - 1);
+    ws::Layout layout;
+    layout.projects = projects;
+    ws::sweep_git_locks(layout, std::chrono::system_clock::now());
+    EXPECT_FALSE(exists(projects + "/one.git/HEAD.lock"));
+    EXPECT_FALSE(exists(projects + "/one.git/refs/heads/main.lock"));
+    EXPECT_TRUE(exists(projects + "/one.git/fresh.lock"));
+}
+
+TEST(DaemonRecovery, SweepMountPointsMatchesGoFreeLeaseRule) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string state = dir("state");
+    mkdirs(state);
+    mkdirs(state + "/mnt");
+    mkdirs(state + "/mnt/dead");
+    mkdirs(state + "/mnt/live");
+    mkdirs(state + "/leases");
+    put(state + "/leases/live.lease", "");
+    const int held = ::open((state + "/leases/live.lease").c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(held, 0);
+    ASSERT_EQ(::flock(held, LOCK_EX | LOCK_NB), 0);
+    ws::sweep_mount_points(ws::Layout{"", state, "", ""});
+    EXPECT_FALSE(exists(state + "/mnt/dead"));
+    EXPECT_TRUE(exists(state + "/mnt/live"));
+    ::close(held);
+}
+
 // startMaintenance's recovery pass over the same fixture (after the start
 // recovery, as the daemon runs it): Go's state after recoveryPass.
 TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
@@ -1020,11 +1060,10 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     EXPECT_FALSE(exists(f.state() + "/ups/alpha.json"));
     EXPECT_FALSE(exists(f.state() + "/ups/beta.json"));
     EXPECT_FALSE(exists(f.projects() + "/.incoming/sp1"));
-    // The boot and store decisions of a first start over another boot's
-    // state: the old lease and mount point are kept, because the recovery
-    // recorded this boot rather than clearing the previous one.
+    // resetBoot records this boot, so it leaves the old lease. recoveryPass's
+    // later sweepMountPoints takes the free lease and removes its empty mount.
     EXPECT_TRUE(exists(f.state() + "/leases/orphan.lease"));
-    EXPECT_TRUE(exists(f.state() + "/mnt/orphan"));
+    EXPECT_FALSE(exists(f.state() + "/mnt/orphan"));
     // The request left no refusal on the server's stderr: the daemon's start
     // is not the program's refusal stream.
     const std::string served = log.take();
