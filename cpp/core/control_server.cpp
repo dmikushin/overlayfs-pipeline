@@ -544,6 +544,50 @@ std::vector<std::string> fields_of_text(std::string_view text) {
     return words;
 }
 
+// Go's slog TextHandler writes a group value as dotted keys, one leaf per
+// attribute (slog text_handler.go appendAttr): the peer_cmdline and argv
+// groups the request logger carries reach stderr as peer_cmdline.command=...
+// peer_cmdline.args=1 peer_cmdline.ref=.... The group is already the encoded
+// JSON object RequestLog and AuditSession hold; this flattens it into the
+// pairs slog_text_line writes, in the object's order.
+void append_group_fields(const std::string &prefix, const json::Value &value,
+                         std::vector<std::pair<std::string, std::string>> &fields) {
+    switch (value.kind()) {
+    case json::Value::Kind::Object:
+        for (const auto &[key, child] : value.object()) {
+            append_group_fields(prefix + "." + key, child, fields);
+        }
+        break;
+    case json::Value::Kind::String:
+        fields.emplace_back(prefix, value.str());
+        break;
+    case json::Value::Kind::Int:
+        fields.emplace_back(prefix, std::to_string(value.integer()));
+        break;
+    case json::Value::Kind::Bool:
+        fields.emplace_back(prefix, value.boolean() ? "true" : "false");
+        break;
+    case json::Value::Kind::Array: {
+        // Go's TextHandler appends a []string through fmt.Sprintf("%+v"):
+        // [word word].
+        std::string text = "[";
+        for (std::size_t i = 0; i < value.array().size(); ++i) {
+            if (i != 0) {
+                text.push_back(' ');
+            }
+            const json::Value &item = value.array()[i];
+            text += item.kind() == json::Value::Kind::String ? item.str() : item.dump();
+        }
+        text.push_back(']');
+        fields.emplace_back(prefix, std::move(text));
+        break;
+    }
+    case json::Value::Kind::Null:
+        fields.emplace_back(prefix, "<nil>");
+        break;
+    }
+}
+
 // handle's log := logger.With(carrier): the attributes every record about
 // this request carries, in this order (daemon.go:1073). One of them,
 // peer_cmdline, is a command line: the audit log holds its redacted group
@@ -589,6 +633,63 @@ private:
         if (sink_ != nullptr) {
             sink_->request_record(level, msg, all);
         }
+        std::vector<std::pair<std::string, std::string>> fields{
+            {"component", std::string(kProgramName)}, {"op", "daemon"},
+            {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())}};
+        for (const Attr &attr : all) {
+            switch (attr.kind) {
+            case Attr::Kind::String:
+                fields.emplace_back(attr.key, attr.text);
+                break;
+            case Attr::Kind::Int:
+            case Attr::Kind::Duration:
+                fields.emplace_back(attr.key, std::to_string(attr.i));
+                break;
+            case Attr::Kind::Uint:
+                fields.emplace_back(attr.key, std::to_string(attr.u));
+                break;
+            case Attr::Kind::Float:
+                fields.emplace_back(attr.key, json_float_text(attr.f));
+                break;
+            case Attr::Kind::Bool:
+                fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                break;
+            case Attr::Kind::List: {
+                if (attr.key == "argv" || attr.key == "args") {
+                    // redactingHandler.rewrite replaces a command line with
+                    // its redacted group before either handler sees it.
+                    const std::string group = redacted_argv_json(attr.list, new_short_id(), attr.key != "args");
+                    const auto parsed = json::parse(group);
+                    if (parsed && parsed->is_object()) {
+                        append_group_fields(attr.key, *parsed, fields);
+                        break;
+                    }
+                }
+                std::string text = "[";
+                for (std::size_t i = 0; i < attr.list.size(); ++i) {
+                    if (i != 0) {
+                        text.push_back(' ');
+                    }
+                    text += attr.list[i];
+                }
+                text.push_back(']');
+                fields.emplace_back(attr.key, std::move(text));
+                break;
+            }
+            case Attr::Kind::Json: {
+                const auto parsed = json::parse(attr.text);
+                if (parsed && parsed->is_object()) {
+                    append_group_fields(attr.key, *parsed, fields);
+                } else {
+                    fields.emplace_back(attr.key, attr.text);
+                }
+                break;
+            }
+            }
+        }
+        std::fputs(ws::slog_text_line(msg, fields,
+                                      level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+        std::fflush(stderr);
     }
 
     std::vector<Attr> carrier_;
@@ -1037,37 +1138,12 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
     // Consequently a gated daemon returns 75 even for garbage or no descriptors.
     if (const std::string reason = start_gate.reason(); !reason.empty()) {
-        // daemon.go handle writes both records through the daemon's text
-        // handler as well as its audit handler. RequestLog supplies the audit
-        // records; the control accept worker owns these text records before it
-        // returns the refusal to the client.
-        const std::vector<std::string> peer_words = fields_of_text(cmdline);
-        const auto text_attrs = [&](bool reply_record) {
-            std::vector<std::pair<std::string, std::string>> fields{
-                {"component", std::string(kProgramName)}, {"op", "daemon"},
-                {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())},
-                {"peer_uid", std::to_string(peer.uid)}, {"peer_pid", std::to_string(peer.pid)},
-                {"peer_cmdline.command", peer_words.empty() ? "" : peer_words.front()},
-                {"peer_cmdline.args", std::to_string(peer_words.empty() ? 0 : peer_words.size() - 1)},
-                {"peer_cmdline.ref", new_short_id()}, {"request", request_id},
-                {"daemon_pid", std::to_string(sysx::get_pid())},
-                {"argv.command", read.request.argv.empty() ? "" : read.request.argv.front()},
-                {"argv.args", std::to_string(read.request.argv.empty() ? 0 : read.request.argv.size() - 1)},
-                {"argv.ref", new_short_id()}};
-            if (reply_record) {
-                fields.emplace_back("exit", std::to_string(kExitTempfail));
-                fields.emplace_back("error", reason);
-            } else {
-                fields.emplace_back("reason", reason);
-            }
-            return fields;
-        };
-        std::fputs(ws::slog_text_line("client request refused: the daemon is not serving", text_attrs(false), "WARN").c_str(), stderr);
-        std::fputs(ws::slog_text_line("client request refused", text_attrs(true), "WARN").c_str(), stderr);
-        std::fflush(stderr);
+        // daemon.go handle writes both records through the daemon's logger,
+        // whose handler is the MultiHandler of stderr and the audit log
+        // (ops.go setupLogging). RequestLog::write is that one writer.
         log.warn("client request refused: the daemon is not serving",
                  {Attr::argv("argv", read.request.argv), Attr::str("reason", reason)});
-        reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
+        reply_refused(kExitTempfail, reason, {});
         return;
     }
     if (!read.ok) {
@@ -1662,7 +1738,8 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
     // One PluginRun owns one server thread. Its stop bit is monotonic and the
-    // mutex serializes assignment and its sole join between starter/shutdown.
+    // mutex serializes assignment and its sole join between the starter and an
+    // attempt's readiness-failure path.
     struct PluginRun {
         std::atomic<bool> stop{false};
         std::atomic<bool> stopped{false};
@@ -1675,10 +1752,13 @@ int serve(const ServerOptions &options) {
     std::mutex plugin_failure_mu;
     std::string plugin_failure;
     std::atomic<bool> start_stop{false};
+    // A start attempt may be uninterruptibly asleep in a filesystem syscall.
+    // Go returns from daemon in that case; serve() records this handoff and
+    // takes the process-exit path after the starter has detached it.
+    std::atomic<bool> start_abandoned{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
     std::thread starter;
-    std::thread attempt_thread;
     if (serving_config) {
         start_gate.arm(std::string(kProgramName) + " daemon: starting since " +
                        ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
@@ -1699,6 +1779,56 @@ int serve(const ServerOptions &options) {
             };
             bool attempt_inflight = false;
             std::shared_ptr<AttemptState> attempt;
+            std::thread attempt_thread;
+            // The starter exclusively owns the attempt it spawned. On the
+            // normal path it joins that attempt and its plugin thread before
+            // they are destroyed; only the abandoned path detaches them, and
+            // serve() _exit()s right after this starter returns.
+            const auto stop_plugin = [&](bool detach) {
+                std::shared_ptr<PluginRun> run;
+                {
+                    std::lock_guard run_lock(plugin_run_mu);
+                    run = std::move(plugin_run);
+                    if (run != nullptr) {
+                        run->stop.store(true);
+                    }
+                }
+                // Never hold plugin_run_mu while joining: serve_plugin_on may
+                // need this state to report its stop and wake the starter.
+                if (run != nullptr && run->thread.joinable()) {
+                    if (detach) {
+                        run->thread.detach();
+                    } else {
+                        run->thread.join();
+                    }
+                }
+            };
+            const auto stop_and_join_plugin = [&] { stop_plugin(false); };
+            const auto cancel_and_join_attempt = [&] {
+                // A completed attempt is owned and joined by this starter.
+                stop_and_join_plugin();
+                if (attempt_thread.joinable()) {
+                    attempt_thread.join();
+                }
+                // The attempt may have published its plugin after the first
+                // look; stop and join that one too, exactly once.
+                stop_and_join_plugin();
+                attempt_inflight = false;
+                attempt.reset();
+            };
+            const auto abandon_attempt = [&] {
+                // Go's daemon returns after cancellation even if its attempt
+                // goroutine is blocked in the kernel. serve() _exit()s right
+                // after this starter returns, so no state is destroyed while
+                // the detached threads still execute.
+                stop_plugin(true);
+                if (attempt_thread.joinable()) {
+                    attempt_thread.detach();
+                }
+                attempt_inflight = false;
+                attempt.reset();
+                start_abandoned.store(true);
+            };
             while (!start_stop.load()) {
                 if (!attempt_inflight) {
                     int done_pipe[2] = {-1, -1};
@@ -1792,11 +1922,20 @@ int serve(const ServerOptions &options) {
                                     });
                                     auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
                                     if (!ready) {
-                                        run->stop.store(true);
-                                        run->thread.join();
+                                        bool owns_thread = false;
                                         {
                                             std::lock_guard lock(plugin_run_mu);
-                                            plugin_run.reset();
+                                            run->stop.store(true);
+                                            // The mutex serializes the sole join:
+                                            // if the starter already took the
+                                            // run, it joins or detaches it.
+                                            if (plugin_run == run) {
+                                                plugin_run.reset();
+                                                owns_thread = true;
+                                            }
+                                        }
+                                        if (owns_thread && run->thread.joinable()) {
+                                            run->thread.join();
                                         }
                                         if (run->stopped.load()) {
                                             std::lock_guard lock(plugin_failure_mu);
@@ -1829,26 +1968,27 @@ int serve(const ServerOptions &options) {
                 pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {starter_stop[0], POLLIN, 0}};
                 const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
                 if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
-                    if (attempt_thread.joinable()) {
-                        attempt_thread.join();
-                    }
+                    abandon_attempt();
                     return;
                 }
                 if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
                     char done = 0;
                     (void)::read(attempt->done_read, &done, 1);
-                    std::lock_guard lock(attempt->mu);
-                    failure = attempt->failure;
-                    attempt_inflight = false;
+                    {
+                        std::lock_guard lock(attempt->mu);
+                        failure = attempt->failure;
+                    }
                     if (attempt_thread.joinable()) {
                         attempt_thread.join();
                     }
+                    attempt_inflight = false;
                     attempt.reset();
                 } else if (waited == 0) {
                     failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
                 } else if (errno == EINTR) {
                     continue;
                 } else {
+                    cancel_and_join_attempt();
                     return;
                 }
                 if (failure.empty()) {
@@ -1960,17 +2100,12 @@ int serve(const ServerOptions &options) {
                         return start_stop.load() || (plugin_run != nullptr && plugin_run->stopped.load());
                     });
                     if (start_stop.load()) {
+                        lock.unlock();
+                        stop_and_join_plugin();
                         return;
                     }
                     lock.unlock();
-                    std::shared_ptr<PluginRun> ended;
-                    {
-                        std::lock_guard run_lock(plugin_run_mu);
-                        ended = std::move(plugin_run);
-                    }
-                    if (ended != nullptr && ended->thread.joinable()) {
-                        ended->thread.join();
-                    }
+                    stop_and_join_plugin();
                     {
                         std::lock_guard failure_lock(plugin_failure_mu);
                         failure = plugin_failure;
@@ -1988,6 +2123,13 @@ int serve(const ServerOptions &options) {
                 std::fflush(stderr);
                 std::unique_lock lock(start_wait_mu);
                 start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
+            }
+            // The loop condition only sees a stop after poll returned; its
+            // outstanding attempt can still be blocked in a filesystem.
+            if (start_stop.load() && attempt_inflight) {
+                abandon_attempt();
+            } else {
+                cancel_and_join_attempt();
             }
         });
     }
@@ -2351,20 +2493,15 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     start_stop.store(true);
-    std::shared_ptr<PluginRun> stopping_run;
-    {
-        std::lock_guard lock(plugin_run_mu);
-        stopping_run = plugin_run;
-        if (stopping_run != nullptr) {
-            stopping_run->stop.store(true);
-        }
-    }
+    // The starter owns its active attempt and PluginRun and joins both on the
+    // normal path. Wake its poll even when serve() reached shutdown through an
+    // error rather than SIGTERM.
+    const char starter_cancel = 1;
+    const ssize_t starter_woke = ::write(starter_stop[1], &starter_cancel, 1);
+    (void)starter_woke;
     start_wait.notify_all();
     if (starter.joinable()) {
         starter.join();
-    }
-    if (stopping_run != nullptr && stopping_run->thread.joinable()) {
-        stopping_run->thread.join();
     }
     // Go cancels its background context then returns from daemon without
     // joining startReaper's goroutine. Keep the object alive until process exit
@@ -2381,6 +2518,28 @@ int serve(const ServerOptions &options) {
         const std::string line = slog_daemon_text_line(Level::Error, "daemon stopped by an error", daemon_invocation,
                                                        sysx::get_pid(), " error=\"control server failed\"");
         std::fputs(line.c_str(), stderr);
+    }
+    if (start_abandoned.load()) {
+        // The stop above has closed the listener and all accepted connections;
+        // OnExit joins their workers before their audit records are flushed.
+        // AuditSession::flush is bounded as Go's flushAudit is. Do not return:
+        // destructing serve() locals while the abandoned filesystem attempt
+        // still executes would race those references and std::thread cannot be
+        // left joinable. Go's main returning ends every goroutine here.
+        on_exit.stop();
+        {
+            std::lock_guard lock(threads_mu);
+            for (std::thread &worker : threads) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        }
+        if (session != nullptr) {
+            session->flush();
+        }
+        std::fflush(stderr);
+        ::_exit(rc);
     }
     g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
     ::close(pipes[0]);
