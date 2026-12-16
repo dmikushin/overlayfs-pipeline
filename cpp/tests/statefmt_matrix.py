@@ -69,15 +69,30 @@ def read_file(path):
         return ""
 
 
+# The daemon's own readiness records: Go logs "daemon listening" once it
+# serves and "daemon listening (refusing every request)" when it refuses at
+# start; both daemons log "control socket open; refusing requests until the
+# start completes" right after binding. A daemon is ready when its socket
+# appears or one of these lines is in its log.
+READY_LOG_LINES = (
+    'msg="daemon listening (refusing every request)"',
+    'msg="control socket open; refusing requests until the start completes"',
+    'msg="daemon listening"',
+)
+
+
 def wait_path(path, proc, seconds):
     end = time.monotonic() + seconds
+    log = getattr(proc, "_log", None)
     while time.monotonic() < end:
         if proc.poll() is not None:
-            raise RuntimeError("daemon exited before listener: " + read_file(proc._log))
+            raise RuntimeError("daemon exited before listener: " + (read_file(log) if log else ""))
         if os.path.exists(path):
             return
+        if log and any(line in read_file(log) for line in READY_LOG_LINES):
+            return
         time.sleep(.005)
-    raise RuntimeError("daemon did not create listener within bound; log:\n" + read_file(proc._log))
+    raise RuntimeError("daemon did not become ready within bound; log:\n" + (read_file(log) if log else ""))
 
 
 def request(sockpath, argv):
@@ -158,7 +173,9 @@ def run_daemon(program, kind, root, case):
     sock = root + "/control.sock"
     try:
         try:
-            wait_path(sock, proc, 30)
+            # Generous: under load the state writes before listen have stalled
+            # for 8 s and beyond; the daemon's own readiness is the signal.
+            wait_path(sock, proc, 120)
         except RuntimeError as error:
             raise RuntimeError(kind + " " + case + ": " + str(error)) from None
         replies = []
