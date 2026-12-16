@@ -3296,6 +3296,16 @@ std::string flag_usage(std::string_view command) {
                "  -head\n    \tpublish the restored snapshot as head (compare-and-swap)\n"
                "  -i string\n    \tabsolute path of a tar file written by archive\n";
     }
+    if (command == "run") {
+        return "Usage of run:\n  -commit string\n    \tcommit a named snapshot without updating head\n"
+               "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -generation string\n    \tcommitted parent; defaults to current head\n"
+               "  -protect value\n    \troot kept by automatic maintenance (repeatable)\n";
+    }
+    if (command == "restore-runtime") {
+        return "Usage of restore-runtime:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
     return {};
 }
 
@@ -4007,6 +4017,12 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "restore") {
         early_flags = parse_flags(args, {"config", "i", "expect", "head"}, {"head"});
         early_usage = flag_usage("restore");
+    } else if (command == "run") {
+        early_flags = parse_flags(args, {"config", "generation", "commit", "protect"}, {});
+        early_usage = flag_usage("run");
+    } else if (command == "restore-runtime") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage("restore-runtime");
     } else if (command == "pause") {
         early_flags = parse_flags(args, {"config", "reason"}, {});
         early_usage = flag_usage("pause");
@@ -4174,6 +4190,18 @@ int dispatch_main(int argc, char **argv) {
         code = run_generation(*cfg, early_flags.positional, early_flags.values["project"]);
     } else if (command == "check-state") {
         code = run_check_state(*cfg, early_flags.positional);
+    } else if (command == "restore-runtime") {
+        if (early_flags.values["project"].empty()) {
+            code = command_usage_error(command, "restore-runtime: -project is required");
+        } else {
+            code = kExitFailure;
+        }
+    } else if (command == "run") {
+        if (early_flags.positional.empty() || early_flags.values["commit"].empty()) {
+            code = command_usage_error(command, "run requires -commit NAME -- command [args...]");
+        } else {
+            code = kExitFailure;
+        }
     }
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
