@@ -292,6 +292,42 @@ bool workspace_frontend(ws::control::Call &request) {
             if (commit.empty()) return false;
             request.argv.insert(request.argv.end(), {"-base", commit});
         }
+        if (!base.empty() && op == "create") {
+            int project_pipe[2];
+            if (::pipe2(project_pipe, O_CLOEXEC) != 0) { report_workspace_error("client: capture project: pipe: " + ws::go_errno_text(errno), 1, "folder"); return false; }
+            ws::control::Call project_request;
+            project_request.argv = {"project", "-project", project};
+            project_request.quiet = true;
+            project_request.stdout_fd = project_pipe[1];
+            const ws::control::Outcome project_reply = ws::control::call(project_request);
+            ::close(project_pipe[1]);
+            std::string text;
+            char buffer[4096];
+            for (ssize_t n; (n = ::read(project_pipe[0], buffer, sizeof buffer)) > 0;) text.append(buffer, static_cast<std::size_t>(n));
+            ::close(project_pipe[0]);
+            if (!project_reply.replied || project_reply.exit_code != 0) return false;
+            std::string repo, ref;
+            for (std::size_t at = 0; at < text.size();) {
+                const std::size_t nl = text.find('\n', at);
+                const std::string_view line(text.data() + at, (nl == std::string::npos ? text.size() : nl) - at);
+                if (line.starts_with("repo=")) repo = line.substr(5);
+                if (line.starts_with("ref=")) ref = line.substr(4);
+                if (nl == std::string::npos) break;
+                at = nl + 1;
+            }
+            if (repo.empty() || ref.empty()) {
+                report_workspace_error("client: project " + project + " did not name its repository and ref (got " + ws::go_quote(text) + ")", 1, "folder");
+                return false;
+            }
+            std::string commit = git_commit(base);
+            if (commit.empty()) return false;
+            const ws::GitCaptured packed = ws::git_capture({"pack-objects", "--stdout", "--revs", "--thin", "-q"}, commit + "\n");
+            std::string error;
+            const int objects = packed.code == 0 ? spool_bytes(packed.out, "objects", error) : -1;
+            if (objects < 0) { report_workspace_error(error, 1, "folder"); return false; }
+            request.argv.insert(request.argv.end(), {"-base", commit, "-objects-fd", "3"});
+            request.extra_fds.push_back(objects);
+        }
         if (as_json) request.argv.push_back("-json");
     } else if (command == "up") {
         if (!flag_before(args, "name")) {
