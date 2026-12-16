@@ -135,25 +135,44 @@ bool parse_cover(const json::Value &value, Cover &cover) {
     return true;
 }
 
-bool parse_isolation(std::string_view text, Isolation &isolation) {
+bool parse_isolation(std::string_view text, Isolation &isolation, std::string &error) {
     auto parsed = json::parse(text);
-    if (!parsed || !parsed->is_object()) return false;
-    const json::Value *network = parsed->field("network");
-    const json::Value *minimal_root = parsed->field("minimal_root");
-    if (network == nullptr || minimal_root == nullptr || network->kind() != json::Value::Kind::Bool ||
-        minimal_root->kind() != json::Value::Kind::Bool) return false;
-    isolation.network = network->boolean();
-    isolation.minimal_root = minimal_root->boolean();
+    if (!parsed) {
+        error = "unexpected end of JSON input";
+        return false;
+    }
+    if (!parsed->is_object()) {
+        error = "json: cannot unmarshal non-object into Go value of type engine.isolation";
+        return false;
+    }
+    if (const json::Value *network = parsed->field("network")) {
+        if (network->kind() != json::Value::Kind::Bool) {
+            error = "json: cannot unmarshal string into Go struct field .network of type bool";
+            return false;
+        }
+        isolation.network = network->boolean();
+    }
+    if (const json::Value *minimal_root = parsed->field("minimal_root")) {
+        if (minimal_root->kind() != json::Value::Kind::Bool) {
+            error = "json: cannot unmarshal string into Go struct field .minimal_root of type bool";
+            return false;
+        }
+        isolation.minimal_root = minimal_root->boolean();
+    }
     for (const auto &[key, into] : std::initializer_list<std::pair<const char *, std::vector<Cover> *>>{
              {"covers", &isolation.covers}, {"exposes", &isolation.exposes}}) {
         const json::Value *items = parsed->field(key);
-        // Go's nil []cover marshals as null. An operator isolation has no
-        // exposes, so its mount worker must accept that exact payload.
-        if (items == nullptr || (!items->is_array() && items->kind() != json::Value::Kind::Null)) return false;
-        if (items->kind() == json::Value::Kind::Null) continue;
+        if (items == nullptr || items->kind() == json::Value::Kind::Null) continue;
+        if (!items->is_array()) {
+            error = std::string("json: cannot unmarshal string into Go struct field .") + key + " of type []engine.cover";
+            return false;
+        }
         for (const json::Value &item : items->array()) {
             Cover cover;
-            if (!parse_cover(item, cover)) return false;
+            if (!parse_cover(item, cover)) {
+                error = std::string("json: cannot unmarshal invalid value into Go struct field .") + key;
+                return false;
+            }
             into->push_back(std::move(cover));
         }
     }
@@ -416,8 +435,9 @@ int mount_worker_main(int argc, char **argv) {
         Isolation isolation;
         const Isolation *applied = nullptr;
         if (valid && std::string_view(argv[2]) != "null") {
-            valid = parse_isolation(argv[2], isolation);
-            if (!valid) std::fprintf(stderr, "invalid character in isolation JSON\n");
+            std::string error;
+            valid = parse_isolation(argv[2], isolation, error);
+            if (!valid) std::fprintf(stderr, "%s\n", error.c_str());
             else applied = &isolation;
         }
         if (valid) {
