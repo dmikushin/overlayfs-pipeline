@@ -43,6 +43,9 @@ struct TickEntry {
     std::optional<FolderRestored> restored;
     bool has_lost = false;
     std::optional<FolderLost> lost;
+    /// The failure behind text["error"], kept so folderTick's errors.Join
+    /// preserves its class (an ETIMEDOUT shadow deferral exits 75).
+    std::optional<IoError> error_cause;
 };
 
 struct TickReport {

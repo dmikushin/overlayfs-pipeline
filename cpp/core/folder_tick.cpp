@@ -187,6 +187,7 @@ TickEntry from_git_tick(const FolderRecord &record, LifecycleWorld &world) {
         auto took = world.take_shadow(mutable_record);
         if (!took) {
             entry.text["error"] = took.error().to_string();
+            entry.error_cause = took.error();
             return entry;
         }
         if (mutable_record.git && mutable_record.git->waiting) {
@@ -202,6 +203,9 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
                                             std::int64_t now_ns) {
     TickEntry entry = from_git_tick(record, world);
     if (entry.text.contains("error")) {
+        if (entry.error_cause) {
+            return std::unexpected(*entry.error_cause);
+        }
         return std::unexpected(IoError(EIO, entry.text["error"]));
     }
     // take_shadow may have saved a newer record. The idle stamp is read again,
