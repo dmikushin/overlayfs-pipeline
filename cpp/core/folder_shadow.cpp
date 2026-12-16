@@ -16,7 +16,6 @@
 #include "core/folder_repo.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
-#include "core/path_util.hpp"
 
 #include <cstdio>
 #include <dirent.h>
@@ -44,6 +43,7 @@ extern char **environ;
 namespace ws {
 
 std::string trim_space(std::string_view text);
+std::string go_errno_text(int err);
 
 ShadowCaptured shadow_exec_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env,
                                    std::string_view in) {

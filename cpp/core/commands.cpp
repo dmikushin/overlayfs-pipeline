@@ -2020,8 +2020,9 @@ void log_info(std::string_view message, std::string_view snapshot) {
 }
 
 // Go's logger record with typed attributes: the stderr line has TextHandler's
-// text for each attribute (a float64 is encoding/json's text), and the audit
-// session records the typed Attr values as Go's slog JSONHandler does.
+// text for each attribute (a float64 is strconv.FormatFloat(v, 'g', -1, 64),
+// which keeps the exponent's two digits where encoding/json strips one), and
+// the audit session records the typed Attr values as Go's slog JSONHandler does.
 void log_record_attrs(Level level, std::string_view message, const std::vector<Attr> &attrs) {
     const int pid = sysx::get_pid();
     std::vector<std::pair<std::string, std::string>> fields = {
@@ -2041,9 +2042,16 @@ void log_record_attrs(Level level, std::string_view message, const std::vector<A
         case Attr::Kind::Uint:
             fields.emplace_back(attr.key, std::to_string(attr.u));
             break;
-        case Attr::Kind::Float:
-            fields.emplace_back(attr.key, json_float_text(attr.f));
+        case Attr::Kind::Float: {
+            char buf[128];
+            const auto converted = std::to_chars(buf, buf + sizeof buf, attr.f, std::chars_format::general);
+            if (converted.ec == std::errc{}) {
+                fields.emplace_back(attr.key, std::string(buf, converted.ptr));
+            } else {
+                fields.emplace_back(attr.key, json_float_text(attr.f));
+            }
             break;
+        }
         case Attr::Kind::Bool:
             fields.emplace_back(attr.key, attr.b ? "true" : "false");
             break;
