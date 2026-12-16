@@ -1074,6 +1074,17 @@ TEST(DaemonRecovery, RecoveryPassReexecsFolderRecoverThroughControlBinary) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const Fixture f = make_fixture(dir, true);
+    {
+        // The remove job unit checks fuseBinary before its operation, as
+        // Go's folder-job command does; the corpus config leaves it unset and
+        // this test's binary has no bin/fuse-overlayfs sibling.
+        std::string doc = ws::test::read_file(f.config);
+        const std::size_t close = doc.rfind('}');
+        if (close != std::string::npos) {
+            doc.insert(close, ",\n \"fuse_overlayfs\": \"" + std::string(WS_FUSE_BIN) + "\"\n");
+            std::ofstream(f.config, std::ios::binary | std::ios::trunc) << doc;
+        }
+    }
     mkdirs(f.state() + "/folders");
     // Go's folderRecover reads an actual create journal, so use the same valid
     // record shape rather than a parser refusal from a synthetic byte string.
