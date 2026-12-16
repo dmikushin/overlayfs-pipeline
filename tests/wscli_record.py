@@ -473,6 +473,7 @@ CASES = [
     # case-folded `folder ls -json` reply.
     ("rc-renew-after-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-sigterm-before-spawn", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-dup-chdir-keys", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -730,6 +731,17 @@ def rc_yml_fifo_setup(case_root, root, repo):
     os.mkfifo(os.path.join(case_root, "run", "overlayfs-workspace", "c1.yml"), 0o600)
 
 
+def rc_dup_chdir_setup(case_root, root, repo):
+    rc_setup(has_record=False)(case_root, root, repo)
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+    os.makedirs(directory, exist_ok=True)
+    attachments = [{"git": "a", "target": "/a", "folder": "fa"},
+                   {"git": "b", "target": "/b", "folder": "fb"}]
+    native = '{"options":[{"chdir":["/a"],"chdir":["/b"]}],"options":[{"chdir":["/a"],"chdir":["/b"]}]}'
+    text = ('{"name": "c1", "uid": %d, "unit": "overlayfs-workspace-c1.service", "attachments": %s, '
+            '"caches": [], "native": %s}\n' % (os.getuid(), json.dumps(attachments), native))
+    with open(os.path.join(directory, "c1.json"), "w", encoding="utf-8") as stream:
+        stream.write(text)
 
 
 def rc_runtime_blocked_setup(case_root, root, repo):
@@ -1813,6 +1825,11 @@ CASE_CONFIG = {
         "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/ls-replied",
                    "delay": 0.4,
                    "then_read_fifo": "@CASE@/run/overlayfs-workspace/c1.yml"}},
+    "rc-dup-chdir-keys": {
+        "setup": rc_dup_chdir_setup,
+        "script": rc_views_script([
+            rc_view("fa", "/mnt/ua", repo="/repo/a.git", repo_mount="/mnt/fa", git_store=RC_STORE),
+            rc_view("fb", "/mnt/ub", repo="/repo/b.git", repo_mount="/mnt/fb", git_store=RC_STORE)])},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):

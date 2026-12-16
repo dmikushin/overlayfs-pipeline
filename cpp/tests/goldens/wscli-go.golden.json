@@ -6183,6 +6183,36 @@
     "stderr": "",
     "stdout": ""
   },
+  "rc-dup-chdir-keys": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-dup-chdir-keys.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"chdir\":[\"/b\"]},{\"bind\":[\"/mnt/ua\",\"/a\"]},{\"bind\":[\"/mnt/ub\",\"/b\"]},{\"bind\":[\"/mnt/fb\",\"/repo/b.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"fa\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"fa\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"fb\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"fb\",\"-pid\",\"PID\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"fa\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
   "rc-empty": {
     "bwrap": null,
     "disk": [

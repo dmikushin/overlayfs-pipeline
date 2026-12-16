@@ -2739,14 +2739,22 @@ std::expected<ws::json::Value, std::string> go_native_value(const ws::json::Valu
         return ws::json::Value::array(std::move(items));
     }
     case ws::json::Value::Kind::Object: {
-        std::vector<std::pair<std::string, ws::json::Value>> pairs;
+        // Go unmarshals the native document into map[string]any: a duplicate
+        // key decodes its last value, so collapse each object last-wins here
+        // before the bridge reads options and their chdir.
+        std::map<std::string, ws::json::Value> fields;
         for (const auto &entry : value.object()) {
             const std::string child = path.empty() ? entry.first : path + "." + entry.first;
             auto converted = go_native_value(entry.second, child, true);
             if (!converted) {
                 return std::unexpected(converted.error());
             }
-            pairs.emplace_back(entry.first, std::move(*converted));
+            fields[entry.first] = std::move(*converted);
+        }
+        std::vector<std::pair<std::string, ws::json::Value>> pairs;
+        pairs.reserve(fields.size());
+        for (auto &field : fields) {
+            pairs.emplace_back(field.first, std::move(field.second));
         }
         return ws::json::Value::object(std::move(pairs));
     }
