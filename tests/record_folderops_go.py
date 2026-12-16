@@ -54,10 +54,12 @@ def main() -> int:
         "undelete-bad-path": ["-op", "undelete", "-id", "missing", "/absolute"],
         "undelete-missing": ["-op", "undelete", "-id", "missing"],
         "undelete-wrong-owner": ["-op", "undelete", "-id", "foreign"],
+        "rechain-missing": ["-op", "rechain", "-id", "missing", "-base", "a" * 40],
+        "rechain-wrong-owner": ["-op", "rechain", "-id", "foreign", "-base", "a" * 40],
     }
     lines = []
     for name, command in cases.items():
-        case_env = env | ({"BUILD_SNAPSHOTTER_PEER_PID": str(os.getpid()), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid() + 2)} if name in {"release-wrong-owner", "recover-peer-refused", "undelete-wrong-owner"} else {})
+        case_env = env | ({"BUILD_SNAPSHOTTER_PEER_PID": str(os.getpid()), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid() + 2)} if name in {"release-wrong-owner", "recover-peer-refused", "undelete-wrong-owner", "rechain-wrong-owner"} else {})
         result = subprocess.run([str(binary), "folder", "-config", str(config), *command], cwd=repo, env=case_env, text=True, capture_output=True)
         lines.append(f"[{name}]\nexit={result.returncode}\nstdout={result.stdout!r}\nstderr={clean(result.stderr)!r}\n")
     args.golden.write_text("\n".join(lines))
