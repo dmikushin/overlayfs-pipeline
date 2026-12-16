@@ -467,7 +467,10 @@ TEST(RunGoParity, IsolationViewMatchesGo) {
         "printf 'root\\n'; LC_ALL=C ls -1 / | LC_ALL=C sort; "
         "printf 'proc-count\\n'; LC_ALL=C ls -1 /proc | wc -l; "
         "printf 'state\\n'; state=$(LC_ALL=C ls -1a \"$1\" 2>state.err) || true; printf 'state-err=%s\\n' \"$(cat state.err)\"; printf '%s\\n' \"$state\" | LC_ALL=C sort; printf 'state-end\\n'; "
-        "printf 'cwd\\n'; pwd; printf 'env\\n'; env | LC_ALL=C sort";
+        "printf 'cwd\\n'; pwd; printf 'env\\n'; env | LC_ALL=C sort; "
+        // The cover is locked in the build's nested user namespace (main.go
+        // ~1030-1038): unmounting it must fail, or the store underneath shows.
+        "if umount \"$1\" 2>/dev/null; then printf 'umount-state=allowed\\n'; else printf 'umount-state=refused\\n'; fi";
     const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config,
                                   {"-commit", "isolation-go", "--", "sh", "-ec", script, "sh", fixture.dir("service/go-state")},
                                   "go");
@@ -491,6 +494,7 @@ TEST(RunGoParity, IsolationViewMatchesGo) {
         const std::string listing = side->out.substr(begin + head.size(), end - begin - head.size());
         EXPECT_EQ(listing, ".\n..\n");
         EXPECT_EQ(side->out.find("isolation-listing-marker"), std::string::npos);
+        EXPECT_NE(side->out.find("umount-state=refused\n"), std::string::npos) << side->out;
     }
 }
 
