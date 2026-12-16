@@ -472,6 +472,7 @@ CASES = [
     # blocked opening the .yml fifo, duplicate native document keys, and a
     # case-folded `folder ls -json` reply.
     ("rc-renew-after-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-sigterm-before-spawn", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -717,6 +718,18 @@ def rc_yml_fail_setup(case_root, root, repo):
 def rc_record_invalid_setup(case_root, root, repo):
     rc_setup(has_record=False, go_marker=False)(case_root, root, repo)
     raw_record('{"uid":')(case_root)
+
+
+def rc_yml_fifo_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT)(case_root, root, repo)
+    # A silent child: the stop is already pending when it starts, so the bridge
+    # sends it SIGTERM right after READY; nothing it writes may enter the golden.
+    with open(os.path.join(case_root, "bin", "bwrap"), "w", encoding="utf-8") as stream:
+        stream.write("#!/bin/sh\nexec /usr/bin/sleep 2\n")
+    os.chmod(os.path.join(case_root, "bin", "bwrap"), 0o755)
+    os.mkfifo(os.path.join(case_root, "run", "overlayfs-workspace", "c1.yml"), 0o600)
+
+
 
 
 def rc_runtime_blocked_setup(case_root, root, repo):
@@ -1788,6 +1801,18 @@ CASE_CONFIG = {
             {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
         ],
         "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/started"}},
+    "rc-sigterm-before-spawn": {
+        "setup": rc_yml_fifo_setup,
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS,
+             "marker": {"at": 1, "path": "@CASE@/tmp/ls-replied"}},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/ls-replied",
+                   "delay": 0.4,
+                   "then_read_fifo": "@CASE@/run/overlayfs-workspace/c1.yml"}},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -2215,6 +2240,9 @@ def run_case(program, cpp, name, args, root, repo, env):
                         except OSError:
                             ready = False
                     if ready:
+                        delay = signal_rule.get("delay")
+                        if delay:
+                            time.sleep(delay)
                         try:
                             os.kill(process.pid, signal_rule["sig"])
                         except ProcessLookupError:
@@ -2225,6 +2253,22 @@ def run_case(program, cpp, name, args, root, repo, env):
                             touch_path = signal_rule["then_touch"].replace("@CASE@", case_root)
                             with open(touch_path, "w", encoding="utf-8") as stream:
                                 stream.write("go\n")
+                        if signal_rule.get("then_read_fifo"):
+                            # Open the receiving end of the fifo the bridge is
+                            # blocked writing, so the interrupted open can retry.
+                            fifo_path = signal_rule["then_read_fifo"].replace("@CASE@", case_root)
+                            time.sleep(0.2)
+                            try:
+                                fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+                            except OSError:
+                                fd = -1
+                            if fd >= 0:
+                                time.sleep(0.3)
+                                try:
+                                    os.read(fd, 1 << 16)
+                                except BlockingIOError:
+                                    pass
+                                os.close(fd)
                         return
                     time.sleep(0.005)
                 if process.poll() is None:

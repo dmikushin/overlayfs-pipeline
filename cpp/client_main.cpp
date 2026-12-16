@@ -2899,7 +2899,10 @@ BridgeResult workspace_run_document(const ws::WorkspaceRecord &rec, const std::s
 // os.WriteFile(path, data, 0600): create/truncate and write every byte, the
 // failure as Go's PathError text.
 BridgeResult write_file_0600(const std::string &path, std::string_view data) {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return bridge_error(ws::go_path_error("open", path, errno));
     }
@@ -2953,6 +2956,7 @@ BridgeResult workspace_run_sandbox(const std::string &bwrap_bin, const std::stri
     sigemptyset(&ignore_action.sa_mask);
     struct sigaction handler_action {};
     handler_action.sa_handler = bridge_signal_handler;
+    handler_action.sa_flags = SA_RESTART;
     sigemptyset(&handler_action.sa_mask);
     struct sigaction old_int {}, old_term {}, old_hup {};
     (void)::sigaction(SIGINT, &ignore_action, &old_int);
@@ -3003,6 +3007,14 @@ BridgeResult workspace_run_sandbox(const std::string &bwrap_bin, const std::stri
     int stopped = 0;
     int status = 0;
     bool exited = false;
+    // A stop signal that landed after the last control call and before this
+    // function installed its handler set bridge_cancel_requested; Go's ctx is
+    // already cancelled when workspaceRunSandbox reaches its select and still
+    // starts bwrap, writes READY and then stops the child with SIGTERM.
+    if (bridge_cancel_requested != 0) {
+        stopped = SIGTERM;
+        (void)::kill(child, SIGTERM);
+    }
     for (;;) {
         pollfd fds[2];
         fds[0] = {signal_pipe[0], POLLIN, 0};
@@ -3177,6 +3189,7 @@ int workspace_run_container_command(const std::vector<std::string> &args) {
     const std::string bwrap_bin = workspace_bwrap_bin(flags.StringValue("bwrap"));
     struct sigaction cancel_action {};
     cancel_action.sa_handler = bridge_cancel_handler;
+    cancel_action.sa_flags = SA_RESTART;
     sigemptyset(&cancel_action.sa_mask);
     struct sigaction old_int {}, old_term {};
     bridge_cancel_requested = 0;
