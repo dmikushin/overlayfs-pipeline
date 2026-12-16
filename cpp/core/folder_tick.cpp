@@ -210,6 +210,14 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
     if (loaded) {
         record = *loaded;
     }
+    double effective_hours = hours;
+    if (world.idle_reap_hours_for) {
+        auto resolved = world.idle_reap_hours_for(record.project);
+        if (!resolved) {
+            return std::unexpected(resolved.error());
+        }
+        effective_hours = *resolved;
+    }
     const std::int64_t stamp = folder_stamp(record);
     const double idle = idle_hours(stamp, now_ns);
     entry.has_idle = true;
@@ -217,14 +225,14 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
     const std::string holder = live_lease_holder(world, record);
     if (!holder.empty()) {
         entry.text["lease"] = holder;
-        if (hours > 0 && idle >= hours) {
+        if (effective_hours > 0 && idle >= effective_hours) {
             entry.text["reap"] = "kept: leased by " + holder;
             // folderTickAfter's lease line: no project and no owner_uid, which
             // folderReap's lines carry.
-            audit_reap_kept(world.audit, record, idle, hours, "leased by " + holder, false);
+            audit_reap_kept(world.audit, record, idle, effective_hours, "leased by " + holder, false);
         }
-    } else if (hours > 0 && idle >= hours) {
-        auto reaped = folder_reap(world, record, idle, hours, world.audit);
+    } else if (effective_hours > 0 && idle >= effective_hours) {
+        auto reaped = folder_reap(world, record, idle, effective_hours, world.audit);
         if (!reaped) {
             return std::unexpected(reaped.error());
         }

@@ -40,6 +40,10 @@
 
 #include "sys/stdfs.hpp"
 
+namespace ws {
+std::string go_errno_text(int error);
+}
+
 namespace {
 
 // Go's Main signal.NotifyContext for a folder command: the handler records
@@ -565,12 +569,20 @@ std::expected<FolderLock, IoError> lock_folder_job(const Layout &layout, std::st
 }
 
 std::string folder_lost_reason(const FolderRecord &record) {
-    if (!exists_stat(join_path(record.store, "upper"))) {
-        return "its upper " + join_path(record.store, "upper") + " is gone";
+    const auto stat_gone = [](const std::string &path) -> std::string {
+        struct stat st {};
+        if (::stat(path.c_str(), &st) == 0) {
+            return {};
+        }
+        return "(stat " + path + ": " + ws::go_errno_text(errno) + ")";
+    };
+    const std::string upper = join_path(record.store, "upper");
+    if (const std::string why = stat_gone(upper); !why.empty()) {
+        return "its upper " + upper + " is gone " + why;
     }
     for (const std::string &lower : record.lowers) {
-        if (!exists_stat(lower)) {
-            return "its lower " + lower + " is gone";
+        if (const std::string why = stat_gone(lower); !why.empty()) {
+            return "its lower " + lower + " is gone " + why;
         }
     }
     return {};

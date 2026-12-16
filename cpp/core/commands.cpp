@@ -65,6 +65,8 @@
 #include "core/folder_repo.hpp"
 #include "core/folder_restore.hpp"
 #include "core/folder_shadow.hpp"
+#include "core/folder_tick.hpp"
+#include "core/reaper.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -5678,6 +5680,43 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "recover" || op->second == "shadow" || op->second == "tick") {
                 if (!sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty()) {
                     code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
+                } else if (op->second == "tick") {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    LifecycleWorld world;
+                    world.layout = layout;
+                    // folderTickOne takes the folder lock with timeout 0 (one try).
+                    world.lock_timeout = std::chrono::milliseconds{0};
+                    world.config_path = cfg->path;
+                    world.cancel = folder_cancel.get();
+                    {
+                        std::error_code self_ec;
+                        world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                    }
+                    world.project_paths = cfg->project_paths;
+                    world.fuse_bin = WS_FUSE_BIN;
+                    world.audit = g_audit_session.get();
+                    world.plugin_socket = cfg->socket;
+                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                    world.info_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs);
+                    };
+                    world.warn_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "WARN");
+                    };
+                    world.idle_reap_hours_for = [&](std::string_view project_name)
+                        -> std::expected<double, IoError> {
+                        auto loaded = ws::load_project(project_config_of(*cfg), project_name);
+                        if (!loaded) {
+                            return std::unexpected(loaded.error());
+                        }
+                        return ws::idle_reap_hours(loaded->file.folder.idle_reap_hours);
+                    };
+                    const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                    const TickReport report = folder_tick(world, id->second, as_json, 0, 0);
+                    write_fd(STDOUT_FILENO, report.printed);
+                    code = report.error.empty() ? 0 : fail_with(report.error);
                 } else if (op->second != "recover") {
                     code = fail_with("folder " + op->second + " not implemented");
                 } else {

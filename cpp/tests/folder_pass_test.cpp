@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/folder_pass.hpp"
+#include "core/json_go.hpp"
 #include "support.hpp"
 
 #include <sys/stat.h>
@@ -68,15 +69,57 @@ TEST(FolderPass, StopTerminatesTheTickChildAndReportsGoSignalText) {
     EXPECT_EQ(logs[0], "folder pass failed; retried next period|signal: terminated|");
 }
 
-TEST(FolderPass, GoStartPassGoldenRecordsScrubbedTickChild) {
+TEST(FolderPass, GoGoldenMatchesEveryRecordedPass) {
     const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/folder_pass_go.golden");
-    EXPECT_NE(golden.find("\"trigger\": \"start\""), std::string::npos);
-    EXPECT_NE(golden.find("\"folder\""), std::string::npos);
-    EXPECT_NE(golden.find("\"-config\""), std::string::npos);
-    EXPECT_NE(golden.find("\"tick\""), std::string::npos);
-    EXPECT_NE(golden.find("\"folder pass failed; retried next period\""), std::string::npos);
-    // Go's scrubEnv removes recorder-only values before its child exec.
-    EXPECT_EQ(golden.find("FOLDER_PASS_TEST_ENV"), std::string::npos);
+    ASSERT_FALSE(golden.empty());
+    const auto parsed = ws::json::parse(golden);
+    ASSERT_TRUE(parsed) << parsed.error();
+    ASSERT_TRUE(parsed->is_object());
+    ASSERT_EQ(parsed->object().size(), 2U);
+    const auto *coalesced = parsed->field("coalesced_replies");
+    ASSERT_NE(coalesced, nullptr);
+    ASSERT_EQ(coalesced->kind(), ws::json::Value::Kind::Int);
+    EXPECT_EQ(coalesced->integer(), 2);
+    const auto *passes = parsed->field("passes");
+    ASSERT_NE(passes, nullptr);
+    ASSERT_TRUE(passes->is_array());
+    ASSERT_EQ(passes->array().size(), 4U);
+    const std::vector<std::string> triggers = {
+        "start", "folder lease reply", "folder unlease reply", "coalesced folder replies"};
+    const std::vector<std::string> want_argv = {"<self>", "folder", "-config", "<config>", "-op", "tick"};
+    const std::vector<std::string> want_env = {"-FOLDER_PASS_TEST_ENV=kept"};
+    const std::string bad_log =
+        "time=<time> level=WARN msg=\"folder pass failed; retried next period\" component=workspaced op=daemon invocation=<id> pid=<pid> error=\"exit status 1\" output=\"{\\\"error\\\":\\\"folder bad: its record <fixture>/state/folders/bad.json predates this release's format (no \\\\\\\"git\\\\\\\" object) and is not migrated; release the folder and create it again\\\",\\\"id\\\":\\\"bad\\\"}\\ntime=<time> level=ERROR msg=\\\"folder bad: folder bad: its record <fixture>/state/folders/bad.json predates this release's format (no \\\\\\\"git\\\\\\\" object) and is not migrated; release the folder and create it again\\\" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\\ntime=<time> level=ERROR msg=\\\"folder bad: folder bad: its record <fixture>/state/folders/bad.json predates this release's format (no \\\\\\\"git\\\\\\\" object) and is not migrated; release the folder and create it again\\\" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\"";
+    for (std::size_t i = 0; i < passes->array().size(); ++i) {
+        const ws::json::Value &pass = passes->array()[i];
+        ASSERT_TRUE(pass.is_object());
+        ASSERT_EQ(pass.object().size(), 5U);
+        const auto *order = pass.field("order");
+        const auto *trigger = pass.field("trigger");
+        const auto *argv = pass.field("argv");
+        const auto *env = pass.field("env_diff");
+        const auto *log = pass.field("log");
+        ASSERT_NE(order, nullptr);
+        ASSERT_NE(trigger, nullptr);
+        ASSERT_NE(argv, nullptr);
+        ASSERT_NE(env, nullptr);
+        ASSERT_NE(log, nullptr);
+        EXPECT_EQ(order->kind(), ws::json::Value::Kind::Int);
+        EXPECT_EQ(order->integer(), static_cast<int64_t>(i));
+        EXPECT_EQ(trigger->kind(), ws::json::Value::Kind::String);
+        EXPECT_EQ(trigger->str(), triggers[i]);
+        ASSERT_TRUE(argv->is_array());
+        ASSERT_EQ(argv->array().size(), want_argv.size());
+        for (std::size_t j = 0; j < want_argv.size(); ++j) {
+            EXPECT_EQ(argv->array()[j].str(), want_argv[j]);
+        }
+        ASSERT_TRUE(env->is_array());
+        ASSERT_EQ(env->array().size(), want_env.size());
+        for (std::size_t j = 0; j < want_env.size(); ++j) {
+            EXPECT_EQ(env->array()[j].str(), want_env[j]);
+        }
+        EXPECT_EQ(log->str(), bad_log);
+    }
 }
 
 TEST(FolderPass, DoesNotStartTheChildWithoutAFolderRecord) {

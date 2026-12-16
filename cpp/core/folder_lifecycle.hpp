@@ -144,6 +144,10 @@ struct LifecycleWorld {
     double lease_idle_seconds = 300;
     bool check_linger = true;
     ShadowTake take_shadow;
+    /// Go's folderTickAfter loadProject(cfg, r.Project).folderIdleReapHours().
+    /// Set by the folder command; unset keeps the caller's resolved hours
+    /// (the unit tests pass it directly).
+    std::function<std::expected<double, IoError>(std::string_view)> idle_reap_hours_for;
     /// The folder pass's audit sink (folderTickAfter, folderReap). Null writes
     /// nothing: the daemon passes its session, a test a recorder.
     AuditRecordSink *audit = nullptr;
