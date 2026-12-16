@@ -144,7 +144,7 @@ struct Attr {
     /// Json: TEXT is already-encoded JSON and is inlined as it is (the
     /// redacted group a caller made itself, an argv reference). Its value for
     /// a reader is that object, never a string.
-    enum class Kind { String, Int, Uint, Float, Bool, Duration, List, Json };
+    enum class Kind { String, Int, Uint, Float, Bool, Duration, List, Json, Time };
 
     std::string key;
     Kind kind = Kind::String;
@@ -154,6 +154,11 @@ struct Attr {
     double f = 0;
     bool b = false;
     std::vector<std::string> list;
+    /// Time: seconds since the Unix epoch (i), nanoseconds under them, and
+    /// the zone offset in seconds east of UTC. Go logs a time.Time value: the
+    /// text handler prints RFC3339Milli, the JSON handler RFC3339Nano.
+    int32_t nanos = 0;
+    int32_t offset = 0;
 
     static Attr str(std::string key, std::string value);
     static Attr integer(std::string key, int64_t value);
@@ -164,6 +169,9 @@ struct Attr {
     static Attr argv(std::string key, std::vector<std::string> words);
     /// Attr::Kind::Json: TEXT is a JSON value already encoded.
     static Attr json(std::string key, std::string encoded);
+    /// Attr::Kind::Time: a Go time.Time value in the zone OFFSET_SECONDS east
+    /// of UTC.
+    static Attr time(std::string key, int64_t unix_sec, int32_t nsec, int32_t offset_seconds = 0);
 };
 
 /// What setupLogging attaches to every record of one process.

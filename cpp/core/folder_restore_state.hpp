@@ -47,18 +47,21 @@ namespace ws {
 /// attempt count, the last error and the retry time.
 struct RestoreState {
     /// The restore (or its failing series) began, as Go's time.Time holds it:
-    /// seconds since the Unix epoch and the fraction under them in
-    /// nanoseconds. The file keeps time.RFC3339 text, which drops the fraction
-    /// (a field a Go-written file never carries).
+    /// seconds since the Unix epoch, the fraction under them in nanoseconds,
+    /// and the zone offset in seconds east of UTC (Go's Location: a live
+    /// time.Now() is Local, a loaded file keeps its offset; zero is UTC/Z).
+    /// The file keeps time.Time's JSON text, RFC3339Nano in that zone.
     int64_t since = 0;
     int32_t since_nanos = 0;
+    int32_t since_offset = 0;
     /// the last restore's own error; empty is omitted from the file
     std::string failed;
     /// restores started in this series
     int attempts = 0;
-    /// a failed restore is retried from then on; next_nanos as since_nanos
+    /// a failed restore is retried from then on; next_* as since_*
     int64_t next = 0;
     int32_t next_nanos = 0;
+    int32_t next_offset = 0;
     bool operator==(const RestoreState &) const = default;
 };
 
@@ -149,24 +152,26 @@ std::expected<ShadowSnapshot, RestoreRefusal> read_shadow_snapshot(std::string_v
 /// the refusal's line on stderr and this status.
 inline constexpr int kRestoreRefusalExit = 3;
 
-/// Go's time.Time.Format(time.RFC3339) of an instant given as its two halves
-/// (time_unix plus nanos): the UTC text "2006-01-02T15:04:05Z". RFC3339 has no
-/// fractional element, so Go prints nothing after the seconds even when NANOS
-/// is set (measured: 2026-12-08T10:00:00.123456789Z formats as
-/// 2026-12-08T10:00:00Z). NANOS is an argument so a caller cannot silently
-/// switch to RFC3339Nano.
-std::string restore_time_rfc3339(int64_t unix_sec, int32_t nanos);
+/// Go's time.Time JSON text (encoding/json's MarshalJSON, time.RFC3339Nano)
+/// of an instant in the zone OFFSET_SECONDS east of UTC: fractional seconds
+/// to nanoseconds with trailing zeros dropped (no fraction when zero), "Z"
+/// when the offset is zero and "+hh:mm"/"-hh:mm" otherwise. A persistRestore
+/// writes this for since and next; for the gate's text Go uses
+/// .UTC().Format(time.RFC3339), which is utc_rfc3339_seconds instead.
+std::string restore_time_rfc3339(int64_t unix_sec, int32_t nanos, int32_t offset_seconds = 0);
 
 /// Go's time.Time reading of TEXT, time.Parse(time.RFC3339, TEXT) and then
-/// .Unix()/.Nanosecond(). The layout is letter-exact (lowercase t or z is
-/// refused), accepts a fraction after the seconds and a "+hh:mm" offset
-/// converted to UTC, and refuses what time.Date refuses: a day the month does
-/// not have ("day out of range"), a second 60 ("second out of range", no
-/// leap-second clamp) and an offset minute over 59. The error is one of
-/// two shapes: "time \"<t>\": cannot parse it" where Go names the offending
-/// element (the element is not reproduced), or exactly Go's
-/// "time \"<t>\": <what> out of range". The name is Go's; the wording of the
-/// first shape is not.
-std::expected<std::pair<int64_t, int32_t>, std::string> parse_restore_time(std::string_view text);
+/// .Unix()/.Nanosecond() (and the parsed zone offset in *OFFSET_OUT when it is
+/// non-null, which Go's time.Time keeps for a later MarshalJSON). The layout
+/// is letter-exact (lowercase t or z is refused), accepts a fraction after the
+/// seconds and a "+hh:mm" offset converted to UTC, and refuses what time.Date
+/// refuses: a day the month does not have ("day out of range"), a second 60
+/// ("second out of range", no leap-second clamp) and an offset minute over 59.
+/// The error is one of two shapes: "time \"<t>\": cannot parse it" where Go
+/// names the offending element (the element is not reproduced), or exactly
+/// Go's "time \"<t>\": <what> out of range". The name is Go's; the wording of
+/// the first shape is not.
+std::expected<std::pair<int64_t, int32_t>, std::string>
+parse_restore_time(std::string_view text, int32_t *offset_out = nullptr);
 
 } // namespace ws

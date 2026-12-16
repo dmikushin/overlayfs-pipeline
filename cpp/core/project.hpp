@@ -129,7 +129,23 @@ struct MissingRuntime {
     std::string missing;
     bool generation_missing = false;
 };
-std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project);
+struct CancelContext;
+/// The optional CTX is Go's context.Context: cancelled (or past its deadline)
+/// it stops the store walk and the generation's git commands and returns
+/// Go's context error wrapped as missingRuntime wraps them.
+std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project,
+                                                       const CancelContext *ctx = nullptr);
+
+/// Go's git_source.go preparePath (project.cpp's prepare_path): create the
+/// build path 0700 without following a symlink. Exposed for the runtime
+/// gate's restart branch (storeloss.go runtimeGate).
+std::expected<void, IoError> prepare_project_path(std::string_view path);
+
+/// Go's project.go upLock with no wait (project.cpp's project_up_lock): the
+/// project's up lock and marker, or the busy refusal. Exposed for the runtime
+/// gate's restart branch.
+std::expected<UpLockHold, IoError> take_project_up_lock(const Layout &layout, std::string_view name,
+                                                        std::string_view what);
 
 /// project.go upLock within a Layout (the restore-runtime command's hold).
 std::expected<UpLockHold, IoError> acquire_project_up_lock(const Layout &layout, std::string_view name,

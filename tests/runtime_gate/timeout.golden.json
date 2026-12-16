@@ -1,0 +1,119 @@
+{
+ "steps": [
+  {
+   "name": "first",
+   "exit": 75,
+   "error": "project missing: restoring since <time> (its runtime was missing; restart policy); retry when it is done"
+  },
+  {
+   "name": "second",
+   "exit": 75,
+   "error": "project missing: restoring-failed since <time>: the restore of missing did not end within restore_timeout_seconds=2 and was killed: ; the daemon retries from <time>; the service recorded it"
+  },
+  {
+   "name": "third",
+   "exit": 75,
+   "error": "project missing: restoring-failed since <time>: the restore of missing did not end within restore_timeout_seconds=2 and was killed: ; the daemon retries from <time>; the service recorded it"
+  }
+ ],
+ "restore_state1": "{\"since\":<since>,\"failed\":\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \",\"attempts\":1,\"next\":<next>}\n",
+ "restore_state2": "{\"since\":<since>,\"failed\":\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \",\"attempts\":1,\"next\":<next>}\n",
+ "daemon1_log": [
+  "time=<time> level=WARN msg=\"restoring the project's runtime (restart policy)\" component=workspaced op=daemon invocation=<invocation> pid=<pid> project=missing missing=\"the snapshot of its published line (epoch 1)\" attempt=1",
+  "time=<time> level=WARN msg=\"client request refused: store lost\" component=workspaced op=daemon invocation=<invocation> pid=<pid> peer_uid=1000 peer_pid=<peer_pid> peer_cmdline.command=<command> peer_cmdline.args=<args> peer_cmdline.ref=<ref> request=<request> daemon_pid=<daemon_pid> argv.command=folder argv.project=missing argv.args=4 argv.ref=<ref> project=missing",
+  "time=<time> level=WARN msg=\"client request refused\" component=workspaced op=daemon invocation=<invocation> pid=<pid> peer_uid=1000 peer_pid=<peer_pid> peer_cmdline.command=<command> peer_cmdline.args=<args> peer_cmdline.ref=<ref> request=<request> daemon_pid=<daemon_pid> argv.command=folder argv.project=missing argv.args=4 argv.ref=<ref> exit=75 error=\"project missing: restoring since <time> (its runtime was missing; restart policy); retry when it is done\"",
+  "time=<time> level=ERROR msg=\"restore failed; retried later\" component=workspaced op=daemon invocation=<invocation> pid=<pid> project=missing error=\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \" attempt=1 next=<time>",
+  "time=<time> level=WARN msg=\"client request refused: store lost\" component=workspaced op=daemon invocation=<invocation> pid=<pid> peer_uid=1000 peer_pid=<peer_pid> peer_cmdline.command=<command> peer_cmdline.args=<args> peer_cmdline.ref=<ref> request=<request> daemon_pid=<daemon_pid> argv.command=folder argv.project=missing argv.args=4 argv.ref=<ref> project=missing",
+  "time=<time> level=WARN msg=\"client request refused\" component=workspaced op=daemon invocation=<invocation> pid=<pid> peer_uid=1000 peer_pid=<peer_pid> peer_cmdline.command=<command> peer_cmdline.args=<args> peer_cmdline.ref=<ref> request=<request> daemon_pid=<daemon_pid> argv.command=folder argv.project=missing argv.args=4 argv.ref=<ref> exit=75 error=\"project missing: restoring-failed since <time>: the restore of missing did not end within restore_timeout_seconds=2 and was killed: ; the daemon retries from <time>; the service recorded it\""
+ ],
+ "daemon2_log": [
+  "time=<time> level=INFO msg=\"restore state resumed\" component=workspaced op=daemon invocation=<invocation> pid=<pid> project=missing attempts=1 failed=\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \" next=<time>",
+  "time=<time> level=WARN msg=\"client request refused: store lost\" component=workspaced op=daemon invocation=<invocation> pid=<pid> peer_uid=1000 peer_pid=<peer_pid> peer_cmdline.command=<command> peer_cmdline.args=<args> peer_cmdline.ref=<ref> request=<request> daemon_pid=<daemon_pid> argv.command=folder argv.project=missing argv.args=4 argv.ref=<ref> project=missing",
+  "time=<time> level=WARN msg=\"client request refused\" component=workspaced op=daemon invocation=<invocation> pid=<pid> peer_uid=1000 peer_pid=<peer_pid> peer_cmdline.command=<command> peer_cmdline.args=<args> peer_cmdline.ref=<ref> request=<request> daemon_pid=<daemon_pid> argv.command=folder argv.project=missing argv.args=4 argv.ref=<ref> exit=75 error=\"project missing: restoring-failed since <time>: the restore of missing did not end within restore_timeout_seconds=2 and was killed: ; the daemon retries from <time>; the service recorded it\""
+ ],
+ "audit": [
+  "{\"time\":<time>,\"level\":\"WARN\",\"msg\":\"restoring the project's runtime (restart policy)\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"project\":\"missing\",\"missing\":\"the snapshot of its published line (epoch 1)\",\"attempt\":1}",
+  "{\"time\":<time>,\"level\":\"WARN\",\"msg\":\"client request refused: store lost\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"peer_uid\":1000,\"peer_pid\":<peer_pid>,\"peer_cmdline\":<peer_cmdline>,\"request\":<request>,\"daemon_pid\":<daemon_pid>,\"argv\":{\"command\":\"folder\",\"project\":\"missing\",\"args\":4,\"ref\":<ref>},\"project\":\"missing\"}",
+  "{\"time\":<time>,\"level\":\"WARN\",\"msg\":\"client request refused\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"peer_uid\":1000,\"peer_pid\":<peer_pid>,\"peer_cmdline\":<peer_cmdline>,\"request\":<request>,\"daemon_pid\":<daemon_pid>,\"argv\":{\"command\":\"folder\",\"project\":\"missing\",\"args\":4,\"ref\":<ref>},\"exit\":75,\"error\":\"project missing: restoring since <time> (its runtime was missing; restart policy); retry when it is done\"}",
+  "{\"time\":<time>,\"level\":\"ERROR\",\"msg\":\"restore failed; retried later\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"project\":\"missing\",\"error\":\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \",\"attempt\":1,\"next\":<next>}",
+  "{\"time\":<time>,\"level\":\"WARN\",\"msg\":\"client request refused: store lost\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"peer_uid\":1000,\"peer_pid\":<peer_pid>,\"peer_cmdline\":<peer_cmdline>,\"request\":<request>,\"daemon_pid\":<daemon_pid>,\"argv\":{\"command\":\"folder\",\"project\":\"missing\",\"args\":4,\"ref\":<ref>},\"project\":\"missing\"}",
+  "{\"time\":<time>,\"level\":\"WARN\",\"msg\":\"client request refused\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"peer_uid\":1000,\"peer_pid\":<peer_pid>,\"peer_cmdline\":<peer_cmdline>,\"request\":<request>,\"daemon_pid\":<daemon_pid>,\"argv\":{\"command\":\"folder\",\"project\":\"missing\",\"args\":4,\"ref\":<ref>},\"exit\":75,\"error\":\"project missing: restoring-failed since <time>: the restore of missing did not end within restore_timeout_seconds=2 and was killed: ; the daemon retries from <time>; the service recorded it\"}",
+  "{\"time\":<time>,\"level\":\"INFO\",\"msg\":\"restore state resumed\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"project\":\"missing\",\"attempts\":1,\"failed\":\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \",\"next\":<next>}",
+  "{\"time\":<time>,\"level\":\"WARN\",\"msg\":\"client request refused: store lost\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"peer_uid\":1000,\"peer_pid\":<peer_pid>,\"peer_cmdline\":<peer_cmdline>,\"request\":<request>,\"daemon_pid\":<daemon_pid>,\"argv\":{\"command\":\"folder\",\"project\":\"missing\",\"args\":4,\"ref\":<ref>},\"project\":\"missing\"}",
+  "{\"time\":<time>,\"level\":\"WARN\",\"msg\":\"client request refused\",\"component\":\"workspaced\",\"op\":\"daemon\",\"invocation\":<invocation>,\"pid\":<pid>,\"peer_uid\":1000,\"peer_pid\":<peer_pid>,\"peer_cmdline\":<peer_cmdline>,\"request\":<request>,\"daemon_pid\":<daemon_pid>,\"argv\":{\"command\":\"folder\",\"project\":\"missing\",\"args\":4,\"ref\":<ref>},\"exit\":75,\"error\":\"project missing: restoring-failed since <time>: the restore of missing did not end within restore_timeout_seconds=2 and was killed: ; the daemon retries from <time>; the service recorded it\"}"
+ ],
+ "time_forms": {
+  "local_zone": "+01:00",
+  "state_since_rfc3339nano_local": true,
+  "state_next_rfc3339nano_local": true,
+  "audit_next_rfc3339nano_local": true,
+  "text_next_millis_local": true,
+  "text_next_equals_audit_next": false,
+  "resumed_text_next_millis_local": true,
+  "resumed_audit_next_rfc3339nano_local": true
+ },
+ "formats": {
+  "instants": [
+   {
+    "name": "local_full",
+    "unix_sec": 1797421287,
+    "nanos": 964944010,
+    "offset": 3600,
+    "json": "2026-12-16T12:41:27.96494401+01:00",
+    "text": "next=2026-12-16T12:41:27.964+01:00",
+    "json_attr": "{\"next\":\"2026-12-16T12:41:27.96494401+01:00\"}"
+   },
+   {
+    "name": "local_next",
+    "unix_sec": 1797424890,
+    "nanos": 971961766,
+    "offset": 3600,
+    "json": "2026-12-16T13:41:30.971961766+01:00",
+    "text": "next=2026-12-16T13:41:30.971+01:00",
+    "json_attr": "{\"next\":\"2026-12-16T13:41:30.971961766+01:00\"}"
+   },
+   {
+    "name": "local_no_fraction",
+    "unix_sec": 1797424890,
+    "nanos": 0,
+    "offset": 3600,
+    "json": "2026-12-16T13:41:30+01:00",
+    "text": "next=2026-12-16T13:41:30.000+01:00",
+    "json_attr": "{\"next\":\"2026-12-16T13:41:30+01:00\"}"
+   },
+   {
+    "name": "local_trailing_zero",
+    "unix_sec": 1797421287,
+    "nanos": 123000000,
+    "offset": 3600,
+    "json": "2026-12-16T12:41:27.123+01:00",
+    "text": "next=2026-12-16T12:41:27.123+01:00",
+    "json_attr": "{\"next\":\"2026-12-16T12:41:27.123+01:00\"}"
+   },
+   {
+    "name": "utc",
+    "unix_sec": 1796724000,
+    "nanos": 0,
+    "offset": 0,
+    "json": "2026-12-08T10:00:00Z",
+    "text": "next=2026-12-08T10:00:00.000Z",
+    "json_attr": "{\"next\":\"2026-12-08T10:00:00Z\"}"
+   },
+   {
+    "name": "fixed_plus2",
+    "unix_sec": 1796716800,
+    "nanos": 500000000,
+    "offset": 7200,
+    "json": "2026-12-08T10:00:00.5+02:00",
+    "text": "next=2026-12-08T10:00:00.500+02:00",
+    "json_attr": "{\"next\":\"2026-12-08T10:00:00.5+02:00\"}"
+   }
+  ],
+  "restore_record_local": "{\"since\":\"2026-12-16T12:41:27.96494401+01:00\",\"failed\":\"the restore of missing did not end within restore_timeout_seconds=2 and was killed: \",\"attempts\":1,\"next\":\"2026-12-16T13:41:30.971961766+01:00\"}\n",
+  "restore_record_utc": "{\"since\":\"2026-12-08T10:00:00Z\",\"failed\":\"generation missing\",\"attempts\":2,\"next\":\"2026-12-08T11:00:00Z\"}\n"
+ },
+ "hung_project_load": {
+  "exit": 75,
+  "error": "runtime gate of project hungload: filesystem unresponsive: load project hungload (its record and file in <root>/p/projects) has not returned for <duration> (bound 1s); nothing was built"
+ }
+}
