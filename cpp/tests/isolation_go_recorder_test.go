@@ -59,9 +59,15 @@ func TestIsolationGoRecorder(t *testing.T) {
 	fmt.Printf("ISOLATION-GOLDEN %s\n", path)
 
 	rows := []isolationDecodeCase{
-		{Name: "missing-fields", Input: `{}`},
 		{Name: "wrong-network", Input: `{"covers":[],"exposes":null,"network":"no","forbidden":[],"minimal_root":false}`},
-		{Name: "syntax", Input: `{"covers":`},
+		{Name: "number-network", Input: `{"network":1}`},
+		{Name: "partial-object", Input: `{"covers":`},
+		{Name: "syntax", Input: `xyz`},
+		{Name: "top-array", Input: `[1]`},
+		{Name: "wrong-covers", Input: `{"covers":"a"}`},
+		{Name: "cover-dir-number", Input: `{"covers":[{"dir":5}]}`},
+		{Name: "wrong-minimal-root", Input: `{"minimal_root":"x"}`},
+		{Name: "expose-number", Input: `{"exposes":[1]}`},
 	}
 	for i := range rows {
 		var iso *isolation

@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/json_go.hpp"
 #include "core/mount_worker.hpp"
+#include "core/path_util.hpp"
 #include "tests/support.hpp"
 
+#include <algorithm>
 #include <fstream>
 
 #ifndef WS_CONTROL
 #error "WS_CONTROL"
+#endif
+#ifndef WS_GOLDENS
+#error "WS_GOLDENS"
 #endif
 
 namespace {
@@ -55,20 +61,27 @@ TEST(MountWorker, AcceptsGoMissingIsolationFields) {
 }
 
 TEST(MountWorker, IsolationDecodeErrorsMatchGo) {
-    struct Case { const char *payload; const char *error; };
-    const std::vector<Case> cases{
-        {"{\"covers\":[],\"exposes\":null,\"network\":\"no\",\"forbidden\":[],\"minimal_root\":false}",
-         "json: cannot unmarshal string into Go struct field .network of type bool"},
-        {"{\"covers\":", "unexpected end of JSON input"},
-    };
-    for (const Case &test : cases) {
+    const auto rows = ws::json::parse(ws::test::read_file(std::string(WS_GOLDENS) + "/isolation_go_errors.json"));
+    ASSERT_TRUE(rows && rows->is_array());
+    ASSERT_EQ(rows->array().size(), 9U);
+    for (const auto &row : rows->array()) {
+        ASSERT_TRUE(row.is_object());
+        const auto *name = row.field("name");
+        const auto *input = row.field("input");
+        const auto *want = row.field("error");
+        ASSERT_NE(name, nullptr); ASSERT_NE(input, nullptr); ASSERT_NE(want, nullptr);
+        SCOPED_TRACE(name->str());
         ws::test::TempDir dir;
         ASSERT_FALSE(dir.path().empty());
         const std::string output = dir("worker.log");
-        ws::test::Exec child(WS_CONTROL, {"mount-worker", dir.walk("target"), "[]", test.payload, "/bin/true"},
-                             {}, ws::test::ExecEnv::Inherit, output);
+        const std::vector<std::string> args{"mount-worker", dir.walk("target"), "[]", input->str(), "/bin/true"};
+        ws::test::Exec child(WS_CONTROL, args, {}, ws::test::ExecEnv::Inherit, output);
         EXPECT_EQ(child.wait(), 1);
-        EXPECT_NE(ws::test::read_file(output).find(test.error), std::string::npos);
+        // Go's main writes one slog record whose msg is the decode error.
+        const std::string log = ws::test::read_file(output);
+        EXPECT_NE(log.find(" level=ERROR msg=" + ws::slog_text_value(want->str()) + " component=workspaced exit=1\n"),
+                  std::string::npos) << log;
+        EXPECT_EQ(std::count(log.begin(), log.end(), '\n'), 1) << log;
     }
 }
 

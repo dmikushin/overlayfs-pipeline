@@ -4,6 +4,7 @@
 #include "core/mount_worker.hpp"
 
 #include "core/json_go.hpp"
+#include "core/control_config.hpp"
 #include "core/path_util.hpp"
 
 #include <fcntl.h>
@@ -119,60 +120,93 @@ bool path_under(std::string_view path, std::string_view parent) {
     return path.size() > parent.size() && path.starts_with(parent) && path[parent.size()] == '/';
 }
 
-bool parse_cover(const json::Value &value, Cover &cover) {
-    if (!value.is_object()) return false;
-    const json::Value *dir = value.field("dir");
-    if (dir == nullptr || dir->kind() != json::Value::Kind::String) return false;
-    cover.dir = dir->str();
-    if (const json::Value *writable = value.field("writable")) {
-        if (writable->kind() != json::Value::Kind::Bool) return false;
-        cover.writable = writable->boolean();
+std::string json_kind(const json::Value &value) {
+    switch (value.kind()) {
+    case json::Value::Kind::Null: return "null";
+    case json::Value::Kind::Bool: return "bool";
+    case json::Value::Kind::Int: return "number";
+    case json::Value::Kind::String: return "string";
+    case json::Value::Kind::Array: return "array";
+    case json::Value::Kind::Object: return "object";
     }
-    if (const json::Value *single = value.field("single")) {
-        if (single->kind() != json::Value::Kind::Bool) return false;
-        cover.single = single->boolean();
+    return "null";
+}
+
+// encoding/json matches a key to a field name case-insensitively (ASCII here:
+// the isolation struct's names are ASCII).
+bool field_is(std::string_view key, std::string_view name) {
+    if (key.size() != name.size()) return false;
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(key[i])) != name[i]) return false;
+    }
+    return true;
+}
+
+// PATH is the element's Go path below the unnamed struct (".covers.0"). An
+// element that is not an object is refused naming the path without "Go struct
+// field" (Go: "json: cannot unmarshal number into .exposes.0 of type
+// engine.cover"); a field inside it is a struct-field refusal at PATH.field.
+bool parse_cover(const json::Value &value, Cover &cover, const std::string &path, std::string &error) {
+    if (!value.is_object()) {
+        error = "json: cannot unmarshal " + json_kind(value) + " into " + path + " of type engine.cover";
+        return false;
+    }
+    for (const auto &[raw_key, member] : value.object()) {
+        const std::string key = field_is(raw_key, "dir") ? "dir"
+                                : field_is(raw_key, "writable") ? "writable"
+                                : field_is(raw_key, "single") ? "single" : "";
+        if (key == "dir") {
+            if (member.kind() != json::Value::Kind::String && !member.is_null()) {
+                error = go_json_field_type_error(json_kind(member), std::string(path), "dir", "string");
+                return false;
+            }
+            if (member.kind() == json::Value::Kind::String) cover.dir = member.str();
+        } else if (key == "writable" || key == "single") {
+            if (member.kind() != json::Value::Kind::Bool && !member.is_null()) {
+                error = go_json_field_type_error(json_kind(member), std::string(path), key, "bool");
+                return false;
+            }
+            if (member.kind() == json::Value::Kind::Bool) {
+                if (key == "writable") cover.writable = member.boolean();
+                else cover.single = member.boolean();
+            }
+        }
     }
     return true;
 }
 
 bool parse_isolation(std::string_view text, Isolation &isolation, std::string &error) {
-    auto parsed = json::parse(text);
-    if (!parsed) {
-        error = "unexpected end of JSON input";
-        return false;
-    }
-    if (!parsed->is_object()) {
-        error = "json: cannot unmarshal non-object into Go value of type engine.isolation";
-        return false;
-    }
-    if (const json::Value *network = parsed->field("network")) {
-        if (network->kind() != json::Value::Kind::Bool) {
-            error = "json: cannot unmarshal string into Go struct field .network of type bool";
-            return false;
+    std::vector<std::pair<std::string, JsonMember>> members;
+    if (!go_json_members(text, "engine.isolation", members, error)) return false;
+    const auto parsed = json::parse(text);
+    if (!parsed) { error = parsed.error(); return false; }
+    for (const auto &[raw_key, value] : parsed->object()) {
+        std::string key;
+        for (const char *name : {"covers", "exposes", "network", "minimal_root"}) {
+            if (field_is(raw_key, name)) key = name;
         }
-        isolation.network = network->boolean();
-    }
-    if (const json::Value *minimal_root = parsed->field("minimal_root")) {
-        if (minimal_root->kind() != json::Value::Kind::Bool) {
-            error = "json: cannot unmarshal string into Go struct field .minimal_root of type bool";
-            return false;
-        }
-        isolation.minimal_root = minimal_root->boolean();
-    }
-    for (const auto &[key, into] : std::initializer_list<std::pair<const char *, std::vector<Cover> *>>{
-             {"covers", &isolation.covers}, {"exposes", &isolation.exposes}}) {
-        const json::Value *items = parsed->field(key);
-        if (items == nullptr || items->kind() == json::Value::Kind::Null) continue;
-        if (!items->is_array()) {
-            error = std::string("json: cannot unmarshal string into Go struct field .") + key + " of type []engine.cover";
-            return false;
-        }
-        for (const json::Value &item : items->array()) {
-            Cover cover;
-            if (!parse_cover(item, cover)) {
-                error = std::string("json: cannot unmarshal invalid value into Go struct field .") + key;
+        if (key == "network" || key == "minimal_root") {
+            if (value.kind() != json::Value::Kind::Bool && !value.is_null()) {
+                error = go_json_field_type_error(json_kind(value), "", key, "bool");
                 return false;
             }
+            if (value.kind() == json::Value::Kind::Bool) {
+                if (key == "network") isolation.network = value.boolean();
+                else isolation.minimal_root = value.boolean();
+            }
+            continue;
+        }
+        if (key != "covers" && key != "exposes") continue;
+        if (value.is_null()) continue;
+        if (!value.is_array()) {
+            error = go_json_field_type_error(json_kind(value), "", key, "[]engine.cover");
+            return false;
+        }
+        std::vector<Cover> *into = key == "covers" ? &isolation.covers : &isolation.exposes;
+        for (std::size_t i = 0; i < value.array().size(); ++i) {
+            Cover cover;
+            const std::string path = "." + key + "." + std::to_string(i);
+            if (!parse_cover(value.array()[i], cover, path, error)) return false;
             into->push_back(std::move(cover));
         }
     }
@@ -404,6 +438,7 @@ int mount_worker_main(int argc, char **argv) {
     // mounted(ctx,args), Go main.go:938: PATH, JSON []Mount, JSON isolation,
     // then command and arguments. archiveSnapshot and restoreSnapshot pass null.
     int status = 1;
+    std::string error;
     if (argc < 4 || argv[0][0] != '/') {
         std::fprintf(stderr, "invalid mount-worker arguments\n");
         status = 2;
@@ -435,10 +470,8 @@ int mount_worker_main(int argc, char **argv) {
         Isolation isolation;
         const Isolation *applied = nullptr;
         if (valid && std::string_view(argv[2]) != "null") {
-            std::string error;
             valid = parse_isolation(argv[2], isolation, error);
-            if (!valid) std::fprintf(stderr, "%s\n", error.c_str());
-            else applied = &isolation;
+            if (valid) applied = &isolation;
         }
         if (valid) {
             std::vector<std::string> command;
@@ -446,9 +479,11 @@ int mount_worker_main(int argc, char **argv) {
             status = worker(argv[0], mounts, applied, command);
         }
     }
+    // Go's main logs mounted's error as one ERROR record: the error's own
+    // text (json, isolation step, fork/exec), else the command's "exit status N".
     if (status != 0) {
-        std::fputs(slog_text_line("exit status " + std::to_string(status),
-                                  {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
+        const std::string msg = error.empty() ? "exit status " + std::to_string(status) : error;
+        std::fputs(slog_text_line(msg, {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
     }
     return status;
 }
