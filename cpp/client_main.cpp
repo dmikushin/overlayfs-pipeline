@@ -6,6 +6,7 @@
 // dial_control is exit 2 and does not connect.
 
 #include "core/control_client.hpp"
+#include "core/child_env.hpp"
 #include "core/git_source.hpp"
 #include "core/goflag.hpp"
 #include "core/json_go.hpp"
@@ -37,6 +38,8 @@
 
 #include "sys/process.hpp"
 #include "sys/stdfs.hpp"
+
+extern char **environ;
 
 namespace {
 
@@ -1432,6 +1435,227 @@ int workspace_overlay_command(const std::vector<std::string> &full_args) {
     return 2;
 }
 
+// workspaceUserTool (workspace_unit.go): systemctl runs for the caller with
+// scrubEnv(os.Environ()), filling a missing XDG_RUNTIME_DIR or bus address in
+// from the uid's runtime directory.
+std::vector<std::string> workspace_user_tool_env() {
+    std::vector<std::string> env;
+    for (char **entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        env.emplace_back(*entry);
+    }
+    env = ws::scrub_env(env);
+    const std::string run = "/run/user/" + std::to_string(::getuid());
+    const auto set_default = [&](const std::string &key, const std::string &value) {
+        if (!ws::sysx::get_env(key).empty()) {
+            return;
+        }
+        const std::string prefix = key + "=";
+        for (std::string &entry : env) {
+            if (entry.compare(0, prefix.size(), prefix) == 0) {
+                entry = prefix + value;
+                return;
+            }
+        }
+        env.push_back(prefix + value);
+    };
+    set_default("XDG_RUNTIME_DIR", run);
+    set_default("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + run + "/bus");
+    return env;
+}
+
+struct UnitShowResult {
+    std::map<std::string, std::string> fields;
+    std::string error;
+};
+
+// workspaceUnitShow (workspace_unit.go): systemctl --user show, its stdout and
+// stderr combined, fields from "key=value" lines.
+UnitShowResult workspace_unit_show(const std::string &unit) {
+    UnitShowResult result;
+    const std::vector<std::string> args{"--user", "show", "-p",
+                                        "ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState", unit};
+    auto spawned = ws::sysx::spawn_piped_session_env("systemctl", args, workspace_user_tool_env(), "/", true);
+    if (!spawned) {
+        const int err = spawned.error();
+        if (err == ENOENT) {
+            result.error = "exec: \"systemctl\": executable file not found in $PATH";
+        } else {
+            result.error = "fork/exec systemctl: " + ws::go_errno_text(err);
+        }
+        return result;
+    }
+    ovl::sys::Spawned child = std::move(*spawned);
+    child.stdin_write.reset();
+    std::string out;
+    std::thread out_reader([&] { out = read_fd_all(child.stdout_read.as_raw_fd()); });
+    out_reader.join();
+    const auto waited = ovl::sys::wait(child.pid);
+    const int code = waited ? *waited : -1;
+    for (std::size_t at = 0; at <= out.size();) {
+        const std::size_t nl = out.find('\n', at);
+        const std::string_view line(out.data() + at, (nl == std::string::npos ? out.size() : nl) - at);
+        const std::size_t eq = line.find('=');
+        if (eq != std::string_view::npos) {
+            result.fields[std::string(line.substr(0, eq))] = std::string(line.substr(eq + 1));
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        at = nl + 1;
+    }
+    const auto field = [&](const std::string &key) -> std::string {
+        const auto it = result.fields.find(key);
+        return it == result.fields.end() ? std::string() : it->second;
+    };
+    if (code != 0 && field("LoadState") != "not-found") {
+        result.error = "workspace: cannot inspect unit " + unit + ": systemctl exited " + std::to_string(code) +
+                       ": " + ws::trim_space(out);
+        return result;
+    }
+    if (field("LoadState") != "not-found" && field("ActiveState").empty()) {
+        result.error = "workspace: cannot inspect unit " + unit + ": systemctl returned no ActiveState";
+        return result;
+    }
+    return result;
+}
+
+// The same write as io.Copy to os.Stdout: every byte, EINTR retried.
+int write_stdout_all(std::string_view bytes) {
+    while (!bytes.empty()) {
+        const ssize_t n = ::write(STDOUT_FILENO, bytes.data(), bytes.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return errno;
+        }
+        bytes.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return 0;
+}
+
+// `workspace logs NAME` (workspace_logs.go): the container unit's own log file
+// <runtime>/NAME.log, then the exit result systemd recorded for its unit.
+int workspace_logs_command(const std::vector<std::string> &args) {
+    if (args.size() != 1 || (!args.empty() && args[0].starts_with('-'))) {
+        report_workspace_error("workspace logs takes one container name", 2);
+        return 2;
+    }
+    const std::string &name = args[0];
+    if (!name_ok(name, 48)) {
+        report_workspace_error("container name " + ws::go_quote(name) +
+                                   " must match ^[a-z0-9][a-z0-9-]{0,47}$",
+                               2);
+        return 2;
+    }
+    auto home = ws::workspace_state_home();
+    if (!home) {
+        report_workspace_error(home.error().text.empty() ? home.error().to_string() : home.error().text, 1);
+        return 1;
+    }
+    const std::string state_dir = ws::join_path(ws::join_path(*home, "overlayfs-pipeline"), "workspaces");
+    const std::string state_error = go_mkdir_all_0700(state_dir);
+    if (!state_error.empty()) {
+        report_workspace_error(state_error, 1);
+        return 1;
+    }
+    const auto loaded = ws::load_workspace_record(name);
+    if (!loaded) {
+        const ws::IoError &err = loaded.error();
+        std::string text = err.text;
+        if (text.empty()) {
+            const std::string record_path = ws::join_path(state_dir, name + ".json");
+            text = ws::go_path_error(err.errno_value == EISDIR ? "read" : "open", record_path, err.errno_value);
+        }
+        report_workspace_error(text, 1);
+        return 1;
+    }
+    if (!loaded->has_value()) {
+        report_workspace_error("workspace: container " + name + " does not exist", 1);
+        return 1;
+    }
+    const ws::WorkspaceRecord &rec = loaded->value();
+    if (rec.uid != static_cast<int64_t>(::getuid())) {
+        report_workspace_error("workspace: container " + name + " belongs to uid " + std::to_string(rec.uid) +
+                                   ", not to the caller (uid " + std::to_string(::getuid()) + ")",
+                               1);
+        return 1;
+    }
+    std::string runtime_error;
+    const std::string runtime = workspace_runtime_dir(&runtime_error);
+    if (!runtime_error.empty()) {
+        report_workspace_error(runtime_error, 1);
+        return 1;
+    }
+    const std::string path = ws::join_path(runtime, name + ".log");
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buffer[65536];
+        for (;;) {
+            const ssize_t n = ::read(fd, buffer, sizeof buffer);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                const int err = errno;
+                ::close(fd);
+                // Go's io.Copy on Linux uses copy_file_range into /dev/stdout,
+                // so a read error (a directory opened as a file) surfaces on
+                // the write side with that call's name (review probe
+                // log-is-dir: "write /dev/stdout: copy_file_range: is a
+                // directory").
+                report_workspace_error("workspace: container " + name + ": reading " + path + ": write /dev/stdout: "
+                                           "copy_file_range: " +
+                                           ws::go_errno_text(err),
+                                       1);
+                return 1;
+            }
+            if (n == 0) {
+                break;
+            }
+            const int write_error = write_stdout_all(std::string_view(buffer, static_cast<std::size_t>(n)));
+            if (write_error != 0) {
+                ::close(fd);
+                report_workspace_error("workspace: container " + name + ": reading " + path + ": " +
+                                           ws::go_path_error("write", "/dev/stdout", write_error),
+                                       1);
+                return 1;
+            }
+        }
+        ::close(fd);
+    } else if (errno == ENOENT) {
+        const std::string line = "unit " + rec.unit + ": no output recorded (" + path + " does not exist yet)\n";
+        (void)write_stdout_all(line);
+    } else {
+        const int err = errno;
+        report_workspace_error("workspace: container " + name + ": reading " + path + ": " +
+                                   ws::go_path_error("open", path, err),
+                               1);
+        return 1;
+    }
+    const UnitShowResult show = workspace_unit_show(rec.unit);
+    if (!show.error.empty()) {
+        report_workspace_error(show.error, 1);
+        return 1;
+    }
+    const auto field = [&](const std::string &key) -> std::string {
+        const auto it = show.fields.find(key);
+        return it == show.fields.end() ? std::string() : it->second;
+    };
+    if (field("LoadState") == "not-found") {
+        const std::string line =
+            "unit " + rec.unit + ": not known to systemd (never started under this name, or reset since)\n";
+        (void)write_stdout_all(line);
+        return 0;
+    }
+    const std::string state = field("ActiveState").empty() ? "unknown" : field("ActiveState");
+    const std::string result = field("Result").empty() ? "unknown" : field("Result");
+    const std::string status = field("ExecMainStatus").empty() ? "unknown" : field("ExecMainStatus");
+    const std::string line = "exit: result=" + result + " status=" + status + " state=" + state + "\n";
+    (void)write_stdout_all(line);
+    return 0;
+}
+
 // Go's flag.FlagSet.Parse writes the failure itself (the error line, or only
 // the defaults for ErrHelp) before the caller's usageError is logged.
 std::string flag_failure_output(const ws::goflag::FlagSet &flags) {
@@ -1594,9 +1818,11 @@ int workspace_frontend(ws::control::Call &request) {
         return workspace_git_command(request.argv);
     } else if (command == "overlay") {
         return workspace_overlay_command(request.argv);
+    } else if (command == "logs") {
+        return workspace_logs_command(args);
     } else if (command == "agent" || command == "run-container" ||
-               command == "ps" || command == "down" || command == "rm" || command == "logs") {
-        // Local container front-end words (tests/WSCLI-PLAN.md items 9, 14, 16-19)
+               command == "ps" || command == "down" || command == "rm") {
+        // Local container front-end words (tests/WSCLI-PLAN.md items 9, 14, 16-18)
         // are excluded from this control-client slice; say so rather than claim
         // the word does not exist.
         report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);

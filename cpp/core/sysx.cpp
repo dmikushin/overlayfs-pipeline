@@ -189,10 +189,11 @@ std::expected<pid_t, int> spawn_inherited_session(std::string_view program,
     return pid;
 }
 
+namespace {
 std::expected<ovl::sys::Spawned, int>
-spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
-                    const std::vector<std::pair<std::string, std::string>> &env_add, std::string_view cwd,
-                    bool merge_stderr) {
+spawn_piped_session_with_env(std::string_view program, const std::vector<std::string> &args,
+                             std::vector<std::string> env_strings, std::string_view cwd,
+                             bool merge_stderr) {
     int stdin_pipe[2] = {-1, -1};
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
@@ -234,7 +235,6 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
         argv_strings.push_back(a);
     }
     std::vector<char *> argv = pointers_of(argv_strings);
-    std::vector<std::string> env_strings = env_with(env_add);
     std::vector<char *> envp = pointers_of(env_strings);
 
     const pid_t pid = ::fork();
@@ -304,6 +304,20 @@ spawn_piped_session(std::string_view program, const std::vector<std::string> &ar
     out.stdout_read.reset(stdout_pipe[0]);
     out.stderr_read.reset(stderr_pipe[0]);
     return out;
+}
+} // namespace
+
+std::expected<ovl::sys::Spawned, int>
+spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
+                    const std::vector<std::pair<std::string, std::string>> &env_add,
+                    std::string_view cwd, bool merge_stderr) {
+    return spawn_piped_session_with_env(program, args, env_with(env_add), cwd, merge_stderr);
+}
+
+std::expected<ovl::sys::Spawned, int>
+spawn_piped_session_env(std::string_view program, const std::vector<std::string> &args,
+                        const std::vector<std::string> &env, std::string_view cwd, bool merge_stderr) {
+    return spawn_piped_session_with_env(program, args, env, cwd, merge_stderr);
 }
 
 std::expected<ovl::sys::Spawned, int>

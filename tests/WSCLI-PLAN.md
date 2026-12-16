@@ -103,9 +103,16 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     systemd unit state, and folder release operations.** Go calls
     `workspaceRmArgs`; this slice does not run or emulate container lifecycle
     commands.
-19. **`logs`** — **Excluded local front-end command: local container logs.** Go calls
-    `workspaceLogsArgs`; this remains distinct from the completed
-    `service-logs` alias and is excluded with container commands.
+19. **`logs`** — **Ported and Go-recorded.** Go calls `workspaceLogsArgs`
+    (`internal/engine/workspace_logs.go`): the argv and name rule refusals, the
+    record lookup and another uid's refusal before opening its log, the log
+    file `<runtime>/NAME.log` (content, empty, missing, unreadable), and the
+    unit's systemd result lines queried with `systemctl --user show -p
+    ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState`. The golden
+    records stdout, stderr, exit, the scripted systemctl's exact argv, and the
+    on-disk state for 26 cases, including log content above and below the
+    `workspaceLogTail` 2000-byte limit (the `logs NAME` path prints the whole
+    file; the tail belongs to `up`'s failure message).
 20. **Unknown top-level word** — **Ported and Go-recorded.** Both programs
     return Go's usage error without opening a control socket.
 21. **`client()` special routes: `folder` and `up`** — **Ported and
@@ -113,10 +120,11 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     its descriptors, is in item 12; neither falls back to the generic relay.
 22. **`client()` argv rewrites and generic relay** — **Ported and
     Go-recorded.** The recorder proves positive and refusal cases for
-    `config` and `service-logs` (the `down`/`logs` words are excluded local
-    front-end commands, item 17/19; under `--program workspace` they are
-    refused before any rewrite, as Go also refuses `client("down")` from
-    `workspaceCommand`); all recorded request bytes are equal to Go.
+    `config` and `service-logs` (`down` is an excluded local front-end
+    command, item 17; `logs` is the ported local container command, item 19;
+    under `--program workspace` they are handled before any rewrite, as Go
+    also refuses `client("down")` from `workspaceCommand`); all recorded request
+    bytes are equal to Go.
 
 ## Port order
 
