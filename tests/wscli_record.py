@@ -7,6 +7,7 @@ It never uses a socket below /run.  `--record` runs only the Go oracle;
 `--verify` runs only the C++ client and compares all observable results.
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -55,6 +56,9 @@ CASES = [
     ("folder-release-two", ["folder", "release", "a", "b"]),
     ("folder-ls-extra", ["folder", "ls", "x"]),
     ("folder-rechain-nobase", ["folder", "rechain", "folder-123"]),
+    ("folder-create-base-published", ["folder", "create", "-project", "alpha", "-name", "folder-123", "-base", "HEAD"]),
+    ("folder-create-base-submodule", ["folder", "create", "-project", "alpha", "-name", "folder-123", "-base", "HEAD"]),
+    ("folder-create-base-equal-published", ["folder", "create", "-project", "alpha", "-name", "folder-123", "-base", "HEAD"]),
     ("up-file", ["up", "-f", "project.yml"]),
     ("up-file-equals", ["up", "-f=project.yml"]),
 ]
@@ -78,21 +82,30 @@ def normalize_request(text):
     return json.dumps(request, separators=(",", ":")) + "\n"
 
 
-def receive_request(listener):
+def receive_request(listener, project_reply=None):
     conn, _ = listener.accept()
     try:
         line, ancillary, _, _ = conn.recvmsg(1 << 20, socket.CMSG_SPACE(16 * 4))
+        fds = []
         for level, kind, data in ancillary:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                 for offset in range(0, len(data), 4):
-                    fd = int.from_bytes(data[offset:offset + 4], byteorder="little", signed=True)
-                    if fd >= 0:
-                        os.close(fd)
+                    fds.append(int.from_bytes(data[offset:offset + 4], byteorder="little", signed=True))
+        if not line:
+            return None
+        request = json.loads(line)
+        if project_reply is not None and request.get("argv", [None])[0] == "project":
+            os.write(fds[1], project_reply.encode())
+        payloads = []
+        for fd in fds[3:]:
+            payloads.append(base64.b64encode(os.read(fd, 1 << 24)).decode())
+        for fd in fds:
+            os.close(fd)
         try:
             conn.sendall(b'{"exit":0}\n')
         except BrokenPipeError:
             pass
-        return line
+        return {"line": line, "payloads": payloads}
     finally:
         conn.close()
 
@@ -100,20 +113,49 @@ def receive_request(listener):
 def git_fixture(root):
     repo = os.path.join(root, "repo")
     os.mkdir(repo)
-    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "HOME": root,
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "HOME": root, "LC_ALL": "C", "TZ": "UTC",
+           "GIT_AUTHOR_NAME": "wscli", "GIT_AUTHOR_EMAIL": "wscli@example.invalid",
+           "GIT_COMMITTER_NAME": "wscli", "GIT_COMMITTER_EMAIL": "wscli@example.invalid",
            "GIT_AUTHOR_DATE": "2001-02-03T04:05:06+00:00", "GIT_COMMITTER_DATE": "2001-02-03T04:05:06+00:00"}
     for args in (["git", "init", "-q"], ["git", "config", "user.name", "wscli"], ["git", "config", "user.email", "wscli@example.invalid"],
                  ["git", "commit", "--allow-empty", "-qm", "initial"]):
         subprocess.run(args, cwd=repo, env=env, check=True)
-    return repo
+    return repo, env
 
 
-def run_case(program, cpp, name, args, root, repo):
+def fixture_project(root, repo, env, name):
+    canonical = os.path.join(root, name + ".git")
+    if name == "folder-create-base-submodule":
+        module = os.path.join(root, "module")
+        os.mkdir(module)
+        for args in (["git", "init", "-q"], ["git", "config", "user.name", "wscli"], ["git", "config", "user.email", "wscli@example.invalid"],
+                     ["git", "commit", "--allow-empty", "-qm", "module"]):
+            subprocess.run(args, cwd=module, env=env, check=True)
+        oid = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=module, env=env, text=True).strip()
+        os.makedirs(os.path.join(repo, ".git", "modules"))
+        subprocess.run(["git", "clone", "-q", module, os.path.join(repo, ".git", "modules", "sub")], env=env, check=True)
+        with open(os.path.join(repo, ".gitmodules"), "w", encoding="utf-8") as stream:
+            stream.write('[submodule "sub"]\n\tpath = sub\n')
+        subprocess.run(["git", "add", ".gitmodules"], cwd=repo, env=env, check=True)
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo", "160000," + oid + ",sub"], cwd=repo, env=env, check=True)
+        subprocess.run(["git", "commit", "-qm", "submodule"], cwd=repo, env=env, check=True)
+    published = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+    if name != "folder-create-base-equal-published":
+        with open(os.path.join(repo, "candidate"), "w", encoding="utf-8") as stream:
+            stream.write(name + "\n")
+        subprocess.run(["git", "add", "candidate"], cwd=repo, env=env, check=True)
+        subprocess.run(["git", "commit", "-qm", "candidate"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "init", "--bare", "-q", canonical], env=env, check=True)
+    subprocess.run(["git", "push", "-q", canonical, published + ":refs/heads/published"], cwd=repo, env=env, check=True)
+    return canonical
+
+
+def run_case(program, cpp, name, args, root, repo, env):
     path = os.path.join(root, name + ".sock")
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(path)
     listener.listen(1)
-    env = {"PATH": os.environ["PATH"], "HOME": root, "BUILD_SNAPSHOTTER_CONTROL": path}
+    execution_env = {**env, "BUILD_SNAPSHOTTER_CONTROL": path}
     with open(os.path.join(root, "project.yml"), "wb") as project:
         project.write(b"project: alpha\n")
     command = [program]
@@ -122,22 +164,31 @@ def run_case(program, cpp, name, args, root, repo):
     command += args
     try:
         received = []
+        project = name.startswith("folder-create-base-")
+        canonical = fixture_project(root, repo, env, name) if project else None
+        project_reply = "repo=" + canonical + "\nref=refs/heads/published\n" if project else None
         def receive():
-            received.append(receive_request(listener))
+            received.append(receive_request(listener, project_reply))
+            if project:
+                received.append(receive_request(listener, project_reply))
         receiver = threading.Thread(target=receive)
         receiver.start()
-        process = subprocess.Popen(command, cwd=repo if name == "folder-rechain" else root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen(command, cwd=repo if name.startswith("folder-") else root, env=execution_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = process.communicate()
         if receiver.is_alive():
             wake = socket.socket(socket.AF_UNIX)
             wake.connect(path)
             wake.close()
         receiver.join()
-        request = received[0] or None
-        if request is not None:
-            request = normalize_request(request.decode("utf-8", errors="surrogateescape"))
-        return {"exit": process.returncode, "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape")),
-                "stderr": normalize(stderr.decode("utf-8", errors="surrogateescape")), "request": request}
+        requests = received or [None]
+        final = requests[-1]
+        request = None if final is None else normalize_request(final["line"].decode("utf-8", errors="surrogateescape"))
+        payloads = [] if final is None else final["payloads"]
+        observed = {"exit": process.returncode, "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape")),
+                    "stderr": normalize(stderr.decode("utf-8", errors="surrogateescape")), "request": request}
+        if project:
+            observed["payloads"] = payloads
+        return observed
     finally:
         listener.close()
         try:
@@ -152,8 +203,8 @@ def record(program, cpp):
         raise RuntimeError("OVERLAYFS_PIPELINE_SCRATCH is required")
     root = tempfile.mkdtemp(prefix="wscli-", dir=scratch)
     try:
-        repo = git_fixture(root)
-        return {name: run_case(program, cpp, name, args, root, repo) for name, args in CASES}
+        repo, env = git_fixture(root)
+        return {name: run_case(program, cpp, name, args, root, repo, env) for name, args in CASES}
     finally:
         shutil.rmtree(root)
 

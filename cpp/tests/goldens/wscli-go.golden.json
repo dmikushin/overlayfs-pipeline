@@ -29,6 +29,33 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-create-base-equal-published": {
+    "exit": 0,
+    "payloads": [
+      "UEFDSwAAAAIAAAAAAp0IgjvYqOq1EK1qx1yCPP0+0x4="
+    ],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\",\"-base\",\"afe17499c623ba1a1741d1b1b71397d860e94953\",\"-objects-fd\",\"3\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-create-base-published": {
+    "exit": 0,
+    "payloads": [
+      "UEFDSwAAAAIAAAADlg14nJXLSwoCMQwA0H1P0b0gyaSTtiDiVTJpioX5MdbP8QVv4OqtXj/MPIesUo3HXCCiCIc4TBAtImXKMRUN08gZ3C6Hrd2jViYIuaY0kHLRpAgIYsYUmEUGssRsTp79vh3+/dC5+cuPm31k2Wc7t/UlcytXnxNiJAT2JwAAp9uytN7t3+dU1tKKdHNfmMxAbaUCeJwzNDAwMzFRSE7MS8lMSSxJZTD6s/KHaKIW02ym3D0+K/p3zN1k8w4A7QIO2L0BeJxLy89JSS3STS5KTSxJ1U1KLE7VLShNyskszkhN4QIApvgK3VRNfohnD6GRCoLwU1diRYRV/Yye"
+    ],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\",\"-base\",\"fbf34702eff746cdd8ffca9aac3c7c18cef642bd\",\"-objects-fd\",\"3\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-create-base-submodule": {
+    "exit": 0,
+    "payloads": [
+      "UEFDSwAAAAIAAAADlg14nJXLSwoCMQwA0H1P0b0gSdMviHiVNM1gYX6M9XN8wRu4eqs3DlVLgplSCphqaUGJqkeIMtXcMvrkJpIKUZPZ+dB12CAam0+uATCoEwoRPANNBZ1IZGCshcQbfo77dtj3Q+ZuLz9u+uFln/Xc1xfPvV1tyYiJEKI9AQAY2Zalj6H/PiO8tt54qPkCrl1AnKsGeJwzNDAwMzFR0EvPLMnNTynNSS1maNi/7ILMub0VvZXp3dGsIlN2XHvKYAhRlpyYl5KZkliSyjBTxuz1ogp9GbetBscNG+3fXtc14DE0MzAwMFAoLk1i2K8jVsXsWrBr+ZfrHqLX3SNf79XTBAB1jCj8vQF4nEvLz0lJLdJNLkpNLEnVTUosTtUtLk3KzU8pzUnlAgCnQQrtSjhQ0IzVU0++1XeYPrtD7CtJFpU="
+    ],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\",\"-base\",\"afe17499c623ba1a1741d1b1b71397d860e94953\",\"-objects-fd\",\"3\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "folder-create-dashdash": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\"]}\n",
@@ -110,7 +137,7 @@
   "folder-rechain-hex": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"rechain\",\"-id\",\"folder-123\",\"-base\",\"0123456789abcdef0123456789abcdef01234567\"]}\n",
-    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stderr": "fatal: Needed a single revision\n",
     "stdout": ""
   },
   "folder-rechain-nobase": {

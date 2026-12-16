@@ -319,12 +319,33 @@ bool workspace_frontend(ws::control::Call &request) {
                 report_workspace_error("client: project " + project + " did not name its repository and ref (got " + ws::go_quote(text) + ")", 1, "folder");
                 return false;
             }
-            std::string commit = git_commit(base);
+            const std::string commit = git_commit(base);
             if (commit.empty()) return false;
-            const ws::GitCaptured packed = ws::git_capture({"pack-objects", "--stdout", "--revs", "--thin", "-q"}, commit + "\n");
+            const ws::GitCaptured listed = ws::git_capture({"-c", "safe.directory=" + repo, "ls-remote", repo, ref});
+            if (listed.code != 0) return false;
+            const std::size_t tab = listed.out.find('\t');
+            const std::string published = listed.out.substr(0, tab);
+            if (!full_hex_object_id(published)) {
+                report_workspace_error("client: the canonical repository has no " + ref + " (ls-remote printed " + ws::go_quote(listed.out) + ")", 1, "folder");
+                return false;
+            }
+            const ws::GitCaptured fetched = ws::git_capture({"-c", "safe.directory=" + repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", repo, ref});
+            if (fetched.code != 0) return false;
+            const ws::GitCaptured known = ws::git_capture({"cat-file", "-e", published + "^{commit}"});
+            std::string revs = commit + "\n";
+            if (known.code == 0) revs += "^" + published + "\n";
+            const ws::GitCaptured parent = ws::git_capture({"rev-parse", "--verify", "--quiet", commit + "^"});
+            const ws::GitCaptured packed = ws::git_capture({"pack-objects", "--stdout", "--revs", "--thin", "-q"}, revs);
             std::string error;
             const int objects = packed.code == 0 ? spool_bytes(packed.out, "objects", error) : -1;
-            if (objects < 0) { report_workspace_error(error, 1, "folder"); return false; }
+            const auto modules = objects >= 0 ? ws::module_packs(".", commit, parent.code == 0 ? parent.out.substr(0, parent.out.find('\n')) : "")
+                                              : std::expected<std::string, ws::IoError>(std::unexpected(ws::IoError{EINVAL, error}));
+            if (!modules) error = modules.error().to_string();
+            if (objects < 0 || !modules) {
+                if (objects >= 0) ::close(objects);
+                report_workspace_error(error, 1, "folder");
+                return false;
+            }
             request.argv.insert(request.argv.end(), {"-base", commit, "-objects-fd", "3"});
             request.extra_fds.push_back(objects);
         }
