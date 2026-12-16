@@ -131,7 +131,6 @@ std::string normalize(std::string text) {
     text = std::regex_replace(text, std::regex("has [0-9]+ bytes available"), "has <bytes> bytes available");
     text = std::regex_replace(text, std::regex("has [0-9]+ of [0-9]+ bytes left"),
                               "has <bytes> of <bytes> bytes left");
-    text = std::regex_replace(text, std::regex("need [0-9]+"), "need <bytes>");
     text = std::regex_replace(text, std::regex("[0-9]+ bytes of the user quota"),
                               "<bytes> bytes of the user quota");
     text = std::regex_replace(text, std::regex("\\\"(time|request|invocation)\\\":\\\"[^\\\"]*\\\""), "\\\"$1\\\":\\\"<value>\\\"");
@@ -150,7 +149,10 @@ std::string request_records(const std::string &path, std::string_view stderr) {
     const std::regex request("(?:^| )request=([0-9a-f]{12})(?: |$)");
     std::smatch match;
     const std::string text(stderr);
-    if (!std::regex_search(text, match, request)) return {};
+    if (!std::regex_search(text, match, request)) {
+        ADD_FAILURE() << "run stderr contains no request= identifier:\n" << text;
+        return {};
+    }
     const std::string field = "\"request\":\"" + match[1].str() + "\"";
     size_t expected = 0;
     for (size_t at = text.find("op=run "); at != std::string::npos; at = text.find("op=run ", at + 1)) ++expected;
@@ -465,8 +467,8 @@ TEST(RunGoParity, SigtermDuringBuild) {
     go_serve.stop();
     cpp_serve.stop();
     EXPECT_EQ(normalize(cpp_err), normalize(go_err));
-    EXPECT_EQ(normalize(request_records(ws::test::read_file(fixture.dir("cpp/log/audit.jsonl")), cpp_err)),
-              normalize(request_records(ws::test::read_file(fixture.dir("go/log/audit.jsonl")), go_err)));
+    EXPECT_EQ(normalize(request_records(fixture.dir("cpp/log/audit.jsonl"), cpp_err)),
+              normalize(request_records(fixture.dir("go/log/audit.jsonl"), go_err)));
     EXPECT_EQ(snapshots(fixture.dir("cpp/backend")), snapshots(fixture.dir("go/backend")));
 }
 
@@ -511,10 +513,7 @@ TEST(RunGoParity, LowSpaceWaitsForBackgroundSweep) {
     ASSERT_EQ(go.code, 75) << go.err;
     EXPECT_EQ(cpp.code, go.code);
     EXPECT_EQ(cpp.out, go.out);
-    const auto without_drop = [](std::string text) {
-        return std::regex_replace(text, std::regex("^.*msg=\\\"audit record dropped\\\".*\\n", std::regex::multiline), "");
-    };
-    EXPECT_EQ(normalize(without_drop(cpp.err)), normalize(without_drop(go.err)));
+    EXPECT_EQ(normalize(cpp.err), normalize(go.err));
     EXPECT_EQ(normalize(request_records(fixture.dir("cpp/log/audit.jsonl"), cpp.err)),
               normalize(request_records(fixture.dir("go/log/audit.jsonl"), go.err)));
     EXPECT_TRUE(std::filesystem::exists(fixture.dir("go/state/maintenance.ran")));

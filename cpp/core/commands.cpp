@@ -4513,7 +4513,9 @@ int dispatch_main(int argc, char **argv) {
         audit_config.lock_timeout = std::chrono::seconds(g_log_cfg->lock_timeout_seconds);
         audit_config.helper_bound = std::chrono::seconds(g_log_cfg->request_timeout_seconds);
         audit_config.append_bound = audit_config.helper_bound + std::chrono::seconds(2);
-        if (auto opened = AuditSession::open(std::move(audit_config), g_op)) {
+        const LogIdentity audit_identity{std::string(kProgramName), g_op, g_request_id, g_invocation,
+                                         sysx::get_pid(), true};
+        if (auto opened = AuditSession::open(std::move(audit_config), g_op, audit_identity)) {
             g_audit_session = std::move(*opened);
         }
     }
