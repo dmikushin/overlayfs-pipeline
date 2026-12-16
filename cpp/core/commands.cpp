@@ -4928,9 +4928,22 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
         if (!std::filesystem::exists(dir, ec) || ec) {
             return;
         }
-        // Go's recoverFolders re-execs the engine's folder operation. The
-        // child owns every lifecycle/rechain/restore decision; this pass only
-        // detects pending journals and preserves the child's combined output.
+        // Go's recoverFolders starts a child only when an interrupted folder
+        // journal exists; unrelated folder-state files do not trigger recovery.
+        bool pending = false;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) {
+                return;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.ends_with(".rechain") || name.ends_with(".create") || name.ends_with(".remove") || name.ends_with(".restore")) {
+                pending = true;
+                break;
+            }
+        }
+        if (!pending) {
+            return;
+        }
         const std::vector<std::string> argv = {"folder", "-config", cfg.path, "-op", "recover"};
         auto spawned = sysx::spawn_piped_session("/proc/self/exe", argv, {}, "", true);
         if (!spawned) {
