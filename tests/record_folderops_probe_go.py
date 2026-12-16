@@ -2,11 +2,10 @@
 """Record Go `folder -op` lease/recovery-free cases with their state trees.
 
 Derived from the STAGEPASS review probe (probe2.py) and probe3.py. Only cases
-whose Go path starts no systemd unit and reaches no unported create/rechain/
-status/shadow/tick body are here: `ls` with a record and `status` of a record
-call folderUnitState, which runs systemd-run (folder.go hostCtl). The
-recover-sock cases bind a listening socket that never answers the readiness
-probe.
+whose Go path reaches no unported create/rechain/shadow/tick body are here.
+`status` of a record (as `ls` of one) calls folderUnitState, which runs a
+transient --user systemd-run unit (folder.go hostCtl). The recover-sock cases
+bind a listening socket that never answers the readiness probe.
 """
 import argparse, fcntl, json, os, pathlib, re, shutil, signal, socket, subprocess, time
 
@@ -116,6 +115,7 @@ CASES = [
     ("hostprocs-empty", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {"BUILD_SNAPSHOTTER_HOST_PROCS": ""}, {}, None, False),
     ("idle-0-never-expires", ["-op", "lease", "-id", "leased", "-pid", str(os.getppid())], {}, {"lease": live | {"renewed": 1}, "project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  lease_idle_seconds: 0\n"}, None, False),
     ("lock-busy-lease", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {}, "folder-leased", False),
+    ("status-leased", ["-op", "status", "-id", "leased"], {}, {}, None, False),
     ("op-absent", ["-id", "leased"], {}, {}, None, False),
     ("unlease-dead-holder-peer", ["-op", "unlease", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid())}, {"lease": live | {"pid": 999999999}}, None, False),
     ("lease-pid-zero", ["-op", "lease", "-id", "leased", "-pid", "0"], {}, {}, None, False),
