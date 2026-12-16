@@ -83,23 +83,18 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     systemd unit state, and folder release operations.** Go calls
     `workspaceRmArgs`; this slice does not run or emulate container lifecycle
     commands.
-19. **`logs`** — Go calls `workspaceLogsArgs`.  This slice excludes container
-    commands; it must remain distinct from the in-scope `service-logs` alias:
-    **out of scope here**.
-20. **Unknown top-level word** — Go returns `unknown workspace command %q` as a
-    usage error without a socket.  C++ forwards unknown words to the harness:
-    **not ported**.  Port and record.
-21. **`client()` special routes: `folder` and `up`** — Go routes these to
-    `folderClient` and `clientUp`, not the generic relay.  `folder` is covered
-    by item 5; `up` needs the item-12 Go recording before implementation.
-    Their C++ front-end dispatch is **not ported**.
-22. **`client()` argv rewrites and generic relay** — Go rewrites each non-flag
-    positional for `down`, `config`, and `logs` to `-project VALUE`, except a
-    lowercase 12-hex `logs` request id, then sends `[command, rewritten...]`;
-    all other words send `[command, args...]`.  C++ implements the rewrite
-    helper from `92c7b9ce`, but has no Go-recorded wire comparison, so its
-    status is **partially ported, unverified**.  Record positive and negative
-    rewrite cases, then accept only byte equality.
+19. **`logs`** — **SKIPPED: local container logs.** Go calls
+    `workspaceLogsArgs`; this remains distinct from the completed
+    `service-logs` alias and is excluded with container commands.
+20. **Unknown top-level word** — **Ported and Go-recorded.** Both programs
+    return Go's usage error without opening a control socket.
+21. **`client()` special routes: `folder` and `up`** — **Ported and
+    Go-recorded.** `folderClient` cases are in item 5 and `clientUp`, including
+    its descriptors, is in item 12; neither falls back to the generic relay.
+22. **`client()` argv rewrites and generic relay** — **Ported and
+    Go-recorded.** The recorder proves positive and refusal cases for `down`,
+    `config`, and `logs`, including lowercase 12-hex logs request ids; all
+    recorded request bytes are equal to Go.
 
 ## Port order
 
