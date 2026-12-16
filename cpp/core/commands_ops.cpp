@@ -265,7 +265,35 @@ std::expected<std::vector<std::string>, std::string> project_names(const EngineC
     return names;
 }
 
+// ---- the shared dispatch tail ----------------------------------------------------
+
+} // namespace commands_detail
+} // namespace
+
+// The shared helpers and types of commands_detail (above).
+using commands_detail::kExitUsage;
+using commands_detail::kExitFailure;
+using commands_detail::kExitRefused;
+using commands_detail::write_fd;
+using commands_detail::kDefaultControl;
+using commands_detail::kConfigEnv;
+using commands_detail::kRequestNestedEnv;
+using commands_detail::kRequestQuietEnv;
+using commands_detail::absolute_path;
+using commands_detail::dir_of;
+using commands_detail::early_failure;
+using commands_detail::project_config_of;
+using commands_detail::project_error_exit;
+using commands_detail::project_load_error_text;
+using commands_detail::project_names;
+using commands_detail::FormatRecord;
+using commands_detail::read_state_format;
+using commands_detail::unsupported_format;
+
+} // namespace
+
 // ---- generation (git_base.go generationOf) ---------------------------------------
+// Shared by generation (commands_ops.cpp) and folder rechain (commands.cpp).
 
 /// The snapshot of the nearest first-parent ancestor of the published line that
 /// the store holds as committed, in EPOCH; "" when nothing is published.
@@ -280,7 +308,7 @@ generation_of(const std::string &repo, const std::string &name, int64_t epoch,
         git_in_dir(repo, {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"});
     if (!history) {
         return std::unexpected("project " + name + ": list the history of " + std::string(kPublishedRef) + ": " +
-                               verify.error().to_string());
+                               history.error().to_string());
     }
     const std::string prefix = name + "." + std::to_string(epoch) + ".git-";
     std::size_t at = 0;
@@ -306,34 +334,6 @@ generation_of(const std::string &repo, const std::string &name, int64_t epoch,
     }
     return std::string{};
 }
-
-// ---- the shared dispatch tail ----------------------------------------------------
-
-} // namespace commands_detail
-} // namespace
-
-// The shared helpers and types of commands_detail (above).
-using commands_detail::kExitUsage;
-using commands_detail::kExitFailure;
-using commands_detail::kExitRefused;
-using commands_detail::write_fd;
-using commands_detail::kDefaultControl;
-using commands_detail::kConfigEnv;
-using commands_detail::kRequestNestedEnv;
-using commands_detail::kRequestQuietEnv;
-using commands_detail::absolute_path;
-using commands_detail::dir_of;
-using commands_detail::early_failure;
-using commands_detail::project_config_of;
-using commands_detail::project_error_exit;
-using commands_detail::project_load_error_text;
-using commands_detail::project_names;
-using commands_detail::FormatRecord;
-using commands_detail::read_state_format;
-using commands_detail::unsupported_format;
-using commands_detail::generation_of;
-
-} // namespace
 
 // ---- pause / resume --------------------------------------------------------------
 

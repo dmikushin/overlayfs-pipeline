@@ -29,6 +29,18 @@ void put_int(Fields &out, const char *key, int64_t value, bool omitempty) {
     out.emplace_back(key, json::Value::integer(value));
 }
 
+// Go's uint64 marshals its digits; a value past int64 needs Value::number.
+void put_uint(Fields &out, const char *key, uint64_t value, bool omitempty) {
+    if (omitempty && value == 0) {
+        return;
+    }
+    if (value <= static_cast<uint64_t>(INT64_MAX)) {
+        out.emplace_back(key, json::Value::integer(static_cast<int64_t>(value)));
+    } else {
+        out.emplace_back(key, json::Value::number(std::to_string(value)));
+    }
+}
+
 void put_bool(Fields &out, const char *key, bool value, bool omitempty) {
     if (omitempty && !value) {
         return;
@@ -88,6 +100,34 @@ std::expected<std::string, IoError> take_string(const json::Value &obj, const ch
         return std::unexpected(err_at(path, std::string(key) + " is not a string"));
     }
     return v->str();
+}
+
+// Go's uint64 field decode: the digits of a JSON integer in uint64 range.
+std::expected<uint64_t, IoError> take_uint(const json::Value &obj, const char *key, std::string_view path) {
+    const json::Value *v = field(obj, key);
+    if (v == nullptr || v->is_null()) {
+        return uint64_t{0};
+    }
+    if (v->kind() != json::Value::Kind::Int) {
+        return std::unexpected(err_at(path, std::string(key) + " is not an integer"));
+    }
+    const std::string &text = v->number_text();
+    if (text.empty() || text[0] < '0' || text[0] > '9') {
+        return std::unexpected(err_at(path, std::string(key) + " is not an integer"));
+    }
+    constexpr uint64_t kMax = ~uint64_t{0};
+    uint64_t value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            return std::unexpected(err_at(path, std::string(key) + " is not an integer"));
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (kMax - digit) / 10) {
+            return std::unexpected(err_at(path, std::string(key) + " is not an integer"));
+        }
+        value = value * 10 + digit;
+    }
+    return value;
 }
 
 std::expected<int64_t, IoError> take_int(const json::Value &obj, const char *key, std::string_view path) {
@@ -181,11 +221,11 @@ json::Value lease_json(const FolderLease &p) {
 }
 
 json::Value cleaned_json(const FolderCleaned &p) {
-    return json::Value::object({
-        {"base", json::Value::string(p.base)},
-        {"files", json::Value::integer(p.files)},
-        {"bytes", json::Value::integer(p.bytes)},
-    });
+    Fields f;
+    f.emplace_back("base", json::Value::string(p.base));
+    f.emplace_back("files", json::Value::integer(p.files));
+    put_uint(f, "bytes", p.bytes, false);
+    return json::Value::object(std::move(f));
 }
 
 json::Value shadow_json(const FolderShadow &p) {
@@ -381,7 +421,7 @@ std::expected<FolderCleaned, IoError> cleaned_from(const json::Value &obj, std::
     FolderCleaned p;
     auto base = take_string(obj, "base", path);
     auto files = take_int(obj, "files", path);
-    auto bytes = take_int(obj, "bytes", path);
+    auto bytes = take_uint(obj, "bytes", path);
     if (!base || !files || !bytes) {
         return bad(path, "cleaned");
     }

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Port of folder_rechain_go_test.go (report lists, the three safepath shapes)
-// and the folder-rechain kill points (journalpoints.go). A child killed at
-// each exported point is recovered by recover_rechain: rolled back before the
-// plan exists, rolled forward from it.
+// and the git-capture session check. The folder-rechain kill points through
+// the rechain command are in folder_ops_go_test.cpp (RechainBaseChecks,
+// RechainRun), recorded from Go.
 
-#include <signal.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -22,16 +20,12 @@
 #include <vector>
 
 #include "core/folder_rechain.hpp"
-#include "core/journal_points.hpp"
 #include "core/json_go.hpp"
 #include "support.hpp"
 #include "sys/process.hpp"
 
 #ifndef WS_FUSE_BIN
 #error "WS_FUSE_BIN"
-#endif
-#ifndef WS_RECHAIN_CHILD
-#error "WS_RECHAIN_CHILD"
 #endif
 
 namespace {
@@ -188,29 +182,6 @@ std::string read_text(const std::string &path) {
     std::ostringstream out;
     out << in.rdbuf();
     return out.str();
-}
-
-void write_world(const Shape &shape, const std::string &state, const std::string &views) {
-    std::ofstream out(shape.root + "/world.txt");
-    out << "state=" << state << "\n";
-    out << "fuse=" << WS_FUSE_BIN << "\n";
-    out << "views=" << views << "\n";
-    out << "objects=" << shape.record.git->canonical << "/objects\n";
-    out << "store=" << shape.record.store << "\n";
-    out << "id=" << shape.record.id << "\n";
-    out << "base=" << shape.base << "\n";
-    out << "generation=" << shape.base << "\n";
-    out << "new_lowers=" << shape.root << "/l1:" << shape.root << "/l0\n";
-    out << "mountpoint=\n";
-}
-
-ws::RechainWorld world_of(const Shape &shape, const std::string &state, const std::string &views) {
-    ws::RechainWorld world;
-    world.layout.state = state;
-    world.fuse_bin = WS_FUSE_BIN;
-    world.views_root = views;
-    world.object_store = shape.record.git->canonical + "/objects";
-    return world;
 }
 
 TEST(FolderRechain, ReportEmptyListsAreLists) {
@@ -413,122 +384,6 @@ TEST(FolderRechain, GitCaptureChildLeadsItsOwnSession) {
     ASSERT_GT(self, 0);
     EXPECT_GT(sid, 0);
     EXPECT_NE(sid, self);
-}
-
-std::vector<std::string> rechain_points() {
-    std::vector<std::string> out;
-    std::istringstream lines(ws::format_journal_points());
-    std::string line;
-    while (std::getline(lines, line)) {
-        if (line.rfind("folder-rechain\t", 0) == 0) {
-            const auto tab = line.find('\t', std::string("folder-rechain").size());
-            const auto next = line.find('\t', tab + 1);
-            out.push_back(line.substr(tab + 1, next - tab - 1));
-        }
-    }
-    return out;
-}
-
-int exec_child(const std::string &mode, const std::string &root, const std::string &point) {
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-        if (!point.empty()) {
-            ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point.c_str(), 1);
-        }
-        const char *argv[] = {WS_RECHAIN_CHILD, mode.c_str(), root.c_str(), nullptr};
-        ::execv(WS_RECHAIN_CHILD, const_cast<char **>(argv));
-        ::_exit(127);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    if (WIFSIGNALED(status)) {
-        return -WTERMSIG(status);
-    }
-    return WEXITSTATUS(status);
-}
-
-TEST(FolderRechain, KillPointsConverge) {
-    const auto points = rechain_points();
-    ASSERT_EQ(points.size(), 9u);
-#if !defined(WS_TESTHOOKS)
-    GTEST_SKIP() << "the release hook does not die; the testhooks build kills the child";
-#endif
-    ws::test::TempDir clean_dir;
-    const Shape clean = make_shape(clean_dir.path(), "opaque");
-    const std::string clean_state = clean.root + "/state";
-    fs::create_directories(clean_state + "/folders");
-    ws::Layout clean_layout;
-    clean_layout.state = clean_state;
-    ASSERT_TRUE(ws::save_folder_record(clean_layout, clean.record));
-    write_world(clean, clean_state, clean.root + "/views");
-    fs::create_directories(clean.root + "/views");
-    ASSERT_EQ(exec_child("run", clean.root, ""), 0) << "a clean rechain is the forward oracle";
-    auto clean_record = ws::load_folder_record(clean_layout, "f");
-    ASSERT_TRUE(clean_record);
-    const std::string forward_top = read_text(clean.root + "/upper/top.c");
-    const std::string forward_base = clean_record->git->base;
-    const std::string forward_view = clean_record->view;
-
-    const std::set<std::string> rolled_back = {"folder-journaled", "folder-view", "folder-stopped"};
-    for (const std::string &point : points) {
-        SCOPED_TRACE(point);
-        ws::test::TempDir dir;
-        const Shape fixture = make_shape(dir.path(), "opaque");
-        const std::string state = fixture.root + "/state";
-        fs::create_directories(state + "/folders");
-        fs::create_directories(fixture.root + "/views");
-        ws::Layout layout;
-        layout.state = state;
-        ASSERT_TRUE(ws::save_folder_record(layout, fixture.record));
-        write_world(fixture, state, fixture.root + "/views");
-        const std::string before = read_text(fixture.root + "/upper/top.c");
-        const int status = exec_child("run", fixture.root, point);
-        EXPECT_EQ(status, -SIGKILL) << point;
-        (void)ws::unmount_quiet(fixture.root + "/scratch/view");
-        (void)ws::unmount_quiet(fixture.root + "/scratch/mnt");
-        if (point == "folder-journaled") {
-            EXPECT_TRUE(fs::exists(state + "/folders/f.rechain")) << "the journal precedes the first destructive step";
-            EXPECT_FALSE(fs::exists(fixture.root + "/rechain-plan/plan.json"));
-            EXPECT_EQ(read_text(fixture.root + "/upper/top.c"), before);
-        }
-        auto world = world_of(fixture, state, fixture.root + "/views");
-        std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
-        world.info_log = [&](std::string_view message,
-                             const std::vector<std::pair<std::string, std::string>> &attrs) {
-            logs.emplace_back(std::string(message), attrs);
-        };
-        auto recovered = ws::recover_rechain(world, "f");
-        EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
-        ASSERT_EQ(logs.size(), 1u) << point;
-        const std::string expected =
-            rolled_back.count(point) != 0
-                ? "folder rechain recovered: rolled back"
-                : (point == "folder-recorded" || point == "folder-old-view-removed"
-                       ? "folder rechain recovered: rolled forward from the record"
-                       : "folder rechain recovered: rolled forward from its plan");
-        EXPECT_EQ(logs[0].first, expected) << point;
-        EXPECT_EQ(logs[0].second,
-                  (std::vector<std::pair<std::string, std::string>>{{"folder", "f"}, {"base", fixture.base}}))
-            << point;
-        (void)ws::unmount_quiet(fixture.root + "/scratch/view");
-        (void)ws::unmount_quiet(fixture.root + "/scratch/mnt");
-        EXPECT_FALSE(fs::exists(state + "/folders/f.rechain"));
-        auto record = ws::load_folder_record(layout, "f");
-        ASSERT_TRUE(record);
-        if (rolled_back.count(point) != 0) {
-            EXPECT_EQ(record->git->base, fixture.old_base);
-            EXPECT_EQ(record->view, "folder-f-0");
-            EXPECT_FALSE(fs::exists(fixture.root + "/views/folder-f-1"));
-            EXPECT_EQ(read_text(fixture.root + "/upper/top.c"), before);
-        } else {
-            EXPECT_EQ(record->git->base, forward_base);
-            EXPECT_EQ(record->view, forward_view);
-            EXPECT_FALSE(fs::exists(fixture.root + "/rechain-plan/plan.json"));
-            EXPECT_EQ(read_text(fixture.root + "/upper/top.c"), forward_top);
-            EXPECT_TRUE(fs::exists(fixture.root + "/views/" + forward_view));
-            EXPECT_FALSE(fs::exists(fixture.root + "/views/folder-f-0"));
-        }
-    }
 }
 
 } // namespace
