@@ -4944,11 +4944,16 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
         if (!pending) {
             return;
         }
+        std::error_code self_ec;
+        const std::string self = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+        if (self_ec) {
+            return;
+        }
         const std::vector<std::string> argv = {"folder", "-config", cfg.path, "-op", "recover"};
-        auto spawned = sysx::spawn_piped_session("/proc/self/exe", argv, {}, "", true);
+        auto spawned = sysx::spawn_piped_session(self, argv, {}, "", true);
         if (!spawned) {
             std::fputs(slog_text("folder recovery failed; retried next pass",
-                                 {{"error", "spawn folder: " + go_errno_text(spawned.error())}, {"output", ""}}, "WARN").c_str(), stderr);
+                                 {{"error", "fork/exec " + self + ": " + go_errno_text(spawned.error())}, {"output", ""}}, "WARN").c_str(), stderr);
             return;
         }
         ovl::sys::Spawned child = std::move(*spawned);
