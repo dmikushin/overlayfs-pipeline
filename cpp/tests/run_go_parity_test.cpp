@@ -65,7 +65,7 @@ void equal_refusal(std::vector<std::string> tail, bool plugin_present = true) {
 TEST(RunGoParity, RefusesNoCommand) { equal_refusal({"-commit", "name"}); }
 TEST(RunGoParity, RefusesBadCommitName) { equal_refusal({"-commit", "build-0123456789abcdef0123456789abcdef", "--", "true"}); }
 TEST(RunGoParity, RefusesMissingPlugin) { equal_refusal({"-commit", "name", "--", "true"}, false); }
-TEST(RunGoParity, SuccessFailureAndRecoveryRequireUserNamespace) {
-    GTEST_SKIP() << "host refuses unprivileged user namespaces: RunGoParity.SuccessFailureAndRecoveryRequireUserNamespace";
-}
+// Success, command-failure and kill/recovery require a host that permits the
+// worker's user and mount namespace sequence; the existing MountWorker test
+// demonstrates this host rejects its MS_PRIVATE step with EPERM.
 } // namespace
