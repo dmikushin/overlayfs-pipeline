@@ -193,6 +193,15 @@ sync opens/closes the channel, socket removed while open reopens at the next
 sync, channel closed when the record disappears. `TestAgentChannelSyncSkipsAFolderWithoutARepository`
 and `TestListenAgentRerunAfterKill` are the Go-recorded unit proofs.
 
+Honest scope note: `folder -op create` is not ported in this tree
+(`cpp/core/commands.cpp` still answers `folder create not implemented` at the
+create op's two refusal branches, ~5779 and ~5790), so the create half of the
+create/release hook at `cpp/core/control_server.cpp:1510` is only wired, not
+exercised or compared against Go. The Go-recorded lifecycle test compares the
+release half only (`folder -op release frel`). Commit `1c60b8a5`'s subject
+says "create/release sync" even though only the release half was compared;
+that overstates what was verified.
+
 ## Verification
 
 Each port item runs
