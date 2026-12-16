@@ -1,0 +1,5 @@
+if(EXISTS "/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/DAEMONPLUGIN/cpp/build-release/wscore_tests_fb2ff66d_tests.cmake")
+  include("/home/marcusmae/scratch/overlayfs-pipeline/swarm/wt/DAEMONPLUGIN/cpp/build-release/wscore_tests_fb2ff66d_tests.cmake")
+else()
+  add_test(wscore_tests_NOT_BUILT wscore_tests_NOT_BUILT)
+endif()

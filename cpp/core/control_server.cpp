@@ -587,6 +587,21 @@ private:
         if (sink_ != nullptr) {
             sink_->request_record(level, msg, all);
         }
+        std::vector<std::pair<std::string, std::string>> fields{
+            {"component", std::string(kProgramName)}, {"op", "daemon"},
+            {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())}};
+        for (const Attr &attr : all) {
+            if (attr.kind == Attr::Kind::String) {
+                fields.emplace_back(attr.key, attr.text);
+            } else if (attr.kind == Attr::Kind::Int) {
+                fields.emplace_back(attr.key, std::to_string(attr.i));
+            } else if (attr.kind == Attr::Kind::Uint) {
+                fields.emplace_back(attr.key, std::to_string(attr.u));
+            }
+        }
+        std::fputs(ws::slog_text_line(msg, fields,
+                                      level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+        std::fflush(stderr);
     }
 
     std::vector<Attr> carrier_;
@@ -1647,22 +1662,29 @@ int serve(const ServerOptions &options) {
         std::atomic<bool> stopped{false};
         std::thread thread;
     };
-    std::mutex plugin_run_mu;
-    std::shared_ptr<PluginRun> plugin_run;
-    std::mutex plugin_failure_mu;
-    std::string plugin_failure;
+    // A detached start attempt must retain every state object it can reach;
+    // serve() may _exit while its filesystem operation is still blocked.
+    struct StartState {
+        explicit StartState(std::string invocation) : daemon_invocation(std::move(invocation)) {}
+        std::mutex plugin_run_mu;
+        std::shared_ptr<PluginRun> plugin_run;
+        std::mutex plugin_failure_mu;
+        std::string plugin_failure;
+        std::condition_variable start_wait;
+        const std::string daemon_invocation;
+    };
+    auto start_state = std::make_shared<StartState>(daemon_invocation);
     std::atomic<bool> start_stop{false};
     // A start attempt may be uninterruptibly asleep in a filesystem syscall.
     // Go returns from daemon in that case; serve() records this handoff and
     // takes the process-exit path after the starter has detached it.
     std::atomic<bool> start_abandoned{false};
     std::mutex start_wait_mu;
-    std::condition_variable start_wait;
     std::thread starter;
     if (serving_config) {
         start_gate.arm(std::string(kProgramName) + " daemon: starting since " +
                        ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
-        starter = std::thread([&] {
+        starter = std::thread([&, start_state] {
             const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
             const auto deadline = std::chrono::seconds{30};
             std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
@@ -1683,13 +1705,18 @@ int serve(const ServerOptions &options) {
             // The starter exclusively owns the attempt it spawned. Its exit
             // always joins that attempt before the thread object is destroyed.
             const auto stop_and_join_plugin = [&] {
-                std::lock_guard run_lock(plugin_run_mu);
-                if (plugin_run != nullptr) {
-                    plugin_run->stop.store(true);
-                    if (plugin_run->thread.joinable()) {
-                        plugin_run->thread.join();
+                std::shared_ptr<PluginRun> run;
+                {
+                    std::lock_guard run_lock(start_state->plugin_run_mu);
+                    run = std::move(start_state->plugin_run);
+                    if (run != nullptr) {
+                        run->stop.store(true);
                     }
-                    plugin_run.reset();
+                }
+                // Never hold plugin_run_mu while joining: serve_plugin_on may
+                // need this state to report its stop and wake the starter.
+                if (run != nullptr && run->thread.joinable()) {
+                    run->thread.detach();
                 }
             };
             const auto cancel_and_join_attempt = [&] {
@@ -1722,8 +1749,7 @@ int serve(const ServerOptions &options) {
                     }
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
-                    attempt_thread = std::thread([config, attempt, &plugin_run_mu, &plugin_run, &plugin_failure_mu,
-                                                  &plugin_failure, &start_wait, &daemon_invocation] {
+                    attempt_thread = std::thread([config, attempt, start_state] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1743,8 +1769,8 @@ int serve(const ServerOptions &options) {
                                 } else {
                                     auto run = std::make_shared<PluginRun>();
                                     {
-                                        std::lock_guard lock(plugin_run_mu);
-                                        if (plugin_run != nullptr) {
+                                        std::lock_guard lock(start_state->plugin_run_mu);
+                                        if (start_state->plugin_run != nullptr) {
                                             failure = "plugin server: previous server still running";
                                         }
                                     }
@@ -1752,15 +1778,15 @@ int serve(const ServerOptions &options) {
                                         // The previous run owns the listener until it has ended.
                                     } else {
                                     {
-                                        std::lock_guard lock(plugin_run_mu);
-                                        plugin_run = run;
-                                        run->thread = std::thread([config, listener = std::move(*listener), run, &plugin_failure_mu, &plugin_failure,
-                                                                     &start_wait, &daemon_invocation] () mutable {
-                                        const auto log = [&daemon_invocation](ws::Level level, std::string_view message,
-                                                                              const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                        std::lock_guard lock(start_state->plugin_run_mu);
+                                        start_state->plugin_run = run;
+                                    }
+                                    run->thread = std::thread([config, listener = std::move(*listener), run, start_state] () mutable {
+                                        const auto log = [start_state](ws::Level level, std::string_view message,
+                                                                       const std::vector<std::pair<std::string, std::string>> &attrs) {
                                             std::vector<std::pair<std::string, std::string>> fields{
                                                 {"component", std::string(kProgramName)}, {"op", "daemon"},
-                                                {"invocation", std::string(daemon_invocation)}, {"pid", std::to_string(sysx::get_pid())}};
+                                                {"invocation", start_state->daemon_invocation}, {"pid", std::to_string(sysx::get_pid())}};
                                             fields.insert(fields.end(), attrs.begin(), attrs.end());
                                             std::fputs(ws::slog_text_line(message, fields,
                                                 level == ws::Level::Warn ? "WARN" : level == ws::Level::Error ? "ERROR" : "INFO").c_str(), stderr);
@@ -1772,33 +1798,30 @@ int serve(const ServerOptions &options) {
                                             runner->start([run] { return run->stop.load(); });
                                             return [runner] { runner->stop(); };
                                         };
-                                        // The daemon owns the listener before this attempt can pass its Stat gate.
-                                        // The standalone `serve` path keeps using the same serve_plugin composition.
                                         auto served = ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
                                                                           [run] { return run->stop.load(); }, maintenance, log, false);
                                         if (!run->stop.load()) {
-                                            std::lock_guard lock(plugin_failure_mu);
-                                            plugin_failure = served ? std::string("<nil>") : served.error();
+                                            std::lock_guard lock(start_state->plugin_failure_mu);
+                                            start_state->plugin_failure = served ? std::string("<nil>") : served.error();
                                             run->stopped.store(true);
-                                            start_wait.notify_all();
+                                            start_state->start_wait.notify_all();
                                         }
                                     });
-                                    }
                                     auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
                                     if (!ready) {
                                         {
-                                            std::lock_guard lock(plugin_run_mu);
+                                            std::lock_guard lock(start_state->plugin_run_mu);
                                             run->stop.store(true);
-                                            if (run->thread.joinable()) {
-                                                run->thread.join();
-                                            }
-                                            if (plugin_run == run) {
-                                                plugin_run.reset();
+                                            if (start_state->plugin_run == run) {
+                                                start_state->plugin_run.reset();
                                             }
                                         }
+                                        if (run->thread.joinable()) {
+                                            run->thread.join();
+                                        }
                                         if (run->stopped.load()) {
-                                            std::lock_guard lock(plugin_failure_mu);
-                                            failure = "plugin server: daemon: plugin server did not start: " + plugin_failure;
+                                            std::lock_guard lock(start_state->plugin_failure_mu);
+                                            failure = "plugin server: daemon: plugin server did not start: " + start_state->plugin_failure;
                                         } else if (ready.error().starts_with("plugin unresponsive: Stat timed out after ")) {
                                             failure = "plugin server: daemon: plugin server " + config.socket +
                                                       " did not answer a Stat within request_timeout_seconds=" +
@@ -1925,9 +1948,9 @@ int serve(const ServerOptions &options) {
                     // A later plugin exit closes Go's gate and resumes start
                     // attempts. Its thread owns the error because it owns serveOn.
                     std::unique_lock lock(start_wait_mu);
-                    start_wait.wait(lock, [&] {
-                        std::lock_guard run_lock(plugin_run_mu);
-                        return start_stop.load() || (plugin_run != nullptr && plugin_run->stopped.load());
+                    start_state->start_wait.wait(lock, [&] {
+                        std::lock_guard run_lock(start_state->plugin_run_mu);
+                        return start_stop.load() || (start_state->plugin_run != nullptr && start_state->plugin_run->stopped.load());
                     });
                     if (start_stop.load()) {
                         lock.unlock();
@@ -1937,8 +1960,8 @@ int serve(const ServerOptions &options) {
                     lock.unlock();
                     stop_and_join_plugin();
                     {
-                        std::lock_guard failure_lock(plugin_failure_mu);
-                        failure = plugin_failure;
+                        std::lock_guard failure_lock(start_state->plugin_failure_mu);
+                        failure = start_state->plugin_failure;
                     }
                     since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
                 }
@@ -1952,7 +1975,7 @@ int serve(const ServerOptions &options) {
                      {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path}, {"error", failure}}, "ERROR").c_str(), stderr);
                 std::fflush(stderr);
                 std::unique_lock lock(start_wait_mu);
-                start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
+                start_state->start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
             }
             // The loop condition only sees a stop after poll returned; its
             // outstanding attempt can still be blocked in a filesystem.
@@ -2179,7 +2202,7 @@ int serve(const ServerOptions &options) {
     const char starter_cancel = 1;
     const ssize_t starter_woke = ::write(starter_stop[1], &starter_cancel, 1);
     (void)starter_woke;
-    start_wait.notify_all();
+    start_state->start_wait.notify_all();
     if (starter.joinable()) {
         starter.join();
     }
@@ -2200,10 +2223,21 @@ int serve(const ServerOptions &options) {
         std::fputs(line.c_str(), stderr);
     }
     if (start_abandoned.load()) {
+        // The stop above has closed the listener and all accepted connections;
+        // OnExit joins their workers before their audit records are flushed.
         // AuditSession::flush is bounded as Go's flushAudit is. Do not return:
         // destructing serve() locals while the abandoned filesystem attempt
         // still executes would race those references and std::thread cannot be
         // left joinable. Go's main returning ends every goroutine here.
+        on_exit.stop();
+        {
+            std::lock_guard lock(threads_mu);
+            for (std::thread &worker : threads) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        }
         if (session != nullptr) {
             session->flush();
         }
