@@ -6,6 +6,7 @@
 
 #include <expected>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +32,8 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 /// Answers the Go readiness protocol on LISTENER until stop() returns true.
 /// Each accepted connection is handled independently: only exact
 /// "stat\n" receives "notfound\n" or "err\n".
+std::expected<void, std::string> serve_readiness(int listener, std::shared_ptr<SnapshotStore> store,
+                                                 const std::function<bool()> &stop);
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
                                                  const std::function<bool()> &stop);
 
@@ -39,7 +42,7 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
                                               std::string_view config_path,
                                               const std::function<bool()> &stop,
-                                              const std::function<void(SnapshotStore &)> &start_maintenance = {},
+                                              const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance = {},
                                               const ServeLog &log = {});
 
 } // namespace ws

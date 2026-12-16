@@ -4195,6 +4195,9 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
+    cfg.maintenance_interval_seconds = static_cast<int>(source.maintenance_interval_seconds);
+    cfg.sweep_timeout_seconds = static_cast<int>(source.sweep_timeout_seconds);
+    cfg.protect = source.protect;
     cfg.project_paths = source.project_paths;
     cfg.control = source.control;
     cfg.line_max_bytes = source.line_max_bytes;
@@ -4459,6 +4462,11 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) 
     (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
     fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
     return {};
+}
+
+void fill_reserve(const EngineConfig &cfg) {
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
 }
 
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {

@@ -79,6 +79,9 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    int maintenance_interval_seconds = 0;
+    int sweep_timeout_seconds = 0;
+    std::vector<std::string> protect;
     int max_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
@@ -114,6 +117,10 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
 /// The retryable portion of a start attempt. It opens the snapshot store,
 /// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
+
+/// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
+/// fillReserve does. A full filesystem leaves the pool short.
+void fill_reserve(const EngineConfig &cfg);
 
 /// The operator and client commands this slice added to main.go's dispatch:
 /// pause, resume, generation, project, check-state and journal-points. Each

@@ -150,6 +150,7 @@ TEST(Snapserve, LeavesNoSocketWhenDirectoryInspectionFails) {
     const std::string absent = dir.path() + "/absent/plugin.sock";
     auto listener = ws::plugin_listen(absent);
     ASSERT_FALSE(listener);
-    EXPECT_EQ(listener.error(), "serve: inspect socket directory: no such file or directory");
+    EXPECT_EQ(listener.error(), "serve: inspect socket directory: stat " + dir.path() +
+                                    "/absent: no such file or directory");
     EXPECT_NE(::access(absent.c_str(), F_OK), 0);
 }

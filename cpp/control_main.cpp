@@ -14,6 +14,7 @@
 #include "core/path_util.hpp"
 #include "core/request_updown.hpp"
 #include "core/snapserve.hpp"
+#include "core/store_maintenance.hpp"
 #include "core/supervisor.hpp"
 
 #include <chrono>
@@ -85,7 +86,10 @@ int main(int argc, char **argv) {
             auto format = ws::read_state_format(layout);
             if (!format || *format > ws::kStateFormatVersion) {
                 const std::string error = format ? "state format " + std::to_string(*format) +
-                                                       " is not supported by this release" :
+                                                       " is not supported by this release (" + ws::release_id(WS_RELEASE_COMMIT) +
+                                                       " reads format " + std::to_string(ws::kStateFormatVersion) +
+                                                       " and migrates older ones at the daemon's start): activate a release that supports format " +
+                                                       std::to_string(*format) :
                                                     format.error();
                 const int code = format ? 75 : 1;
                 report(ws::Level::Error, error, code);
@@ -96,7 +100,6 @@ int main(int argc, char **argv) {
             ::signal(SIGPIPE, SIG_IGN);
             ::signal(SIGTERM, stop_serve);
             ::signal(SIGINT, stop_serve);
-            std::unique_ptr<ws::commands::RecoveryRunner> maintenance;
             const auto log = [&](ws::Level level, std::string_view message,
                                  const std::vector<std::pair<std::string, std::string>> &attrs) {
                 const auto &id = (*audit)->identity();
@@ -116,14 +119,12 @@ int main(int argc, char **argv) {
             };
             auto served = ws::serve_plugin(
                 cfg->root, cfg->socket, cfg->path, [] { return serve_stopped != 0; },
-                [&](ws::SnapshotStore &store) {
-                    maintenance = std::make_unique<ws::commands::RecoveryRunner>(*cfg, audit->get(), true, &store);
-                    maintenance->start([] { return serve_stopped != 0; },
-                                       std::chrono::seconds(cfg->reap_interval_seconds));
+                [&](ws::SnapshotStore &) {
+                    ws::commands::fill_reserve(*cfg);
+                    auto maintenance = std::make_shared<ws::StoreMaintenance>(*cfg, log);
+                    maintenance->start([] { return serve_stopped != 0; });
+                    return [maintenance] { maintenance->stop(); };
                 }, log);
-            if (maintenance) {
-                maintenance->stop();
-            }
             if (!served) {
                 report(ws::Level::Error, served.error(), 1);
                 return 1;

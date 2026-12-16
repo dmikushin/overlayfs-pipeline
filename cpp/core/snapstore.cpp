@@ -971,7 +971,8 @@ std::expected<SnapshotStore, SnapError> SnapshotStore::open_shared(std::string r
 }
 
 std::expected<SnapshotStore, SnapError> SnapshotStore::open_plugin(std::string root,
-                                                                    const std::function<bool()> &before_open) {
+                                                                    const std::function<bool()> &before_open,
+                                                                    const std::function<bool()> &stop) {
     if (auto made = mkdir_mode(root, 0700); !made) {
         return std::unexpected(made.error());
     }
@@ -981,8 +982,14 @@ std::expected<SnapshotStore, SnapError> SnapshotStore::open_plugin(std::string r
         return std::unexpected(err_io(boot.error(), "snapshot store: open boot lock: " +
                                                         ovl::sys::stdfs::io_error_text(boot.error())));
     }
-    if (::flock(boot->as_raw_fd(), LOCK_EX) != 0) {
-        return std::unexpected(err_io(errno, "snapshot store: lock boot: " + ovl::sys::stdfs::io_error_text(errno)));
+    while (::flock(boot->as_raw_fd(), LOCK_EX | LOCK_NB) != 0) {
+        if (errno != EWOULDBLOCK && errno != EAGAIN) {
+            return std::unexpected(err_io(errno, "snapshot store: lock boot: " + ovl::sys::stdfs::io_error_text(errno)));
+        }
+        if (stop()) {
+            return std::unexpected(err_io(ECANCELED, "snapshot store: open cancelled"));
+        }
+        ::usleep(1000);
     }
     if (!before_open()) {
         return std::unexpected(err_io(ECANCELED, "snapshot store: open cancelled"));

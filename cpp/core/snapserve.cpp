@@ -45,7 +45,8 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
     const std::string dir = parent_dir(socket);
     auto metadata = ovl::sys::stdfs::metadata(dir);
     if (!metadata) {
-        return std::unexpected("serve: inspect socket directory: " + go_errno_text(metadata.error()));
+        return std::unexpected("serve: inspect socket directory: stat " + dir + ": " +
+                               go_errno_text(metadata.error()));
     }
     if (!S_ISDIR(metadata->st_mode) || (metadata->st_mode & 0077) != 0 || metadata->st_uid != ::geteuid()) {
         return std::unexpected("serve: socket directory " + dir + " must be private (0700) and owned by uid " +
@@ -106,7 +107,7 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
 std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
                                               std::string_view config_path,
                                               const std::function<bool()> &stop,
-                                              const std::function<void(SnapshotStore &)> &start_maintenance,
+                                              const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance,
                                               const ServeLog &log) {
     auto listener = plugin_listen(socket, log);
     if (!listener) {
@@ -137,8 +138,11 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         }
         cancelled = !testhook::snapserve_open_delay(config_path, stop);
         return !cancelled;
-    });
-    if (cancelled) {
+    }, stop);
+    if (cancelled || (!store && store.error().errno_value == ECANCELED)) {
+        if (log) {
+            log(Level::Info, "plugin server stopped before it opened the metadata store", {{"pid", std::to_string(::getpid())}});
+        }
         listener->socket.reset();
         (void)::unlink(socket.c_str());
         return {};
@@ -148,11 +152,15 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         (void)::unlink(socket.c_str());
         return std::unexpected(store.error().text);
     }
-    if (start_maintenance) {
-        start_maintenance(*store);
+    if (stop()) {
+        listener->socket.reset();
+        (void)::unlink(socket.c_str());
+        return {};
     }
-    if (log) {
-        log(Level::Info, "serving", {{"root", root}, {"socket", socket}, {"pid", std::to_string(::getpid())}});
+    auto shared_store = std::make_shared<SnapshotStore>(std::move(*store));
+    std::function<void()> stop_maintenance;
+    if (start_maintenance) {
+        stop_maintenance = start_maintenance(*shared_store);
     }
     if (testhook::snapserve_silent()) {
         std::vector<ovl::sys::UniqueFd> held;
@@ -166,8 +174,17 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
             }
         }
     }
+    if (testhook::snapserve_silent()) {
+        // acceptSilently returns only when the server stops; Go does not log
+        // "serving" for this test hook.
+    } else if (log) {
+        log(Level::Info, "serving", {{"root", root}, {"socket", socket}, {"pid", std::to_string(::getpid())}});
+    }
     auto served = testhook::snapserve_silent() ? std::expected<void, std::string>{} :
-                                                serve_readiness(listener->socket.as_raw_fd(), *store, stop);
+                                                serve_readiness(listener->socket.as_raw_fd(), std::move(shared_store), stop);
+    if (stop_maintenance) {
+        stop_maintenance();
+    }
     listener->socket.reset();
     if (::unlink(socket.c_str()) != 0 && errno != ENOENT && served) {
         return std::unexpected("serve: close plugin socket: " + go_errno_text(errno));
@@ -176,6 +193,11 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
 }
 
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
+                                                 const std::function<bool()> &stop) {
+    return serve_readiness(listener, std::shared_ptr<SnapshotStore>(&store, [](SnapshotStore *) {}), stop);
+}
+
+std::expected<void, std::string> serve_readiness(int listener, std::shared_ptr<SnapshotStore> store,
                                                  const std::function<bool()> &stop) {
     for (;;) {
         pollfd ready {listener, POLLIN, 0};
@@ -199,7 +221,7 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
             }
             return std::unexpected("serve: accept readiness connection: " + go_errno_text(errno));
         }
-        std::thread([client, &store] {
+        std::thread([client, store] {
             std::string request;
             char byte = 0;
             // bufio.Reader.ReadString('\\n') consumes exactly through the
@@ -233,7 +255,7 @@ std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &st
                 break;
             }
             if (request == "stat\n") {
-                auto stat = store.stat("readiness");
+                auto stat = store->stat("readiness");
                 const char *reply = stat || stat.error().is_not_found() ? "notfound\n" : "err\n";
                 const ssize_t wrote = ::write(client, reply, std::strlen(reply));
                 (void)wrote;
