@@ -730,6 +730,174 @@ std::expected<void, IoError> drop_view_for_remove(LifecycleWorld &world, const F
     return {};
 }
 
+struct UnitRun {
+    int status = 0;
+    std::string out;
+    std::string err;
+};
+
+std::expected<UnitRun, int> spawn_unit_and_capture(const std::vector<std::string> &args,
+                                                   const std::vector<std::string> &env) {
+    auto spawned = sysx::spawn_replaced_env_session("systemd-run", args, env, "/", false, false);
+    if (!spawned) {
+        return std::unexpected(spawned.error());
+    }
+    spawned->stdin_write.reset();
+    UnitRun result;
+    for (;;) {
+        ovl::sys::UniqueFd *fds[2] = {&spawned->stdout_read, &spawned->stderr_read};
+        pollfd pfds[2] = {};
+        nfds_t count = 0;
+        int which[2] = {-1, -1};
+        for (int i = 0; i < 2; ++i) {
+            if (*fds[i]) {
+                which[count] = i;
+                pfds[count++] = pollfd{.fd = fds[i]->as_raw_fd(), .events = POLLIN, .revents = 0};
+            }
+        }
+        if (count == 0) {
+            break;
+        }
+        const int ready = ::poll(pfds, count, -1);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (nfds_t i = 0; i < count; ++i) {
+            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
+            }
+            char buf[4096];
+            const ssize_t got = ::read(fds[which[i]]->as_raw_fd(), buf, sizeof buf);
+            if (got > 0) {
+                (which[i] == 0 ? result.out : result.err).append(buf, static_cast<std::size_t>(got));
+            } else if (got == 0 || errno != EINTR) {
+                fds[which[i]]->reset();
+            }
+        }
+    }
+    spawned->stdout_read.reset();
+    spawned->stderr_read.reset();
+    while (::waitpid(static_cast<pid_t>(spawned->pid), &result.status, 0) < 0 && errno == EINTR) {
+    }
+    return result;
+}
+
+std::string go_wait_status_text(int status) {
+    if (WIFEXITED(status)) {
+        return "exit status " + std::to_string(WEXITSTATUS(status));
+    }
+    if (WIFSIGNALED(status)) {
+        std::string name = ::strsignal(WTERMSIG(status));
+        for (char &c : name) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return "signal: " + name;
+    }
+    return "exit status -1";
+}
+
+std::vector<std::string> user_manager_env() {
+    std::vector<std::string> env;
+    if (environ != nullptr) {
+        for (char **entry = environ; *entry != nullptr; ++entry) {
+            env.emplace_back(*entry);
+        }
+    }
+    env = scrub_env(env);
+    const std::string run = "/run/user/" + std::to_string(::geteuid());
+    set_env_entry(env, "XDG_RUNTIME_DIR", run);
+    set_env_entry(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path=" + run + "/bus");
+    return env;
+}
+
+// Go's folderJob (folder.go:989): the record's pending operation in a
+// transient unit of the service user's manager. The record is saved with the
+// pending operation before the unit starts (folder-job reads it), the job lock
+// is probed with the caller's wait and then held by the job process.
+std::expected<void, IoError> run_folder_job(LifecycleWorld &world, const FolderRecord &source,
+                                            const FolderPending &pending) {
+    {
+        auto probe = lock_folder_job(world.layout, source.id, world.folder_job_wait);
+        if (!probe) {
+            return std::unexpected(fail(
+                probe.error().errno_value,
+                "folder " + source.id + ": " + pending.op +
+                    " job deferred (pending, the next round retries): a previous job of the folder still runs: " +
+                    probe.error().to_string()));
+        }
+    }
+    FolderRecord record = source;
+    record.pending = pending;
+    if (auto saved = save_folder(world.layout, record); !saved) {
+        return std::unexpected(saved.error());
+    }
+    std::string self = world.self_path;
+    if (self.empty()) {
+        std::error_code ec;
+        self = std::filesystem::canonical("/proc/self/exe", ec).string();
+        if (ec) {
+            return std::unexpected(fail(ec.value(), "folder " + source.id + ": the " + pending.op +
+                                                       " job: executable path: " + ec.message()));
+        }
+    }
+    const std::string unit = control_service_name(world.layout) + "-folder-job@" + source.id + "." +
+                             new_short_id().substr(0, 6) + ".service";
+    std::vector<std::string> args = {"--user",
+                                     "--wait",
+                                     "--pipe",
+                                     "--quiet",
+                                     "--collect",
+                                     "--unit=" + unit,
+                                     "-p",
+                                     "Description=overlayfs-pipeline folder " + source.id + " " + pending.op};
+    // Test builds only: the kill hooks reach the job (journal-points, family
+    // folder-remove); a release names none.
+    const std::string hook_prefix = testhook::test_hook_prefix();
+    if (!hook_prefix.empty()) {
+        for (const char *name : {"KILL_AT", "KILL_ONCE"}) {
+            const std::string value = testhook::test_hook(name);
+            if (!value.empty()) {
+                args.push_back("-E");
+                args.push_back(hook_prefix + name + "=" + value);
+            }
+        }
+    }
+    args.push_back(self);
+    args.push_back("folder-job");
+    args.push_back("-config");
+    args.push_back(world.config_path);
+    args.push_back("-id");
+    args.push_back(source.id);
+    auto ran = spawn_unit_and_capture(args, user_manager_env());
+    if (!ran) {
+        return std::unexpected(fail(ran.error(), "folder " + source.id + ": the " + pending.op + " job (unit " + unit +
+                                                    ") did not start: fork/exec systemd-run: " +
+                                                    std::strerror(ran.error())));
+    }
+    if (WIFEXITED(ran->status) &&
+        (WEXITSTATUS(ran->status) == 128 + SIGTERM || WEXITSTATUS(ran->status) == 128 + SIGINT)) {
+        return std::unexpected(fail(
+            ETIMEDOUT, "folder " + source.id + ": the " + pending.op + " job (unit " + unit +
+                           ") cancelled by a signal (exit " + std::to_string(WEXITSTATUS(ran->status)) + "): " +
+                           trim_go_space(ran->err) + "; the operation stays pending and the next round replays it"));
+    }
+    if (!WIFEXITED(ran->status) || WEXITSTATUS(ran->status) != 0) {
+        return std::unexpected(fail(EIO, "folder " + source.id + ": the " + pending.op + " job (unit " + unit +
+                                            ") failed: " + go_wait_status_text(ran->status) + ": " +
+                                            trim_go_space(ran->err)));
+    }
+    return {};
+}
+
+std::expected<void, IoError> remove_via_folder_job(LifecycleWorld &world, const FolderRecord &record) {
+    FolderPending pending;
+    pending.op = "remove";
+    return run_folder_job(world, record, pending);
+}
+
 std::expected<void, IoError> forget_folder(const Layout &layout, std::string_view id) {
     for (const std::string &path : {join_path(folder_state_dir(layout), std::string(id) + ".requests"),
                                     folder_job_lock_path(layout, id), folder_lock_path(layout, id)}) {
@@ -789,7 +957,9 @@ std::expected<void, IoError> finish_remove(LifecycleWorld &world, const FolderRe
     // Go's removeFolder lives in folder_shadow.go. This is the host it calls:
     // the job (folder.go folderRemove) and the snapshot view. One function.
     RemoveHost host;
-    host.folder_job = folder_remove_job;
+    host.folder_job = [&world](const FolderRecord &folder) -> std::expected<void, IoError> {
+        return remove_via_folder_job(world, folder);
+    };
     host.remove_view = [&](const FolderRecord &folder) -> std::expected<void, IoError> {
         if (folder.git && !folder.git->repo.empty()) {
             if (auto swept = sweep_request_views(folder); !swept) {
@@ -811,7 +981,7 @@ std::expected<void, IoError> undo_create(LifecycleWorld &world, const FolderReco
     if (auto stopped = stop_folder_daemon(record); !stopped) {
         return stopped;
     }
-    if (auto job = folder_remove_job(record); !job) {
+    if (auto job = remove_via_folder_job(world, record); !job) {
         return job;
     }
     if (auto dropped = drop_view(world, record.view); !dropped) {
@@ -944,7 +1114,9 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
     // shadow repository and request views before it dials the snapshotter for
     // the view's removal. The host dials inside remove_view, Go's order.
     RemoveHost host;
-    host.folder_job = folder_remove_job;
+    host.folder_job = [&world](const FolderRecord &folder) -> std::expected<void, IoError> {
+        return remove_via_folder_job(world, folder);
+    };
     host.remove_view = [&](const FolderRecord &folder) -> std::expected<void, IoError> {
         if (folder.git && !folder.git->repo.empty()) {
             if (auto swept = sweep_request_views(folder); !swept) {

@@ -4907,6 +4907,11 @@ int dispatch_main(int argc, char **argv) {
                     LifecycleWorld world;
                     world.layout = layout;
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    world.config_path = cfg->path;
+                    {
+                        std::error_code self_ec;
+                        world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                    }
                     world.project_paths = cfg->project_paths;
                     world.fuse_bin = WS_FUSE_BIN;
                     world.audit = g_audit_session.get();
@@ -4950,6 +4955,8 @@ int dispatch_main(int argc, char **argv) {
                         const IoError &error = recovered.error();
                         if (error.classification == IoError::Classification::Usage) {
                             code = command_usage_error("folder", error.to_string());
+                        } else if (error.errno_value == ETIMEDOUT) {
+                            code = folder_lock_failure(error);
                         } else {
                             code = fail_with(error.to_string());
                         }
@@ -4963,6 +4970,12 @@ int dispatch_main(int argc, char **argv) {
                 LifecycleWorld world;
                 world.layout = layout;
                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
+                world.config_path = cfg->path;
+                {
+                    std::error_code self_ec;
+                    world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                }
                 world.warn_log = [](std::string_view message,
                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
                     log_warn_stderr(message, attrs);

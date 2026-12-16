@@ -123,6 +123,14 @@ struct LifecycleWorld {
     std::string fuse_bin;
     SnapshotStore *snaps = nullptr;
     std::chrono::milliseconds lock_timeout{0};
+    /// Go's cfg.path and engineBin(): the config the folder-job unit loads and
+    /// the binary systemd-run starts with `folder-job`. Empty self_path reads
+    /// /proc/self/exe, Go's os.Executable.
+    std::string config_path;
+    std::string self_path;
+    /// Go's cfg.folderJobWait: a request waits lockTimeout for a running job's
+    /// lock; a round (recover, tick) passes 0 and defers.
+    std::chrono::milliseconds folder_job_wait{0};
     /// config project_paths: where a project file's path may be for
     /// load_project (project.go pathProblems). Empty accepts any path.
     std::vector<std::string> project_paths;

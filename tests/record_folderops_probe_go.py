@@ -121,6 +121,7 @@ def main() -> int:
     parser.add_argument("--golden", type=pathlib.Path, required=True)
     parser.add_argument("--binary", type=pathlib.Path)
     parser.add_argument("--expected", type=pathlib.Path)
+    parser.add_argument("--fuse", type=pathlib.Path)
     args = parser.parse_args()
     out = args.out.resolve()
     shutil.rmtree(out, ignore_errors=True)
@@ -130,8 +131,28 @@ def main() -> int:
     else:
         binary = out / "workspaced"
         subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=REPO, env=os.environ | {"GO111MODULE": "on"}, check=True)
+    fuse = args.fuse
+    if fuse is None:
+        try:
+            from scratch_paths import fork_binary
+            fuse = pathlib.Path(fork_binary())
+        except Exception:
+            fuse = None
+    remove_journal = json.dumps({"id": "leased", "project": "p", "owner_uid": os.geteuid(),
+                                 "kind": "overlay", "view": "v1"}) + "\n"
+    def remove_valid_extra(fx, state, rec):
+        (state / "folders" / "leased.remove").write_text(remove_journal)
+    def remove_valid_fuse_extra(fx, state, rec):
+        c = json.loads((fx / "config.json").read_text())
+        c["fuse_overlayfs"] = str(fuse)
+        (fx / "config.json").write_text(json.dumps(c) + "\n")
+        (state / "folders" / "leased.remove").write_text(remove_journal)
+    cases = list(CASES) + [
+        ("remove-valid", ["-op", "recover"], {}, {"extra": remove_valid_extra}, None, False),
+        ("remove-valid-fuse", ["-op", "recover"], {}, {"extra": remove_valid_fuse_extra}, None, False),
+    ]
     lines = []
-    for name, cmd, env, opts, hold, silent in CASES:
+    for name, cmd, env, opts, hold, silent in cases:
         fx = out / name
         fx.mkdir()
         fixture(fx, **opts)

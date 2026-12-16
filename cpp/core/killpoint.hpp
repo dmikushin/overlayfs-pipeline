@@ -78,6 +78,14 @@ void die(std::string_view point) noexcept;
 /// in STORE_KILL_AT must not fire there.
 void die_store(std::string_view point) noexcept;
 
+/// Go's testHook(name): the value of BUILD_SNAPSHOTTER_TEST_<NAME> in the
+/// testhooks build, "" in the release (no variable name is compiled in).
+std::string test_hook(std::string_view name);
+
+/// Go's testHookPrefix: "BUILD_SNAPSHOTTER_TEST_" in the testhooks build, ""
+/// in the release. A caller forwards a hook to a job unit as -E PREFIX+name.
+std::string test_hook_prefix();
+
 /// BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS: how long publish_head holds its
 /// lock after reading the head and before writing it, widening the
 /// read-compare-write window so a test can observe the flock. Read once per

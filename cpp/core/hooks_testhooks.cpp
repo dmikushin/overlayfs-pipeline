@@ -178,4 +178,12 @@ void die_store(std::string_view point) noexcept {
     ::_exit(137);
 }
 
+std::string test_hook(std::string_view name) {
+    const std::string full = "BUILD_SNAPSHOTTER_TEST_" + std::string(name);
+    const char *const value = std::getenv(full.c_str());
+    return value == nullptr ? std::string() : std::string(value);
+}
+
+std::string test_hook_prefix() { return "BUILD_SNAPSHOTTER_TEST_"; }
+
 } // namespace ws::testhook

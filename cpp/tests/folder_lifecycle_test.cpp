@@ -131,15 +131,32 @@ struct Fixture {
     std::string folders;
     std::string generation = "ov.1.dir-1";
 
+    std::string config_path;
+
     explicit Fixture(const std::string &name) : dir() {
         layout.root = dir(name + "/snaps");
         layout.state = dir(name + "/state");
         layout.projects = dir(name + "/projects");
+        layout.control = dir("control.sock");
         folders = dir(name + "/folders");
+        config_path = dir("config.json");
         std::filesystem::create_directories(layout.root);
         std::filesystem::create_directories(layout.state);
         std::filesystem::create_directories(layout.projects);
         std::filesystem::create_directories(folders);
+        {
+            std::ofstream file(config_path);
+            file << "{\"root\":\"" << layout.root << "\",\"state\":\"" << layout.state << "\",\"view\":\""
+                 << dir(name + "/view") << "\",\"projects\":\"" << layout.projects << "\",\"socket\":\""
+                 << dir("plugin.sock") << "\",\"control\":\"" << layout.control << "\",\"log_file\":\""
+                 << dir("audit.jsonl")
+                 << "\",\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,"
+                    "\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,"
+                    "\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,"
+                    "\"readonly_plugin_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\","
+                    "\"project_paths\":[\"/source\"],\"fuse_overlayfs\":\""
+                 << WS_FUSE_BIN << "\"}\n";
+        }
         EXPECT_TRUE(plugin.start(dir("plugin.sock"))) << "the recovery plugin endpoint";
         auto opened = ws::SnapshotStore::open_meta(layout.root);
         EXPECT_TRUE(opened) << (opened ? "" : opened.error().text);
@@ -194,6 +211,8 @@ struct Fixture {
         out.plugin_socket = dir("plugin.sock");
         out.plugin_timeout_seconds = 1;
         out.check_linger = true;
+        out.config_path = config_path;
+        out.self_path = WS_CONTROL;
         // Above zero, so an up lock this create does not release shows up as a
         // wait here, not as a silent one-try success (lock_timeout 0 is Go's
         // upLock, not upLockWithin).
@@ -207,6 +226,8 @@ struct Fixture {
         out << "state=" << layout.state << "\n";
         out << "folders=" << folders << "\n";
         out << "fuse=" << WS_FUSE_BIN << "\n";
+        out << "config=" << config_path << "\n";
+        out << "self=" << WS_CONTROL << "\n";
         out << "id=f1\n";
         out << "project=ov\n";
         out << "path=/src/tree\n";
@@ -718,7 +739,23 @@ TEST(FolderLifecycle, RecoverRemoveDialsAfterTheFolderJobAndShadowRemoval) {
     ws::test::TempDir dir;
     ws::Layout layout;
     layout.state = dir("state");
+    layout.projects = dir("projects");
+    layout.control = dir("control.sock");
     std::filesystem::create_directories(layout.state + "/folders");
+    std::filesystem::create_directories(layout.projects);
+    const std::string config = dir("config.json");
+    {
+        std::ofstream file(config);
+        file << "{\"root\":\"" << dir("snaps") << "\",\"state\":\"" << layout.state << "\",\"view\":\""
+             << dir("view") << "\",\"projects\":\"" << layout.projects << "\",\"socket\":\"" << dir("plugin.sock")
+             << "\",\"control\":\"" << layout.control << "\",\"log_file\":\"" << dir("audit.jsonl")
+             << "\",\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,"
+                "\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,"
+                "\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,"
+                "\"readonly_plugin_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\","
+                "\"project_paths\":[\"/source\"],\"fuse_overlayfs\":\""
+             << WS_FUSE_BIN << "\"}\n";
+    }
     ws::FolderRecord record;
     record.id = "x";
     record.project = "p";
@@ -739,10 +776,17 @@ TEST(FolderLifecycle, RecoverRemoveDialsAfterTheFolderJobAndShadowRemoval) {
     ASSERT_TRUE(ws::write_folder_remove_journal(layout, record));
     ws::LifecycleWorld world;
     world.layout = layout;
+    world.config_path = config;
+    world.self_path = WS_CONTROL;
     auto recovered = ws::recover_folder_journals(world, "x");
     ASSERT_FALSE(recovered);
     EXPECT_NE(recovered.error().to_string().find("plugin socket  is missing or not a socket"), std::string::npos)
         << recovered.error().to_string();
+    // The modified record carries the pending remove the job unit ran, and the
+    // job lock the parent probed before the unit.
+    EXPECT_NE(ws::test::read_file(ws::folder_record_file(layout, "x")).find("\"pending\": {\n  \"op\": \"remove\""),
+              std::string::npos);
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_job_lock_path(layout, "x")));
     EXPECT_FALSE(std::filesystem::exists(record.store));
     EXPECT_FALSE(std::filesystem::exists(ws::shadow_repo(record)));
     EXPECT_FALSE(std::filesystem::exists(ws::git_view_path(record)));
@@ -842,7 +886,13 @@ TEST(FolderLifecycle, KillPointsConverge) {
         (void)ws::stop_folder_daemon(created->record);
         fixture.write_world("kind=overlay\n");
         const int status = exec_child("remove", fixture.dir.path(), point);
-        EXPECT_EQ(status, -SIGKILL) << point;
+        if (point == "folder-remove-job-store") {
+            // Go runs this point in the folder-job unit; the request fails and
+            // the next recovery pass finishes the removal.
+            EXPECT_EQ(status, 1) << point;
+        } else {
+            EXPECT_EQ(status, -SIGKILL) << point;
+        }
         std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
         world.info_log = [&](std::string_view message,
                              const std::vector<std::pair<std::string, std::string>> &attrs) {

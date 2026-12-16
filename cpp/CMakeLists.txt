@@ -412,6 +412,7 @@ add_test(NAME FolderOps.ProbeGolden
         --binary "$<TARGET_FILE:wscore_control>"
         --out "${WS_TEST_TMPDIR}/folderops-probe"
         --golden "${WS_TEST_TMPDIR}/folderops-probe.golden"
+        --fuse "${WS_FUSE_BIN}"
         --expected "${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol/folderops-probe.golden")
 set_tests_properties(FolderOps.ProbeGolden PROPERTIES
     ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
