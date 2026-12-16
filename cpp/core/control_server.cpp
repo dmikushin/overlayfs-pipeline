@@ -14,12 +14,14 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/snapserve.hpp"
 #include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
@@ -743,9 +745,8 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
-    // it, and it would land between "--request" and the command name, which
-    // request_main takes as the command ("--stub-exit=0 is not a domain
-    // command of this slice").
+    // it, and it would become the command name of the direct Go-shaped child
+    // invocation ("--stub-exit=0 is not a domain command of this slice").
     if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
@@ -1063,7 +1064,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
                     (void)::write(read.fds[2], banner.data(), banner.size());
                 }
                 const std::string record = "time=" + ws::utc_rfc3339(ws::sysx::realtime_clock().sec) +
-                                           " level=ERROR msg=" + ws::control::go_quote(precheck.error) +
+                                           " level=ERROR msg=" + ws::go_quote(precheck.error) +
                                            " component=" + std::string(kProgramName) + " op=up request=" + request_id +
                                            " invocation=" + invocation + " pid=" + std::to_string(ws::sysx::get_pid()) +
                                            " exit=" + std::to_string(precheck.exit) + "\n";
@@ -1597,6 +1598,8 @@ int serve(const ServerOptions &options) {
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
+    std::thread plugin_server;
+    std::atomic<bool> plugin_stop{false};
     std::atomic<bool> start_stop{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
@@ -1730,6 +1733,14 @@ int serve(const ServerOptions &options) {
                                     {"socket", serving_config->socket}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
                     std::fputs(serving_line.c_str(), stderr);
                     reaper->start();
+                    plugin_stop.store(false);
+                    plugin_server = std::thread([config = *serving_config, &plugin_stop] {
+                        (void)ws::serve_plugin(config.root, config.socket, config.path,
+                                               [&plugin_stop] { return plugin_stop.load(); });
+                    });
+                    for (int i = 0; i < 500 && ::access(serving_config->socket.c_str(), F_OK) != 0; ++i) {
+                        ::usleep(2000);
+                    }
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
@@ -1742,6 +1753,22 @@ int serve(const ServerOptions &options) {
                                             {"socket", serving_config->socket}, {"max_clients", std::to_string(serving_config->max_clients)},
                                             {"pid", std::to_string(sysx::get_pid())}}, "INFO");
                     std::fputs(listening_line.c_str(), stderr);
+                    const std::string pid_path = options.socket_path + ".pid";
+                    if (auto wrote = atomic_write(pid_path, std::to_string(sysx::get_pid()) + "\n"); !wrote) {
+                        const std::string line = ws::slog_text_line(
+                            "daemon: pid file not written: a handover cannot find this daemon",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"path", pid_path}, {"error", wrote.error().to_string()}}, "ERROR");
+                        std::fputs(line.c_str(), stderr);
+                    }
+                    const std::string ready_state = "READY=1";
+                    if (auto notified = handover::sd_notify(ready_state); !notified) {
+                        const std::string line = ws::slog_text_line(
+                            "systemd notification failed",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"state", ready_state}, {"error", notified.error()}}, "WARN");
+                        std::fputs(line.c_str(), stderr);
+                    }
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
                         if (ready >= 0) {
@@ -1972,7 +1999,11 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     start_stop.store(true);
+    plugin_stop.store(true);
     start_wait.notify_all();
+    if (plugin_server.joinable()) {
+        plugin_server.join();
+    }
     if (starter.joinable()) {
         starter.join();
     }

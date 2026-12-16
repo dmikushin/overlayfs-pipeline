@@ -59,9 +59,42 @@ std::string read_file(const std::string &path, int &err) {
     return out;
 }
 
-// Go's %q for the values a refusal names (validate uses it for every path
-// and for user_quota).
-std::string go_q(std::string_view text) { return json::Value::string(std::string(text)).dump(); }
+// strconv.Quote (%q for a string). json.Marshal differs for control bytes:
+// Go writes NUL as \x00, while JSON writes \u0000.
+std::string go_q(std::string_view text) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        const unsigned char byte = static_cast<unsigned char>(text[at]);
+        switch (byte) {
+        case '\\': out += "\\\\"; continue;
+        case '"': out += "\\\""; continue;
+        case '\a': out += "\\a"; continue;
+        case '\b': out += "\\b"; continue;
+        case '\f': out += "\\f"; continue;
+        case '\n': out += "\\n"; continue;
+        case '\r': out += "\\r"; continue;
+        case '\t': out += "\\t"; continue;
+        case '\v': out += "\\v"; continue;
+        default: break;
+        }
+        if (byte < 0x20 || byte == 0x7f) {
+            out += "\\x";
+            out += hex[byte >> 4];
+            out += hex[byte & 15];
+        } else if (byte == 0xf4 && at + 3 < text.size() &&
+                   static_cast<unsigned char>(text[at + 1]) == 0x8f &&
+                   static_cast<unsigned char>(text[at + 2]) == 0xbf &&
+                   static_cast<unsigned char>(text[at + 3]) == 0xbf) {
+            out += "\\U0010ffff";
+            at += 3;
+        } else {
+            out.push_back(static_cast<char>(byte));
+        }
+    }
+    out.push_back('"');
+    return out;
+}
 
 // strconv.QuoteRune of ONE code point, as encoding/json's scanner writes the
 // byte it broke on: scanner.go's "invalid character %q" takes a rune, and
@@ -142,6 +175,35 @@ std::string go_char_quote(std::string_view rune) {
     return out;
 }
 
+// encoding/json's foldName uses ASCII case folding plus the two Unicode simple
+// folds that can equal an ASCII field letter: long s (U+017F) and Kelvin sign
+// (U+212A). Config's JSON field names are ASCII, so no other Unicode fold can
+// match one. The parser has already replaced malformed UTF-8 before this runs.
+bool go_fold_equal(std::string_view key, std::string_view field) {
+    std::size_t at = 0;
+    std::size_t want = 0;
+    while (at < key.size() && want < field.size()) {
+        unsigned char byte = static_cast<unsigned char>(key[at]);
+        char folded = '\0';
+        if (byte < 0x80) {
+            folded = static_cast<char>(std::tolower(byte));
+            ++at;
+        } else if (key.substr(at).starts_with("\xC5\xBF")) { // U+017F
+            folded = 's';
+            at += 2;
+        } else if (key.substr(at).starts_with("\xE2\x84\xAA")) { // U+212A
+            folded = 'k';
+            at += 3;
+        } else {
+            return false;
+        }
+        if (folded != field[want++]) {
+            return false;
+        }
+    }
+    return at == key.size() && want == field.size();
+}
+
 // The keys of config.go's Config struct, which decoder.DisallowUnknownFields
 // lets through. A name absent here is not a field of that struct.
 bool known_key(std::string_view key) {
@@ -156,7 +218,7 @@ bool known_key(std::string_view key) {
         "sweep_timeout_seconds", "readonly_plugin_timeout_seconds", "restore_timeout_seconds", "quota_bytes",
     };
     for (std::string_view known : kKeys) {
-        if (known == key) {
+        if (go_fold_equal(key, known)) {
             return true;
         }
     }
@@ -357,12 +419,12 @@ bool go_type_of(std::string_view key, std::string_view &out) {
         {"max_clients", kInt}, {"max_clients_per_uid", kInt}, {"read_only_clients", kInt},
         {"request_timeout_seconds", kInt}, {"reap_interval_seconds", kInt}, {"sweep_timeout_seconds", kInt},
         {"readonly_plugin_timeout_seconds", kInt}, {"restore_timeout_seconds", kInt}, {"quota_bytes", kUint64},
-        {"project_paths", kStrings}, {"protect", kStrings}, {"folders", kStrings}, {"fuse_overlayfs", kStrings},
+        {"project_paths", kStrings}, {"protect", kStrings}, {"folders", kString}, {"fuse_overlayfs", kString},
     };
     // A field whose Go type is a struct or a map refuses every JSON value of
     // another JSON kind with its own type name; none of them is read here.
     for (const KnownField &known : kFields) {
-        if (known.key == key) {
+        if (go_fold_equal(key, known.key)) {
             out = known.go_type;
             return true;
         }
@@ -387,6 +449,7 @@ struct DocValue {
 struct DocReader {
     std::string_view in;
     std::size_t i = 0;
+    int depth = 0;
     std::string error; ///< Go's syntax sentence, when the text is not one value
 
     explicit DocReader(std::string_view text) : in(text) {}
@@ -430,10 +493,20 @@ struct DocReader {
         if (at + need > in.size()) {
             return in.size() - at;
         }
+        char32_t code = lead & (need == 2 ? 0x1f : need == 3 ? 0x0f : 0x07);
         for (std::size_t k = 1; k < need; ++k) {
-            if ((static_cast<unsigned char>(in[at + k]) & 0xc0) != 0x80) {
+            const auto next = static_cast<unsigned char>(in[at + k]);
+            if ((next & 0xc0) != 0x80) {
                 return 1;
             }
+            code = (code << 6) | (next & 0x3f);
+        }
+        // utf8.DecodeRune accepts only shortest encodings, scalar values and
+        // code points through U+10FFFF. Its RuneError,size=1 result means each
+        // bad byte becomes a separate U+FFFD in encoding/json strings.
+        if ((need == 2 && code < 0x80) || (need == 3 && code < 0x800) ||
+            (need == 4 && code < 0x10000) || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) {
+            return 1;
         }
         return need;
     }
@@ -446,10 +519,20 @@ struct DocReader {
         }
         const char ch = in[i];
         if (ch == '{') {
-            return object(out);
+            if (++depth > 10000) {
+                return fail("exceeded max depth");
+            }
+            const bool ok = object(out);
+            --depth;
+            return ok;
         }
         if (ch == '[') {
-            return array(out);
+            if (++depth > 10000) {
+                return fail("exceeded max depth");
+            }
+            const bool ok = array(out);
+            --depth;
+            return ok;
         }
         if (ch == '"') {
             out.kind = Kind::String;
@@ -556,7 +639,11 @@ struct DocReader {
             }
             if (c != '\\') {
                 const std::size_t width = rune_width(i);
-                out.append(in.substr(i, width));
+                if (width == 1 && c >= 0x80) {
+                    append_utf8(out, 0xfffd);
+                } else {
+                    out.append(in.substr(i, width));
+                }
                 i += width;
                 continue;
             }
@@ -764,10 +851,11 @@ bool parse_document(std::string_view text, DocValue &out, std::string &error, bo
 
 } // namespace
 
-bool go_json_members(std::string_view text, std::string_view go_type,
-                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+bool go_json_members_impl(std::string_view text, std::string_view go_type,
+                          std::vector<std::pair<std::string, JsonMember>> &out, std::string &error,
+                          bool decoder) {
     DocValue document;
-    if (!parse_document(text, document, error)) {
+    if (!parse_document(text, document, error, decoder)) {
         return false;
     }
     if (document.kind == Kind::Null) {
@@ -792,7 +880,40 @@ bool go_json_members(std::string_view text, std::string_view go_type,
     for (const auto &[key, value] : document.members) {
         out.emplace_back(key, member_of(member_of, value));
     }
+    // RawMessage needs the source bytes of each member's JSON value. Parse a
+    // second time only to locate token boundaries: values are decoded below by
+    // their actual consumer, not parse->dump normalized here.
+    DocReader raw_reader(text);
+    raw_reader.space();
+    ++raw_reader.i; // document.kind is Object, therefore its first byte is '{'.
+    raw_reader.space();
+    for (auto &[key, member] : out) {
+        std::string ignored;
+        if (!raw_reader.string(ignored)) return false;
+        raw_reader.space();
+        ++raw_reader.i; // object parser already proved ':' exists.
+        raw_reader.space();
+        const std::size_t start = raw_reader.i;
+        DocValue raw_value;
+        if (!raw_reader.value(raw_value)) return false;
+        member.raw = std::string(text.substr(start, raw_reader.i - start));
+        raw_reader.space();
+        if (raw_reader.i < text.size() && text[raw_reader.i] == ',') {
+            ++raw_reader.i;
+            raw_reader.space();
+        }
+    }
     return true;
+}
+
+bool go_json_members(std::string_view text, std::string_view go_type,
+                     std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+    return go_json_members_impl(text, go_type, out, error, false);
+}
+
+bool go_json_decode_members(std::string_view text, std::string_view go_type,
+                            std::vector<std::pair<std::string, JsonMember>> &out, std::string &error) {
+    return go_json_members_impl(text, go_type, out, error, true);
 }
 
 std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,
@@ -812,26 +933,8 @@ bool go_json_int64_takes(std::string_view text) { return int64_takes(text); }
 
 int64_t go_json_int64(std::string_view text) { return int64_value(text); }
 
-std::expected<ControlConfig, std::string> load_control_config(const std::string &path) {
-    std::string at = path;
-    if (at.empty()) {
-        at = sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
-    }
-    if (at.empty()) {
-        // config.go:243: a usage error, exit 2.
-        return std::unexpected("no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)");
-    }
-    int err = 0;
-    const std::string data = read_file(at, err);
-    if (err != 0) {
-        // os.ReadFile returns an *os.PathError whose Error includes operation
-        // and pathname. Do not use IoError here: its Rust-compatible suffix
-        // "(os error N)" is not part of Go's os.PathError text.
-        // syscall.Errno.Error supplies the lowercase text without the fork's
-        // Rust-style "(os error N)" suffix. Existing C++ request paths use
-        // the same first-byte normalization for a Go errno sentence.
-        return std::unexpected("config loader: read " + at + ": open " + at + ": " + go_errno_text(err));
-    }
+std::expected<ControlConfig, std::string> parse_control_config(const std::string &at, std::string_view data,
+                                                               bool reject_unknown, bool validate) {
     // json.NewDecoder(...).Decode: the whole text is parsed first, so a
     // syntax error anywhere is reported before any member is judged
     // ("invalid character '}' in numeric literal" for a 1e the scanner could
@@ -861,7 +964,10 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     // after a bad one is still refused).
     for (const auto &[key, value] : object) {
         if (!known_key(key)) {
-            return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(key));
+            if (reject_unknown) {
+                return std::unexpected("config loader: parse " + at + ": json: unknown field " + go_q(key));
+            }
+            continue;
         }
         std::string_view go_type;
         if (!go_type_of(key, go_type) || value.kind == Kind::Null) {
@@ -914,7 +1020,7 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     auto last = [&](std::string_view key) -> const DocValue * {
         const DocValue *found = nullptr;
         for (const auto &[member, value] : object) {
-            if (member == key && value.kind != Kind::Null) {
+            if (go_fold_equal(member, key) && value.kind != Kind::Null) {
                 found = &value; // the later a key appears, the later it wins
             }
         }
@@ -933,6 +1039,8 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     cfg.control = text_of("control");
     cfg.projects = text_of("projects");
     cfg.shadow_root = text_of("shadow_root");
+    cfg.folders = text_of("folders");
+    cfg.fuse_overlayfs = text_of("fuse_overlayfs");
     cfg.previous_log_file = text_of("previous_log_file");
     cfg.log_file = text_of("log_file");
     cfg.user_quota = text_of("user_quota");
@@ -952,6 +1060,9 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     };
     cfg.project_paths = strings_of("project_paths");
     cfg.protect = strings_of("protect");
+    cfg.protect_present = last("protect") != nullptr;
+    cfg.folders = text_of("folders");
+    cfg.fuse_overlayfs = text_of("fuse_overlayfs");
     // A key the file does not name is the struct's zero: config.go declares
     // no tag defaults (600 and 60 are initPipeline's write, not the struct's),
     // and validate judges an unnamed key's zero like any other value
@@ -989,6 +1100,10 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
     cfg.quota_bytes = uint_of("quota_bytes");
     cfg.default_reservation_bytes = uint_of("default_reservation_bytes");
     cfg.default_worktree_reservation_bytes = uint_of("default_worktree_reservation_bytes");
+
+    if (!validate) {
+        return cfg;
+    }
 
     // validate (config.go:300-417), rule by rule in its order.
     std::vector<std::string> problems;
@@ -1120,6 +1235,46 @@ std::expected<ControlConfig, std::string> load_control_config(const std::string 
         return std::unexpected("config loader: " + at + ": " + joined);
     }
     return cfg;
+}
+
+std::expected<ControlConfig, std::string> decode_control_config(std::string_view data) {
+    // fsReadMain uses json.Unmarshal for RawMessage Config, not Decoder.Decode:
+    // unlike a request stream it rejects trailing values and reports an empty
+    // input as "unexpected end of JSON input".
+    DocValue document;
+    std::string error;
+    if (!parse_document(data, document, error)) {
+        return std::unexpected(error);
+    }
+    auto decoded = parse_control_config("", data, false, false);
+    if (!decoded) {
+        constexpr std::string_view prefix = "config loader: parse : ";
+        std::string error = decoded.error();
+        if (error.starts_with(prefix)) {
+            error.erase(0, prefix.size());
+        }
+        return std::unexpected(error);
+    }
+    return decoded;
+}
+
+std::expected<ControlConfig, std::string> load_control_config(const std::string &path) {
+    std::string at = path;
+    if (at.empty()) {
+        at = sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
+    }
+    if (at.empty()) {
+        // config.go:243: a usage error, exit 2.
+        return std::unexpected("no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create one with `init`)");
+    }
+    int err = 0;
+    const std::string data = read_file(at, err);
+    if (err != 0) {
+        // os.ReadFile returns an *os.PathError whose Error includes operation
+        // and pathname. Go's syscall.Errno.Error supplies the lowercase text.
+        return std::unexpected("config loader: read " + at + ": open " + at + ": " + go_errno_text(err));
+    }
+    return parse_control_config(at, data);
 }
 
 } // namespace ws

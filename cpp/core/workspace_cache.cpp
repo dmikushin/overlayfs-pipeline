@@ -78,7 +78,7 @@ std::expected<std::string, IoError> workspace_cache_path(std::string_view name) 
 }
 
 std::expected<std::string, IoError> workspace_cache_create(std::string_view name, std::string_view socket) {
-    if (!folder_id_ok(name)) return std::unexpected(IoError{0, "workspace: cache name " + control::go_quote(name) + " must match " + std::string(kFolderIdPattern)});
+    if (!folder_id_ok(name)) return std::unexpected(IoError{0, "workspace: cache name " + go_quote(name) + " must match " + std::string(kFolderIdPattern)});
     auto path = workspace_cache_path(name);
     if (!path) return std::unexpected(path.error());
     auto st = cache_socket_stat(socket);

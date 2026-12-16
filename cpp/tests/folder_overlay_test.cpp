@@ -79,6 +79,15 @@ void write_file(const fs::path &path, std::string_view data, mode_t mode) {
     ::close(fd);
 }
 
+ws::FolderRecord undelete_record(const std::string &root, std::vector<std::string> paths) {
+    ws::FolderRecord record;
+    record.store = root + "/store";
+    record.pending = ws::FolderPending{"undelete", std::move(paths), {}, {}, {}};
+    fs::create_directories(record.store + "/upper");
+    fs::create_directories(record.store + "/trash");
+    return record;
+}
+
 struct Fixture {
     std::string upper;
     std::vector<std::string> lowers;
@@ -259,6 +268,43 @@ TEST(FolderOverlay, PrimitivesMatchRecorded) {
         ::umask(previous);
     }
     EXPECT_EQ(files, 6);
+}
+
+TEST(FolderUndelete, RestoresFileDirectoryCollisionAndMissingAsGo) {
+    ws::test::TempDir temp;
+    const std::string root = temp("undelete");
+    auto record = undelete_record(root, {"file", "dir/child", "collision", "missing"});
+    write_file(record.store + "/trash/10-1/file", "restored", 0640);
+    write_file(record.store + "/trash/10-1/dir/child", "nested", 0600);
+    write_file(record.store + "/trash/10-1/collision", "old", 0644);
+    write_file(record.store + "/trash/9-1/file", "older", 0644);
+    write_file(record.store + "/upper/collision", "current", 0644);
+    auto got = ws::folder_undelete(record);
+    ASSERT_TRUE(got) << got.error().to_string();
+    EXPECT_EQ(*got, "{\"exists\":[\"collision\"],\"not_in_trash\":[\"missing\"],\"restored\":[\"dir/child\",\"file\"]}\n");
+    EXPECT_EQ(ws::test::read_file(record.store + "/upper/file"), "restored");
+    EXPECT_EQ(ws::test::read_file(record.store + "/upper/dir/child"), "nested");
+    EXPECT_EQ(ws::test::read_file(record.store + "/upper/collision"), "current");
+}
+
+TEST(FolderUndelete, RefusesSymlinkPathAsGo) {
+    ws::test::TempDir temp;
+    const std::string root = temp("unsafe");
+    auto record = undelete_record(root, {"escape/file"});
+    write_file(record.store + "/trash/10-1/escape/file", "restored", 0644);
+    ASSERT_EQ(::symlink("/", (record.store + "/upper/escape").c_str()), 0);
+    auto got = ws::folder_undelete(record);
+    ASSERT_FALSE(got);
+    EXPECT_EQ(ws::overlay_error_class(got.error()), "refused");
+    EXPECT_FALSE(fs::exists("/file"));
+}
+
+TEST(FolderUndelete, ReportsNothingToUndeleteAsGo) {
+    ws::test::TempDir temp;
+    auto record = undelete_record(temp("empty"), {"missing"});
+    auto got = ws::folder_undelete(record);
+    ASSERT_TRUE(got) << got.error().to_string();
+    EXPECT_EQ(*got, "{\"exists\":[],\"not_in_trash\":[\"missing\"],\"restored\":[]}\n");
 }
 
 } // namespace

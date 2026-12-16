@@ -14,6 +14,7 @@
 #include <string>
 
 #include "core/killpoint.hpp"
+#include "core/path_util.hpp"
 #include "sys/stdfs.hpp"
 #include "util.hpp"
 
@@ -31,20 +32,6 @@ bool oid_line(std::string_view s) {
         }
     }
     return true;
-}
-
-std::string go_quote(std::string_view s) {
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
-    return out;
 }
 
 // path.Clean of a slash path. receiveModules rejects an entry whose cleaned

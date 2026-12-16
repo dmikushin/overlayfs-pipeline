@@ -6,6 +6,7 @@
 // the truncated inputs measured on 2026-12-14, not the scanner's eof() text.
 
 #include "core/control_protocol.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <limits.h>
@@ -673,7 +674,7 @@ bool folder_path_ok(std::string_view path) {
     return true;
 }
 
-std::string folder_paths_impl(const std::vector<std::string> &args) {
+std::string folder_paths(const std::vector<std::string> &args) {
     if (args.size() > 64) {
         return "at most 64 paths, got " + std::to_string(args.size());
     }
@@ -757,81 +758,6 @@ std::string json_string_array(const json::Value &value, const char *field, std::
 }
 
 } // namespace
-
-std::string folder_paths(const std::vector<std::string> &args) {
-    return folder_paths_impl(args);
-}
-
-std::string go_quote(std::string_view text) {
-    std::string out = "\"";
-    for (std::size_t i = 0; i < text.size();) {
-        const auto c = static_cast<unsigned char>(text[i]);
-        if (c == '"' || c == '\\') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-            ++i;
-            continue;
-        }
-        if (c == '\n') {
-            out += "\\n";
-            ++i;
-            continue;
-        }
-        if (c == '\r') {
-            out += "\\r";
-            ++i;
-            continue;
-        }
-        if (c == '\t') {
-            out += "\\t";
-            ++i;
-            continue;
-        }
-        if (c < 0x20 || c == 0x7f) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out += buf;
-            ++i;
-            continue;
-        }
-        if (c < 0x80) {
-            out.push_back(static_cast<char>(c));
-            ++i;
-            continue;
-        }
-        // fmt's %q renders the Unicode line separators as Go escapes.
-        if (c == 0xE2 && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0x80 &&
-            (static_cast<unsigned char>(text[i + 2]) == 0xA8 || static_cast<unsigned char>(text[i + 2]) == 0xA9)) {
-            out += static_cast<unsigned char>(text[i + 2]) == 0xA8 ? "\\u2028" : "\\u2029";
-            i += 3;
-            continue;
-        }
-        // fmt's %q escapes an invalid UTF-8 byte; raw bytes would later become
-        // U+FFFD when slog's JSON handler encodes the enclosing message.
-        const auto continuation = [](unsigned char byte) { return (byte & 0xC0) == 0x80; };
-        int width = 0;
-        if (c >= 0xC2 && c <= 0xDF && i + 1 < text.size() && continuation(static_cast<unsigned char>(text[i + 1]))) {
-            width = 2;
-        } else if (c >= 0xE0 && c <= 0xEF && i + 2 < text.size() && continuation(static_cast<unsigned char>(text[i + 1])) &&
-                   continuation(static_cast<unsigned char>(text[i + 2]))) {
-            width = 3;
-        } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < text.size() && continuation(static_cast<unsigned char>(text[i + 1])) &&
-                   continuation(static_cast<unsigned char>(text[i + 2])) && continuation(static_cast<unsigned char>(text[i + 3]))) {
-            width = 4;
-        }
-        if (width == 0) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out += buf;
-            ++i;
-            continue;
-        }
-        out.append(text.substr(i, static_cast<std::size_t>(width)));
-        i += static_cast<std::size_t>(width);
-    }
-    out.push_back('"');
-    return out;
-}
 
 std::string marshal_reply(const Reply &reply) {
     std::vector<std::pair<std::string, json::Value>> fields;

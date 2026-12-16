@@ -42,6 +42,8 @@ extern char **environ;
 
 namespace ws {
 
+std::string trim_space(std::string_view text);
+
 ShadowCaptured shadow_exec_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env,
                                    std::string_view in) {
     ShadowCaptured got;
@@ -108,19 +110,6 @@ std::mutex g_trace_mu;
 std::vector<ShadowGitCall> g_trace;
 
 IoError err_text(std::string text) { return IoError(0, std::move(text)); }
-
-std::string trim_space(std::string s) {
-    const auto sp = [](unsigned char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
-    while (!s.empty() && sp(static_cast<unsigned char>(s.front()))) {
-        s.erase(s.begin());
-    }
-    while (!s.empty() && sp(static_cast<unsigned char>(s.back()))) {
-        s.pop_back();
-    }
-    return s;
-}
 
 std::string join_path(std::string_view a, std::string_view b) {
     if (a.empty() || a == ".") {
@@ -692,9 +681,9 @@ std::expected<ShadowReport, IoError> take_shadow(Take &s) {
         joined += layers[i];
     }
     (void)unmount_quiet(s.view);
-    auto up = mount_view(s.fuse, s.view, "lowerdir=" + joined);
+    auto up = mount_view(s.fuse, s.folder->id, s.view, "lowerdir=" + joined);
     if (!up) {
-        return std::unexpected(err_text("folder " + s.folder->id + ": mount " + s.view + ": " + up.error().to_string()));
+        return std::unexpected(up.error());
     }
     HeldMount mounted{s.view};
     auto refs = view_refs(s.git_view, {"refs/heads", "refs/tags"});

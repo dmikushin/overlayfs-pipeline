@@ -28,6 +28,9 @@
 #include "sys/stdfs.hpp"
 
 namespace ws {
+
+std::string trim_space(std::string_view text);
+
 namespace {
 
 constexpr std::string_view kStagePrefix = ".overlay-stage-";
@@ -111,18 +114,6 @@ bool equal_fold(std::string_view a, std::string_view b) {
         }
     }
     return true;
-}
-
-std::string trim_space(std::string_view text) {
-    std::size_t begin = 0;
-    while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin]))) {
-        ++begin;
-    }
-    std::size_t end = text.size();
-    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
-        --end;
-    }
-    return std::string(text.substr(begin, end - begin));
 }
 
 std::string clip_client(std::string_view text) {

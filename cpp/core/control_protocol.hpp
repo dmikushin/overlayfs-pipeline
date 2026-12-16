@@ -78,9 +78,5 @@ std::string busy_unread_total(int held);
 std::string busy_running_uid(unsigned uid, int held, int cap);
 std::string busy_running_total(int held);
 
-/// strconv.Quote, for the %q in a refusal. ASCII and valid UTF-8 bytes at or
-/// above 0x80 are quoted as Go quotes them; an invalid UTF-8 byte is \xNN,
-/// which is what Quote emits for a lone continuation byte.
-std::string go_quote(std::string_view text);
 
 } // namespace ws::control

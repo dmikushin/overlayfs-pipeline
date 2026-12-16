@@ -4,14 +4,18 @@
 // the descriptors the client sent, and the exit code is the reply's exit.
 
 #include "core/commands.hpp"
+#include "core/folder_overlay.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <array>
+#include <dirent.h>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +36,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -40,14 +46,18 @@
 
 #include "core/audit.hpp"
 #include "core/archive_snapshot.hpp"
+#include "core/control_client.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
-#include "core/folder_rechain.hpp"
-#include "core/folder_lifecycle.hpp"
+#include "core/fsread.hpp"
 #include "core/folder_restore_state.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
+#include "core/folder_lifecycle.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/folder_repo.hpp"
+#include "core/folder_restore.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -63,6 +73,7 @@
 #include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
+#include "core/snapclient.hpp"
 #include "core/space_ledger.hpp"
 #include "core/space_loop.hpp"
 #include "core/sysx.hpp"
@@ -87,6 +98,7 @@ constexpr int64_t kDefaultLogMaxBytes = 16LL << 20;
 // usage error (exit 2); anything else that fails is exit 1.
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
+constexpr int kExitRefused = 75;
 constexpr int kExitTemporary = 75;
 
 // g_recorded: the record of this process's failure has been written already
@@ -94,6 +106,7 @@ constexpr int kExitTemporary = 75;
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
 volatile sig_atomic_t g_pin_child = -1;
+volatile sig_atomic_t g_folder_job_cancel_signal = 0;
 volatile sig_atomic_t g_pin_cancelled = 0;
 
 void pin_cancel(int) {
@@ -160,7 +173,7 @@ void add(std::vector<std::pair<std::string, json::Value>> &fields, std::string k
 
 // atoiFile: a missing file is 0, valid. A non-numeric body is the parsed
 // prefix's failure: valid is false, err is nil.
-bool atoi_file(std::string_view path, int &count, bool &valid) {
+bool atoi_file(std::string_view path, int64_t &count, bool &valid) {
     bool missing = false;
     const std::string data = read_file(path, &missing);
     if (missing) {
@@ -176,10 +189,21 @@ bool atoi_file(std::string_view path, int &count, bool &valid) {
         }
     }
     const std::string text = trim_space(data);
-    int value = 0;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    int64_t value = 0;
+    const char *begin = text.data();
+    if (begin != text.data() + text.size() && *begin == '+' &&
+        begin + 1 != text.data() + text.size() && begin[1] != '-') {
+        ++begin; // strconv.Atoi accepts one explicit positive sign, never +-N.
+    }
+    const auto parsed = std::from_chars(begin, text.data() + text.size(), value);
     valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value >= 0;
-    count = valid ? value : 0;
+    if (parsed.ec == std::errc::result_out_of_range) {
+        // strconv.Atoi returns the saturated ParseInt result with ErrRange;
+        // status reports that value although valid remains false.
+        count = !text.empty() && text.front() == '-' ? INT64_MIN : INT64_MAX;
+    } else {
+        count = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : 0;
+    }
     return true;
 }
 
@@ -412,6 +436,11 @@ bool managed_name(std::string_view name) {
 
 Walked walk_records(const EngineConfig &cfg) {
     Walked out;
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        out.error = plugin.error();
+        return out;
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         out.error = store.error().text.empty() ? "open snapshot store" : store.error().text;
@@ -539,12 +568,6 @@ std::string project_repo(const EngineConfig &cfg, std::string_view name);
 /// IoError carries (project.go loadProject), or the syscall's own error when
 /// the failure has none.
 std::string project_load_error_text(const IoError &err);
-
-
-/// fmt's %q of the string V: quoted, Go's escapes, a byte that is not valid
-/// UTF-8 written as \xNN. breakdown.go prints reclaim=%q, whose argument is a
-/// string held in an interface, so Go quotes its bytes.
-std::string go_quote(std::string_view v);
 
 
 /// oneLine (project.go): a multi-line error folded into one line. A first
@@ -906,126 +929,6 @@ std::string parent_dir_of(std::string_view path) {
     return trimmed.substr(0, slash);
 }
 
-bool unicode_print(uint32_t rune) {
-    if (rune == 0x00A0) {
-        return true;
-    }
-    if (rune == 0x1680 || (rune >= 0x2000 && rune <= 0x200A) || rune == 0x2028 || rune == 0x2029 ||
-        rune == 0x202F || rune == 0x205F || rune == 0x3000) {
-        return false;
-    }
-    return rune >= 0xA0 && rune <= 0x10FFFF && !(rune >= 0xD800 && rune <= 0xDFFF);
-}
-
-/// quote_dir_path is Go's `%q` of a path in an unreadable_dirs entry
-/// (breakdown.go measures the path with fmt.Sprintf("%q", path)). The
-/// visible width of a non-ASCII rune is not modelled: those runes print as
-/// themselves.
-std::string go_quote(std::string_view v) {
-    std::string out = "\"";
-    std::size_t i = 0;
-    while (i < v.size()) {
-        const unsigned char c = static_cast<unsigned char>(v[i]);
-        if (c < 0x80) {
-            switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\a':
-                out += "\\a";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            case '\v':
-                out += "\\v";
-                break;
-            default:
-                if (c < 0x20 || c == 0x7f) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof buf, "\\x%02x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-            }
-            ++i;
-            continue;
-        }
-        // utf8.DecodeRuneInString: one sequence, or RuneError of width 1 for a
-        // byte it cannot use; IsPrint(rune) then keeps or escapes it.
-        uint32_t rune = 0;
-        int width = 1;
-        if (c >= 0xC2 && c <= 0xDF) {
-            if (i + 1 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80) {
-                rune = (static_cast<uint32_t>(c) & 0x1F) << 6 | (static_cast<unsigned char>(v[i + 1]) & 0x3F);
-                width = 2;
-            }
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            if (i + 2 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x0F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F);
-                if (candidate >= 0x800 && !(candidate >= 0xD800 && candidate <= 0xDFFF)) {
-                    rune = candidate;
-                    width = 3;
-                }
-            }
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            if (i + 3 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 3]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x07) << 18 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 3]) & 0x3F);
-                if (candidate >= 0x10000 && candidate <= 0x10FFFF) {
-                    rune = candidate;
-                    width = 4;
-                }
-            }
-        }
-        if (width == 1) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out += buf;
-            ++i;
-            continue;
-        }
-        if (unicode_print(rune)) {
-            out.append(v.substr(i, static_cast<std::size_t>(width)));
-        } else if (rune < 0x10000) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(rune));
-            out += buf;
-        } else {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\U%08x", static_cast<unsigned>(rune));
-            out += buf;
-        }
-        i += static_cast<std::size_t>(width);
-    }
-    out.push_back('"');
-    return out;
-}
-
 std::string reserve_text(const ReserveState &st) {
     std::string text = "reserve dir=" + st.dir + " spares=" + std::to_string(st.spares) + "/" + std::to_string(st.want) +
                        " free_bytes=" + std::to_string(st.free_bytes) + " ok=" + (st.ok ? "true" : "false");
@@ -1361,6 +1264,7 @@ void log_failure(std::string_view command, std::string_view message, int code) {
 
 std::string flag_usage(std::string_view command);
 int command_usage_error(std::string_view command, std::string_view message);
+int fail_with(const std::string &message);
 
 int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
@@ -1376,6 +1280,8 @@ int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
+int fail_with(const std::string &message);
+
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
     if (flags.help) {
@@ -1386,10 +1292,13 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + store.error().text);
     }
     std::vector<SnapInfo> infos;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1397,8 +1306,7 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + walked.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + walked.error().text);
     }
     std::sort(infos.begin(), infos.end(),
               [](const SnapInfo &a, const SnapInfo &b) { return a.name < b.name; });
@@ -1429,10 +1337,13 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     // ps dials the store even when no project is recorded (git_source.go).
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, store.error().text + "\n");
-        return kExitFailure;
+        return fail_with(store.error().text);
     }
     std::vector<std::pair<std::string, SnapKind>> records;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1440,8 +1351,7 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, walked.error().text + "\n");
-        return kExitFailure;
+        return fail_with(walked.error().text);
     }
     write_fd(STDOUT_FILENO, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\n");
     const ws::ProjectConfig pcfg = project_config_of(cfg);
@@ -1599,7 +1509,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         }
     }
 
-    int admissions = 0;
+    int64_t admissions = 0;
     bool admissions_valid = false;
     if (atoi_file(join_path(cfg.state, "admissions"), admissions, admissions_valid)) {
         add(fields, "admissions_counter", json::Value::integer(admissions));
@@ -1643,8 +1553,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     // directory until the store is initialized, and status then reports 0.
     Walked records = walk_records(cfg);
     if (!records.error.empty()) {
-        write_fd(STDERR_FILENO, "status: walk snapshots: " + records.error + "\n");
-        return 1;
+        return fail_with("status: walk snapshots: " + records.error);
     }
     add(fields, "records", json::Value::integer(records.total));
     // status.go: records_<kind> is the count of one Kind, lowercased.
@@ -3378,6 +3287,17 @@ std::string flag_usage(std::string_view command) {
     if (command == "ps") {
         return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    if (command == "pause") {
+        return "Usage of pause:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -reason string\n    \twhy builds are paused (required)\n";
+    }
+    if (command == "generation" || command == "project") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "resume" || command == "check-state") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     if (command == "archive") {
         return "Usage of archive:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -o string\n    \tabsolute path of the tar file to create\n";
@@ -3387,6 +3307,16 @@ std::string flag_usage(std::string_view command) {
                "  -expect string\n    \tcurrent head required by -head (empty: no head)\n"
                "  -head\n    \tpublish the restored snapshot as head (compare-and-swap)\n"
                "  -i string\n    \tabsolute path of a tar file written by archive\n";
+    }
+    if (command == "run") {
+        return "Usage of run:\n  -commit string\n    \tcommit a named snapshot without updating head\n"
+               "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -generation string\n    \tcommitted parent; defaults to current head\n"
+               "  -protect value\n    \troot kept by automatic maintenance (repeatable)\n";
+    }
+    if (command == "restore-runtime") {
+        return "Usage of restore-runtime:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
     }
     return {};
 }
@@ -3538,7 +3468,7 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
         if (is_bool(name)) {
             const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
             if (!parsed) {
-                out.error = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error";
+                out.error = "invalid boolean value " + go_quote(value) + " for -" + name + ": parse error";
                 return out;
             }
             out.bools[name] = *parsed;
@@ -4021,6 +3951,10 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     }
     const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
+    }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
     remove_cfg.state = cfg.state;
@@ -4063,31 +3997,83 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 
 } // namespace
 
-// `--request <command> [flags...]`: the request child of the control server,
-// the engine's first process of a daemon request (setupLogging). Its stderr is
-// the client's; it prints the request banner and leaves stdout empty.
-int request_main(int argc, char **argv) {
-    if (argc < 3 || std::string_view(argv[1]) != "--request") {
-        write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
-        return 2;
+void command_failure(std::string_view message, int) { g_last_error = message; }
+
+void command_record(std::string_view message, const std::vector<Attr> &attrs) {
+    std::vector<std::pair<std::string, std::string>> fields;
+    fields.reserve(attrs.size());
+    for (const Attr &attr : attrs) {
+        fields.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
     }
-    const std::string command = argv[2];
+    log_info(message, fields);
+}
+
+// The one dispatch for direct invocations and control-server request children.
+// Both enter with Go's COMMAND [ARGS...] shape; no private marker changes what
+// a command's FlagSet sees.
+int dispatch_main(int argc, char **argv) {
+    if (argc < 2) {
+        write_fd(STDERR_FILENO, usage_text());
+        return kExitUsage;
+    }
+    const std::string command = argv[1];
     std::vector<std::string> args;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = 2; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // sweep owns its flags and config loading before setupLogging. Its flag and
-    // missing-config refusals therefore carry neither a request banner nor the
-    // generic request child's exit-1 config record.
-    if (command == "sweep") {
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
-        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-        write_fd(STDOUT_FILENO, run.stdout_text);
-        write_fd(STDERR_FILENO, run.stderr_text);
-        return run.code;
+    if (command == "init") return run_init(args);
+    if (command == "journal-points") return run_journal_points(args);
+    const bool known_command = command == "status" || command == "ps" || command == "list" || command == "head" ||
+                               command == "config" || command == "logs" || command == "explain" || command == "pin" ||
+                               command == "folder" || command == "sweep" || command == "remove" || command == "archive" ||
+                               command == "restore" || command == "run" || command == "restore-runtime" ||
+                               command == "pause" || command == "resume" || command == "project" ||
+                               command == "generation" || command == "check-state" || ws::request::handles(command);
+    if (!known_command) {
+        const std::string error = "unknown command \"" + command + "\"";
+        write_fd(STDERR_FILENO, usage_text());
+        write_fd(STDERR_FILENO, slog_text_line(error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
+    // main.go's flagBefore runs before FlagSet.Parse: every client command
+    // therefore routes without letting this service reject a client-only flag.
+    const auto config_before = [&] {
+        for (const std::string &arg : args) {
+            if (arg == "--") break;
+            const std::size_t bare_at = arg.find_first_not_of('-');
+            const std::string_view bare = bare_at == std::string::npos ? std::string_view{} : std::string_view(arg).substr(bare_at);
+            if (bare_at != 0 && (bare == "config" || bare.starts_with("config="))) return true;
+        }
+        return false;
+    };
+    const bool client_command = command == "up" || command == "down" || command == "ps" || command == "config" ||
+                                command == "logs" || command == "explain" || command == "project" || command == "status" ||
+                                command == "list" || command == "head" || command == "sweep" || command == "folder";
+    if (client_command && sysx::get_env(kConfigEnv).empty() && !config_before()) {
+        if (command == "ps" || command == "down" || command == "logs") {
+            control::Call request;
+            request.program = control::Program::Workspaced;
+            request.argv.push_back(command);
+            request.argv.insert(request.argv.end(), args.begin(), args.end());
+            const control::Outcome outcome = control::call(request);
+            if (outcome.usage) {
+                write_fd(STDERR_FILENO, outcome.error + "\n");
+                return kExitUsage;
+            }
+            if (!outcome.replied) {
+                g_last_error = outcome.error;
+                log_failure(command, g_last_error, kExitFailure);
+                return kExitFailure;
+            }
+            return outcome.exit_code;
+        }
+        const std::string error = command + " is the workspace program's command: run `workspace " + command +
+                                  "` as yourself, or set the service's config (workspaced " + command +
+                                  " -config FILE) to run it here as the service user";
+        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
     }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
@@ -4128,6 +4114,21 @@ int request_main(int argc, char **argv) {
     } else if (command == "restore") {
         early_flags = parse_flags(args, {"config", "i", "expect", "head"}, {"head"});
         early_usage = flag_usage("restore");
+    } else if (command == "run") {
+        early_flags = parse_flags(args, {"config", "generation", "commit", "protect"}, {});
+        early_usage = flag_usage("run");
+    } else if (command == "restore-runtime") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage("restore-runtime");
+    } else if (command == "pause") {
+        early_flags = parse_flags(args, {"config", "reason"}, {});
+        early_usage = flag_usage("pause");
+    } else if (command == "resume" || command == "check-state") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = flag_usage(command);
+    } else if (command == "project" || command == "generation") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage(command);
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -4179,20 +4180,29 @@ int request_main(int argc, char **argv) {
     const std::string config_path = early_flags.values.count("config") != 0
                                         ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
-    auto cfg = load_config(config_path);
     // main.go's status plus readOnlyHelped commands load through
-    // loadConfigBounded. That helper adds exactly one outer "config loader:"
-    // only when its fs-read operation could not read the file; parseConfig's
-    // refusal remains unchanged.
+    // loadConfigBounded. The helper owns the filesystem operation; this
+    // parent parses only its returned bytes and never reopens config_path.
     const bool bounded_config = command == "status" || command == "ps" || command == "list" ||
                                 command == "head" || command == "config" || command == "logs" || command == "explain";
-    if (!cfg) {
-        std::string error = cfg.error();
-        if (bounded_config && error.starts_with("config loader: read ")) {
-            error = "config loader: " + error;
+    std::expected<EngineConfig, std::string> cfg = std::unexpected("");
+    if (bounded_config && !config_path.empty()) {
+        auto data = fsread::read_config_bounded(config_path);
+        if (!data) {
+            cfg = std::unexpected("config loader: " + data.error());
+        } else {
+            auto parsed = parse_control_config(config_path, *data);
+            cfg = parsed ? std::expected<EngineConfig, std::string>(engine_config(*parsed))
+                         : std::expected<EngineConfig, std::string>(std::unexpected(parsed.error()));
         }
-        write_fd(STDERR_FILENO, config_refusal_text(error));
-        return kExitFailure;
+    } else {
+        cfg = load_config(config_path);
+    }
+    if (!cfg) {
+        const std::string error = cfg.error();
+        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
+        write_fd(STDERR_FILENO, config_refusal_text(error, code));
+        return code;
     }
     // main.go keeps setupLogging on its discard logger for every read-only
     // command. logs -full-argv enables its audit sink in cmd_logs because
@@ -4211,16 +4221,40 @@ int request_main(int argc, char **argv) {
         }
     }
     g_request_id = sysx::get_env(control::kRequestEnv);
+    const bool daemon_request = !g_request_id.empty();
     g_invocation = control::new_request_id();
+    // setupLogging (ops.go:83-92): a command invoked outside the daemon owns
+    // its request, so every record names this invocation as its request.
+    if (!daemon_request) {
+        g_request_id = g_invocation;
+    }
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go): only daemon requests have
-    // a request id and therefore an id line; operator invocations do not.
-    if (!g_request_id.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
+    // setupLogging's topOfRequest branch (ops.go:89): only a request passed
+    // down by the daemon emits this request-id line.
+    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1") {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
     g_last_error.clear();
     g_recorded = false;
+    // Main runs checkStateFormat after setupLogging and before every command
+    // body except daemon and check-state. All request commands arrive here
+    // after their FlagSet and config were accepted, so this is the sole gate.
+    int state_format_version = 0;
+    if (const auto format_error = state_format_error(*cfg, &state_format_version); command != "check-state" && format_error) {
+        const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
+        if (command == "status") {
+            write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+                                        std::to_string(state_format_version) + "\nstate_format_supported=" +
+                                        std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
+        }
+        g_last_error = *format_error;
+        // Go closes its audit session before returning this gate refusal
+        // (main.go:395-403), so Main's final stderr record is not persisted.
+        g_log_cfg = nullptr;
+        log_error(format_code);
+        return format_code;
+    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
@@ -4238,8 +4272,6 @@ int request_main(int argc, char **argv) {
         code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
-    } else if (command == "project") {
-        return run_project(args);
     } else if (command == "folder") {
         RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
@@ -4440,14 +4472,16 @@ int request_main(int argc, char **argv) {
             }
         }
     } else if (command == "sweep") {
-        // The operator's sweep (W8A, control_sweep.hpp): its run writes the
-        // request's records itself, so main.go's deferred func logs nothing
-        // more (the record of a failed request is already the sweep's).
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        code = cmd_sweep(request);
-        g_recorded = true;
+        auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
+        if (!plugin) {
+            code = fail_with(plugin.error());
+        } else {
+            std::vector<std::string> request;
+            request.push_back(command);
+            request.insert(request.end(), args.begin(), args.end());
+            code = cmd_sweep(request);
+            g_recorded = true;
+        }
     } else if (ws::request::handles(command)) {
         std::vector<std::string> updown_argv;
         updown_argv.push_back(command);
@@ -4459,6 +4493,28 @@ int request_main(int argc, char **argv) {
         code = cmd_archive(*cfg, early_flags);
     } else if (command == "restore") {
         code = cmd_restore(*cfg, early_flags);
+    } else if (command == "pause") {
+        code = run_pause_resume(true, *cfg, early_flags.positional, early_flags.values["reason"]);
+    } else if (command == "resume") {
+        code = run_pause_resume(false, *cfg, early_flags.positional, "");
+    } else if (command == "project") {
+        code = run_project(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "generation") {
+        code = run_generation(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "check-state") {
+        code = run_check_state(*cfg, early_flags.positional);
+    } else if (command == "restore-runtime") {
+        if (early_flags.values["project"].empty()) {
+            code = command_usage_error(command, "restore-runtime: -project is required");
+        } else {
+            code = kExitFailure;
+        }
+    } else if (command == "run") {
+        if (early_flags.positional.empty() || early_flags.values["commit"].empty()) {
+            code = command_usage_error(command, "run requires -commit NAME -- command [args...]");
+        } else {
+            code = kExitFailure;
+        }
     }
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
@@ -4478,6 +4534,296 @@ int request_main(int argc, char **argv) {
         log_error(code);
     }
     return code;
+}
+
+namespace {
+
+constexpr auto kFolderJobGrace = std::chrono::seconds{3};
+constexpr auto kFolderJobKillWait = std::chrono::seconds{2};
+
+std::vector<std::string> strings_fields(const std::string &text);
+
+std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    const pid_t self = ::getpid();
+    const std::string own = self_cgroup(EnginePaths{});
+    const std::string service = std::filesystem::path(cfg.control).parent_path().filename().string();
+    const std::string unit = std::filesystem::path(own).filename().string();
+    const std::string prefix = service + "-folder-job@" + std::string(id) + ".";
+    if (!own.empty() && unit.starts_with(prefix) && unit.ends_with(".service")) {
+        std::vector<pid_t> pids;
+        if (const auto data = ovl::sys::stdfs::read(own + "/cgroup.procs")) {
+            for (const std::string &word : strings_fields(std::string(data->begin(), data->end()))) {
+                int pid = 0;
+                const auto [at, error] = std::from_chars(word.data(), word.data() + word.size(), pid);
+                if (error == std::errc{} && at == word.data() + word.size() && pid > 0 && pid != self) {
+                    pids.push_back(static_cast<pid_t>(pid));
+                }
+            }
+        }
+        return pids;
+    }
+
+    std::map<pid_t, pid_t> parents;
+    if (DIR *proc = ::opendir("/proc")) {
+        while (dirent *entry = ::readdir(proc)) {
+            int pid = 0;
+            const std::string name(entry->d_name);
+            const auto [at, error] = std::from_chars(name.data(), name.data() + name.size(), pid);
+            if (error != std::errc{} || at != name.data() + name.size() || pid <= 0) continue;
+            if (const auto stat = ovl::sys::stdfs::read("/proc/" + name + "/stat")) {
+                const std::string text(stat->begin(), stat->end());
+                const std::size_t close = text.rfind(')');
+                if (close == std::string::npos) continue;
+                const std::vector<std::string> fields = strings_fields(text.substr(close + 1));
+                int parent = 0;
+                if (fields.size() >= 2 && fields[0] != "Z") {
+                    const auto [parent_at, parent_error] = std::from_chars(fields[1].data(), fields[1].data() + fields[1].size(), parent);
+                    if (parent_error == std::errc{} && parent_at == fields[1].data() + fields[1].size() && parent > 0) {
+                        parents.emplace(static_cast<pid_t>(pid), static_cast<pid_t>(parent));
+                    }
+                }
+            }
+        }
+        ::closedir(proc);
+    }
+    std::vector<pid_t> pids;
+    for (const auto &[pid, parent] : parents) {
+        for (pid_t ancestor = parent; ancestor > 1;) {
+            if (ancestor == self) { pids.push_back(pid); break; }
+            const auto it = parents.find(ancestor);
+            if (it == parents.end()) break;
+            ancestor = it->second;
+        }
+    }
+    return pids;
+}
+
+std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string_view id) {
+    int signal = SIGTERM;
+    auto deadline = std::chrono::steady_clock::now() + kFolderJobGrace;
+    for (;;) {
+        std::vector<pid_t> pids = folder_job_children(cfg, id);
+        if (pids.empty()) return {};
+        if (std::chrono::steady_clock::now() > deadline) {
+            if (signal == SIGKILL) return pids;
+            signal = SIGKILL;
+            deadline = std::chrono::steady_clock::now() + kFolderJobKillWait;
+        }
+        for (pid_t pid : pids) (void)::kill(pid, signal);
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+}
+
+void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
+    // Go's signal.NotifyContext cancels Main while this worker ends its
+    // children. The main path owns the resulting slog record and exit status.
+    g_folder_job_cancel_signal = signal;
+    (void)end_folder_job_children(cfg, id);
+}
+
+void cancel_folder_job_on_signal(const ControlConfig &cfg, std::string id) {
+    sigset_t signals;
+    ::sigemptyset(&signals);
+    ::sigaddset(&signals, SIGTERM);
+    ::sigaddset(&signals, SIGINT);
+    (void)::pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+    std::thread([cfg, id = std::move(id), signals] mutable {
+        int signal = 0;
+        if (::sigwait(&signals, &signal) == 0) cancel_folder_job(cfg, std::move(id), signal);
+    }).detach();
+}
+
+} // namespace
+
+int run_folder_unit(std::string_view command, const std::vector<std::string> &args, std::string_view self_path) {
+    const auto refuse = [](const std::string &message, int code) {
+        write_fd(STDERR_FILENO, slog_text_line(message,
+                                               {{"component", std::string(kProgramName)}, {"exit", std::to_string(code)}}));
+        return code;
+    };
+    const RequestFlagSet flags = parse_flags(args, {"config", "id", "git"}, {"git"});
+    if (flags.help) {
+        write_fd(STDERR_FILENO, "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return refuse("flag: help requested", kExitUsage);
+    }
+    if (!flags.error.empty()) {
+        write_fd(STDERR_FILENO, flags.error + "\nUsage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return refuse(flags.error, kExitUsage);
+    }
+    const std::string id = flags.values.count("id") != 0 ? flags.values.at("id") : std::string();
+    if (!folder_id_ok(id)) {
+        return refuse(std::string(command) + ": -id " + go_quote(id) + " must match " +
+                      std::string(kFolderIdPattern), kExitUsage);
+    }
+    const std::string config_path = flags.values.count("config") != 0 ? flags.values.at("config") : std::string();
+    auto cfg = load_control_config(config_path);
+    if (!cfg) {
+        return refuse(cfg.error(), cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure);
+    }
+    Layout layout;
+    layout.state = cfg->state;
+    std::expected<FolderLock, IoError> held = std::unexpected(IoError(0));
+    if (command == "folder-job") {
+        cancel_folder_job_on_signal(*cfg, id);
+        held = lock_folder_job(layout, id, std::chrono::milliseconds{0});
+        if (!held) {
+            return refuse("folder-job: " + held.error().to_string(), kExitFailure);
+        }
+    }
+    auto record = load_folder(layout, id);
+    if (!record) {
+        return refuse(record.error().to_string(), record.error().errno_value == ENOENT ? kExitUsage : kExitFailure);
+    }
+    std::string fuse = cfg->fuse_overlayfs;
+    if (fuse.empty()) {
+        fuse = (std::filesystem::path(self_path).parent_path() / "bin/fuse-overlayfs").string();
+        struct stat st {};
+        if (::stat(fuse.c_str(), &st) != 0) {
+            return refuse("folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat " + fuse + ": " + ws::go_errno_text(errno), kExitFailure);
+        }
+    }
+    if (command == "folder-mount") {
+        const bool git_mount = flags.bools.count("git") != 0 && flags.bools.at("git");
+        if (record->pending && ((!git_mount && record->pending->op != "shadow") ||
+                                (git_mount && record->pending->op != "undelete" && record->pending->op != "shadow"))) {
+            return refuse("folder-mount: folder " + record->id + " has an unfinished " + record->pending->op +
+                          "; not mounting", kExitFailure);
+        }
+        if (auto dirs = folder_dirs(*record); !dirs) {
+            return refuse(dirs.error().to_string(), kExitFailure);
+        }
+        std::vector<std::string> argv;
+        if (git_mount) {
+            if (!record->git) {
+                return refuse("folder-mount: folder " + record->id + " has no repository", kExitFailure);
+            }
+            if (auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks); !sanitized) {
+                return refuse(sanitized.error().to_string(), kExitFailure);
+            }
+            const std::string work = record->store + "/git-work";
+            if (auto emptied = empty_dir(work); !emptied) {
+                return refuse(emptied.error().to_string(), kExitFailure);
+            }
+            std::string options = "lowerdir=" + record->store + "/git-lower,upperdir=" + record->git->repo + ",workdir=" + work;
+            options += ",allow_other,squash_to_uid=" + std::to_string(record->owner_uid);
+            options += ",squash_to_gid=" + std::to_string(record->owner_gid);
+            options += ",lockfile=" + record->store + "/git-lock,protect=";
+            const auto protect = folder_git_protect();
+            for (std::size_t i = 0; i < protect.size(); ++i) options += (i == 0 ? "" : ":") + protect[i];
+            options += ",max_upper_bytes=" + std::to_string(record->max_upper_bytes);
+            argv = {fuse, "-o", std::move(options), record->git->repo_mount};
+        } else {
+            if (auto emptied = empty_dir(record->store + "/work"); !emptied) {
+                return refuse(emptied.error().to_string(), kExitFailure);
+            }
+            FolderMountRequest request;
+            request.id = record->id; request.store = record->store; request.lowers = record->lowers;
+            request.mountpoint = record->mount; request.owner_uid = static_cast<int>(record->owner_uid);
+            request.owner_gid = static_cast<int>(record->owner_gid); request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
+            request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes); request.build_dirs = record->build_dirs;
+            if (record->git) request.git_repo = record->git->repo;
+            argv = folder_mount_argv(fuse, request);
+        }
+        std::vector<char *> raw; raw.reserve(argv.size() + 1);
+        for (const std::string &word : argv) raw.push_back(const_cast<char *>(word.c_str()));
+        raw.push_back(nullptr);
+        ::execve(fuse.c_str(), raw.data(), environ);
+        return refuse(ws::go_errno_text(errno), kExitFailure);
+    }
+    if (!record->pending) {
+        return refuse("folder-job: folder " + record->id + " has no pending operation", kExitFailure);
+    }
+    const std::string &op = record->pending->op;
+    const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
+        const std::string after = error.to_string();
+        if (g_folder_job_cancel_signal != 0) {
+            write_fd(STDERR_FILENO, slog_text_line("cancelled",
+                                                   {{"component", std::string(kProgramName)}, {"after", after},
+                                                    {"exit", std::to_string(code)}}, "INFO"));
+        } else {
+            return refuse(after, code);
+        }
+        return code;
+    };
+    if (op == "prepare") {
+        std::string object_store;
+        if (record->kind == "git") {
+            ProjectConfig project_cfg;
+            project_cfg.layout.root = cfg->root;
+            project_cfg.layout.state = cfg->state;
+            project_cfg.layout.projects = cfg->projects;
+            project_cfg.project_paths = cfg->project_paths;
+            project_cfg.config_path = cfg->path;
+            auto project = load_project(project_cfg, record->project);
+            if (!project) {
+                return refuse(project.error().to_string(), kExitFailure);
+            }
+            object_store = project->repo + "/objects";
+        }
+        auto done = folder_prepare_job(*record, fuse, object_store);
+        if (!done) {
+            return refuse(done.error().to_string(), kExitFailure);
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
+    if (op == "rechain") {
+        ProjectConfig project_cfg;
+        project_cfg.layout.root = cfg->root;
+        project_cfg.layout.state = cfg->state;
+        project_cfg.layout.projects = cfg->projects;
+        project_cfg.project_paths = cfg->project_paths;
+        project_cfg.config_path = cfg->path;
+        auto project = load_project(project_cfg, record->project);
+        if (!project) {
+            return refuse(project.error().to_string(), kExitFailure);
+        }
+        if (record->git && !record->git->repo.empty()) {
+            auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks);
+            if (!sanitized) {
+                return refuse(sanitized.error().to_string(), kExitFailure);
+            }
+        }
+        auto ran = run_rechain(*record, fuse, "rechain", project->repo + "/objects", record->lowers,
+                               record->pending->new_lowers, record->pending->base);
+        if (!ran) {
+            return job_failure(ran.error());
+        }
+        write_fd(STDOUT_FILENO, ran->json);
+        return 0;
+    }
+    if (op == "remove") {
+        auto done = folder_remove_job(*record);
+        if (!done) return refuse(done.error().to_string(), kExitFailure);
+        return 0;
+    }
+    if (op == "restore") {
+        auto done = run_restore_job(*record, record->pending->old_base);
+        if (!done) return refuse(done.error().text, done.error().status);
+        write_fd(STDOUT_FILENO, *done); return 0;
+    }
+    if (op == "undelete") {
+        auto done = folder_undelete(*record);
+        if (!done) {
+            return refuse(done.error().to_string(), kExitFailure);
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
+    if (op == "settle") {
+        const std::string scratch = record->store + "/scratch";
+        (void)unmount_quiet(scratch + "/view");
+        (void)unmount_quiet(scratch + "/mnt");
+        for (const std::string &path : {scratch, record->store + "/rechain-plan.tmp", record->store + "/rechain-plan"}) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            if (ec) {
+                return refuse("folder-job: remove " + path + ": " + ec.message(), kExitFailure);
+            }
+        }
+        return 0;
+    }
+    return refuse("folder-job: unknown operation " + go_quote(op), kExitFailure);
 }
 
 bool domain_command(std::string_view name) {
@@ -4510,6 +4856,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
+    cfg.readonly_plugin_timeout_seconds = source.readonly_plugin_timeout_seconds;
     cfg.maintenance_interval_seconds = static_cast<int>(source.maintenance_interval_seconds);
     cfg.sweep_timeout_seconds = static_cast<int>(source.sweep_timeout_seconds);
     cfg.protect = source.protect;
@@ -4770,7 +5117,7 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) 
     DaemonRecord record;
     record.pid = sysx::get_pid();
     record.started = utc_rfc3339(sysx::realtime_clock().sec);
-    record.release = release_id("");
+    record.release = release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0);
     if (auto wrote = write_daemon_record(layout, record); !wrote) {
         return std::unexpected("commands: write daemon.json: " + wrote.error().to_string());
     }
@@ -4795,17 +5142,14 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     return {};
 }
 
-std::string config_refusal_text(const std::string &error) {
-    // The configuration is read before main.go's dispatch, in its config
-    // loader, so no request id is set and the package logger carries no
-    // op/request/invocation/pid: slog's TextHandler prints the message (the
-    // WHOLE loader sentence, as in config_loader_record) and the program as
-    // "component", and the loader's error wraps validate's sentence, which
-    // is not a usageError, so exitCode answers exitFailure.
+std::string config_refusal_text(const std::string &error, int code) {
+    // Configuration parsing is before dispatch, so the package logger carries
+    // no op/request/invocation/pid. Go classifies absent configuration as a
+    // usage error; malformed or unreadable configuration remains exit 1.
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    return slog_text(error, {{"exit", std::to_string(kExitFailure)}});
+    return slog_text(error, {{"exit", std::to_string(code)}});
 }
 
 // --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --
@@ -5188,7 +5532,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, Snapsho
     }
 }
 
-void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit) {
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit, const std::atomic_bool *cancelled) {
     Layout layout;
     layout.root = cfg.root;
     layout.state = cfg.state;
@@ -5216,8 +5560,116 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
         // restoreProject refused (commands.hpp).
         pass.set_hook("finishUps", [](const Layout &) {});
     }
-    // sweepMountPoints, sweepGitLocks and recoverFolders have no C++
-    // counterpart; they stay the constructor's no-ops (commands.hpp).
+    pass.set_hook("recoverFolders", [&cfg, cancelled](const Layout &l) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(l.state) / "folders";
+        if (!std::filesystem::exists(dir, ec) || ec) {
+            return;
+        }
+        // Go's recoverFolders starts a child only when an interrupted folder
+        // journal exists; unrelated folder-state files do not trigger recovery.
+        bool pending = false;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) {
+                return;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.ends_with(".rechain") || name.ends_with(".create") || name.ends_with(".remove") || name.ends_with(".restore")) {
+                pending = true;
+                break;
+            }
+        }
+        if (!pending) {
+            return;
+        }
+        std::error_code self_ec;
+        const std::string self = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+        if (self_ec) {
+            return;
+        }
+        const std::vector<std::string> argv = {"folder", "-config", cfg.path, "-op", "recover"};
+        auto spawned = sysx::spawn_piped_session(self, argv, {}, "", true);
+        if (!spawned) {
+            std::fputs(slog_text("folder recovery failed; retried next pass",
+                                 {{"error", "fork/exec " + self + ": " + go_errno_text(spawned.error())}, {"output", ""}}, "WARN").c_str(), stderr);
+            return;
+        }
+        ovl::sys::Spawned child = std::move(*spawned);
+        child.stdin_write.reset();
+        std::vector<unsigned char> output;
+        const int output_fd = child.stdout_read.as_raw_fd();
+        bool term_sent = false;
+        std::optional<std::chrono::steady_clock::time_point> cancel_at;
+        int status = 0;
+        for (;;) {
+            const auto waited = ::waitpid(child.pid, &status, WNOHANG);
+            if (waited == child.pid) {
+                break;
+            }
+            if (waited < 0 && errno != EINTR) {
+                status = -1;
+                break;
+            }
+            if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!term_sent) {
+                    (void)::kill(child.pid, SIGTERM);
+                    term_sent = true;
+                    cancel_at = now;
+                } else if (now - *cancel_at >= std::chrono::seconds{15}) {
+                    (void)::kill(child.pid, SIGKILL);
+                }
+            }
+            struct pollfd pfd { output_fd, POLLIN | POLLHUP, 0 };
+            const int polled = ::poll(&pfd, 1, 10);
+            if (polled > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                std::array<unsigned char, 4096> bytes {};
+                const ssize_t n = ::read(output_fd, bytes.data(), bytes.size());
+                if (n > 0) {
+                    output.insert(output.end(), bytes.begin(), bytes.begin() + n);
+                }
+            }
+        }
+        // exec.Cmd.CombinedOutput waits for pipe readers after the direct child
+        // exits; WaitDelay starts at that exit, so an inherited pipe cannot
+        // keep this recovery round blocked indefinitely.
+        const auto pipe_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+        bool pipe_eof = false;
+        while (!pipe_eof && std::chrono::steady_clock::now() < pipe_deadline) {
+            struct pollfd pfd { output_fd, POLLIN | POLLHUP, 0 };
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(pipe_deadline - std::chrono::steady_clock::now());
+            const int polled = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(0, remaining.count())));
+            if (polled <= 0 || !(pfd.revents & (POLLIN | POLLHUP))) {
+                continue;
+            }
+            std::array<unsigned char, 4096> bytes {};
+            const ssize_t n = ::read(output_fd, bytes.data(), bytes.size());
+            if (n > 0) {
+                output.insert(output.end(), bytes.begin(), bytes.begin() + n);
+            } else if (n == 0) {
+                pipe_eof = true;
+            }
+        }
+        if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            const std::string text = trim_space(std::string(reinterpret_cast<const char *>(output.data()), output.size()));
+            std::string error;
+            if (status == -1) {
+                error = "wait folder: " + go_errno_text(errno);
+            } else if (WIFSIGNALED(status)) {
+                std::string signal = WTERMSIG(status) == SIGKILL ? "killed" : ::strsignal(WTERMSIG(status));
+                std::transform(signal.begin(), signal.end(), signal.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                error = "signal: " + signal;
+#ifdef WCOREDUMP
+                if (WCOREDUMP(status)) {
+                    error += " (core dumped)";
+                }
+#endif
+            } else {
+                error = "exit status " + std::to_string(WEXITSTATUS(status));
+            }
+            std::fputs(slog_text("folder recovery failed; retried next pass", {{"error", error}, {"output", text}}, "WARN").c_str(), stderr);
+        }
+    });
     pass.run();
 }
 
@@ -5248,7 +5700,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
             // Go's maintenance ticker calls checkRuntimes first, then the
             // separately-started recoveryPass ticker. Both use reap_interval.
             run_check_runtimes(cfg_, audit_, store_);
-            run_recovery_pass(cfg_, audit_, needs_audit_);
+            run_recovery_pass(cfg_, audit_, needs_audit_, &cancelled_);
             lock.lock();
             if (done) {
                 break;
@@ -5258,6 +5710,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
 }
 
 void RecoveryRunner::stop() {
+    cancelled_.store(true, std::memory_order_relaxed);
     {
         std::lock_guard lock(mu_);
         stop_ = true;

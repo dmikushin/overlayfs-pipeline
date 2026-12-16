@@ -135,7 +135,7 @@ std::expected<void, IoError> check_snapshot_name(std::string_view kind, std::str
         return false;
     };
     if (!first || !body || managed(name)) {
-        return std::unexpected(IoError{EINVAL, std::string(kind) + " " + control::go_quote(clip_client(name)) +
+        return std::unexpected(IoError{EINVAL, std::string(kind) + " " + go_quote(clip_client(name)) +
                                                   " must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$ and must not use a managed prefix (build-, ckpt-, arch-, rest-)"});
     }
     return {};

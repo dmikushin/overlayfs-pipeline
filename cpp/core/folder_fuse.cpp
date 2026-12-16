@@ -382,8 +382,9 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
     const pid_t child = static_cast<pid_t>(spawned->pid);
     SpawnResult result;
     int status = 0;
-    // Read both pipes. A single-pipe read deadlocks if the other fills.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    // Read both pipes. A single-pipe read deadlocks if the other fills. Go's
+    // startFolderFuseDaemon uses CombinedOutput and waits for the child; its
+    // folder-job SIGTERM handler owns cancellation, rather than a spawn timeout.
     for (;;) {
         // spawned's descriptors are released here: the child's end of each only
         // closes if this process drops it, and both EOFs mark the child's exit.
@@ -401,22 +402,7 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
         if (n == 0) {
             break;
         }
-        const int left = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
-                .count());
-        if (left <= 0) {
-            const std::string stack = proc_stack(child);
-            ::kill(child, SIGKILL);
-            ::waitpid(child, &status, 0);
-            spawned->stdout_read.reset();
-            spawned->stderr_read.reset();
-            return std::unexpected(fail(
-                ETIMEDOUT, "folder_fuse: pid " + std::to_string(child) +
-                               " did not exit within 3s. The fork's daemonize parent exits once the mount "
-                               "is up; this process did not. stack:\n" +
-                               stack));
-        }
-        const int pr = ::poll(pfds, n, left);
+        const int pr = ::poll(pfds, n, -1);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;

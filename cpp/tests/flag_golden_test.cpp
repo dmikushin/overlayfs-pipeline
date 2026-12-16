@@ -40,7 +40,7 @@ std::string fold(std::string text, std::string const& root) {
 }
 Result run(std::vector<std::string> const& args, std::string const& config, std::string const& root) {
   auto out=root+"/stdout",err=root+"/stderr"; int of=open(out.c_str(),O_CREAT|O_TRUNC|O_WRONLY,0600),ef=open(err.c_str(),O_CREAT|O_TRUNC|O_WRONLY,0600); auto pid=fork();
-  if(pid==0){dup2(of,1);dup2(ef,2);clearenv();setenv("PATH","/usr/bin:/bin",1);setenv("BUILD_SNAPSHOTTER_CONFIG",config.c_str(),1);setenv("BUILD_SNAPSHOTTER_REQUEST","0123456789ab",1);std::vector<char*> argv{const_cast<char*>(WS_CONTROL),const_cast<char*>("--request")};for(auto const& a:args)argv.push_back(const_cast<char*>(a.c_str()));argv.push_back(nullptr);execv(WS_CONTROL,argv.data());_exit(127);} close(of);close(ef);int status;waitpid(pid,&status,0);return {WEXITSTATUS(status),read(out),read(err)};
+  if(pid==0){dup2(of,1);dup2(ef,2);clearenv();setenv("PATH","/usr/bin:/bin",1);setenv("BUILD_SNAPSHOTTER_CONFIG",config.c_str(),1);setenv("BUILD_SNAPSHOTTER_REQUEST","0123456789ab",1);std::vector<char*> argv{const_cast<char*>(WS_CONTROL)};for(auto const& a:args)argv.push_back(const_cast<char*>(a.c_str()));argv.push_back(nullptr);execv(WS_CONTROL,argv.data());_exit(127);} close(of);close(ef);int status;waitpid(pid,&status,0);return {WEXITSTATUS(status),read(out),read(err)};
 }
 std::string field(ws::json::Value const& object, char const* key) { auto value=object.field(key); return value && value->kind()==ws::json::Value::Kind::String ? value->str() : ""; }
 TEST(FlagGolden, RequestChildMatchesGoSocketFreeFlagTable) {
