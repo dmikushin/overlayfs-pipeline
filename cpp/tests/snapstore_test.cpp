@@ -4,6 +4,8 @@
 // goldens (tests/formats/snapshot-metadata*.golden) and a forked child killed
 // at each writeAtomic point save_meta reaches.
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 
 #include <regex>
@@ -86,6 +88,26 @@ ws::SnapshotStore must_open(const std::string &root) {
 }
 
 } // namespace
+
+TEST(Snapstore, PluginOpenDowngradesBootLockAndBlocksSuccessorUntilClose) {
+    ws::test::TempDir dir;
+    auto first = ws::SnapshotStore::open_plugin(dir.path());
+    ASSERT_TRUE(first) << first.error().text;
+
+    const std::string boot = dir.path() + "/boot.lock";
+    const int contender = ::open(boot.c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(contender, 0);
+    ASSERT_NE(::flock(contender, LOCK_EX | LOCK_NB), 0);
+    ASSERT_EQ(errno, EWOULDBLOCK);
+
+    first->close();
+    ASSERT_EQ(::flock(contender, LOCK_EX | LOCK_NB), 0);
+    ASSERT_EQ(::flock(contender, LOCK_UN), 0);
+    ASSERT_EQ(::close(contender), 0);
+
+    auto next = ws::SnapshotStore::open_plugin(dir.path());
+    ASSERT_TRUE(next) << next.error().text;
+}
 
 TEST(Snapstore, PrepareCommitViewRemove) {
     ws::test::TempDir dir;
