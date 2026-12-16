@@ -4411,7 +4411,7 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
     pcfg.readonly_plugin_timeout_seconds = cfg.readonly_plugin_timeout_seconds;
     auto lock = acquire_project_up_lock(pcfg.layout, name, "restoring");
     if (!lock) {
-        if (lock.error().errno_value == EAGAIN || lock.error().errno_value == ETIMEDOUT) {
+        if (lock.error().errno_value == EAGAIN) {
             return std::unexpected(RestoreFailure{true, {}});
         }
         return std::unexpected(RestoreFailure{false, io_error_text(lock.error())});
