@@ -590,26 +590,6 @@ std::expected<std::vector<std::string>, IoError> split_rel(std::string_view rel)
     return parts;
 }
 
-// shown (folder_agent.go) treats an opaque upper parent as hiding the lower
-// tree even when the requested leaf is absent from the upper.
-std::expected<bool, IoError> upper_parent_opaque(const std::string &upper, std::string_view rel) {
-    auto parts = split_rel(rel);
-    if (!parts) return std::unexpected(parts.error());
-    Fd fd(::open(upper.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (fd.fd < 0) return std::unexpected(io_errno(errno));
-    for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
-        const int child = ::openat(fd.fd, (*parts)[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (child < 0) {
-            if (errno == ENOENT) return false;
-            std::vector<std::string> done(parts->begin(), parts->begin() + static_cast<std::ptrdiff_t>(i) + 1);
-            return std::unexpected(refuse_at(fd.fd, (*parts)[i], upper, done, errno));
-        }
-        fd = Fd(child);
-        if (opaque_fd(fd.fd)) return true;
-    }
-    return false;
-}
-
 std::expected<std::string, IoError> lower_shown(const std::string &upper, const std::vector<std::string> &lowers,
                                                 std::string_view rel) {
     auto parts = split_rel(rel);
@@ -847,6 +827,27 @@ std::expected<void, IoError> check_puts(const std::string &upper, const std::vec
     return {};
 }
 
+// folder_agent.go shown: undelete asks its own visibility question. Unlike
+// lower_shown, it does not interpret opaque attributes or whiteouts in parent
+// components; it checks PATH then the leaf's whiteout in each layer.
+std::expected<bool, IoError> undelete_shown(const FolderRecord &record, std::string_view rel) {
+    auto parts = split_rel(rel);
+    if (!parts) return std::unexpected(parts.error());
+    const std::string parent = parts->size() == 1 ? "." : join_slash(std::vector<std::string>(parts->begin(), parts->end() - 1));
+    const std::string whiteout = parent + "/.wh." + parts->back();
+    std::vector<std::string> layers{record.store + "/upper"};
+    layers.insert(layers.end(), record.lowers.begin(), record.lowers.end());
+    for (const std::string &layer : layers) {
+        auto current = lstat_nofollow(layer, rel);
+        if (current) return !is_whiteout_stat(*current);
+        if (current.error().errno_value != ENOENT && layer == record.store + "/upper") {
+            return std::unexpected(current.error());
+        }
+        if (lstat_nofollow(layer, whiteout)) return false;
+    }
+    return false;
+}
+
 std::expected<std::string, IoError> folder_undelete(const FolderRecord &record) {
     auto entries = trash_entries(record);
     if (!entries) return std::unexpected(entries.error());
@@ -857,20 +858,9 @@ std::expected<std::string, IoError> folder_undelete(const FolderRecord &record) 
     for (const TrashEntry &entry : *entries) {
         if (seen.contains(entry.path) || (!wanted.empty() && !wanted.contains(entry.path)) || entry.path == ".git") continue;
         seen.insert(entry.path);
-        auto upper_stat = lstat_nofollow(record.store + "/upper", entry.path);
-        if (upper_stat) {
-            if (!is_whiteout_stat(*upper_stat)) {
-                exists.push_back(entry.path);
-                continue;
-            }
-        } else if (upper_stat.error().errno_value != ENOENT) {
-            return std::unexpected(upper_stat.error());
-        }
-        auto lower = lower_shown(record.store + "/upper", record.lowers, entry.path);
-        if (!lower) return std::unexpected(lower.error());
-        auto opaque = upper_parent_opaque(record.store + "/upper", entry.path);
-        if (!opaque) return std::unexpected(opaque.error());
-        if (!lower->empty() || *opaque) {
+        auto shown = undelete_shown(record, entry.path);
+        if (!shown) return std::unexpected(shown.error());
+        if (*shown) {
             exists.push_back(entry.path);
             continue;
         }
