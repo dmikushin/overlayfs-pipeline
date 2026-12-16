@@ -1607,6 +1607,9 @@ int serve(const ServerOptions &options) {
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
+    // Shutdown cancellation is monotonic. The starter owns plugin_server and
+    // joins it after it observes the plugin's completion; shutdown joins only
+    // starter. A readiness failure uses a separate attempt cancellation token.
     std::thread plugin_server;
     std::atomic<bool> plugin_stop{false};
     std::atomic<bool> plugin_stopped{false};
@@ -1646,7 +1649,7 @@ int serve(const ServerOptions &options) {
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
                     attempt_thread = std::thread([config, attempt, &plugin_server, &plugin_stop, &plugin_stopped, &plugin_failure_mu,
-                                                  &plugin_failure, &start_wait, &daemon_invocation] {
+                                                  &plugin_failure, &start_wait_mu, &start_wait, &daemon_invocation] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1664,9 +1667,12 @@ int serve(const ServerOptions &options) {
                                 if (!listener) {
                                     failure = "plugin server: " + listener.error();
                                 } else {
-                                    plugin_stop.store(false);
+                                    if (plugin_stop.load()) {
+                                        failure = "daemon stopping";
+                                    } else {
                                     plugin_stopped.store(false);
-                                    plugin_server = std::thread([config, listener = std::move(*listener), &plugin_stop,
+                                    std::atomic<bool> attempt_stop{false};
+                                    plugin_server = std::thread([config, listener = std::move(*listener), &plugin_stop, &attempt_stop,
                                                                  &plugin_stopped, &plugin_failure_mu, &plugin_failure,
                                                                  &start_wait, &daemon_invocation] () mutable {
                                         const auto log = [&daemon_invocation](ws::Level level, std::string_view message,
@@ -1679,16 +1685,20 @@ int serve(const ServerOptions &options) {
                                                 level == ws::Level::Warn ? "WARN" : level == ws::Level::Error ? "ERROR" : "INFO").c_str(), stderr);
                                             std::fflush(stderr);
                                         };
-                                        auto maintenance = [&config, &plugin_stop, log](ws::SnapshotStore &) {
+                                        auto maintenance = [&config, &plugin_stop, &attempt_stop, log](ws::SnapshotStore &) {
                                             commands::fill_reserve(config);
                                             auto runner = std::make_shared<ws::StoreMaintenance>(config, log);
-                                            runner->start([&plugin_stop] { return plugin_stop.load(); });
+                                            runner->start([&plugin_stop, &attempt_stop] {
+                                                return plugin_stop.load() || attempt_stop.load();
+                                            });
                                             return [runner] { runner->stop(); };
                                         };
                                         // The daemon owns the listener before this attempt can pass its Stat gate.
                                         // The standalone `serve` path keeps using the same serve_plugin composition.
                                         auto served = ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
-                                                                          [&plugin_stop] { return plugin_stop.load(); }, maintenance, log, false);
+                                                                          [&plugin_stop, &attempt_stop] {
+                                                                              return plugin_stop.load() || attempt_stop.load();
+                                                                          }, maintenance, log, false);
                                         if (!plugin_stop.load()) {
                                             std::lock_guard lock(plugin_failure_mu);
                                             plugin_failure = served ? std::string("<nil>") : served.error();
@@ -1698,7 +1708,7 @@ int serve(const ServerOptions &options) {
                                     });
                                     auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
                                     if (!ready) {
-                                        plugin_stop.store(true);
+                                        attempt_stop.store(true);
                                         plugin_server.join();
                                         if (plugin_stopped.load()) {
                                             std::lock_guard lock(plugin_failure_mu);
@@ -1712,6 +1722,12 @@ int serve(const ServerOptions &options) {
                                             failure = "plugin server: daemon: plugin server " + config.socket +
                                                       ": readiness Stat failed: " + ready.error();
                                         }
+                                    } else {
+                                        std::unique_lock lock(start_wait_mu);
+                                        start_wait.wait(lock, [&] { return plugin_stop.load() || plugin_stopped.load(); });
+                                        lock.unlock();
+                                        plugin_server.join();
+                                    }
                                     }
                                 }
                             }
@@ -1832,9 +1848,6 @@ int serve(const ServerOptions &options) {
                         return;
                     }
                     lock.unlock();
-                    if (plugin_server.joinable()) {
-                        plugin_server.join();
-                    }
                     {
                         std::lock_guard failure_lock(plugin_failure_mu);
                         failure = plugin_failure;
@@ -2068,9 +2081,6 @@ int serve(const ServerOptions &options) {
     start_stop.store(true);
     plugin_stop.store(true);
     start_wait.notify_all();
-    if (plugin_server.joinable()) {
-        plugin_server.join();
-    }
     if (starter.joinable()) {
         starter.join();
     }
