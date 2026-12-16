@@ -58,6 +58,36 @@ private:
     pid_t pid_ = -1;
 };
 
+class ClosingPlugin {
+public:
+    ClosingPlugin(const std::string &path, std::string reply) {
+        pid_ = ::fork();
+        if (pid_ != 0) return;
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un address {};
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, path.data(), path.size());
+        if (fd < 0 || ::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address) != 0 ||
+            ::listen(fd, 1) != 0) ::_exit(127);
+        const int client = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+        char request[16] {};
+        if (client >= 0) {
+            (void)::read(client, request, sizeof request);
+            if (!reply.empty()) (void)::write(client, reply.data(), reply.size());
+            ::close(client);
+        }
+        ::close(fd);
+        ::_exit(0);
+    }
+    ~ClosingPlugin() {
+        if (pid_ > 0) ::waitpid(pid_, nullptr, 0);
+    }
+    ClosingPlugin(const ClosingPlugin &) = delete;
+    ClosingPlugin &operator=(const ClosingPlugin &) = delete;
+private:
+    pid_t pid_ = -1;
+};
+
 std::string golden(const char *name, const std::string &socket) {
     const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/plugin_dial.json"));
     EXPECT_TRUE(parsed.has_value());
@@ -84,6 +114,21 @@ TEST(PluginDial, GoGoldenMissingAndStaleSocket) {
     auto stale = ws::dial_snapshot_plugin(socket, 1);
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(stale.error(), golden("stale-file", socket));
+}
+
+TEST(PluginDial, GoGoldenCloseBeforeOrDuringReplyIsEOF) {
+    for (const auto &[name, reply] : std::vector<std::pair<const char *, std::string>>{{"close-no-reply", ""},
+                                                                                       {"partial-then-close", "notfo"}}) {
+        ws::test::TempDir dir;
+        ASSERT_FALSE(dir.path().empty());
+        const std::string socket = dir.path() + "/plugin.sock";
+        ClosingPlugin closing(socket, reply);
+        for (int i = 0; i < 100 && ::access(socket.c_str(), F_OK) != 0; ++i) ::usleep(1000);
+        ASSERT_EQ(::access(socket.c_str(), F_OK), 0);
+        auto result = ws::dial_snapshot_plugin(socket, 1);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), golden(name, socket));
+    }
 }
 
 TEST(PluginDial, GoGoldenSilentPluginTimesOut) {

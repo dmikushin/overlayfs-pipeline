@@ -56,6 +56,20 @@ def main():
     threading.Thread(target=accept_silently, daemon=True).start()
     records['silent'] = run(args.workspaced, config, 'list', root)
     listener.close()
+    socket_path.unlink()
+    for name, reply in [('close-no-reply', b''), ('partial-then-close', b'notfo')]:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(socket_path)); listener.listen()
+        def close_after_reply(reply=reply):
+            connection, _ = listener.accept()
+            connection.recv(4096)
+            if reply:
+                connection.sendall(reply)
+            connection.close()
+        threading.Thread(target=close_after_reply, daemon=True).start()
+        records[name] = run(args.workspaced, config, 'list', root)
+        listener.close()
+        socket_path.unlink()
     pathlib.Path(args.output).write_text(json.dumps(records, indent=2, sort_keys=True) + '\n')
 
 

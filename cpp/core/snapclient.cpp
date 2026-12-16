@@ -31,6 +31,10 @@ std::string connect_error(const std::string &path, int error) {
     return "connect to plugin " + path + ": dial unix " + path + ": connect: " + go_errno_text(error);
 }
 
+std::string socket_status(std::string_view operation, const std::string &path, int error) {
+    return std::string(operation) + " unix " + path + ": " + go_errno_text(error);
+}
+
 bool wait_fd(int fd, short events, std::chrono::steady_clock::time_point deadline) {
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
     if (left.count() <= 0) {
@@ -81,10 +85,10 @@ std::expected<void, std::string> dial_snapshot_plugin(const std::string &socket,
         ::close(fd);
         return std::unexpected("plugin unresponsive: Stat timed out after " + std::to_string(seconds) + " s");
     }
-    int socket_error = 0;
-    socklen_t socket_error_size = sizeof socket_error;
-    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_size) != 0 || socket_error != 0) {
-        const int error = socket_error != 0 ? socket_error : errno;
+    int connect_status = 0;
+    socklen_t connect_status_size = sizeof connect_status;
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &connect_status, &connect_status_size) != 0 || connect_status != 0) {
+        const int error = connect_status != 0 ? connect_status : errno;
         ::close(fd);
         return std::unexpected(connect_error(socket, error));
     }
@@ -92,7 +96,7 @@ std::expected<void, std::string> dial_snapshot_plugin(const std::string &socket,
     if (::write(fd, probe.data(), probe.size()) != static_cast<ssize_t>(probe.size())) {
         const int error = errno;
         ::close(fd);
-        return std::unexpected(connect_error(socket, error));
+        return std::unexpected(socket_status("write", socket, error));
     }
     std::string reply;
     char byte = 0;
@@ -112,9 +116,13 @@ std::expected<void, std::string> dial_snapshot_plugin(const std::string &socket,
         if (read < 0 && errno == EINTR) {
             continue;
         }
-        const int error = read == 0 ? ECONNRESET : errno;
+        if (read == 0) {
+            ::close(fd);
+            return std::unexpected("connect to plugin " + socket + ": EOF");
+        }
+        const int error = errno;
         ::close(fd);
-        return std::unexpected(connect_error(socket, error));
+        return std::unexpected(socket_status("read", socket, error));
     }
     ::close(fd);
     if (reply != "notfound\n" && reply != "ok\n") {
