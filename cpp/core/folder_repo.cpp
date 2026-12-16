@@ -1162,7 +1162,8 @@ std::expected<void, IoError> sanitize_folder_repo(std::string_view repo, std::st
         }
         if (S_ISLNK(st.st_mode)) {
             return std::unexpected(fail(ELOOP, "folder repository " + root + ": refused " + path +
-                                                  ": a symlink in the folder's repository; the engine refuses to run git on it"));
+                                                  ": a symlink in the folder's repository; the engine refuses to run git on it; "
+                                                  "a service-side operation never follows a link the client placed (ruling F1)"));
         }
         if (S_ISCHR(st.st_mode) && is_whiteout_stat(st)) {
             std::string rel = path.substr(root.size());
