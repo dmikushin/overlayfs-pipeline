@@ -42,9 +42,17 @@ StoreMaintenance::~StoreMaintenance() { stop(); }
 void StoreMaintenance::start(const std::function<bool()> &stop_signal) {
     Impl &impl = *impl_;
     impl.worker = std::thread([&impl, stop_signal] {
-        auto last_attempt = std::chrono::steady_clock::now();
-        const auto interval = std::chrono::seconds(impl.cfg.maintenance_interval_seconds);
+        const auto interval = std::chrono::seconds(impl.cfg.maintenance_interval_seconds > 0 ?
+                                                       impl.cfg.maintenance_interval_seconds : 300);
+        auto last_attempt = std::chrono::system_clock::now();
+        std::error_code stamp_error;
+        const auto stamp = std::filesystem::last_write_time(join_path(impl.cfg.state, "maintenance.stamp"), stamp_error);
+        if (!stamp_error) {
+            last_attempt = std::chrono::file_clock::to_sys(stamp);
+        }
         std::string pending;
+        auto retry_at = std::chrono::system_clock::time_point{};
+        auto backoff = std::chrono::seconds(1);
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             {
@@ -58,15 +66,14 @@ void StoreMaintenance::start(const std::function<bool()> &stop_signal) {
             if (std::filesystem::exists(request, ec)) {
                 pending = "requested by admission";
                 std::filesystem::remove(request, ec);
-            } else if (pending.empty() && interval.count() > 0 &&
-                       std::chrono::steady_clock::now() - last_attempt >= interval) {
+            } else if (pending.empty() && std::chrono::system_clock::now() - last_attempt >= interval) {
                 pending = "periodic";
             }
-            if (pending.empty()) {
+            if (pending.empty() || std::chrono::system_clock::now() < retry_at) {
                 continue;
             }
-            const std::string reason = std::move(pending);
-            last_attempt = std::chrono::steady_clock::now();
+            const std::string reason = pending;
+            last_attempt = std::chrono::system_clock::now();
             if (impl.log) {
                 impl.log(Level::Info, "background maintenance", {{"reason", reason}});
             }
@@ -74,9 +81,25 @@ void StoreMaintenance::start(const std::function<bool()> &stop_signal) {
             const auto stop_at = std::chrono::system_clock::now() + std::chrono::seconds(impl.cfg.sweep_timeout_seconds);
             auto swept = gc_sweep(sweep_cfg, {}, true, false, stop_at, impl.cfg.sweep_timeout_seconds,
                                   std::chrono::milliseconds(impl.cfg.lock_timeout_seconds * 1000));
-            if (!swept && impl.log && !swept.error().text.contains("sweep stopped after")) {
-                impl.log(Level::Warn, "automatic maintenance failed; the next round retries",
-                         {{"error", swept.error().to_string()}});
+            if (!swept && swept.error().text.contains("not acquired within")) {
+                if (impl.log) {
+                    impl.log(Level::Warn, "sweep deferred: builds hold the lock",
+                             {{"reason", reason}, {"retry_in_s", std::to_string(backoff.count())},
+                              {"error", swept.error().to_string()}});
+                }
+                touch(join_path(impl.cfg.state, "maintenance.deferred"));
+                retry_at = std::chrono::system_clock::now() + backoff;
+                backoff = std::min(backoff * 2, interval);
+            } else if (!swept && !swept.error().text.contains("sweep stopped after")) {
+                if (impl.log) {
+                    impl.log(Level::Warn, "automatic maintenance failed; the next round retries",
+                             {{"error", swept.error().to_string()}});
+                }
+                pending.clear();
+                backoff = std::chrono::seconds(1);
+            } else {
+                pending.clear();
+                backoff = std::chrono::seconds(1);
             }
             touch(join_path(impl.cfg.state, "maintenance.ran"));
         }
