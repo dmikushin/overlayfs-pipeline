@@ -65,6 +65,8 @@
 
 namespace ws {
 
+struct CancelContext;
+
 /// Go's sweepBatch (gc.go:218): how long one batch holds the maintenance lock
 /// exclusively past its first removal.
 inline constexpr std::chrono::milliseconds kSweepBatch{200};
@@ -113,6 +115,9 @@ struct GcSweepConfig {
 /// (time.Now().Add(sweep_timeout_seconds * time.Second) at Go's gc.go:241);
 /// the caller computes it before the call so a test can name it. It is only
 /// consulted when APPLY is true: a dry run never removes and so never stops.
+/// CTX is the caller's context (Go's ctx, null for context.Background): as in
+/// Go's sweep, a cancelled CTX stops the removal loop at the same checkpoints
+/// as STOP_AT and yields the same "sweep stopped after" refusal.
 ///
 /// A busy lock, a refusal of rootNames or of the plan is an error (IoError
 /// ERRNO set, or TEXT set when the sentence is Go's). A removal failure is
@@ -127,7 +132,8 @@ std::expected<GcSweepResult, IoError> gc_sweep(const GcSweepConfig &cfg, std::ve
                                                bool apply, bool everything,
                                                std::chrono::system_clock::time_point stop_at,
                                                int sweep_timeout_seconds,
-                                               std::chrono::milliseconds lock_timeout);
+                                               std::chrono::milliseconds lock_timeout,
+                                               const CancelContext *ctx = nullptr);
 
 /// leasePath (ops.go:291): <state>/leases/<leaseKey(name)>.lease, leaseKey
 /// being gc_lease_key (ops.go:284, gc_plan.hpp).
@@ -179,7 +185,8 @@ std::vector<std::string> gc_sweep_kill_points();
 std::expected<GcSweepResult, IoError> gc_sweep_with_facts(
     const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool apply, bool everything,
     std::chrono::system_clock::time_point stop_at, int sweep_timeout_seconds,
-    std::chrono::milliseconds lock_timeout, const std::map<std::string, GcLeaseFact> &facts);
+    std::chrono::milliseconds lock_timeout, const std::map<std::string, GcLeaseFact> &facts,
+    const CancelContext *ctx = nullptr);
 
 /// The sweep_timeout_seconds a timeout refusal (gc_sweep's, gc.go:304) names,
 /// or nullopt for any other error text. Lets a caller exit 75 as Go's

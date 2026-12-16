@@ -103,6 +103,7 @@ inline bool send_with_fds(int fd, const std::string &bytes, const std::vector<in
 
 struct Reply {
     int exit = -1;
+    std::string error_text;
     std::string stdout_text;
     std::string stderr_text;
     std::string fail;
@@ -302,6 +303,10 @@ public:
                 reply.fail = "reply not json: " + wire;
             } else if (const ws::json::Value *code = parsed->field("exit")) {
                 reply.exit = static_cast<int>(code->integer());
+                if (const ws::json::Value *error = parsed->field("error");
+                    error != nullptr && error->kind() == ws::json::Value::Kind::String) {
+                    reply.error_text = error->str();
+                }
             }
         }
         ::close(fd);

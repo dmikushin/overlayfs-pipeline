@@ -1,0 +1,22 @@
+{
+  "request": [
+    "folder",
+    "-op",
+    "release",
+    "-id",
+    "f1"
+  ],
+  "exit": 0,
+  "stdout": "released f1\n",
+  "before_jobs": [
+    {
+      "Kind": "folder",
+      "Project": "alpha",
+      "Key": "f1",
+      "Basis": "folder cap",
+      "Booked": 8388608,
+      "Admitted": true
+    }
+  ],
+  "after_jobs": []
+}

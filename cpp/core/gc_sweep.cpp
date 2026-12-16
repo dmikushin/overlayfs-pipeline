@@ -36,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/cancel_context.hpp"
 #include "core/gc_plan.hpp"
 #include "core/json_go.hpp"
 #include "core/journal.hpp"
@@ -482,7 +483,7 @@ LeaseProbe kernel_probe(std::string_view path) {
 std::expected<GcSweepResult, IoError>
 sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool apply, bool everything,
            Clock::time_point stop_at, int sweep_timeout_seconds, std::chrono::milliseconds lock_timeout,
-           const LeaseProbeFn &probe, bool hold_in_prune_probe) {
+           const LeaseProbeFn &probe, bool hold_in_prune_probe, const CancelContext *ctx) {
     GcSweepResult result;
     // A refusal carries the records the sweep made before it (Go's sweep logs
     // from inside, then returns its errors): the caller writes them ahead of
@@ -561,16 +562,18 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
             }
             SnapError err;
             bool failed = false;
-            if (before(Clock::now(), stop_at)) {
+            if ((ctx == nullptr || !ctx->done()) && before(Clock::now(), stop_at)) {
                 auto removed = backend_remove(*store, name);
                 if (!removed) {
                     err = removed.error();
                     failed = true;
                 }
             }
-            // gc.go:295-306: past the bound (or a removal cut by it) the sweep
-            // stops, writes the stamp anyway (it did work) and refuses.
-            if (!before(Clock::now(), stop_at)) {
+            // gc.go:295-306: past the bound, or with the context ended (a
+            // removal cut by either), the sweep stops, writes the stamp
+            // anyway (it did work) and refuses. The backend's Remove is local
+            // here and never yields context.DeadlineExceeded or Canceled.
+            if ((ctx != nullptr && ctx->done()) || !before(Clock::now(), stop_at)) {
                 result.left = static_cast<int>(plan.plan.order.size()) - removed_now - static_cast<int>(skip.size());
                 plan.close();
                 // gc.go:300: the record before the refusal, with the stamp.
@@ -656,9 +659,9 @@ sweep_impl(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool 
 std::expected<GcSweepResult, IoError> gc_sweep(const GcSweepConfig &cfg, std::vector<std::string> extra_roots,
                                                bool apply, bool everything, Clock::time_point stop_at,
                                                int sweep_timeout_seconds,
-                                               std::chrono::milliseconds lock_timeout) {
+                                               std::chrono::milliseconds lock_timeout, const CancelContext *ctx) {
     return sweep_impl(cfg, std::move(extra_roots), apply, everything, stop_at, sweep_timeout_seconds, lock_timeout,
-                      kernel_probe, true);
+                      kernel_probe, true, ctx);
 }
 
 std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, std::string_view name, bool apply,
@@ -755,7 +758,7 @@ std::expected<void, IoError> gc_cleanup_backend(const GcSweepConfig &cfg) {
 std::expected<GcSweepResult, IoError>
 gc_sweep_with_facts(const GcSweepConfig &cfg, std::vector<std::string> extra_roots, bool apply, bool everything,
                     Clock::time_point stop_at, int sweep_timeout_seconds, std::chrono::milliseconds lock_timeout,
-                    const std::map<std::string, GcLeaseFact> &facts) {
+                    const std::map<std::string, GcLeaseFact> &facts, const CancelContext *ctx) {
     return sweep_impl(
         cfg, std::move(extra_roots), apply, everything, stop_at, sweep_timeout_seconds, lock_timeout,
         [&facts](std::string_view path) {
@@ -767,7 +770,7 @@ gc_sweep_with_facts(const GcSweepConfig &cfg, std::vector<std::string> extra_roo
             }
             return out;
         },
-        false);
+        false, ctx);
 }
 
 std::optional<int> gc_sweep_timeout_seconds(std::string_view refusal) {

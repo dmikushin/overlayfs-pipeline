@@ -93,58 +93,25 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
 
 SpaceLoopRunner::SpaceLoopRunner(SpaceLoopState state, SpaceLoopInputs inputs, Sampler sampler, std::string state_path)
     : state_(std::move(state)), inputs_(std::move(inputs)), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {
-    SpaceAdmissionHooks hooks;
+    SpaceLedgerHooks hooks;
     hooks.measure = [this] {
-        return take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup,
-                                 sampler_);
+        return take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
     };
-    hooks.dev_of = [this](std::string_view, std::string_view) {
+    hooks.dev_of = [this](std::string_view, const std::string &) -> uint64_t {
         return sampler_.stat_device(clean_path(inputs_.root)).value_or(0);
     };
-    hooks.warm = [](std::string_view, std::string_view) { return uint64_t{0}; };
-    if (inputs_.folder_cap) {
-        hooks.folder_cap = [this](std::string_view project) -> std::optional<uint64_t> {
-            return inputs_.folder_cap(project);
-        };
-    }
-    hooks.ceiling = [this](std::string_view, std::string_view) -> std::optional<std::pair<uint64_t, std::string>> {
-        const uint64_t total = meminfo("MemTotal", sampler_.paths);
-        if (total == 0) {
-            return std::nullopt;
-        }
-        auto capped = reservation_ceiling(total);
-        if (capped.first == 0) {
-            return std::nullopt;
-        }
-        return capped;
+    hooks.warm = inputs_.warm;
+    hooks.folder_cap = inputs_.folder_cap;
+    hooks.ceiling = [this](std::string_view, const std::string &) -> std::pair<uint64_t, std::string> {
+        return reservation_ceiling(meminfo("MemTotal", sampler_.paths));
     };
-    hooks.publish = [this](const SpaceLedgerState &ledger, std::string_view at, bool running, uint64_t episodes) {
-        if (state_path_.empty()) {
-            return;
-        }
-        (void)atomic_write(state_path_, space_view_bytes(ledger, at, state_.delegation, running, episodes));
-    };
+    hooks.consumers = inputs_.consumers;
+    hooks.log = inputs_.log;
+    hooks.steps = inputs_.steps;
+    hooks.default_reserve = inputs_.default_reserve;
     hooks.state_path = state_path_;
     hooks.delegation = state_.delegation;
-    admission_ = std::make_shared<SpaceAdmissionLedger>(std::move(hooks));
-    admission_->state() = state_.ledger;
-    admission_->state().default_reserve = inputs_.default_reserve;
-}
-
-std::expected<SpaceJob, IoError> SpaceLoopRunner::admit(std::string_view kind, std::string_view project,
-                                                        std::string_view key) {
-    std::lock_guard lock(ledger_mu_);
-    return admission_->admit(kind, project, key);
-}
-
-void SpaceLoopRunner::folder_created(uint64_t id, bool ok) {
-    std::lock_guard lock(ledger_mu_);
-    admission_->folder_created(id, ok);
-}
-
-void SpaceLoopRunner::drop_folder(std::string_view id) {
-    std::lock_guard lock(ledger_mu_);
-    admission_->drop_folder(id);
+    runtime_ = std::make_unique<SpaceLedger>(std::move(hooks), &state_.ledger, &mu_);
 }
 
 SpaceLoopRunner::~SpaceLoopRunner() {
@@ -157,6 +124,7 @@ void SpaceLoopRunner::start() {
     if (started_) {
         return;
     }
+    stop_requested_.store(false);
     started_ = true;
     thread_ = std::thread([this] { run(); });
 }
@@ -165,13 +133,20 @@ void SpaceLoopRunner::stop() {
     if (!started_) {
         return;
     }
+    stop_requested_.store(true);
     {
         std::lock_guard lock(mu_);
         stopping_ = true;
     }
+    if (runtime_) {
+        runtime_->kick();
+    }
     wake_.notify_all();
     if (thread_.joinable()) {
         thread_.join();
+    }
+    if (episode_thread_.joinable()) {
+        episode_thread_.join();
     }
     started_ = false;
 }
@@ -204,17 +179,16 @@ void SpaceLoopRunner::sync_folders() {
     }
     std::string view_bytes;
     {
-        std::lock_guard lock(ledger_mu_);
-        SpaceLedgerState &ledger = admission_->state();
+        std::lock_guard lock(mu_);
         std::map<std::string, bool> booked;
-        for (auto it = ledger.live.begin(); it != ledger.live.end();) {
+        for (auto it = state_.ledger.live.begin(); it != state_.ledger.live.end();) {
             if (it->kind != "folder" || !it->created) {
                 ++it;
                 continue;
             }
             const auto charge = charged.find(it->key);
             if (charge == charged.end()) {
-                it = ledger.live.erase(it);
+                it = state_.ledger.live.erase(it);
                 continue;
             }
             if (it->shadow) {
@@ -229,30 +203,62 @@ void SpaceLoopRunner::sync_folders() {
             ++it;
         }
         uint64_t next_id = 0;
-        for (const SpaceJob &job : ledger.live) next_id = std::max(next_id, job.id);
+        for (const SpaceJob &job : state_.ledger.live) next_id = std::max(next_id, job.id);
         for (const auto &[id, shadow] : shadows) {
             if (!charged.contains(id) || booked.contains(id)) continue;
-            ledger.live.push_back(SpaceJob{++next_id, "folder", shadow.project, id, shadow.cap,
-                                           "folder shadow cap", shadow.dev, true, shadow.bytes, true});
+            state_.ledger.live.push_back(SpaceJob{++next_id, "folder", shadow.project, id, shadow.cap,
+                                                  "folder shadow cap", shadow.dev, true, shadow.bytes, true});
         }
         // Go's syncFolders ends with l.cond.Broadcast() under l.mu and then
         // l.publish() outside it: waiters wake to the new bookings and the
         // status view carries them at once instead of at the next 5 s sample.
+        sync_counters_locked();
+        if (runtime_) {
+            runtime_->notify_waiters_locked();
+        }
         wake_.notify_all();
-        view_bytes = space_view_bytes(ledger, ledger.sample.at, state_.delegation, state_.running,
-                                      state_.episodes);
+        view_bytes = space_view_bytes(state_.ledger, state_.ledger.sample.at, state_.delegation,
+                                      state_.running, state_.episodes);
     }
     if (!state_path_.empty()) {
         if (auto wrote = atomic_write(state_path_, view_bytes); !wrote) {
-            // Go's publish logs its write failure and the loop goes on.
-            std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+            // Go's publish logs its write failure and the loop goes on
+            // (spaceloop.go:626: logger.Warn with path and error).
+            if (inputs_.log) {
+                inputs_.log("WARN", "space ledger: write status view",
+                            {{"path", state_path_}, {"error", wrote.error().to_string()}});
+            }
         }
     }
 }
 
 std::size_t SpaceLoopRunner::live_jobs() const {
-    std::lock_guard lock(ledger_mu_);
-    return admission_->state().live.size();
+    std::lock_guard lock(mu_);
+    return state_.ledger.live.size();
+}
+
+std::expected<SpaceJob, std::string> SpaceLoopRunner::admit(const CancelContext *ctx, const std::string &kind,
+                                                             const std::string &project, const std::string &key) {
+    return runtime_->admit(ctx, kind, project, key);
+}
+
+void SpaceLoopRunner::folder_created(const SpaceJob &job, bool ok) { runtime_->folder_created(job, ok); }
+
+void SpaceLoopRunner::drop_folder(const std::string &id) { runtime_->drop_folder(id); }
+
+void SpaceLoopRunner::kick() { runtime_->kick(); }
+
+SpaceLedgerSnapshot SpaceLoopRunner::snapshot() const { return runtime_->snapshot(); }
+
+void SpaceLoopRunner::sync_counters_locked() {
+    if (!runtime_) {
+        return;
+    }
+    const SpaceLedgerSnapshot snap = runtime_->snapshot_locked();
+    state_.running = snap.running;
+    state_.episodes = snap.episodes;
+    state_.episode_starts = snap.episode_starts;
+    state_.exhausted_seq = snap.exhausted_seq;
 }
 
 void SpaceLoopRunner::run() {
@@ -261,12 +267,22 @@ void SpaceLoopRunner::run() {
     auto next = std::chrono::steady_clock::now() + kSpaceSampleInterval;
     bool buffered_tick = false;
     while (!stopping_) {
+        bool kicked = false;
         if (!buffered_tick) {
-            wake_.wait_until(lock, next, [this] { return stopping_; });
-            if (stopping_) {
+            // Go's select (spaceloop.go:706-712): ctx.Done, the 5 s ticker or
+            // the cap-1 trigger. A kick does not advance the ticker's next
+            // deadline; a missed ticker tick is retained once below.
+            lock.unlock();
+            const SpaceLedger::WaitEvent event = runtime_->wait_event_until(next, &stop_requested_);
+            lock.lock();
+            if (event == SpaceLedger::WaitEvent::Stop || stopping_) {
                 return;
             }
-            next += kSpaceSampleInterval;
+            if (event == SpaceLedger::WaitEvent::Kick) {
+                kicked = true;
+            } else {
+                next += kSpaceSampleInterval;
+            }
         }
         buffered_tick = false;
         // Go's loop: s := l.measure() outside l.mu, observe(s) under it,
@@ -274,22 +290,42 @@ void SpaceLoopRunner::run() {
         // (spaceloop.go ~714-717, ~617-637). A slow statfs must not hold mu_
         // against sync_folders() or live_jobs().
         lock.unlock();
-        // loop(): sample outside the lock, observe and build the view through
-        // the admission ledger, then publish outside it.
         const SpaceSample sample =
             take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
-        std::string view;
-        {
-            std::lock_guard ledger_lock(ledger_mu_);
-            admission_->observe(sample);
-            wake_.notify_all();
-            view = space_view_bytes(admission_->state(), sample.at, state_.delegation, state_.running,
-                                    state_.episodes);
-        }
+        const bool short_now = runtime_->observe(sample);
+        lock.lock();
+        sync_counters_locked();
+        wake_.notify_all();
+        const std::string view = space_view_bytes(state_.ledger, state_.ledger.sample.at, state_.delegation,
+                                                  state_.running, state_.episodes);
+        lock.unlock();
         if (!state_path_.empty()) {
             if (auto wrote = atomic_write(state_path_, view); !wrote) {
-                // publish logs its write failure and the daemon goes on (Go).
-                std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+                // publish logs its write failure and the daemon goes on
+                // (spaceloop.go:626: logger.Warn with path and error).
+                if (inputs_.log) {
+                    inputs_.log("WARN", "space ledger: write status view",
+                                {{"path", state_path_}, {"error", wrote.error().to_string()}});
+                }
+            }
+        }
+        if (short_now && !stop_requested_.load() && !runtime_->idle_retry_suppressed(kicked)) {
+            // spaceloop.go:720-727: a short sample starts the ordered reclaim
+            // episode unless the sampler's idle retry is suppressed after an
+            // exhausted episode (once per P, queue empty, not kicked). Go's
+            // `go l.episode(ctx)` runs it in its own goroutine so the 5 s
+            // samples and publish go on; stop() cancels the episode's ctx and
+            // joins the thread. At most one episode thread is live at a time.
+            if (!episode_active_.exchange(true)) {
+                if (episode_thread_.joinable()) {
+                    episode_thread_.join();
+                }
+                episode_thread_ = std::thread([this] {
+                    CancelContext episode_ctx;
+                    episode_ctx.cancelled = &stop_requested_;
+                    runtime_->episode(&episode_ctx);
+                    episode_active_.store(false);
+                });
             }
         }
         lock.lock();

@@ -5,13 +5,28 @@
 
 #include "core/space_ledger.hpp"
 
+#include <dirent.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <utility>
+#include <vector>
 
 #include "core/audit.hpp"
+#include "core/gc_sweep.hpp"
+#include "core/path_util.hpp"
+#include "core/snapclient.hpp"
+#include "core/snapstore.hpp"
 
 namespace ws {
 namespace {
@@ -28,6 +43,75 @@ std::string join_paths(const std::vector<std::string> &paths) {
 }
 
 std::string u64(uint64_t v) { return std::to_string(v); }
+
+/// firstFree (spaceloop.go:686): the first filesystem's free bytes, or 0 when
+/// the sample has no filesystem.
+uint64_t sample_first_free(const SpaceSample &sample) {
+    return sample.filesystems.empty() ? 0 : sample.filesystems.front().free;
+}
+
+/// Go's slog TextHandler float64 attribute: strconv.FormatFloat(v, 'g', -1, 64).
+std::string slog_float_text(double value) {
+    char buf[64];
+    const auto [end, error] = std::to_chars(buf, buf + sizeof buf, value, std::chars_format::general);
+    if (error == std::errc{}) {
+        return std::string(buf, end);
+    }
+    return json_float_text(value);
+}
+
+/// Go's error text for a SnapError (err.text, else the errno's strerror).
+std::string snap_error_text(const SnapError &error) {
+    return error.text.empty() ? IoError(error.errno_value).to_string() : error.text;
+}
+
+/// requestSchemas[COMMAND].bools of daemon.go: the schema flags that take no
+/// value in a checked request (flagPairs reads them as "true").
+bool request_schema_bool(std::string_view command, std::string_view name) {
+    if (command == "folder") {
+        return name == "json";
+    }
+    if (command == "down") {
+        return name == "purge";
+    }
+    if (command == "logs" || command == "explain") {
+        return name == "full-argv";
+    }
+    if (command == "status") {
+        return name == "json";
+    }
+    if (command == "list") {
+        return name == "usage";
+    }
+    return false;
+}
+
+/// reservation of spaceloop.go:269 with the ledger's hooks.
+std::pair<uint64_t, std::string> ledger_reservation(const SpaceLedgerHooks &hooks, const std::string &kind,
+                                                    const std::string &project) {
+    if (kind == "folder" && hooks.folder_cap) {
+        return {std::max(hooks.folder_cap(project), uint64_t{1}), "folder cap"};
+    }
+    // The default is a floor, never undercut, and the warm tree's size is the
+    // cap beside it (B3).
+    const uint64_t floor = hooks.default_reserve;
+    uint64_t reserve = std::max(floor, uint64_t{1});
+    std::string basis = "default";
+    if (hooks.warm) {
+        const uint64_t warm = hooks.warm(kind, project);
+        if (warm > floor) {
+            reserve = warm;
+            basis = "warm tree";
+        }
+    }
+    if (hooks.ceiling) {
+        const auto [cap, why] = hooks.ceiling(kind, project);
+        if (cap != 0 && reserve > cap) {
+            return {cap, basis + ", capped at " + why};
+        }
+    }
+    return {reserve, basis};
+}
 
 /// Go's %0.0f of the PSI limit (a constant): 20.0 prints "20".
 std::string psi_limit_text() {
@@ -255,6 +339,146 @@ std::pair<uint64_t, std::string> reservation_ceiling(uint64_t mem_total) {
 
 namespace {
 
+std::string path_dirname(const std::string &path) {
+    const std::string cleaned = clean_path(path);
+    if (cleaned == "/") {
+        return "/";
+    }
+    const std::size_t slash = cleaned.rfind('/');
+    if (slash == std::string::npos) {
+        return ".";
+    }
+    if (slash == 0) {
+        return "/";
+    }
+    return cleaned.substr(0, slash);
+}
+
+/// mountRoot (spaceloop.go:910): climb from PATH while the device stays the
+/// same.
+std::string mount_root(const std::string &path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        return path;
+    }
+    const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+    std::string current = path;
+    while (current != "/") {
+        const std::string parent = path_dirname(current);
+        struct stat parent_st {};
+        if (::stat(parent.c_str(), &parent_st) != 0 ||
+            static_cast<uint64_t>(parent_st.st_dev) != dev) {
+            break;
+        }
+        current = parent;
+    }
+    return current;
+}
+
+/// treeUsage (spaceloop.go:926): bytes (st_blocks * 512) and inodes below
+/// PATH on DEV, each inode counted once across SEEN.
+void tree_usage(const std::string &path, uint64_t dev, std::set<uint64_t> &seen, uint64_t &bytes,
+                uint64_t &inodes) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return;
+    }
+    if (static_cast<uint64_t>(st.st_dev) != dev) {
+        return; // WalkDir's SkipDir on a directory of another device
+    }
+    if (seen.insert(static_cast<uint64_t>(st.st_ino)).second) {
+        bytes += static_cast<uint64_t>(st.st_blocks) * 512;
+        inodes++;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return;
+    }
+    DIR *dir = ::opendir(path.c_str());
+    if (dir == nullptr) {
+        return;
+    }
+    std::vector<std::string> names;
+    while (dirent *const entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name != "." && name != "..") {
+            names.push_back(name);
+        }
+    }
+    ::closedir(dir);
+    std::sort(names.begin(), names.end());
+    for (const std::string &name : names) {
+        tree_usage(join_path(path, name), dev, seen, bytes, inodes);
+    }
+}
+
+} // namespace
+
+std::string largest_consumers(const FsView &view, bool by_inodes) {
+    struct Cache {
+        std::mutex mu;
+        std::map<std::pair<uint64_t, bool>,
+                 std::pair<std::chrono::steady_clock::time_point, std::string>> entries;
+    };
+    static Cache cache;
+    // Go holds consumerCache's lock across the whole walk (spaceloop.go:959).
+    std::lock_guard lock(cache.mu);
+    const auto key = std::make_pair(view.dev, by_inodes);
+    const auto now = std::chrono::steady_clock::now();
+    if (const auto found = cache.entries.find(key);
+        found != cache.entries.end() && now - found->second.first < kReclaimPeriod) {
+        return found->second.second;
+    }
+    if (view.paths.empty()) {
+        return "unknown (filesystem has no path)";
+    }
+    const std::string root = mount_root(view.paths.front());
+    DIR *dir = ::opendir(root.c_str());
+    if (dir == nullptr) {
+        return "unknown (open " + root + ": " + go_errno_text(errno) + ")";
+    }
+    std::vector<std::string> names;
+    while (dirent *const entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name != "." && name != "..") {
+            names.push_back(name);
+        }
+    }
+    ::closedir(dir);
+    std::sort(names.begin(), names.end());
+    struct Usage {
+        std::string path;
+        uint64_t bytes = 0;
+        uint64_t inodes = 0;
+    };
+    std::vector<Usage> all;
+    std::set<uint64_t> seen;
+    for (const std::string &name : names) {
+        const std::string path = join_path(root, name);
+        uint64_t bytes = 0;
+        uint64_t inodes = 0;
+        tree_usage(path, view.dev, seen, bytes, inodes);
+        all.push_back(Usage{path, bytes, inodes});
+    }
+    std::stable_sort(all.begin(), all.end(), [by_inodes](const Usage &a, const Usage &b) {
+        return by_inodes ? a.inodes > b.inodes : a.bytes > b.bytes;
+    });
+    const std::size_t count = std::min<std::size_t>(5, all.size());
+    std::string text;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i != 0) {
+            text += ", ";
+        }
+        text += all[i].path;
+        text.push_back(' ');
+        text += std::to_string(by_inodes ? all[i].inodes : all[i].bytes);
+        text += by_inodes ? " inodes" : " bytes";
+    }
+    cache.entries[key] = std::make_pair(now, text);
+    return text;
+}
+
+namespace {
+
 json::Value u64_value(uint64_t v) {
     // encoding/json of a uint64 prints its decimal digits; json_go's integers
     // are int64, so a value past int64 (a saturated booking) keeps its digits
@@ -473,22 +697,26 @@ std::expected<void, IoError> publish_space_view(std::string_view state_path,
                         space_view_bytes(state, at, delegation, reclaim_running, reclaim_episodes));
 }
 
-std::map<std::string, std::string> space_request_flag_pairs(const std::vector<std::string> &argv) {
+std::map<std::string, std::string> flag_pairs(const std::vector<std::string> &argv) {
+    // flagPairs of spaceloop.go:245: leading "-flag value" pairs up to "--";
+    // a schema bool takes no value and reads "true".
     std::map<std::string, std::string> out;
     if (argv.empty()) {
         return out;
     }
-    std::size_t i = 1;
-    while (i < argv.size() && argv[i] != "--") {
-        const std::string name = argv[i].substr(argv[i].find_first_not_of('-') == std::string::npos
-                                                       ? argv[i].size()
-                                                       : argv[i].find_first_not_of('-'));
-        if (name == "json") {
+    const std::string &command = argv[0];
+    const std::size_t end = argv.size();
+    for (std::size_t i = 1; i < end && argv[i] != "--";) {
+        std::string name = argv[i];
+        while (!name.empty() && name.front() == '-') {
+            name.erase(0, 1);
+        }
+        if (request_schema_bool(command, name)) {
             out[name] = "true";
             ++i;
             continue;
         }
-        if (i + 1 >= argv.size()) {
+        if (i + 1 >= end) {
             break;
         }
         out[name] = argv[i + 1];
@@ -497,11 +725,11 @@ std::map<std::string, std::string> space_request_flag_pairs(const std::vector<st
     return out;
 }
 
-std::string space_admission_kind(const std::vector<std::string> &argv) {
+std::string admission_kind(const std::vector<std::string> &argv) {
     if (argv.empty() || argv[0] != "folder") {
         return {};
     }
-    const auto flags = space_request_flag_pairs(argv);
+    const auto flags = flag_pairs(argv);
     const auto op = flags.find("op");
     if (op != flags.end() && op->second == "create") {
         return "folder";
@@ -509,96 +737,172 @@ std::string space_admission_kind(const std::vector<std::string> &argv) {
     return {};
 }
 
-SpaceAdmissionLedger::SpaceAdmissionLedger(SpaceAdmissionHooks hooks) : hooks_(std::move(hooks)) {}
-
-void SpaceAdmissionLedger::dequeue(uint64_t id) {
-    state_.queue.erase(
-        std::remove_if(state_.queue.begin(), state_.queue.end(),
-                       [&](const SpaceJob &job) { return job.id == id; }),
-        state_.queue.end());
+std::vector<ReclaimStep> space_steps(const SpaceReclaimConfig &cfg) {
+    // spaceSteps of spaceloop.go:1006. The step is Go's closure verbatim: dial
+    // the snapshotter and sweep the store keeping every root and held lease
+    // (apply=true, everything=false, no extra roots, no show callback).
+    return {ReclaimStep{"garbage", [cfg](const CancelContext *ctx) -> std::string {
+        std::vector<std::string> errs;
+        const int64_t plugin_timeout = cfg.readonly_plugin_timeout_seconds == 0
+                                           ? 10
+                                           : cfg.readonly_plugin_timeout_seconds;
+        auto dialed = dial_snapshot_plugin(cfg.socket, plugin_timeout);
+        if (!dialed) {
+            errs.push_back(dialed.error());
+        } else {
+            // dial's second half: openStoreShared keeps the shared boot lock
+            // through the sweep and closes it after.
+            auto shared = SnapshotStore::open_shared(cfg.root);
+            if (!shared) {
+                errs.push_back("open snapshot store " + cfg.root + ": " + snap_error_text(shared.error()));
+            } else {
+                GcSweepConfig sweep_cfg;
+                sweep_cfg.root = cfg.root;
+                sweep_cfg.state = cfg.state;
+                sweep_cfg.projects = cfg.projects;
+                sweep_cfg.protect = cfg.protect;
+                const auto stop_at =
+                    std::chrono::system_clock::now() + std::chrono::seconds(cfg.sweep_timeout_seconds);
+                auto swept = gc_sweep(sweep_cfg, {}, true, false, stop_at, cfg.sweep_timeout_seconds,
+                                      std::chrono::milliseconds(
+                                          static_cast<long long>(cfg.lock_timeout_seconds) * 1000),
+                                      ctx);
+                if (!swept) {
+                    errs.push_back("sweep: " + swept.error().to_string());
+                }
+                shared->close();
+            }
+        }
+        std::string joined;
+        for (const std::string &error : errs) {
+            if (!joined.empty()) {
+                joined += "; ";
+            }
+            joined += error;
+        }
+        return joined;
+    }}};
 }
 
-void SpaceAdmissionLedger::publish() {
-    if (hooks_.publish) {
-        hooks_.publish(state_, state_.sample.at, running_, episodes_);
-        return;
-    }
-    if (!hooks_.state_path.empty()) {
-        (void)publish_space_view(hooks_.state_path, state_, state_.sample.at, hooks_.delegation, running_,
-                                 episodes_);
-    }
-}
-
-void SpaceAdmissionLedger::observe(SpaceSample sample) {
-    state_.sample = std::move(sample);
-}
-
-void SpaceAdmissionLedger::episode() {
-    if (running_) {
-        return;
-    }
-    running_ = true;
-    episode_starts_++;
-    bool reached = false;
-    for (const SpaceReclaimStep &step : hooks_.steps) {
-        const SpaceSample before = hooks_.measure ? hooks_.measure() : state_.sample;
-        state_.sample = before;
-        reached = state_.healthy(before);
-        if (reached) {
+ReclaimRun run_reclaim_steps(const std::vector<ReclaimStep> &steps,
+                             const std::function<SpaceSample()> &measure,
+                             const std::function<bool(const SpaceSample &)> &healthy,
+                             const SpaceLogSink &log, const CancelContext *ctx) {
+    ReclaimRun run;
+    for (const ReclaimStep &step : steps) {
+        const SpaceSample sample = measure();
+        run.reached = healthy(sample);
+        if (run.reached || (ctx != nullptr && ctx->done())) {
             break;
         }
-        if (step.run) {
-            step.run();
+        const uint64_t before = sample_first_free(sample);
+        const std::string error = step.run ? step.run(ctx) : std::string();
+        const SpaceSample after = measure();
+        ++run.steps_run;
+        if (log) {
+            log("INFO", "reclaim step",
+                {{"step", step.name},
+                 {"free_before", u64(before)},
+                 {"free_after", u64(sample_first_free(after))},
+                 {"error", error}});
         }
     }
-    const SpaceSample after = hooks_.measure ? hooks_.measure() : state_.sample;
-    state_.sample = after;
-    reached = reached || state_.healthy(after);
-    running_ = false;
-    episodes_++;
-    if (!reached) {
-        exhausted_seq_ = episode_starts_;
-    }
+    run.sample = measure();
+    run.reached = run.reached || healthy(run.sample);
+    return run;
 }
 
-std::expected<SpaceJob, IoError> SpaceAdmissionLedger::admit(std::string_view kind, std::string_view project,
-                                                             std::string_view key) {
-    std::optional<uint64_t> folder_cap;
-    if (kind == "folder" && hooks_.folder_cap) {
-        folder_cap = hooks_.folder_cap(project);
+void log_reclaim_finished(const SpaceLogSink &log, const ReclaimRun &run) {
+    if (!log) {
+        return;
     }
-    const uint64_t warm = hooks_.warm ? hooks_.warm(kind, project) : 0;
-    uint64_t ceiling = 0;
-    if (hooks_.ceiling) {
-        if (auto capped = hooks_.ceiling(kind, project)) {
-            ceiling = capped->first;
+    log("INFO", "reclaim finished",
+        {{"reached_high", run.reached ? "true" : "false"},
+         {"steps_run", std::to_string(run.steps_run)},
+         {"free", u64(sample_first_free(run.sample))},
+         {"mem_headroom", u64(run.sample.mem_headroom)},
+         {"psi_mem_avg10", slog_float_text(run.sample.psi_mem)}});
+}
+
+SpaceLedger::SpaceLedger(SpaceLedgerHooks hooks)
+    : hooks_(std::move(hooks)), mu_(&owned_mu_), state_(&owned_state_) {
+    state().default_reserve = hooks_.default_reserve;
+}
+
+SpaceLedger::SpaceLedger(SpaceLedgerHooks hooks, SpaceLedgerState *external_state, std::mutex *external_mutex)
+    : hooks_(std::move(hooks)), mu_(external_mutex != nullptr ? external_mutex : &owned_mu_),
+      state_(external_state != nullptr ? external_state : &owned_state_) {
+    state().default_reserve = hooks_.default_reserve;
+}
+
+void SpaceLedger::dequeue_locked(uint64_t id) {
+    state().queue.erase(
+        std::remove_if(state().queue.begin(), state().queue.end(),
+                       [id](const SpaceJob &job) { return job.id == id; }),
+        state().queue.end());
+}
+
+bool SpaceLedger::rate_ok_locked(std::chrono::steady_clock::time_point now) const {
+    if (!throttled_) {
+        return true;
+    }
+    int recent = 0;
+    for (const auto &at : admitted_at_) {
+        if (now - at < kReclaimPeriod) {
+            ++recent;
         }
     }
-    auto [reserve, basis] =
-        state_.reservation(kind, folder_cap ? &*folder_cap : nullptr, warm, ceiling);
+    return recent < kResumePerPeriod;
+}
+
+bool SpaceLedger::short_locked(const SpaceSample &sample) const { return state().short_now(sample); }
+
+std::expected<SpaceJob, std::string> SpaceLedger::admit(const CancelContext *ctx, const std::string &kind,
+                                                         const std::string &project, const std::string &key) {
+    auto [reserve, basis] = ledger_reservation(hooks_, kind, project);
+    const uint64_t dev = hooks_.dev_of ? hooks_.dev_of(kind, project) : 0;
+    std::unique_lock lock(lock_mutex());
+    const uint64_t id = ++next_id_;
     SpaceJob job;
-    job.id = ++next_id_;
-    job.kind = std::string(kind);
-    job.project = std::string(project);
-    job.key = std::string(key);
+    job.id = id;
+    job.kind = kind;
+    job.project = project;
+    job.key = key;
     job.reserve = reserve;
     job.basis = basis;
-    job.dev = hooks_.dev_of ? hooks_.dev_of(kind, project) : 0;
-    state_.queue.push_back(job);
+    job.dev = dev;
+    state().queue.push_back(job);
     const uint64_t queued_after = episode_starts_;
-    for (int guard = 0; guard < 1000; ++guard) {
-        const SpaceSample sample = hooks_.measure ? hooks_.measure() : state_.sample;
-        state_.sample = sample;
-        const FitDecision decision = state_.fits(sample, job);
-        if (decision.ok && !state_.queue.empty() && state_.queue.front().id == job.id) {
-            dequeue(job.id);
-            state_.live.push_back(job);
+    const auto deadline = std::chrono::steady_clock::now() + kRecoveryDeadline;
+    for (;;) {
+        const SpaceSample sample = hooks_.measure ? hooks_.measure() : SpaceSample{};
+        state().sample = sample;
+        const auto now = std::chrono::steady_clock::now();
+        const FitDecision decision = state().fits(sample, job);
+        if (decision.ok && !state().queue.empty() && state().queue.front().id == job.id &&
+            rate_ok_locked(now)) {
+            dequeue_locked(job.id);
+            state().live.push_back(job);
+            if (throttled_) {
+                admitted_at_.push_back(now);
+            }
+            if (state().queue.empty()) {
+                throttled_ = false;
+                admitted_at_.clear();
+            }
+            cond_.notify_all();
+            lock.unlock();
             publish();
             return job;
         }
+        // Refused at once when reclaim has nothing left (an episode started
+        // after this job queued ran every step), else at T, or with the client.
         const bool final = decision.why.starts_with("FUSE mount limit");
-        if (!decision.ok && (final || exhausted_seq_ > queued_after)) {
-            dequeue(job.id);
+        if (!decision.ok && (final || exhausted_seq_ > queued_after || now > deadline ||
+                             (ctx != nullptr && ctx->done()))) {
+            dequeue_locked(job.id);
+            cond_.notify_all();
+            lock.unlock();
             std::string consumers;
             if (decision.short_fs != nullptr && hooks_.consumers) {
                 consumers = "; largest consumers: " +
@@ -611,54 +915,175 @@ std::expected<SpaceJob, IoError> SpaceAdmissionLedger::admit(std::string_view ki
             } else if (decision.why.starts_with("memory short")) {
                 what = "memory";
             }
-            IoError refused{EAGAIN,
-                            "admission refused (" + what + "): " + std::string(kind) + " of project " +
-                                std::string(project) + " reserves " + std::to_string(job.reserve) +
-                                " bytes (" + job.basis + "); " + decision.why + consumers};
-            return std::unexpected(std::move(refused));
+            return std::unexpected("admission refused (" + what + "): " + kind + " of project " + project +
+                                   " reserves " + u64(reserve) + " bytes (" + basis + "); " + decision.why +
+                                   consumers);
         }
         if (!decision.ok) {
-            episode();
+            kicked_ = true;
+            kick_cv_.notify_all();
         }
+        cond_.wait_for(lock, std::chrono::milliseconds(250));
     }
-    dequeue(job.id);
-    return std::unexpected(IoError{EAGAIN, "admission ledger did not settle"});
 }
 
-void SpaceAdmissionLedger::folder_created(uint64_t id, bool ok) {
-    auto found = std::find_if(state_.live.begin(), state_.live.end(),
-                              [&](const SpaceJob &job) { return job.id == id; });
-    if (found != state_.live.end()) {
+void SpaceLedger::folder_created(const SpaceJob &job, bool ok) {
+    {
+        std::lock_guard lock(lock_mutex());
         if (ok) {
-            found->created = true;
+            for (SpaceJob &live : state().live) {
+                if (live.id == job.id) {
+                    live.created = true;
+                    break;
+                }
+            }
         } else {
-            state_.live.erase(found);
+            state().live.erase(
+                std::remove_if(state().live.begin(), state().live.end(),
+                               [&job](const SpaceJob &live) { return live.id == job.id; }),
+                state().live.end());
         }
+        cond_.notify_all();
     }
     publish();
 }
 
-void SpaceAdmissionLedger::drop_folder(std::string_view id) {
-    state_.live.erase(
-        std::remove_if(state_.live.begin(), state_.live.end(),
-                       [&](const SpaceJob &job) {
-                           return job.kind == "folder" && job.key == id && job.created;
-                       }),
-        state_.live.end());
+void SpaceLedger::drop_folder(const std::string &id) {
+    {
+        std::lock_guard lock(lock_mutex());
+        state().live.erase(
+            std::remove_if(state().live.begin(), state().live.end(),
+                           [&id](const SpaceJob &job) {
+                               return job.kind == "folder" && job.key == id && job.created;
+                           }),
+            state().live.end());
+        cond_.notify_all();
+    }
     publish();
 }
 
-void SpaceAdmissionLedger::book_folder(std::string_view project, std::string_view id, uint64_t cap) {
-    SpaceJob job;
-    job.id = ++next_id_;
-    job.kind = "folder";
-    job.project = std::string(project);
-    job.key = std::string(id);
-    job.reserve = std::max<uint64_t>(cap, 1);
-    job.basis = "folder cap";
-    job.dev = hooks_.dev_of ? hooks_.dev_of("folder", project) : 0;
-    job.created = true;
-    state_.live.push_back(std::move(job));
+bool SpaceLedger::observe(const SpaceSample &sample) {
+    std::lock_guard lock(lock_mutex());
+    state().sample = sample;
+    cond_.notify_all();
+    return short_locked(sample);
+}
+
+void SpaceLedger::kick() {
+    {
+        std::lock_guard lock(lock_mutex());
+        kicked_ = true;
+    }
+    kick_cv_.notify_all();
+}
+
+bool SpaceLedger::wait_kick(const std::atomic<bool> *stop) {
+    std::unique_lock lock(lock_mutex());
+    for (;;) {
+        if (kicked_) {
+            kicked_ = false;
+            return true;
+        }
+        if (stop != nullptr && stop->load()) {
+            return false;
+        }
+        kick_cv_.wait_for(lock, std::chrono::milliseconds(100));
+    }
+}
+
+SpaceLedger::WaitEvent SpaceLedger::wait_event_until(std::chrono::steady_clock::time_point deadline,
+                                                     const std::atomic<bool> *stop) {
+    std::unique_lock lock(lock_mutex());
+    for (;;) {
+        if (stop != nullptr && stop->load()) {
+            return WaitEvent::Stop;
+        }
+        if (kicked_) {
+            kicked_ = false;
+            return WaitEvent::Kick;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return WaitEvent::Timeout;
+        }
+        kick_cv_.wait_until(lock, deadline);
+    }
+}
+
+void SpaceLedger::episode(const CancelContext *ctx) {
+    {
+        std::lock_guard lock(lock_mutex());
+        if (running_) {
+            return;
+        }
+        running_ = true;
+        ++episode_starts_;
+    }
+    const auto measure = [this] { return hooks_.measure ? hooks_.measure() : SpaceSample{}; };
+    const auto healthy = [this](const SpaceSample &sample) {
+        std::lock_guard lock(lock_mutex());
+        state().sample = sample;
+        return state().healthy(sample);
+    };
+    const ReclaimRun run = run_reclaim_steps(hooks_.steps, measure, healthy, hooks_.log, ctx);
+    std::unique_lock lock(lock_mutex());
+    state().sample = run.sample;
+    running_ = false;
+    ++episodes_;
+    if (!run.reached) {
+        exhausted_seq_ = episode_starts_;
+        exhausted_at_ = std::chrono::steady_clock::now();
+    } else if (!state().queue.empty()) {
+        throttled_ = true;
+        admitted_at_.clear();
+    }
+    cond_.notify_all();
+    lock.unlock();
+    log_reclaim_finished(hooks_.log, run);
+}
+
+bool SpaceLedger::idle_retry_suppressed(bool kicked) const {
+    std::lock_guard lock(lock_mutex());
+    if (kicked || exhausted_at_ == std::chrono::steady_clock::time_point{} || !state().queue.empty()) {
+        return false;
+    }
+    return std::chrono::steady_clock::now() - exhausted_at_ < kReclaimPeriod;
+}
+
+void SpaceLedger::publish() {
+    if (hooks_.state_path.empty()) {
+        return;
+    }
+    std::string view;
+    {
+        std::lock_guard lock(lock_mutex());
+        view = space_view_bytes(state(), state().sample.at, hooks_.delegation, running_, episodes_);
+    }
+    if (auto wrote = atomic_write(hooks_.state_path, view); !wrote) {
+        // publish logs its write failure and the daemon goes on
+        // (spaceloop.go:626: logger.Warn with path and error).
+        if (hooks_.log) {
+            hooks_.log("WARN", "space ledger: write status view",
+                       {{"path", hooks_.state_path}, {"error", wrote.error().to_string()}});
+        }
+    }
+}
+
+SpaceLedgerSnapshot SpaceLedger::snapshot_locked() const {
+    SpaceLedgerSnapshot out;
+    out.state = state();
+    out.next_id = next_id_;
+    out.episode_starts = episode_starts_;
+    out.episodes = episodes_;
+    out.exhausted_seq = exhausted_seq_;
+    out.throttled = throttled_;
+    out.running = running_;
+    out.admitted_at = admitted_at_.size();
+    return out;
+}
+
+SpaceLedgerSnapshot SpaceLedger::snapshot() const {
+    std::lock_guard lock(lock_mutex());
+    return snapshot_locked();
 }
 
 } // namespace ws

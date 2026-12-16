@@ -1215,9 +1215,9 @@ std::string request_option_value(const std::vector<std::string> &argv, std::stri
 
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
                        const StartGate &start_gate, SnapshotReaper *reaper, FolderPass *folder_pass,
+                       SpaceLoopRunner *space_loop, std::atomic<bool> *daemon_stopping,
                        AuditRecordSink *daemon_audit, const commands::EngineConfig *serving,
-                       const std::function<void()> &sync_agent_channels,
-                       const std::atomic<SpaceLoopRunner *> *space_loop) {
+                       const std::function<void()> &sync_agent_channels) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -1539,42 +1539,51 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             takeover_name = takeover_project;
         }
     }
-    std::optional<uint64_t> space_job_id;
-    SpaceLoopRunner *space_ledger = nullptr;
-    std::string folder_op;
-    std::string folder_id;
-    if (space_loop != nullptr && !read.request.argv.empty() && read.request.argv[0] == "folder") {
-        const std::vector<std::string> flag_args(read.request.argv.begin() + 1, read.request.argv.end());
-        const commands::RequestFlagSet folder_flags =
-            commands::parse_flags(flag_args,
-                                  {"config", "op", "project", "id", "base", "json", "objects-fd", "pid", "label"},
-                                  {"json"});
-        const auto value_of = [&](const std::string &key) {
-            const auto it = folder_flags.values.find(key);
-            return it == folder_flags.values.end() ? std::string() : it->second;
-        };
-        folder_op = value_of("op");
-        folder_id = value_of("id");
-        space_ledger = space_loop->load();
-        if (space_ledger != nullptr && !space_admission_kind(read.request.argv).empty()) {
-            auto admitted = space_ledger->admit("folder", value_of("project"), folder_id);
-            if (!admitted) {
-                const std::string error = admitted.error().to_string();
-                log.warn("client request refused: space",
-                         {Attr::argv("argv", read.request.argv), Attr::str("error", error)});
-                slot.release();
-                reply_refused(kExitTempfail, error, {});
-                return;
-            }
-            space_job_id = admitted->id;
+    // daemon.go:1252-1267: a folder create is admitted against the space
+    // ledger and stays booked until the request ends.
+    const auto request_flags = commands::parse_request_flags(
+        read.request.argv.size() > 1
+            ? std::vector<std::string>(read.request.argv.begin() + 1, read.request.argv.end())
+            : std::vector<std::string>{});
+    const std::string admission_job_kind = ws::admission_kind(read.request.argv);
+    std::optional<SpaceJob> space_job;
+    if (!admission_job_kind.empty() && space_loop != nullptr) {
+        const auto project = request_flags.find("project");
+        const auto id = request_flags.find("id");
+        ws::CancelContext admission_ctx;
+        admission_ctx.cancelled = daemon_stopping;
+        auto admitted = space_loop->admit(&admission_ctx, admission_job_kind,
+                                          project == request_flags.end() ? std::string() : project->second,
+                                          id == request_flags.end() ? std::string() : id->second);
+        if (!admitted) {
+            log.warn("client request refused: space",
+                     {Attr::argv("argv", read.request.argv), Attr::str("error", admitted.error())});
+            // The client may send its next request as soon as it reads this
+            // reply; free the admission slot before the reply bytes.
+            slot.release();
+            reply_refused(kExitTempfail, admitted.error(), {});
+            return;
         }
+        space_job = *admitted;
     }
+    struct SpaceJobEnd {
+        SpaceLoopRunner *ledger = nullptr;
+        std::optional<SpaceJob> job;
+        ~SpaceJobEnd() {
+            if (ledger != nullptr && job.has_value()) {
+                ledger->folder_created(*job, false);
+            }
+        }
+        void finish(bool ok) {
+            if (ledger != nullptr && job.has_value()) {
+                ledger->folder_created(*job, ok);
+                job.reset();
+            }
+        }
+    } space_job_end{space_loop, std::move(space_job)};
     Spawned child = spawn_request(options, peer, request_id, read.request, read.fds, kStubExit);
     close_fds(read.fds);
     if (child.pid < 0) {
-        if (space_ledger != nullptr && space_job_id.has_value()) {
-            space_ledger->folder_created(*space_job_id, false);
-        }
         // The child never started, so no "client request started" record.
         reply_admitted(Reply{kExitFailure, child.error, {}, {}});
         return;
@@ -1617,12 +1626,13 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         reap_supervisor_later(child.pid);
     }
     if (loaded_config && !read.request.argv.empty() && read.request.argv[0] == "up" && code == 0) {
+        // Go's jobEnded(code == 0) precedes recheckAfterUp (daemon.go:1364-1370).
+        space_job_end.finish(code == 0);
         // An operator's up may have re-seeded a project whose automatic
         // re-seed failed: its gate goes once its generation exists (R7).
         commands::recheck_after_up(*loaded_config, daemon_audit);
-    }
-    if (space_ledger != nullptr && space_job_id.has_value()) {
-        space_ledger->folder_created(*space_job_id, code == 0);
+    } else {
+        space_job_end.finish(code == 0);
     }
     log.info("client request finished",
              {Attr::argv("argv", read.request.argv), Attr::integer("exit", code),
@@ -1633,8 +1643,14 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     if (sink != nullptr) {
         sink->request_flush();
     }
-    if (space_ledger != nullptr && code == 0 && folder_op == "release") {
-        space_ledger->drop_folder(folder_id);
+    // daemon.go:1379-1383: after flushAudit, a successful folder release drops
+    // the folder's ledger booking (dropFolder writes the view).
+    if (!read.request.argv.empty() && read.request.argv[0] == "folder" && code == 0 && space_loop != nullptr) {
+        const auto op = request_flags.find("op");
+        if (op != request_flags.end() && op->second == "release") {
+            const auto id = request_flags.find("id");
+            space_loop->drop_folder(id == request_flags.end() ? std::string() : id->second);
+        }
     }
     // daemon.go:1388-1390: the folder's agent channel opens with a create and
     // closes with a release, in this request's post-reply phase.
@@ -3658,7 +3674,7 @@ int serve(const ServerOptions &options) {
     // daemon.go startMaintenance starts this only after the first successful
     // attempt, and its owner joins the ticker during daemon shutdown.
     std::unique_ptr<SpaceLoopRunner> space_loop;
-    std::atomic<SpaceLoopRunner *> space_loop_ptr{nullptr};
+    std::atomic<SpaceLoopRunner *> space_loop_live{nullptr};
     // The daemon's audit log: opened once, before the first request is
     // handled, and closed after the last worker has returned (daemon.go
     // setupLogging's audit.Close in the command's defer). A server given no
@@ -4032,8 +4048,8 @@ int serve(const ServerOptions &options) {
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
                     space_loop = commands::start_space_loop(*serving_config, cgroups);
-                    space_loop_ptr.store(space_loop.get());
-                    folder_pass = std::make_unique<FolderPass>(options.stub_path, options.config_path, serving_config->state,
+                    space_loop_live.store(space_loop.get());
+                    folder_pass =std::make_unique<FolderPass>(options.stub_path, options.config_path, serving_config->state,
                         [&daemon_invocation](const std::string &message, const std::string &error, const std::string &output) {
                             std::vector<std::pair<std::string, std::string>> fields{
                                 {"component", std::string(kProgramName)}, {"op", "daemon"},
@@ -4447,9 +4463,8 @@ int serve(const ServerOptions &options) {
                 std::lock_guard lock(threads_mu);
                 threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
                     handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get(),
-                                      folder_pass.get(), session.get(),
-                                      serving_config ? &*serving_config : nullptr, sync_agent_channels,
-                                      &space_loop_ptr);
+                                      folder_pass.get(), space_loop_live.load(), &stopping, session.get(),
+                                      serving_config ? &*serving_config : nullptr, sync_agent_channels);
                     // Removed from the stop list before close, so stop() cannot
                     // shut down an fd number a new connection already holds.
                     {

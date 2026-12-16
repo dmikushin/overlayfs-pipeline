@@ -30,6 +30,10 @@
 
 namespace ws {
 
+/// parseSize (project.go:386): a positive decimal with optional K, M, G, T.
+/// A failure is the usage sentence project validation reports.
+std::expected<uint64_t, std::string> parse_size(std::string text);
+
 inline constexpr std::string_view kGitKind = "git";
 inline constexpr int kMaxProjectName = 64;
 

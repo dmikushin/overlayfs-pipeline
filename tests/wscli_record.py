@@ -14,10 +14,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
+import time
 
 
 CASES = [
@@ -378,6 +381,100 @@ CASES = [
     ("rm-remove-two-folders", ["rm", "c1"]),
     ("rm-release-fails", ["rm", "c1"]),
     ("rm-release-refused", ["rm", "c1"]),
+    # `workspace run-container` (internal/engine/workspace_bridge.go): flags
+    # and usage, record and handshake refusals, and the simple bridge path with
+    # a fake bwrap in case_root/bin that records its argv, environment and the
+    # run document it was handed. The recorder answers the bridge's folder
+    # lease, ls and unlease calls with its own socket; @HARNESS_PID@ is the
+    # recorder process, which the bridge polls as the up pid, and the folder
+    # lease pid in the script is filled from SO_PEERCRED.
+    ("rc-empty", ["run-container"]),
+    ("rc-help", ["run-container", "-h"]),
+    ("rc-unknown-flag", ["run-container", "--bogus"]),
+    ("rc-flag-novalue", ["run-container", "--up-pid"]),
+    ("rc-up-pid-zero", ["run-container", "--up-pid", "0", "c1"]),
+    ("rc-two-names", ["run-container", "--up-pid", "@HARNESS_PID@", "c1", "c2"]),
+    ("rc-no-record", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-other-uid", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-fifo", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-bwrap", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-simple", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-simple-exit", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-bwrap-flag", ["run-container", "--up-pid", "@HARNESS_PID@", "--bwrap", "ROOT/bin/bwrap", "c1"]),
+    ("rc-bwrap-env", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-control-socket", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 10 (tests/WSCRC-PLAN.md): the lease renewal thread and the
+    # lease error lines. `rc-lease-renew` and `rc-lease-renew-fail` hold the
+    # fake bwrap until the recorder has seen the renewal call and touches
+    # tmp/renewed; idle_seconds 3 then gives a 1 s renew interval and leaves
+    # the sandbox 1 s to exit before a second tick.
+    ("rc-lease-renew", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-renew-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-refused", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-bad-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-lease-unlease-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 11 (tests/WSCRC-PLAN.md): the full run document: overlay and
+    # multiple git attachments, the git worktree selection and its refusals,
+    # the cache socket ro-binds and caches' refusals, and the folder ls reply
+    # refusals.
+    ("rc-overlay-only", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-git-beside-overlay", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-multi-git", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-worktree-none", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-mount", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-unleased", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-repo-mount", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-overlap", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cache-bind", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cache-missing", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cache-changed", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ls-bad-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ls-non-json", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 12 (tests/WSCRC-PLAN.md): the native document's json.Unmarshal
+    # into map[string]any (numbers become float64), non-object native and
+    # non-array options, the absent native document, and the wrong-typed
+    # folder ls views.
+    ("rc-native-number", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-native-not-object", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-options-not-array", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-no-native", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-folders-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-item-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-mount-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-lease-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-pid-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-view-store-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 13 (tests/WSCRC-PLAN.md): signals, cancellation and the
+    # marker/write failures. The signal cases have the fake bwrap touch
+    # tmp/started and then sleep; the recorder sends the signal once the
+    # marker exists (or once the bridge has opened the cancel case's fifo).
+    ("rc-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-sighup", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-sigint", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-child-signaled", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ready-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-yml-write-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-handshake", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 14 (tests/WSCRC-PLAN.md): the record and handshake failure
+    # matrix, SIGTERM during the handshake, and cancellation while a lease or
+    # ls control call waits for its reply (the recorder gates the reply until
+    # the signal sender has signalled the bridge).
+    ("rc-record-invalid", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-up-gone", ["run-container", "--up-pid", "2147483647", "c1"]),
+    ("rc-handshake-blocked", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-state-blocked", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-home-missing", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-lease", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-ls", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # The review's four Go divergences (FINDINGS.md rc-p02, rc-p10, rc-p11,
+    # rc-p12): lease renewal after SIGTERM, a stop signal while the bridge is
+    # blocked opening the .yml fifo, duplicate native document keys, and a
+    # case-folded `folder ls -json` reply.
+    ("rc-renew-after-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-sigterm-before-spawn", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-dup-chdir-keys", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ls-case-insensitive", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -467,6 +564,266 @@ def install_systemctl(case_root, units):
     with open(script_path, "w", encoding="utf-8") as stream:
         stream.write(script)
     os.chmod(script_path, 0o755)
+
+
+# The fake bwrap of `workspace run-container` cases: it writes each argument,
+# the environment of the child (sorted) and the contents of the file it was
+# handed (the run document) to its log, then exits with the case's status.
+BWRAP_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+exit @EXIT@
+"""
+
+# The same fake bwrap, holding until the recorder touches @MARKER@ (the lease
+# renewal cases): after 400 tenths of a second without the marker the sandbox
+# gives up with exit 9 instead of hanging.
+BWRAP_WAIT_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+tries=0
+while [ ! -f @MARKER@ ]; do
+  tries=$((tries + 1))
+  if [ "$tries" -gt 400 ]; then exit 9; fi
+  sleep 0.01
+done
+exit @EXIT@
+"""
+
+# The fake bwrap of the signal cases: it records its log, touches @START@ so
+# the recorder knows the sandbox is running, and becomes a sleep (the exec
+# makes SIGTERM to it close the inherited descriptors too).
+BWRAP_SLEEP_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+: > @START@
+exec /usr/bin/sleep @SLEEP@
+"""
+
+# The fake bwrap of rc-child-signaled: it terminates itself with SIGTERM, so
+# the bridge's wait sees a signaled child and no bridge stop signal.
+BWRAP_SIGNAL_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+kill -TERM $$
+"""
+
+# The fake bwrap of rc-renew-after-sigterm: it traps SIGTERM and stays alive
+# for @SLEEP@ seconds, so a renewal thread that ignores the cancellation keeps
+# sending lease requests while the child is still running.
+BWRAP_TRAP_SLEEP_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+trap 'exit 0' TERM
+: > @START@
+sleep @SLEEP@
+exit 0
+"""
+
+
+def install_bwrap(case_root, exit_code=0, wait_marker=None, sleep_seconds=None, start_marker=None,
+                  signal_self=False, trap_sleep_seconds=None):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    log_path = os.path.join(bin_dir, "bwrap.log")
+    if trap_sleep_seconds is not None:
+        script = BWRAP_TRAP_SLEEP_FIXTURE.replace("@START@", shlex.quote(start_marker or ""))
+        script = script.replace("@SLEEP@", str(trap_sleep_seconds))
+    elif signal_self:
+        script = BWRAP_SIGNAL_FIXTURE
+    elif sleep_seconds is not None:
+        script = BWRAP_SLEEP_FIXTURE.replace("@START@", shlex.quote(start_marker or "")).replace(
+            "@SLEEP@", str(sleep_seconds))
+    elif wait_marker is not None:
+        script = BWRAP_WAIT_FIXTURE.replace("@MARKER@", shlex.quote(wait_marker))
+    else:
+        script = BWRAP_FIXTURE
+    script = script.replace("@LOG@", shlex.quote(log_path)).replace("@EXIT@", str(exit_code))
+    script_path = os.path.join(bin_dir, "bwrap")
+    with open(script_path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(script_path, 0o755)
+
+
+def write_rc_record(case_root, uid=None, native=None, attachments=None, caches=None, control_socket=None):
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+    os.makedirs(directory, exist_ok=True)
+    record = {"name": "c1", "uid": os.getuid() if uid is None else uid,
+              "unit": "overlayfs-workspace-c1.service",
+              "attachments": [] if attachments is None else attachments,
+              "caches": [] if caches is None else caches}
+    if native is not None:
+        record["native"] = native
+    if control_socket is not None:
+        record["control_socket"] = control_socket
+    with open(os.path.join(directory, "c1.json"), "w", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=1)
+        stream.write("\n")
+
+
+def rc_setup(has_record=True, uid=None, native=None, attachments=None, caches=None, go_marker=True,
+             bwrap_exit=0, control_socket=None, wait_marker=False, go_fifo=False, sleep_seconds=None,
+             start_marker=False, signal_self=False, extra=None, trap_sleep_seconds=None):
+    def setup(case_root, root, repo):
+        marker_path = os.path.join(case_root, "tmp", "renewed") if wait_marker else None
+        start_path = os.path.join(case_root, "tmp", "started") if start_marker else None
+        install_bwrap(case_root, bwrap_exit, marker_path, sleep_seconds=sleep_seconds,
+                      start_marker=start_path, signal_self=signal_self,
+                      trap_sleep_seconds=trap_sleep_seconds)
+        if has_record:
+            write_rc_record(case_root, uid=uid, native=native, attachments=attachments,
+                            caches=caches, control_socket=control_socket)
+        if go_marker:
+            runtime = os.path.join(case_root, "run", "overlayfs-workspace")
+            os.makedirs(runtime, exist_ok=True)
+            marker = os.path.join(runtime, "c1.go")
+            if go_fifo:
+                os.mkfifo(marker, 0o600)
+            else:
+                with open(marker, "w", encoding="utf-8") as stream:
+                    stream.write("go\n")
+        if extra is not None:
+            extra(case_root)
+    return setup
+
+
+def rc_ready_fail_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT)(case_root, root, repo)
+    os.makedirs(os.path.join(case_root, "run", "overlayfs-workspace", "c1.ready"))
+    # A silent child: the ready write fails right after Start, so nothing the
+    # sandbox does before the bridge kills it may enter the golden.
+    with open(os.path.join(case_root, "bin", "bwrap"), "w", encoding="utf-8") as stream:
+        stream.write("#!/bin/sh\nexec /usr/bin/sleep 2\n")
+    os.chmod(os.path.join(case_root, "bin", "bwrap"), 0o755)
+
+
+def rc_yml_fail_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT)(case_root, root, repo)
+    os.makedirs(os.path.join(case_root, "run", "overlayfs-workspace", "c1.yml"))
+
+
+def rc_record_invalid_setup(case_root, root, repo):
+    rc_setup(has_record=False, go_marker=False)(case_root, root, repo)
+    raw_record('{"uid":')(case_root)
+
+
+def rc_yml_fifo_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT)(case_root, root, repo)
+    # A silent child: the stop is already pending when it starts, so the bridge
+    # sends it SIGTERM right after READY; nothing it writes may enter the golden.
+    with open(os.path.join(case_root, "bin", "bwrap"), "w", encoding="utf-8") as stream:
+        stream.write("#!/bin/sh\nexec /usr/bin/sleep 2\n")
+    os.chmod(os.path.join(case_root, "bin", "bwrap"), 0o755)
+    os.mkfifo(os.path.join(case_root, "run", "overlayfs-workspace", "c1.yml"), 0o600)
+
+
+def rc_dup_chdir_setup(case_root, root, repo):
+    rc_setup(has_record=False)(case_root, root, repo)
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+    os.makedirs(directory, exist_ok=True)
+    attachments = [{"git": "a", "target": "/a", "folder": "fa"},
+                   {"git": "b", "target": "/b", "folder": "fb"}]
+    native = '{"options":[{"chdir":["/a"],"chdir":["/b"]}],"options":[{"chdir":["/a"],"chdir":["/b"]}]}'
+    text = ('{"name": "c1", "uid": %d, "unit": "overlayfs-workspace-c1.service", "attachments": %s, '
+            '"caches": [], "native": %s}\n' % (os.getuid(), json.dumps(attachments), native))
+    with open(os.path.join(directory, "c1.json"), "w", encoding="utf-8") as stream:
+        stream.write(text)
+
+
+def rc_runtime_blocked_setup(case_root, root, repo):
+    rc_setup(attachments=[], go_marker=False)(case_root, root, repo)
+    make_file(case_root, "run")
+
+
+def rc_state_blocked_setup(case_root, root, repo):
+    rc_setup(has_record=False, go_marker=False)(case_root, root, repo)
+    make_file(case_root, "state")
+
+
+RC_NATIVE = {"options": [{"ro-bind": ["/usr", "/usr"]}, {"chdir": ["/work"]}]}
+RC_ATTACHMENT = [{"git": "p", "target": "/work", "folder": "folder-1"}]
+RC_FOLDER_LS = json.dumps({"folders": [{
+    "id": "folder-1", "mount": "/mnt/upper",
+    "lease": {"pid": "@PEER_PID@", "live": True},
+    "repo": "/srv/canon/repo.git", "repo_mount": "/mnt/repo",
+    "git_store": {"source": "/srv/canon", "target": "/git-store"}}]})
+
+
+def rc_script():
+    return [
+        {"prefix": ["folder", "-op", "lease"],
+         "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+        {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+    ]
+
+
+def rc_control_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+             control_socket=os.path.join(root, "rc-control-socket.sock"))(case_root, root, repo)
+
+
+def rc_view(fid, mount, lease=None, repo=None, repo_mount=None, git_store=None):
+    view = {"id": fid, "mount": mount,
+            "lease": {"pid": "@PEER_PID@", "live": True} if lease is None else lease}
+    if repo is not None:
+        view["repo"] = repo
+    if repo_mount is not None:
+        view["repo_mount"] = repo_mount
+    if git_store is not None:
+        view["git_store"] = git_store
+    return view
+
+
+def rc_views_script(views, ls_stdout=None, unlease_stdout=""):
+    return [
+        {"prefix": ["folder", "-op", "lease"],
+         "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+        {"argv": ["folder", "-op", "ls", "-json"],
+         "stdout": json.dumps({"folders": views}) if ls_stdout is None else ls_stdout},
+        {"prefix": ["folder", "-op", "unlease"], "stdout": unlease_stdout},
+    ]
+
+
+RC_STORE = {"source": "/srv/canon", "target": "/git-store"}
+RC_CACHE = [{"cache": "k", "target": "/c"}]
+
+
+def rc_cache_socket(case_root, inode_delta=0):
+    path = os.path.join(case_root, "cache.sock")
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind(path)
+    sock.close()
+    st = os.stat(path)
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "caches")
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "k.json"), "w", encoding="utf-8") as stream:
+        json.dump({"name": "k", "socket": path, "inode": [st.st_dev, st.st_ino + inode_delta]}, stream)
+        stream.write("\n")
+
+
+def rc_cache_setup(inode_delta=0):
+    def setup(case_root, root, repo):
+        socket_path = os.path.join(case_root, "cache.sock")
+        rc_setup(native={"options": [{"proc": ["/proc"]}]}, attachments=[],
+                 caches=[{"cache": "k", "target": "/c", "socket": socket_path}])(case_root, root, repo)
+        rc_cache_socket(case_root, inode_delta)
+    return setup
 
 
 def logs_setup(units=(), records=(), log=None, log_name="c1", extra=None):
@@ -1214,6 +1571,270 @@ CASE_CONFIG = {
             records=[("c1", [rm_attachment()], None, None)]),
         "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow={"clean": True}))),
                    rm_release("folder-1", exit=2, error="busy", request="r2")]},
+    # `workspace run-container` cases (internal/engine/workspace_bridge.go).
+    "rc-empty": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-help": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-unknown-flag": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-flag-novalue": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-up-pid-zero": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-two-names": {"setup": rc_setup(has_record=False, go_marker=False)},
+    "rc-no-record": {"setup": rc_setup(has_record=False)},
+    "rc-other-uid": {
+        "setup": rc_setup(uid=os.getuid() + 1, native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-no-fifo": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, go_marker=False),
+        "script": rc_script()},
+    "rc-no-bwrap": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "env": {"PATH": "ROOT/tmp"},
+        "script": rc_script()},
+    "rc-simple": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-simple-exit": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, bwrap_exit=3),
+        "script": rc_script()},
+    "rc-bwrap-flag": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-bwrap-env": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "env": {"BWRAP_BIN": "ROOT/bin/bwrap"},
+        "script": rc_script()},
+    "rc-control-socket": {
+        "setup": rc_control_setup,
+        "env": {"BUILD_SNAPSHOTTER_CONTROL": "ROOT/other.sock"},
+        "script": rc_script()},
+    "rc-lease-renew": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, wait_marker=True),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 3}}),
+             "marker": {"at": 2, "path": "@CASE@/tmp/renewed"}},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ]},
+    "rc-lease-renew-fail": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, wait_marker=True),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"], "max_calls": 1,
+             "stdout": json.dumps({"lease": {"idle_seconds": 3}})},
+            {"prefix": ["folder", "-op", "lease"], "stdout": "",
+             "marker": {"at": 1, "path": "@CASE@/tmp/renewed"}},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ]},
+    "rc-lease-refused": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [{"prefix": ["folder", "-op", "lease"], "exit": 2, "stdout": "denied\n"}]},
+    "rc-lease-bad-json": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [{"prefix": ["folder", "-op", "lease"],
+                    "stdout": json.dumps({"lease": {"idle_seconds": "x"}})}]},
+    "rc-lease-unlease-fail": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "drop": True},
+        ]},
+    "rc-overlay-only": {
+        "setup": rc_setup(native={"options": [{"proc": ["/proc"]}]},
+                          attachments=[{"kind": "overlay", "git": "o", "target": "/o", "folder": "folder-1"}]),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/o")])},
+    "rc-git-beside-overlay": {
+        "setup": rc_setup(native={"options": [{"proc": ["/proc"]}]},
+                          attachments=[{"kind": "git", "git": "g", "target": "/a", "folder": "folder-1"},
+                                       {"kind": "overlay", "git": "o", "target": "/o", "folder": "folder-2"}]),
+        "script": rc_views_script([
+            rc_view("folder-1", "/mnt/g", repo="/srv/store/root", repo_mount="/srv/store", git_store=RC_STORE),
+            rc_view("folder-2", "/mnt/o")])},
+    "rc-multi-git": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/b"]}]},
+                          attachments=[{"git": "g1", "target": "/a", "folder": "folder-1"},
+                                       {"git": "g2", "target": "/b", "folder": "folder-2"}]),
+        "script": rc_views_script([
+            rc_view("folder-1", "/mnt/g1", repo="/srv/canon/r1.git", repo_mount="/mnt/r1", git_store=RC_STORE),
+            rc_view("folder-2", "/mnt/g2", repo="/srv/canon/r2.git", repo_mount="/mnt/r2", git_store=RC_STORE)])},
+    "rc-worktree-none": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/elsewhere"]}]},
+                          attachments=[{"git": "g1", "target": "/a", "folder": "folder-1"},
+                                       {"git": "g2", "target": "/b", "folder": "folder-2"}]),
+        "script": rc_views_script([
+            rc_view("folder-1", "/mnt/g1", repo="/srv/canon/r1.git", repo_mount="/mnt/r1", git_store=RC_STORE),
+            rc_view("folder-2", "/mnt/g2", repo="/srv/canon/r2.git", repo_mount="/mnt/r2", git_store=RC_STORE)])},
+    "rc-no-mount": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "")])},
+    "rc-unleased": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/upper", lease={"pid": 1, "live": False})])},
+    "rc-no-repo-mount": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/upper", repo="/srv/canon/repo.git",
+                                           repo_mount="", git_store=RC_STORE)])},
+    "rc-overlap": {
+        "setup": rc_setup(native={"options": [{"chdir": ["/work"]}]}, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([rc_view("folder-1", "/mnt/upper", repo="/work/sub",
+                                           repo_mount="/mnt/repo", git_store=RC_STORE)])},
+    "rc-cache-bind": {
+        "setup": rc_cache_setup(),
+        "script": rc_views_script([])},
+    "rc-cache-missing": {
+        "setup": rc_setup(native={"options": [{"proc": ["/proc"]}]}, attachments=[], caches=RC_CACHE),
+        "script": rc_views_script([])},
+    "rc-cache-changed": {
+        "setup": rc_cache_setup(inode_delta=1),
+        "script": rc_views_script([])},
+    "rc-ls-bad-json": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout="{")},
+    "rc-ls-non-json": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout="[]")},
+    "rc-native-number": {
+        "setup": rc_setup(native={
+            "options": [{"chdir": ["/work"]}],
+            "numbers": [1, 2.5, 0.1, -0.0, 9007199254740993, 1e21, 1e-7, 1e-6, 1.5e-7, 1e-9, 1e-10,
+                        1e20, 123456789012345678901234567890]}),
+        "script": rc_script()},
+    "rc-native-not-object": {
+        "setup": rc_setup(native=[1, 2], attachments=[]),
+        "script": rc_views_script([])},
+    "rc-options-not-array": {
+        "setup": rc_setup(native={"options": {"bind": ["/bad", "/bad"]}, "command": ["/bin/true"]},
+                          attachments=RC_ATTACHMENT),
+        "script": rc_script()},
+    "rc-no-native": {
+        "setup": rc_setup(attachments=[], caches=None),
+        "script": rc_views_script([])},
+    "rc-view-folders-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": "x"}))},
+    "rc-view-item-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [1]}))},
+    "rc-view-mount-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": 1, "lease": {"pid": 1, "live": True}}]}))},
+    "rc-view-lease-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": "/m", "lease": "x"}]}))},
+    "rc-view-pid-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": "/m", "lease": {"pid": "x", "live": True}}]}))},
+    "rc-view-store-type": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
+            {"id": "folder-1", "mount": "/m", "lease": {"pid": 1, "live": True}, "git_store": "x"}]}))},
+    "rc-sigterm": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          sleep_seconds="2", start_marker=True),
+        "script": rc_script(),
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/started"}},
+    "rc-sighup": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          sleep_seconds="2", start_marker=True),
+        "script": rc_script(),
+        "signal": {"sig": signal.SIGHUP, "after": "@CASE@/tmp/started"}},
+    "rc-sigint": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          sleep_seconds="0.5", start_marker=True),
+        "script": rc_script(),
+        "signal": {"sig": signal.SIGINT, "after": "@CASE@/tmp/started"}},
+    "rc-child-signaled": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, signal_self=True),
+        "script": rc_script()},
+    "rc-ready-fail": {
+        "setup": rc_ready_fail_setup,
+        "script": rc_script()},
+    "rc-yml-write-fail": {
+        "setup": rc_yml_fail_setup,
+        "script": rc_script()},
+    "rc-cancel-handshake": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, go_fifo=True),
+        "script": [],
+        "signal": {"sig": signal.SIGINT,
+                   "after_fifo": "@CASE@/run/overlayfs-workspace/c1.go"}},
+    "rc-cancel-sigterm": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, go_fifo=True),
+        "script": [],
+        "signal": {"sig": signal.SIGTERM,
+                   "after_fifo": "@CASE@/run/overlayfs-workspace/c1.go"}},
+    "rc-cancel-lease": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}}),
+             "gate": {"marker": "@CASE@/tmp/lease-seen", "wait_for": "@CASE@/tmp/lease-go"}},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/lease-seen",
+                   "then_touch": "@CASE@/tmp/lease-go"}},
+    "rc-cancel-ls": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS,
+             "gate": {"marker": "@CASE@/tmp/ls-seen", "wait_for": "@CASE@/tmp/ls-go"}},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGINT, "after": "@CASE@/tmp/ls-seen",
+                   "then_touch": "@CASE@/tmp/ls-go"}},
+    "rc-record-invalid": {
+        "setup": rc_record_invalid_setup,
+        "script": []},
+    "rc-up-gone": {
+        "setup": rc_setup(attachments=[], go_marker=True),
+        "script": []},
+    "rc-handshake-blocked": {
+        "setup": rc_runtime_blocked_setup,
+        "script": []},
+    "rc-state-blocked": {
+        "setup": rc_state_blocked_setup,
+        "script": []},
+    "rc-home-missing": {
+        "setup": rc_setup(has_record=False, go_marker=False),
+        "env": {"XDG_STATE_HOME": None, "HOME": None},
+        "script": []},
+    "rc-renew-after-sigterm": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          trap_sleep_seconds="1.3", start_marker=True),
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 1.5}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/started"}},
+    "rc-sigterm-before-spawn": {
+        "setup": rc_yml_fifo_setup,
+        "script": [
+            {"prefix": ["folder", "-op", "lease"],
+             "stdout": json.dumps({"lease": {"idle_seconds": 0}})},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": RC_FOLDER_LS,
+             "marker": {"at": 1, "path": "@CASE@/tmp/ls-replied"}},
+            {"prefix": ["folder", "-op", "unlease"], "stdout": ""},
+        ],
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/ls-replied",
+                   "delay": 0.4,
+                   "then_read_fifo": "@CASE@/run/overlayfs-workspace/c1.yml"}},
+    "rc-dup-chdir-keys": {
+        "setup": rc_dup_chdir_setup,
+        "script": rc_views_script([
+            rc_view("fa", "/mnt/ua", repo="/repo/a.git", repo_mount="/mnt/fa", git_store=RC_STORE),
+            rc_view("fb", "/mnt/ub", repo="/repo/b.git", repo_mount="/mnt/fb", git_store=RC_STORE)])},
+    "rc-ls-case-insensitive": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script(
+            None, ls_stdout=RC_FOLDER_LS.replace('"id"', '"ID"').replace('"mount"', '"Mount"'))},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -1348,6 +1969,7 @@ def normalize(text, root=None, case_root=None):
     text = re.sub(r"time=[^ ]+", "time=TIME", text)
     text = re.sub(r"(?:request|invocation)=[0-9a-f]+", lambda m: m.group(0).split("=")[0] + "=ID", text)
     text = re.sub(r"pid=[0-9]+", "pid=PID", text)
+    text = re.sub(r"-pid [0-9]+", "-pid PID", text)
     return re.sub(r"\(default [0-9]+\)", "(default PID)", text)
 
 
@@ -1369,10 +1991,14 @@ def write_all(fd, data):
         data = data[written:]
 
 
-def handle_request(listener, root, case_root, script):
+def handle_request(listener, root, case_root, script, counters=None):
+    if counters is None:
+        counters = {}
     conn, _ = listener.accept()
     try:
         line, ancillary, _, _ = conn.recvmsg(1 << 20, socket.CMSG_SPACE(16 * 4))
+        peer = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid = struct.unpack("3i", peer)[0]
         while line and not line.endswith(b"\n"):
             more = conn.recv(1 << 20)
             if not more:
@@ -1402,15 +2028,48 @@ def handle_request(listener, root, case_root, script):
             data = data.replace(root.encode(), b"ROOT")
             payloads.append(base64.b64encode(data).decode())
         rule = {}
-        for candidate in script:
+        rule_index = None
+        for index, candidate in enumerate(script):
+            matches = False
             if "argv" in candidate and candidate["argv"] == argv:
-                rule = candidate
-                break
+                matches = True
             if "prefix" in candidate and argv[:len(candidate["prefix"])] == candidate["prefix"]:
-                rule = candidate
-                break
+                matches = True
+            if not matches:
+                continue
+            limit = candidate.get("max_calls")
+            if limit is not None and counters.get(index, 0) >= limit:
+                continue
+            rule = candidate
+            rule_index = index
+            break
+        if rule_index is not None:
+            counters[rule_index] = counters.get(rule_index, 0) + 1
+        if rule.get("drop"):
+            # The daemon closes without an exit status (the unlease transport
+            # failure case).
+            for fd in fds:
+                os.close(fd)
+            return {"line": line, "payloads": payloads, "fds": len(fds)}
+        gate = rule.get("gate")
+        if gate:
+            # Hold the reply: touch the marker the signal sender waits for,
+            # then wait until it has signalled the client (and touched
+            # wait_for) before answering.
+            gate_marker = gate["marker"].replace("@CASE@", case_root or root)
+            with open(gate_marker, "w", encoding="utf-8") as stream:
+                stream.write("seen\n")
+            wait_path = gate["wait_for"].replace("@CASE@", case_root or root)
+            for _ in range(1000):
+                if os.path.exists(wait_path):
+                    break
+                time.sleep(0.005)
         output = rule.get("stdout", "")
         if output:
+            # The bridge checks the folder lease's pid against its own pid; the
+            # recorder answers a request sent by that same process, so the
+            # caller's pid from SO_PEERCRED is the pid the reply must carry.
+            output = output.replace('"@PEER_PID@"', str(peer_pid))
             write_all(fds[1], output.encode())
         reply = {"exit": rule.get("exit", 0)}
         if rule.get("error"):
@@ -1423,8 +2082,13 @@ def handle_request(listener, root, case_root, script):
             os.close(fd)
         try:
             conn.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode())
-        except BrokenPipeError:
+        except OSError:
             pass
+        marker = rule.get("marker")
+        if marker and counters.get(rule_index) == marker.get("at", 1):
+            marker_path = marker["path"].replace("@CASE@", case_root or root)
+            with open(marker_path, "w", encoding="utf-8") as stream:
+                stream.write("renewed\n")
         return {"line": line, "payloads": payloads, "fds": len(fds)}
     finally:
         conn.close()
@@ -1500,8 +2164,9 @@ def run_case(program, cpp, name, args, root, repo, env):
     down_case = name == "down" or name.startswith("down-")
     rm_case = name.startswith("rm-")
     logs_case = name.startswith("logs-")
+    rc_case = name.startswith("rc-")
     local_case = (name.startswith("git-") or name.startswith("overlay-") or
-                  logs_case or rm_case or ps_case or down_case or agent_case)
+                  logs_case or rm_case or ps_case or down_case or agent_case or rc_case)
     systemctl_case = logs_case or rm_case or ps_case or down_case
     config = CASE_CONFIG.get(name, {})
     case_root = os.path.join(root, "cases", name)
@@ -1514,7 +2179,7 @@ def run_case(program, cpp, name, args, root, repo, env):
         execution_env.update({"TMPDIR": os.path.join(case_root, "tmp"),
                               "XDG_STATE_HOME": os.path.join(case_root, "state"),
                               "XDG_RUNTIME_DIR": os.path.join(case_root, "run")})
-    if systemctl_case:
+    if systemctl_case or rc_case:
         execution_env["PATH"] = os.path.join(case_root, "bin") + os.pathsep + execution_env["PATH"]
     for key, value in config.get("env", {}).items():
         if value is None:
@@ -1528,7 +2193,8 @@ def run_case(program, cpp, name, args, root, repo, env):
             os.unlink(os.path.join(repo, ".git", "overlayfs-pipeline-folder-head"))
         except FileNotFoundError:
             pass
-    resolved_args = [item.replace("ROOT", case_root) for item in args] if local_case else args
+    resolved_args = [item.replace("ROOT", case_root).replace("@HARNESS_PID@", str(os.getpid()))
+                     for item in args] if local_case else args
     with open(os.path.join(root, "project.yml"), "wb") as project:
         project.write(b"project: alpha\n")
     command = [program]
@@ -1545,9 +2211,11 @@ def run_case(program, cpp, name, args, root, repo, env):
         if project:
             script.insert(0, {"prefix": ["project"], "stdout": project_reply})
 
+        counters = {}
+
         def receive():
             while True:
-                got = handle_request(listener, root, case_root if local_case else None, script)
+                got = handle_request(listener, root, case_root if local_case else None, script, counters)
                 if got is None:
                     break
                 received.append(got)
@@ -1557,7 +2225,7 @@ def run_case(program, cpp, name, args, root, repo, env):
         if agent_case:
             def receive_agent():
                 while True:
-                    got = handle_request(agent_listener, root, case_root, script)
+                    got = handle_request(agent_listener, root, case_root, script, counters)
                     if got is None:
                         break
                     agent_received.append(got)
@@ -1573,7 +2241,65 @@ def run_case(program, cpp, name, args, root, repo, env):
         elif name.startswith("folder-"):
             cwd = repo
         process = subprocess.Popen(command, cwd=cwd, env=execution_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        signal_thread = None
+        signal_rule = config.get("signal")
+        if signal_rule:
+            def send_signal():
+                file_trigger = "after" in signal_rule
+                key = "after" if file_trigger else "after_fifo"
+                trigger = signal_rule[key].replace("@CASE@", case_root)
+                for _ in range(1200):
+                    if process.poll() is not None:
+                        return
+                    ready = False
+                    opened = -1
+                    if file_trigger:
+                        ready = os.path.exists(trigger)
+                    else:
+                        try:
+                            opened = os.open(trigger, os.O_WRONLY | os.O_NONBLOCK)
+                            ready = True
+                        except OSError:
+                            ready = False
+                    if ready:
+                        delay = signal_rule.get("delay")
+                        if delay:
+                            time.sleep(delay)
+                        try:
+                            os.kill(process.pid, signal_rule["sig"])
+                        except ProcessLookupError:
+                            pass
+                        if opened >= 0:
+                            os.close(opened)
+                        if signal_rule.get("then_touch"):
+                            touch_path = signal_rule["then_touch"].replace("@CASE@", case_root)
+                            with open(touch_path, "w", encoding="utf-8") as stream:
+                                stream.write("go\n")
+                        if signal_rule.get("then_read_fifo"):
+                            # Open the receiving end of the fifo the bridge is
+                            # blocked writing, so the interrupted open can retry.
+                            fifo_path = signal_rule["then_read_fifo"].replace("@CASE@", case_root)
+                            time.sleep(0.2)
+                            try:
+                                fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+                            except OSError:
+                                fd = -1
+                            if fd >= 0:
+                                time.sleep(0.3)
+                                try:
+                                    os.read(fd, 1 << 16)
+                                except BlockingIOError:
+                                    pass
+                                os.close(fd)
+                        return
+                    time.sleep(0.005)
+                if process.poll() is None:
+                    os.kill(process.pid, signal.SIGKILL)
+            signal_thread = threading.Thread(target=send_signal)
+            signal_thread.start()
         stdout, stderr = process.communicate()
+        if signal_thread is not None:
+            signal_thread.join()
         if receiver.is_alive():
             wake = socket.socket(socket.AF_UNIX)
             wake.connect(path)
@@ -1622,6 +2348,21 @@ def run_case(program, cpp, name, args, root, repo, env):
                 with open(call_log, "rb") as stream:
                     text = stream.read().decode("utf-8", errors="surrogateescape")
             observed["systemctl"] = normalize(text, root, case_root)
+        if rc_case:
+            bwrap_log = os.path.join(case_root, "bin", "bwrap.log")
+            if os.path.exists(bwrap_log):
+                with open(bwrap_log, "rb") as stream:
+                    observed["bwrap"] = normalize(
+                        stream.read().decode("utf-8", errors="surrogateescape"), root, case_root)
+            else:
+                observed["bwrap"] = None
+            ready_path = os.path.join(case_root, "run", "overlayfs-workspace", "c1.ready")
+            if os.path.isfile(ready_path):
+                with open(ready_path, "rb") as stream:
+                    ready_text = stream.read().decode("utf-8", errors="surrogateescape")
+                observed["ready"] = normalize(ready_text.replace(str(process.pid), "PID"), root, case_root)
+            else:
+                observed["ready"] = None
         return observed
     finally:
         listener.close()

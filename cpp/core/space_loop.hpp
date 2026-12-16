@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -63,10 +64,19 @@ struct SpaceLoopInputs {
     std::string delegation_error;
     /// <state>/folders: startSpaceLoop books every record there that loads.
     std::string folder_state_dir;
-    /// cfg.defaultReservation (default 1 GiB).
+    /// cfg.defaultReservation(): 0 means Go's 1 GiB floor.
     uint64_t default_reserve = 0;
-    /// folderCap(project): the project's upper cap; absent: Go's nil hook.
-    std::function<uint64_t(std::string_view project)> folder_cap;
+    /// l.folderCap: a folder's booking, its project's upper cap (folderCaps).
+    std::function<uint64_t(const std::string &project)> folder_cap;
+    /// l.warm: a project's warm tree size, 0 when unknown.
+    std::function<uint64_t(std::string_view kind, const std::string &project)> warm;
+    /// l.consumers: largest consumers of a filesystem, for refusals.
+    std::function<std::string(const FsView &view, bool by_inodes)> consumers;
+    /// l.steps (startSpaceLoop spaceloop.go:1057): space_steps(cfg), the
+    /// reclaim steps the loop runs in order when a sample is short.
+    std::vector<ReclaimStep> steps;
+    /// l.logger's record sink for the reclaim records (nil: silence).
+    SpaceLogSink log;
 };
 
 /// What one iteration did with the ledger.
@@ -80,12 +90,14 @@ struct SpaceLoopOnce {
 
 /// The ledger's memory between iterations (Go's spaceLedger): the live jobs
 /// (every folder record booked at start), the queue (always empty here), and
-/// the two flags of the view that no sample sets (an episode never runs).
+/// the reclaim episode's counters and result.
 struct SpaceLoopState {
     SpaceLedgerState ledger;
     std::string delegation = "ok";
     bool running = false;  // Go's l.running
     uint64_t episodes = 0; // Go's l.episodes
+    uint64_t episode_starts = 0; // Go's l.episodeStarts
+    uint64_t exhausted_seq = 0;  // Go's l.exhaustedSeq
 };
 
 /// startSpaceLoop's ledger before its first sample: the delegation sentence,
@@ -113,11 +125,14 @@ std::expected<SpaceLoopOnce, IoError> space_loop_once(SpaceLoopState &state, con
 /// The ticker loop (spaceLedger.loop's ticker arm; spaceloop.go:705-719): wait
 /// one kSpaceSampleInterval, run space_loop_once, repeat until STOP is set.
 /// Go's select also takes ctx.Done() and l.trigger; the stop here is the
-/// former (the daemon shutting down), and there is no kick. A failed publish
-/// is logged, as Go's publish logs its write failure, and the loop goes on.
-/// STATE and INPUTS are the caller's and outlive the loop; only the loop's
-/// thread touches STATE once start() returns, so the caller must not use it
-/// until stop() has joined.
+/// former (the daemon shutting down), and there is no kick. A short sample
+/// starts the reclaim episode in its own thread as Go's `go l.episode(ctx)`
+/// does, so the samples and the view publication go on during an episode;
+/// SpaceLedger::episode's running flag keeps two episodes from overlapping.
+/// A failed publish is logged, as Go's publish logs its write failure, and
+/// the loop goes on. STATE and INPUTS are the caller's and outlive the loop;
+/// only the loop's threads touch STATE once start() returns, so the caller
+/// must not use it until stop() has joined them.
 class SpaceLoopRunner {
   public:
     SpaceLoopRunner(SpaceLoopState state, SpaceLoopInputs inputs, Sampler sampler, std::string state_path);
@@ -127,34 +142,45 @@ class SpaceLoopRunner {
 
     /// Starts the thread; the first iteration runs one interval later.
     void start();
-    /// Asks the thread to return and joins it. An iteration in flight finishes.
+    /// Asks the threads to return and joins them: the sampler after its
+    /// iteration, the reclaim episode after its step sees context canceled.
     void stop();
     /// syncFolders (spaceloop.go): reconcile every created folder booking with
     /// the records after a daemon folder pass, including an empty record set.
     void sync_folders();
     std::size_t live_jobs() const;
 
-    /// Go's spaceLedger.admit / folderCreated / dropFolder, serialized against
-    /// the loop's sampling and publishing.
-    std::expected<SpaceJob, IoError> admit(std::string_view kind, std::string_view project,
-                                           std::string_view key);
-    void folder_created(uint64_t id, bool ok);
-    void drop_folder(std::string_view id);
+    /// The request path's ledger operations (daemon.go runRequest):
+    /// admissionKind's admit (spaceloop.go:436), the create's lifetime end
+    /// folderCreated (spaceloop.go:500) and the admission kick (spaceloop.go:
+    /// 413) that wakes the loop at once.
+    std::expected<SpaceJob, std::string> admit(const CancelContext *ctx, const std::string &kind,
+                                               const std::string &project, const std::string &key);
+    void folder_created(const SpaceJob &job, bool ok);
+    void drop_folder(const std::string &id);
+    void kick();
+    SpaceLedgerSnapshot snapshot() const;
 
   private:
     void run();
+    void sync_counters_locked();
 
     SpaceLoopState state_;
     SpaceLoopInputs inputs_;
     Sampler sampler_;
     std::string state_path_;
-    std::shared_ptr<SpaceAdmissionLedger> admission_;
-    mutable std::mutex ledger_mu_;
     mutable std::mutex mu_;
     std::condition_variable wake_;
     bool stopping_ = false;
     bool started_ = false;
+    std::atomic<bool> stop_requested_{false};
+    std::unique_ptr<SpaceLedger> runtime_;
     std::thread thread_;
+    /// The reclaim episode's thread (Go's `go l.episode(ctx)`). episode_active_
+    /// mirrors l.running at the spawn site so a short tick during an episode
+    /// does not stack threads, as Go's second goroutine would return at once.
+    std::atomic<bool> episode_active_{false};
+    std::thread episode_thread_;
 };
 
 } // namespace ws
