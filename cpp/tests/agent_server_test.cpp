@@ -981,6 +981,24 @@ TEST(AgentServer, UnreadSlotHeldThroughPackDeliveryMatchesGo) {
     EXPECT_EQ(cpp_first_norm, go_first_norm) << "first request's delivery reply";
 }
 
+bool fd_accepted_by(pid_t daemon_pid, int fd) {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        return false;
+    }
+    const std::string needle = "socket:[" + std::to_string(st.st_ino) + "]";
+    std::error_code ec;
+    const std::string dir = "/proc/" + std::to_string(daemon_pid) + "/fd";
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        char target[256]{};
+        const ssize_t n = ::readlink(entry.path().c_str(), target, sizeof target - 1);
+        if (n > 0 && std::string(target, static_cast<std::size_t>(n)) == needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TEST(AgentServer, SweepDeadRequestViewsMatchesGo) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
@@ -1048,7 +1066,78 @@ TEST(AgentServer, DaemonConfigAdmissionCapsMatchGo) {
 
     Daemon go{dir("go"), workspaced, scripts};
     Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
-    ASSERT_FALSE(prepare_\n"
+    ASSERT_FALSE(prepare_side(go.root, workspaced, scripts).empty());
+    ASSERT_FALSE(prepare_side(cpp.root, workspaced, scripts).empty());
+    const int64_t caps[3] = {4, 2, 3};
+    for (const Daemon *daemon : {&go, &cpp}) {
+        const std::string config_path = daemon->root + "/config.json";
+        auto parsed = ws::json::parse(ws::test::read_file(config_path));
+        ASSERT_TRUE(parsed && parsed->is_object());
+        auto fields = parsed->object();
+        for (auto &field : fields) {
+            if (field.first == "max_clients") field.second = Value::integer(caps[0]);
+            if (field.first == "max_clients_per_uid") field.second = Value::integer(caps[1]);
+            if (field.first == "read_only_clients") field.second = Value::integer(caps[2]);
+        }
+        write_file(config_path, Value::object(std::move(fields)).dump() + "\n");
+    }
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+
+    std::string go_reply;
+    std::string cpp_reply;
+    for (Daemon *daemon : {&go, &cpp}) {
+        // Two connections whose requests are not read fill
+        // max_clients_per_uid=2; the third is refused at accept.
+        const int hold1 = open_agent_connection(daemon->control_sock());
+        const int hold2 = open_agent_connection(daemon->control_sock());
+        ASSERT_GE(hold1, 0);
+        ASSERT_GE(hold2, 0);
+        ASSERT_TRUE(wait_until([&] { return fd_accepted_by(daemon->pid, hold1) && fd_accepted_by(daemon->pid, hold2); },
+                               5000ms));
+        const int third = open_agent_connection(daemon->control_sock());
+        ASSERT_GE(third, 0);
+        const std::string reply = read_reply_line(third);
+        ::close(third);
+        ::close(hold1);
+        ::close(hold2);
+        if (daemon == &go) {
+            go_reply = reply;
+        } else {
+            cpp_reply = reply;
+        }
+    }
+    const std::string go_norm = normalize_output(go_reply, go.root);
+    const std::string cpp_norm = normalize_output(cpp_reply, cpp.root);
+    EXPECT_EQ(cpp_norm, go_norm) << "third control connection under max_clients_per_uid=2";
+    EXPECT_NE(go_norm.find("max_clients_per_uid=2"), std::string::npos) << go_norm;
+}
+
+TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+
+    const std::string scripts = make_dir(dir("scripts"));
+    ASSERT_FALSE(scripts.empty());
+    write_file(scripts + "/systemd-run",
+               "#!/bin/bash\n"
+               "args=(\"$@\")\n"
+               "for ((i=0; i<${#args[@]}; i++)); do\n"
                "  if [ \"${args[$i]}\" = \"folder-job\" ]; then\n"
                "    exec \"${args[@]:$((i-1))}\"\n"
                "  fi\n"
