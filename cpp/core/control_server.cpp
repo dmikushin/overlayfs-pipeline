@@ -1998,9 +1998,9 @@ class AgentChannels {
 
 public:
     AgentChannels(const ServerOptions &options, const commands::EngineConfig &config, Admission &admission,
-                  RequestAudit *sink, SnapshotReaper *reaper)
+                  RequestAudit *sink, SnapshotReaper *reaper, FolderPass *folder_pass = nullptr)
         : options_(options), config_(config), layout_{config.root, config.state, config.projects, config.control},
-          admission_(admission), sink_(sink), reaper_(reaper) {}
+          admission_(admission), sink_(sink), reaper_(reaper), folder_pass_(folder_pass) {}
 
     AgentChannels(const AgentChannels &) = delete;
     AgentChannels &operator=(const AgentChannels &) = delete;
@@ -2694,7 +2694,11 @@ private:
                 }
             }
         }
-        // Go's kickFolderPass for a waiting shadow has no C++ folder pass yet.
+        // Go deliveredToWaiting (folder_agent.go:1150-1152): the delivered
+        // marker moved the folder's stamp, so the pass retries the shadow.
+        if (folder.git && folder.git->waiting && folder_pass_ != nullptr) {
+            folder_pass_->kick();
+        }
     }
 
     bool translate(const std::string &id, const FolderRecord &folder, const std::string &request_id,
@@ -3118,6 +3122,7 @@ private:
     Admission &admission_;
     RequestAudit *sink_;
     SnapshotReaper *reaper_;
+    FolderPass *folder_pass_;
     std::mutex mu_;
     bool closing_ = false;
     std::mutex sync_mu_;
@@ -3986,15 +3991,6 @@ int serve(const ServerOptions &options) {
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
                     space_loop = commands::start_space_loop(*serving_config, cgroups);
-                    if (serving_config && !agent_channels_started) {
-                        agent_channels_started = true;
-                        auto channels = std::make_shared<AgentChannels>(options, *serving_config, admission, sink,
-                                                                        reaper.get());
-                        channels->sync();
-                        channels->start_periodic();
-                        std::lock_guard lock(agent_channels_mu);
-                        agent_channels = std::move(channels);
-                    }
                     folder_pass = std::make_unique<FolderPass>(options.stub_path, options.config_path, serving_config->state,
                         [&daemon_invocation](const std::string &message, const std::string &error, const std::string &output) {
                             std::vector<std::pair<std::string, std::string>> fields{
@@ -4004,6 +4000,15 @@ int serve(const ServerOptions &options) {
                             std::fputs(slog_text_line(message, fields, "WARN").c_str(), stderr);
                         },
                         [&space_loop] { space_loop->sync_folders(); });
+                    if (serving_config && !agent_channels_started) {
+                        agent_channels_started = true;
+                        auto channels = std::make_shared<AgentChannels>(options, *serving_config, admission, sink,
+                                                                        reaper.get(), folder_pass.get());
+                        channels->sync();
+                        channels->start_periodic();
+                        std::lock_guard lock(agent_channels_mu);
+                        agent_channels = std::move(channels);
+                    }
                     folder_pass->start();
                     start_gate.open();
                     const std::string listening_line = ws::slog_text_line(
