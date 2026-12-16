@@ -58,8 +58,10 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
              << "\",\"view\":\"" << dir("view") << "\",\"projects\":\"" << dir("projects")
              << "\",\"socket\":\"" << dir("socket") << "\",\"control\":\"" << dir("control.sock")
              << "\",\"log_file\":\"" << dir("audit.jsonl")
-             << "\",\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\"}\n";
+             << "\",\"log_max_bytes\":4096,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\",\"project_paths\":[\"/source\"]}\n";
     }
+    EXPECT_EQ(::mkdir(dir("projects").c_str(), 0700), 0);
+    std::ofstream(dir("projects/p.json")) << "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n";
     if (std::find(command.begin(), command.end(), "leased") != command.end() ||
         std::find(command.begin(), command.end(), "foreign") != command.end()) {
         ws::FolderRecord record;

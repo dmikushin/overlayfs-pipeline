@@ -4260,9 +4260,18 @@ int request_main(int argc, char **argv) {
                 const auto project = folder.values.find("project");
                 if (project == folder.values.end() || project->second.empty() || id == folder.values.end() || id->second.empty()) {
                     code = command_usage_error("folder", "folder -op create needs -project and -id");
-                } else if (!folder_id_ok(id->second)) {
-                    code = command_usage_error("folder", "folder id \"" + id->second + "\" must match ^[a-z0-9][a-z0-9-]{0,47}$");
                 } else {
+                    // folderCreate loads the project before it chooses or validates
+                    // the folder id, so a broken project wins over a bad id.
+                    auto loaded = ws::load_project(project_config_of(*cfg), project->second);
+                    if (!loaded) {
+                        code = fail_with(loaded.error().text);
+                    } else if (loaded->file.path.empty()) {
+                        code = command_usage_error("folder", "project " + project->second +
+                                                             " declares no path: a folder stands on its source snapshots");
+                    } else if (!folder_id_ok(id->second)) {
+                        code = command_usage_error("folder", "folder id \"" + id->second + "\" must match ^[a-z0-9][a-z0-9-]{0,47}$");
+                    } else {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     struct stat info {};
                     if (::stat(folder_record_file(layout, id->second).c_str(), &info) == 0) {
@@ -4271,6 +4280,7 @@ int request_main(int argc, char **argv) {
                         code = fail_with("folder: stat " + folder_record_file(layout, id->second) + ": " + std::strerror(errno));
                     } else {
                         code = fail_with("folder create not implemented");
+                    }
                     }
                 }
             } else if (op->second == "lease") {
