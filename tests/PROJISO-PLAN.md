@@ -258,3 +258,36 @@ minimal-root payloads that reach each new refusal (symlinked expose,
 non-directory bind target, unwritable remount, missing layer, missing fork
 binary, two fork mounts) and compare Go's and C++'s exit code and single slog
 line exactly, as the existing table at `mount_worker_test.cpp:140-172` does.
+
+## Status after `projiso3`
+
+Landed:
+
+- item 1 (`e251037`): `Config.isolation` claims reading and project payload
+  composition in `cpp/core/commands.cpp` (`run_isolation_json_impl`), 12
+  Go-recorded Config rows in `cpp/tests/goldens/isolation_go.json`.
+- item 2 (`da1a180`): `apply_minimal_root` in `cpp/core/mount_worker.cpp`
+  builds Go's minimal root (`pivot()` layout, sources, binds, resolver,
+  devpts/proc symlinks, worker-binary bind, `pivot_root`, old-root detach,
+  read-only root); 2 Go-recorded layout rows with 55 lines.
+- this item (`projiso3`): post-pivot re-exec in `cpp/core/mount_worker.cpp` and
+  `cpp/control_main.cpp`: `run_project_build` starts `build-exec-gate` in the
+  build's user/mount namespace on a gate pipe and execs `nsenter` into the
+  child's mount namespace; `mount_worker_wait` (`mount-worker-wait`) writes the
+  gate byte, forwards termination signals, reaps the build and kills the rest
+  of the PID namespace. Layout rows extended with the `mount-ns same` line
+  (57 lines total); 7 Go-recorded `wait` refusal rows.
+
+Remaining:
+
+- item 7: fork layers and the post-pivot fork helper (`forkmount.go:113-200`,
+  `main.go:978-1013`): deferred `openForkFiles`, `ForkDevice`/`ForkLayers`/
+  `ForkBinary` binds and detach, `fork-mount-helper` dispatch, `MS_SHARED`/
+  `MS_PRIVATE` and FUSE statfs check with its Go-refusal tests.
+- item 8: differential table of the remaining Go error texts (pivot/open/bind/
+  nsenter/gate/helper rows in `MountWorker.IsolationStepErrorsMatchGo`).
+- last: remove the R23 `cmd_run` refusal (`commands.cpp:3912-3914`), let
+  `run` pass a project isolation payload through the mount-worker path, replace
+  `RunGoParity.RefusesProjectBuildIsolationUntilProjectPathSlice` with a
+  Go-vs-C++ project build test, and port `restore-runtime` as R23 notes.
+  `cmd_run` still refuses every non-empty `OVERLAY_LAND_PROJECT`.

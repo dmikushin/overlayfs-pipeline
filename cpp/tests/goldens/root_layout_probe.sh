@@ -15,3 +15,8 @@ for p in / /tmp /run /dev /dev/shm /dev/pts /dev/ptmx /dev/fd /dev/stdin /dev/st
         printf '%s\tmissing\n' "$p"
     fi
 done
+if cmp -s /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null; then
+    printf 'mount-ns\tsame\n'
+else
+    printf 'mount-ns\tdifferent\n'
+fi

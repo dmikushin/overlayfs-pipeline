@@ -856,7 +856,8 @@
       "/lib32\tmissing",
       "/dev/shm/isolation-golden/layout/view\tdir\t755\ttmpfs",
       "/dev/shm/isolation-golden/layout/source\tdir\t755\ttmpfs",
-      "/dev/shm/isolation-golden/layout/repo\tdir\t755\ttmpfs"
+      "/dev/shm/isolation-golden/layout/repo\tdir\t755\ttmpfs",
+      "mount-ns\tsame"
     ]
   },
   {
@@ -905,7 +906,90 @@
       "/lib64\tlink\tusr/lib",
       "/lib32\tmissing",
       "/dev/shm/isolation-golden/layout/view\tdir\t755\ttmpfs",
-      "/run/systemd/resolve\tdir\t755\ttmpfs"
+      "/run/systemd/resolve\tdir\t755\ttmpfs",
+      "mount-ns\tsame"
     ]
+  },
+  {
+    "name": "wait-usage-none",
+    "validation": "",
+    "wait": {
+      "args": [],
+      "exit": 2,
+      "error": " level=ERROR msg=\"mount-worker-wait CHILD GATE-FD\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-usage-one",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"mount-worker-wait CHILD GATE-FD\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-usage-three",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1",
+        "2",
+        "3"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"mount-worker-wait CHILD GATE-FD\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-atoi-child",
+    "validation": "",
+    "wait": {
+      "args": [
+        "abc",
+        "5"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"strconv.Atoi: parsing \\\"abc\\\": invalid syntax\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-atoi-gate",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1",
+        "abc"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"strconv.Atoi: parsing \\\"abc\\\": invalid syntax\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-not-pid1",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1",
+        "5"
+      ],
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount-worker-wait is pid \u003cpid\u003e, not the init of the build's PID namespace; refusing to run\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "wait-gate-write",
+    "validation": "",
+    "wait": {
+      "args": [
+        "2",
+        "99"
+      ],
+      "namespace": true,
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount-worker-wait: open the build's gate: write gate: bad file descriptor\" component=workspaced exit=1"
+    }
   }
 ]

@@ -5,6 +5,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,13 @@ import (
 	"strings"
 	"testing"
 )
+
+type waitGoldenCase struct {
+	Args      []string `json:"args"`
+	Namespace bool     `json:"namespace,omitempty"`
+	Exit      int      `json:"exit,omitempty"`
+	Error     string   `json:"error,omitempty"`
+}
 
 type isolationGoldenCase struct {
 	Name       string            `json:"name"`
@@ -23,6 +31,60 @@ type isolationGoldenCase struct {
 	Payload    json.RawMessage   `json:"payload,omitempty"`
 	ProbeArgs  []string          `json:"probe_args,omitempty"`
 	RootLayout []string          `json:"root_layout,omitempty"`
+	Wait       *waitGoldenCase   `json:"wait,omitempty"`
+}
+
+// normalizeWait strips the varying time= and the process's own pid from Go's
+// mount-worker-wait error record.
+func normalizeWait(text string) string {
+	text = strings.TrimRight(text, "\n")
+	if rest, ok := strings.CutPrefix(text, "time="); ok {
+		if space := strings.IndexByte(rest, ' '); space >= 0 {
+			text = rest[space:]
+		}
+	}
+	const marker = "is pid "
+	if at := strings.Index(text, marker); at >= 0 {
+		start := at + len(marker)
+		end := start
+		for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			end++
+		}
+		if end > start && end < len(text) && text[end] == ',' {
+			text = text[:start] + "<pid>" + text[end:]
+		}
+	}
+	return text
+}
+
+// recordWait runs Go's mount-worker-wait with the case's arguments and records
+// its exit status and error record.
+func recordWait(t *testing.T, item *isolationGoldenCase) {
+	t.Helper()
+	worker := os.Getenv("ISOLATION_GO_WORKER")
+	if worker == "" {
+		t.Fatalf("%s: ISOLATION_GO_WORKER is required to record mount-worker-wait", item.Name)
+	}
+	args := []string{"-w"}
+	if item.Wait.Namespace {
+		args = append(args, "/usr/bin/unshare", "-Ur", "-m", "-p", "--fork")
+	}
+	args = append(args, worker, "mount-worker-wait")
+	args = append(args, item.Wait.Args...)
+	cmd := exec.Command("/usr/bin/setsid", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("%s: %v", item.Name, err)
+		}
+		code = exit.ExitCode()
+	}
+	item.Wait.Exit = code
+	item.Wait.Error = normalizeWait(stderr.String())
 }
 
 // recordRootLayout runs Go's mount-worker on PAYLOAD under a user, mount and
@@ -124,6 +186,10 @@ func TestIsolationGoRecorder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range cases {
+		if cases[i].Wait != nil {
+			recordWait(t, &cases[i])
+			continue
+		}
 		if len(cases[i].Payload) != 0 {
 			recordRootLayout(t, &cases[i], filepath.Dir(path))
 			continue

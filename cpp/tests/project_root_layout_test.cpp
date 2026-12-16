@@ -150,4 +150,84 @@ TEST(Isolation, RootLayoutMatchesGoGolden) {
     EXPECT_EQ(lines_equal, lines_total);
 }
 
+namespace {
+
+std::string normalize_wait(std::string text) {
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    if (text.starts_with("time=")) {
+        const std::string rest = text.substr(5);
+        const std::size_t space = rest.find(' ');
+        if (space != std::string::npos) text = rest.substr(space);
+    }
+    const std::string marker = "is pid ";
+    const std::size_t at = text.find(marker);
+    if (at != std::string::npos) {
+        const std::size_t start = at + marker.size();
+        std::size_t end = start;
+        while (end < text.size() && text[end] >= '0' && text[end] <= '9') ++end;
+        if (end > start && end < text.size() && text[end] == ',') text.replace(start, end - start, "<pid>");
+    }
+    return text;
+}
+
+int run_wait(const std::string &log, const bool in_namespace, const std::vector<std::string> &wait_args) {
+    std::vector<std::string> args{"-w"};
+    if (in_namespace) {
+        args.insert(args.end(), {"/usr/bin/unshare", "-Ur", "-m", "-p", "--fork"});
+    }
+    args.push_back(WS_CONTROL);
+    args.push_back("mount-worker-wait");
+    args.insert(args.end(), wait_args.begin(), wait_args.end());
+    ws::test::Exec child("/usr/bin/setsid", args, {}, ws::test::ExecEnv::Inherit, log);
+    return child.wait();
+}
+
+} // namespace
+
+TEST(Isolation, WaitRefusalsMatchGoGolden) {
+    const auto golden = ws::json::parse(ws::test::read_file(std::string(WS_GOLDENS) + "/isolation_go.json"));
+    ASSERT_TRUE(golden && golden->is_array());
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    bool needs_namespace = false;
+    for (const ws::json::Value &row : golden->array()) {
+        const auto *wait = row.field("wait");
+        if (wait != nullptr && wait->field("namespace") != nullptr && wait->field("namespace")->boolean()) {
+            needs_namespace = true;
+        }
+    }
+    if (needs_namespace && !namespaces_available(dir)) {
+        GTEST_SKIP() << "user/mount/PID namespaces unavailable";
+    }
+    int rows_equal = 0, rows_total = 0;
+    for (const ws::json::Value &row : golden->array()) {
+        ASSERT_TRUE(row.is_object());
+        const auto *name = row.field("name");
+        const auto *wait = row.field("wait");
+        if (name == nullptr || wait == nullptr || !wait->is_object()) continue;
+        SCOPED_TRACE(name->str());
+        const auto *args_value = wait->field("args");
+        ASSERT_NE(args_value, nullptr);
+        ASSERT_TRUE(args_value->is_array());
+        std::vector<std::string> wait_args;
+        for (const ws::json::Value &arg : args_value->array()) wait_args.push_back(arg.str());
+        const auto *space_value = wait->field("namespace");
+        const bool in_namespace = space_value != nullptr && space_value->boolean();
+        const auto *want_exit = wait->field("exit");
+        const auto *want_error = wait->field("error");
+        ASSERT_NE(want_exit, nullptr);
+        ASSERT_NE(want_error, nullptr);
+        const std::string log = dir(name->str() + ".log");
+        const int code = run_wait(log, in_namespace, wait_args);
+        const std::string got = normalize_wait(ws::test::read_file(log));
+        EXPECT_EQ(code, static_cast<int>(want_exit->integer())) << got;
+        EXPECT_EQ(got, want_error->str());
+        ++rows_total;
+        if (code == static_cast<int>(want_exit->integer()) && got == want_error->str()) ++rows_equal;
+    }
+    ASSERT_GT(rows_total, 0);
+    std::cout << "isolation wait-refusal rows=" << rows_equal << "/" << rows_total << std::endl;
+    EXPECT_EQ(rows_equal, rows_total);
+}
+
 } // namespace

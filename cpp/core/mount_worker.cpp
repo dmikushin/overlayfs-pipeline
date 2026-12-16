@@ -27,14 +27,19 @@
 
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+extern char **environ;
 
 namespace ws {
 namespace {
@@ -708,6 +713,152 @@ bool apply_isolation(const Isolation &isolation) {
     return true;
 }
 
+// build-exec-gate's child (main.go:1046-1067): its own user/mount namespace
+// (root mapped to root), a session of its own, the gate pipe as fd 3, cwd
+// TARGET, and the command after `build-exec-gate --`.
+int start_gated_child(const int gate_read, const std::string &target, const std::vector<std::string> &argv,
+                      std::string &error) {
+    constexpr const char *kWorkerBinary = "/.overlayfs-pipeline/workspaced";
+    int ready[2];
+    if (::pipe2(ready, O_CLOEXEC) != 0) {
+        const int saved = errno;
+        error = "mount worker: gate pipe: " + go_errno_text(saved);
+        return -1;
+    }
+    int child_pipe[2];
+    if (::pipe2(child_pipe, O_CLOEXEC) != 0) {
+        const int saved = errno;
+        ::close(ready[0]);
+        ::close(ready[1]);
+        error = "mount worker: gate pipe: " + go_errno_text(saved);
+        return -1;
+    }
+    const int flags = CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD;
+    const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, flags, nullptr));
+    if (child < 0) {
+        const int saved = errno;
+        ::close(ready[0]);
+        ::close(ready[1]);
+        ::close(child_pipe[0]);
+        ::close(child_pipe[1]);
+        error = "fork/exec " + std::string(kWorkerBinary) + ": " + go_errno_text(saved);
+        return -1;
+    }
+    if (child == 0) {
+        ::close(ready[1]);
+        ::close(child_pipe[0]);
+        char byte = 0;
+        ssize_t n;
+        while ((n = ::read(ready[0], &byte, 1)) < 0 && errno == EINTR) {}
+        if (n != 1) ::_exit(1);
+        ::close(ready[0]);
+        if (::setsid() < 0) {
+            const int saved = errno;
+            (void)::write(child_pipe[1], &saved, sizeof saved);
+            ::_exit(127);
+        }
+        if (gate_read != 3) {
+            if (::dup2(gate_read, 3) != 3) {
+                const int saved = errno;
+                (void)::write(child_pipe[1], &saved, sizeof saved);
+                ::_exit(127);
+            }
+            ::close(gate_read);
+        }
+        // The gate pipe is O_CLOEXEC; fd 3 must survive the exec into
+        // build-exec-gate (Go's ExtraFiles clears close-on-exec on it).
+        (void)::fcntl(3, F_SETFD, 0);
+        if (::chdir(target.c_str()) != 0) {
+            const int saved = errno;
+            (void)::write(child_pipe[1], &saved, sizeof saved);
+            ::_exit(127);
+        }
+        std::vector<std::string> words{kWorkerBinary, "build-exec-gate", "--"};
+        words.insert(words.end(), argv.begin(), argv.end());
+        std::vector<char *> exec_argv;
+        exec_argv.reserve(words.size() + 1);
+        for (std::string &word : words) exec_argv.push_back(word.data());
+        exec_argv.push_back(nullptr);
+        ::execve(kWorkerBinary, exec_argv.data(), ::environ);
+        const int saved = errno;
+        (void)::write(child_pipe[1], &saved, sizeof saved);
+        ::_exit(127);
+    }
+    ::close(ready[0]);
+    ::close(child_pipe[1]);
+    const std::string base = "/proc/" + std::to_string(child) + "/";
+    const std::string id = "0 0 1\n";
+    int mapping_error = write_id_file(base + "uid_map", id);
+    if (mapping_error == 0) {
+        mapping_error = write_id_file(base + "setgroups", "deny\n");
+        if (mapping_error == ENOENT) mapping_error = 0;
+    }
+    if (mapping_error == 0) mapping_error = write_id_file(base + "gid_map", id);
+    if (mapping_error == 0) (void)write_all(ready[1], "1");
+    ::close(ready[1]);
+    int child_errno = 0;
+    ssize_t got;
+    do {
+        got = ::read(child_pipe[0], &child_errno, sizeof child_errno);
+    } while (got < 0 && errno == EINTR);
+    ::close(child_pipe[0]);
+    if (mapping_error != 0 || got > 0) {
+        int status = 0;
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        error = "fork/exec " + std::string(kWorkerBinary) + ": " +
+                go_errno_text(mapping_error != 0 ? mapping_error : child_errno);
+        return -1;
+    }
+    return child;
+}
+
+// leaveOldNamespace (main.go:1098-1121): nsenter into the gated child's mount
+// namespace (a copy of the minimal root only), then re-exec this binary as
+// mount-worker-wait, which writes the gate byte and reaps the build.
+int run_project_build(const std::string &target, const std::vector<std::string> &argv, std::string &error) {
+    constexpr const char *kWorkerBinary = "/.overlayfs-pipeline/workspaced";
+    constexpr const char *kNsenter = "/usr/bin/nsenter";
+    struct stat st {};
+    if (::stat(kNsenter, &st) != 0) {
+        const int saved = errno;
+        error = std::string("mount worker: ") + kNsenter +
+                " (util-linux) is required to run a project build: " + go_path_error("stat", kNsenter, saved);
+        return 1;
+    }
+    int gate[2];
+    if (::pipe2(gate, O_CLOEXEC) != 0) {
+        const int saved = errno;
+        error = "mount worker: gate pipe: " + go_errno_text(saved);
+        return 1;
+    }
+    const pid_t child = start_gated_child(gate[0], target, argv, error);
+    if (child < 0) {
+        ::close(gate[0]);
+        ::close(gate[1]);
+        return 1;
+    }
+    ::close(gate[0]);
+    // The write end crosses the exec into nsenter and mount-worker-wait (the
+    // child must not hold it).
+    if (::fcntl(gate[1], F_SETFD, 0) < 0) {
+        const int saved = errno;
+        error = "mount worker: gate pipe: " + go_errno_text(saved);
+        return 1;
+    }
+    const std::string child_arg = std::to_string(child);
+    const std::string gate_arg = std::to_string(gate[1]);
+    std::vector<std::string> words{"nsenter", "--mount=/proc/" + child_arg + "/ns/mnt", "--", kWorkerBinary,
+                                   "mount-worker-wait", child_arg, gate_arg};
+    std::vector<char *> exec_argv;
+    exec_argv.reserve(words.size() + 1);
+    for (std::string &word : words) exec_argv.push_back(word.data());
+    exec_argv.push_back(nullptr);
+    ::execve(kNsenter, exec_argv.data(), ::environ);
+    const int saved = errno;
+    error = std::string("mount worker: exec nsenter into the build's mount namespace: ") + go_errno_text(saved);
+    return 1;
+}
+
 int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const Isolation *isolation,
            const std::vector<std::string> &argv, std::string &error) {
     if (::mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) {
@@ -786,6 +937,9 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         return 1;
     }
     close_on_exec_above2();
+    if (isolation != nullptr && isolation->minimal_root) {
+        return run_project_build(target, argv, error);
+    }
     return run_command(argv, target, isolation != nullptr, error);
 }
 
@@ -916,6 +1070,72 @@ int mount_worker_main(int argc, char **argv) {
         std::fputs(slog_text_line(msg, {{"component", "workspaced"}, {"exit", std::to_string(exit_code)}}).c_str(), stderr);
     }
     return status;
+}
+
+int mount_worker_wait(int argc, char **argv) {
+    // mountWorkerWait (main.go:1127-1190): CHILD GATE-FD, run as pid 1 of the
+    // build's PID namespace in the build's mount namespace.
+    const auto log_error = [](const std::string &message, int code) {
+        std::fputs(slog_text_line(message, {{"component", "workspaced"}, {"exit", std::to_string(code)}}).c_str(), stderr);
+        return code;
+    };
+    if (argc != 3) return log_error("mount-worker-wait CHILD GATE-FD", 2);
+    const auto atoi_go = [](std::string_view text) -> std::pair<int, std::optional<std::string>> {
+        int value = 0;
+        const auto [end, error] = std::from_chars(text.begin(), text.end(), value);
+        if (error == std::errc{} && end == text.end()) return {value, std::nullopt};
+        const char *why = error == std::errc::result_out_of_range ? "value out of range" : "invalid syntax";
+        return {0, "strconv.Atoi: parsing " + go_quote(text) + ": " + why};
+    };
+    const auto [child, child_error] = atoi_go(argv[1]);
+    if (child_error) return log_error(*child_error, 2);
+    const auto [gate_fd, gate_error] = atoi_go(argv[2]);
+    if (gate_error) return log_error(*gate_error, 2);
+    static volatile sig_atomic_t forward_child = 0;
+    forward_child = child;
+    const auto forward = [](int) {
+        const int pid = static_cast<int>(forward_child);
+        if (pid > 0) (void)::kill(pid, SIGKILL);
+    };
+    struct sigaction action {};
+    action.sa_handler = forward;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    (void)::sigaction(SIGTERM, &action, nullptr);
+    (void)::sigaction(SIGINT, &action, nullptr);
+    (void)::sigaction(SIGHUP, &action, nullptr);
+    if (::getpid() != 1) {
+        return log_error("mount-worker-wait is pid " + std::to_string(::getpid()) +
+                             ", not the init of the build's PID namespace; refusing to run",
+                         1);
+    }
+    // In the build's mount namespace now: the command may start.
+    const char byte = 1;
+    ssize_t written;
+    do {
+        written = ::write(gate_fd, &byte, 1);
+    } while (written < 0 && errno == EINTR);
+    if (written != 1) {
+        const int saved = errno;
+        (void)::kill(child, SIGKILL);
+        return log_error("mount-worker-wait: open the build's gate: " + go_path_error("write", "gate", saved), 1);
+    }
+    (void)::close(gate_fd);
+    int status = -1;
+    for (;;) {
+        int ws = 0;
+        const pid_t pid = ::wait4(-1, &ws, 0, nullptr);
+        if (pid < 0 && errno == EINTR) continue;
+        if (pid < 0) break; // ECHILD: nothing left
+        if (pid != child) continue;
+        if (WIFEXITED(ws)) status = WEXITSTATUS(ws);
+        else if (WIFSIGNALED(ws)) status = 128 + WTERMSIG(ws);
+        // Pid 1 of the build's PID namespace: -1 reaches every other process
+        // of it, and nothing outside.
+        (void)::kill(-1, SIGKILL);
+    }
+    if (status < 0) status = 1;
+    ::_exit(status);
 }
 
 } // namespace ws
