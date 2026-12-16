@@ -1179,6 +1179,11 @@ std::expected<void, IoError> mount_view(const std::string &fuse, const std::stri
         while (!detail.empty() && (detail.back() == '\n' || detail.back() == '\r' || detail.back() == ' ')) {
             detail.pop_back();
         }
+        if (ran->exit_code < 0) {
+            std::string signal_name = ::strsignal(-ran->exit_code);
+            if (!signal_name.empty()) signal_name[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(signal_name[0])));
+            detail = "signal: " + signal_name + ": " + detail;
+        }
         return std::unexpected(IoError(EIO, "mount " + target + ": " + detail));
     }
     return {};

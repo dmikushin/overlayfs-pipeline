@@ -96,6 +96,7 @@ constexpr int kExitTemporary = 75;
 // flushClient then only exits), so request_main writes none for it.
 bool g_recorded = false;
 volatile sig_atomic_t g_pin_child = -1;
+volatile sig_atomic_t g_folder_job_cancel_signal = 0;
 volatile sig_atomic_t g_pin_cancelled = 0;
 
 void pin_cancel(int) {
@@ -4260,6 +4261,7 @@ std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string
 }
 
 [[noreturn]] void cancel_folder_job(const ControlConfig &cfg, std::string id, int signal) {
+    g_folder_job_cancel_signal = signal;
     const std::vector<pid_t> left = end_folder_job_children(cfg, id);
     std::string text = "folder-job " + id + ": cancelled by " + (signal == SIGTERM ? "SIGTERM" : "SIGINT");
     if (!left.empty()) {
@@ -4355,6 +4357,17 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return kExitFailure;
     }
     const std::string &op = record->pending->op;
+    const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
+        const std::string after = "folder " + record->id + ": " + error.to_string();
+        if (g_folder_job_cancel_signal != 0) {
+            write_fd(STDERR_FILENO, slog_text_line("cancelled",
+                                                   {{"component", std::string(kProgramName)}, {"after", after},
+                                                    {"exit", std::to_string(code)}}, "INFO"));
+        } else {
+            write_fd(STDERR_FILENO, after + "\n");
+        }
+        return code;
+    };
     if (op == "prepare") {
         std::string object_store;
         if (record->kind == "git") {
@@ -4401,8 +4414,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         auto ran = run_rechain(*record, fuse, "rechain", project->repo + "/objects", record->lowers,
                                record->pending->new_lowers, record->pending->base);
         if (!ran) {
-            write_fd(STDERR_FILENO, ran.error().to_string() + "\n");
-            return kExitFailure;
+            return job_failure(ran.error());
         }
         write_fd(STDOUT_FILENO, ran->json);
         return 0;

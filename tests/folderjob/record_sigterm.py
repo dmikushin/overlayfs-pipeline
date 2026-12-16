@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -187,7 +188,9 @@ def record(side, binary, output, outside_scope=False):
 
 
 def normalize(record):
-    text = record["stderr"]
+    text = re.sub(r"time=[^ ]+", "time=<time>", record["stderr"])
+    text = re.sub(r"/home/marcusmae/scratch/overlayfs-pipeline/folderjob-sigterm-[^/\\\"]+", "<work>", text)
+    text = re.sub(r"/home/marcusmae/scratch/folderjob-sigterm-[^/\\\"]+", "<work>", text)
     for pid in record["children_before"]:
         text = text.replace(str(pid), "<pid>")
     return {"exit": record["exit"], "stderr": text, "children_before": sorted(record["children_before"].values()),
@@ -200,14 +203,17 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compare", type=Path)
+    parser.add_argument("--golden", type=Path)
     parser.add_argument("--outside-scope", action="store_true", help="run the fixture directly and record its pre-scope refusal")
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     observed = record(args.side, args.binary, args.output, args.outside_scope)
-    if args.compare:
-        reference = json.loads(args.compare.read_text())
-        if normalize(observed) != normalize(reference):
-            raise SystemExit("folder-job SIGTERM record differs from reference")
+    reference_path = args.compare or args.golden
+    if reference_path:
+        reference = json.loads(reference_path.read_text())
+        expected = normalize(reference) if args.compare else reference
+        if normalize(observed) != expected:
+            raise SystemExit("folder-job SIGTERM record differs from Go golden")
     if observed["survivors"] or not 3 <= observed["elapsed_seconds"] <= 5.5:
         raise SystemExit("folder-job SIGTERM record leaves children or misses Go #111 timing bounds")
 
