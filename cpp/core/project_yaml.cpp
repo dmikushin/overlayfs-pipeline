@@ -10,6 +10,7 @@
 // returns after that rewrite.
 
 #include "core/project.hpp"
+#include "core/path_util.hpp"
 
 #include <yaml.h>
 
@@ -36,31 +37,6 @@ struct Fail {
 };
 
 Fail fail(int errno_value, std::string text) { return Fail{errno_value, std::move(text)}; }
-
-std::string go_quote(std::string_view s) {
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else if (c == '\t') {
-            out += "\\t";
-        } else if (c < 0x20) {
-            constexpr char hex[] = "0123456789abcdef";
-            out += "\\x";
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 0xf]);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
-    return out;
-}
 
 std::string value_suffix(std::string_view tag, std::string_view value) {
     if (tag == "!!seq" || tag == "!!map") {
