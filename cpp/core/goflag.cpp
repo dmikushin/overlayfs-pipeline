@@ -314,6 +314,12 @@ std::pair<std::string, std::string> unquote_usage(const Flag &flag) {
 
 FlagSet::FlagSet(std::string name, ErrorHandling) : name_(std::move(name)) {}
 void FlagSet::add(std::string name, Type type, std::string value, std::string usage) {
+    // flag.go FlagSet.Var: a name beginning with - or containing = panics.
+    if (name.starts_with('-') || name.find('=') != std::string::npos) {
+        std::fprintf(stderr, "flag %s %s\n", ws::go_quote(name).c_str(),
+                     name.starts_with('-') ? "begins with -" : "contains =");
+        std::abort();
+    }
     if (find(name) != nullptr) {
         // flag.go FlagSet.Var: a redefined flag panics with this message
         // (f.sprintf prints it to the FlagSet's output before the panic).
