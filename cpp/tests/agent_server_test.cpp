@@ -1477,4 +1477,148 @@ TEST(AgentServer, ChannelLifecycleMatchesGoAfterPeriodicSyncAndReopen) {
     }
 }
 
+// Like write_fake_systemd, but an undelete folder job never finishes: the
+// forwarded child (`workspaced folder -op undelete`) waits for systemd-run, so
+// it is still running when the client hangs up. Other jobs (the startup tick's
+// prepare) still run normally. The marker file says the undelete job has
+// started: the client hangs up only then, so the daemon cannot be racing the
+// child's start.
+void write_slow_job_systemd(const std::string &scripts) {
+    write_file(scripts + "/systemd-run",
+               "#!/bin/bash\n"
+               "args=(\"$@\")\n"
+               "for ((i=0; i<${#args[@]}; i++)); do\n"
+               "  if [ \"${args[i]}\" = \"folder-job\" ]; then\n"
+               "    config=\"\"; id=\"\"\n"
+               "    for ((j=0; j<${#args[@]}; j++)); do\n"
+               "      if [ \"${args[j]}\" = \"-config\" ]; then config=\"${args[$((j+1))]}\"; fi\n"
+               "      if [ \"${args[j]}\" = \"-id\" ]; then id=\"${args[$((j+1))]}\"; fi\n"
+               "    done\n"
+               "    if [ -n \"$config\" ] && [ -n \"$id\" ] &&\n"
+               "       grep -q undelete \"$(dirname \"$config\")/state/folders/$id.json\" 2>/dev/null; then\n"
+               "      : > \"$(dirname \"$0\")/job-started\"\n"
+               "      exec sleep 60\n"
+               "    fi\n"
+               "    exec \"${args[@]:$((i-1))}\"\n"
+               "  fi\n"
+               "done\n"
+               "printf 'active\\n'\n"
+               "exit 0\n");
+    (void)::chmod((scripts + "/systemd-run").c_str(), 0755);
+}
+
+std::vector<std::string> lines_with(const std::string &data, const std::string &needle) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    while (at < data.size()) {
+        std::size_t end = data.find('\n', at);
+        if (end == std::string::npos) end = data.size();
+        const std::string line = data.substr(at, end - at);
+        if (line.find(needle) != std::string::npos) {
+            out.push_back(line);
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+TEST(AgentServer, HangupTerminatesForwardedChildMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+    const std::string go_scripts = make_dir(dir("scripts-go"));
+    const std::string cpp_scripts = make_dir(dir("scripts-cpp"));
+    ASSERT_FALSE(go_scripts.empty());
+    ASSERT_FALSE(cpp_scripts.empty());
+    write_slow_job_systemd(go_scripts);
+    write_slow_job_systemd(cpp_scripts);
+
+    Daemon go{dir("go"), workspaced, go_scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, cpp_scripts};
+    ASSERT_FALSE(prepare_side(go.root, workspaced, go_scripts).empty());
+    ASSERT_FALSE(prepare_side(cpp.root, workspaced, cpp_scripts).empty());
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, go_scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, cpp_scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+
+    const std::size_t go_audit_mark = file_size_of(go.audit());
+    const std::size_t go_argv_mark = file_size_of(go.argv_audit());
+    const std::size_t cpp_audit_mark = file_size_of(cpp.audit());
+    const std::size_t cpp_argv_mark = file_size_of(cpp.argv_audit());
+
+    for (Daemon *daemon : {&go, &cpp}) {
+        const std::string scripts = daemon == &go ? go_scripts : cpp_scripts;
+        const std::string marker = scripts + "/job-started";
+        const int fd = open_agent_connection(daemon->agent_sock("f1"));
+        ASSERT_GE(fd, 0) << daemon->root;
+        std::vector<int> fds;
+        for (int i = 0; i < 3; ++i) {
+            fds.push_back(::open("/dev/null", O_RDWR | O_CLOEXEC));
+        }
+        ASSERT_TRUE(send_request_with_fds(fd, "{\"argv\":[\"undelete\",\"a.txt\"]}\n", fds)) << daemon->root;
+        for (const int f : fds) {
+            ::close(f);
+        }
+        // The forwarded child runs the fake systemd-run, which blocks.
+        ASSERT_TRUE(wait_until([&] { return ::access(marker.c_str(), F_OK) == 0; }, 10000ms))
+            << daemon->root << " job never started:\n"
+            << ws::test::read_file(daemon->audit()) << "\n"
+            << ws::test::read_file(daemon->root + "/daemon.log");
+        // A trailing byte before the hang-up: read_request is done with the
+        // line, so the daemon's hang-up watcher sees this byte and must keep
+        // reading until the socket fails (Go's conn.Read loop, daemon.go:1182-1189).
+        const char trailing = 'x';
+        ASSERT_EQ(::send(fd, &trailing, 1, MSG_NOSIGNAL), 1) << daemon->root;
+        ASSERT_EQ(::close(fd), 0);
+        const auto finished = [&] {
+            const std::string audit = tail_from(ws::test::read_file(daemon->audit()), daemon == &go ? go_audit_mark : cpp_audit_mark);
+            return !lines_with(audit, "\"msg\":\"client request finished\"").empty();
+        };
+        ASSERT_TRUE(wait_until(finished, 15000ms))
+            << daemon->root << " request did not finish after the client hung up:\n"
+            << tail_from(ws::test::read_file(daemon->audit()), daemon == &go ? go_audit_mark : cpp_audit_mark)
+            << "\n" << ws::test::read_file(daemon->root + "/daemon.log");
+    }
+
+    go.stop();
+    cpp.stop();
+
+    const std::string go_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(go.audit()), go_audit_mark), go.root);
+    const std::string cpp_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.audit()), cpp_audit_mark), cpp.root);
+    const std::string hangup_msg = "\"msg\":\"client hung up; terminating its command\"";
+    const std::vector<std::string> go_hang = lines_with(go_audit_tail, hangup_msg);
+    const std::vector<std::string> cpp_hang = lines_with(cpp_audit_tail, hangup_msg);
+    EXPECT_EQ(cpp_hang, go_hang) << "hang-up record";
+    ASSERT_EQ(go_hang.size(), 1u) << go_audit_tail;
+    EXPECT_NE(go_hang.front().find("\"event\":\"client_gone\""), std::string::npos) << go_hang.front();
+    EXPECT_NE(go_hang.front().find("\"argv\":{\"command\":\"folder\",\"args\":5,\"ref\":"), std::string::npos)
+        << go_hang.front();
+
+    const std::vector<std::string> go_lines = agent_audit_lines(go_audit_tail);
+    const std::vector<std::string> cpp_lines = agent_audit_lines(cpp_audit_tail);
+    EXPECT_EQ(cpp_lines, go_lines) << "audit.jsonl";
+    const std::vector<std::string> go_finished = lines_with(go_audit_tail, "\"msg\":\"client request finished\"");
+    ASSERT_EQ(go_finished.size(), 1u) << go_audit_tail;
+    EXPECT_NE(go_finished.front().find("\"exit\":137"), std::string::npos) << go_finished.front();
+    EXPECT_NE(go_finished.front().find("\"supervisor_signal\":\"\""), std::string::npos) << go_finished.front();
+
+    const std::string go_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(go.argv_audit()), go_argv_mark), go.root);
+    const std::string cpp_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.argv_audit()), cpp_argv_mark), cpp.root);
+    EXPECT_EQ(cpp_argv_tail, go_argv_tail) << "audit-argv.jsonl";
+    EXPECT_FALSE(go_argv_tail.empty());
+}
+
 } // namespace

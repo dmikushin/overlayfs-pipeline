@@ -2909,13 +2909,29 @@ private:
                          {Attr::str("event", "client_gone"), Attr::argv("argv", argv),
                           Attr::integer("child", child.pid)});
                 client_hung.store(true);
+                // Go's terminate (daemon.go:1517-1533): SIGTERM to the
+                // supervisor, then wait for it to exit; only one that does
+                // not finish within cleanup_timeout_seconds + 5s is killed.
+                // SIGKILLing a supervisor that is exiting on its own turns
+                // its record into supervisor_signal "Killed" where Go
+                // records "".
                 signal_group(child.pid, SIGTERM);
-                if (options_.cleanup_timeout_seconds > 0) {
+                const auto terminate_limit = std::chrono::steady_clock::now() +
+                                             std::chrono::seconds(options_.cleanup_timeout_seconds + 5);
+                const auto running = [&] {
+                    const char state = proc_state(child.pid);
+                    return state != 0 && state != 'Z' && state != 'X';
+                };
+                while (running() && std::chrono::steady_clock::now() < terminate_limit) {
                     pollfd unused{};
                     unused.fd = -1;
-                    ::poll(&unused, 0, options_.cleanup_timeout_seconds * 1000);
+                    ::poll(&unused, 0, 50);
                 }
-                signal_group(child.pid, SIGKILL);
+                if (running()) {
+                    log.error("request supervisor did not finish; killing it",
+                              {Attr::integer("supervisor", child.pid)});
+                    signal_group(child.pid, SIGKILL);
+                }
             }
         });
         char report[16]{};
