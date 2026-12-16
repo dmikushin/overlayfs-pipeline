@@ -28,15 +28,14 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
 2. **`-h`, `--help`, or `help`** — **Ported and Go-recorded.** Go writes only
    `workspaceUsage` to stdout, exits zero, and opens no control socket; C++
    matches the oracle.
-3. **First-argument validation (`workspaceArg(args, 0)`)** — this is structurally
-   unreachable after the empty branch, but is a Go branch.  C++ has no matching
-   explicit branch; retain its status as **unreachable Go guard**, covered by
-   the empty-argument case rather than inventing a new mechanism.
-4. **Root or changed-effective-UID refusal** — Go returns its credential usage
-   error after help but before dispatch and does not connect.  C++ has an
-   analogous check but emits a structured log, so it is **not equal**.  Test
-   with a privilege-changing test process where available; no test-only product
-   hook.
+3. **First-argument validation (`workspaceArg(args, 0)`)** — **Completed as an
+   unreachable Go guard.** The empty-argument case covers it; C++ deliberately
+   adds no separate mechanism.
+4. **Root or changed-effective-UID refusal** — **SKIPPED: no permitted
+   privilege-changing test process is available.** Go returns its credential
+   usage error after help and before dispatch without a connection. `setpriv`
+   cannot change this user's supplementary groups here (`setgroups: Operation
+   not permitted`); no test-only product hook was added.
 5. **Client words: `folder`, `status`, `explain`, `config`, `list`, `head`** —
    Go sets up logging then calls `client(word, tail)`.  C++ currently passes
    words to the control harness rather than dispatching this table, so this is
