@@ -2,23 +2,33 @@
 """Record the daemon's folder maintenance passes and compare Go with C++.
 
 The recorder runs the real Go daemon and the real C++ daemon on the same
-fixture under `strace -f -e trace=execve -s 4096 -v -o FILE`.  Each daemon is
-stopped by its own PID so strace flushes the trace before it is read.  The
-measured passes are:
+fixture under `strace -f -ttt -e trace=execve -s 4096 -v -o FILE`.  Each
+daemon is stopped by its own PID so strace flushes the trace before it is
+read.  The measured passes are:
 
   order 0  start                                  the immediate daemon pass
   order 1  folder lease reply                     one successful non-ls reply
-  order 2  folder unlease reply                   a pass held with SIGSTOP
+  order 2  folder unlease reply                   a pass held on a FIFO
   order 3  coalesced folder replies                two replies sent while order 2
                                                   runs produce one more pass
 
 For every pass the golden records the child's argv, the difference between the
 child's environment and the daemon's own environment (volatile values masked),
 the full daemon log line with error= and output= preserved, and the trigger
-that caused the pass.  Expected values come only from Go; verify mode compares
+that caused the pass.  The trigger is read from the run itself: the client
+request-finish records in the daemon log between the previous pass's execve
+timestamp and this pass's (strace -ttt) name the reply that kicked it, and
+two or more name a coalesced kick.  While the FIFO holds a tick child the
+recorder observes the child's session (setsid) and stdin (/dev/null).
+
+The golden also carries the deny rows Go shows for a stop cancel during a
+tick, read from Go's own exec settings by tests/folder_pass_probe (the error
+text is "signal: terminated"), which the C++ FolderPass unit tests assert
+against this golden.  Expected values come only from Go; verify mode compares
 the C++ daemon's normalized result with the committed Go golden.
 """
 import argparse
+from datetime import datetime
 import fcntl
 import json
 import os
@@ -33,13 +43,8 @@ import sys
 import threading
 import time
 
-TRIGGERS = [
-    "start",
-    "folder lease reply",
-    "folder unlease reply",
-    "coalesced folder replies",
-]
 COALESCED_REPLIES = 2
+EXPECTED_PASSES = 4
 LOG_NEEDLE = 'msg="folder pass failed; retried next period"'
 
 VOLATILE_ENV = {
@@ -151,7 +156,7 @@ def parse_array(text: str, pos: int) -> tuple[list[str], int]:
 
 
 def parse_execve_line(line: str):
-    match = re.match(r"^(\d+)\s+execve\(", line)
+    match = re.match(r"^(\d+)\s+([0-9]+\.[0-9]+)\s+execve\(", line)
     if not match:
         return None
     pos = match.end()
@@ -169,7 +174,7 @@ def parse_execve_line(line: str):
         env, pos = parse_array(line, pos)
     else:
         env = []
-    return int(match.group(1)), path, argv, env
+    return float(match.group(2)), int(match.group(1)), path, argv, env
 
 
 class TraceTail:
@@ -177,7 +182,7 @@ class TraceTail:
         self.path = path
         self.offset = 0
         self.pending = b""
-        self.events: list[tuple[int, str, list[str], list[str]]] = []
+        self.events: list[tuple[float, int, str, list[str], list[str]]] = []
         self.lock = threading.Lock()
 
     def poll(self):
@@ -201,7 +206,7 @@ class TraceTail:
         with self.lock:
             out = []
             for event in self.events:
-                words = event[2]
+                words = event[3]
                 if len(words) >= 6 and words[1:] == ["folder", "-config", words[3], "-op", "tick"]:
                     out.append(event)
             return out
@@ -232,6 +237,8 @@ class Scenario:
         self.req_index = 0
         self.fifo_writer = None
         self.lock_fd = None
+        self.requests: dict[str, str] = {}
+        self.child = None
 
     def log_text(self) -> str:
         try:
@@ -327,7 +334,7 @@ class Scenario:
         self._err = err
         traced = ["systemd-run", "--user", "--scope", "--quiet",
                   "--property=Delegate=yes",
-                  "strace", "-f", "-e", "trace=execve", "-s", "4096", "-v",
+                  "strace", "-f", "-ttt", "-e", "trace=execve", "-s", "4096", "-v",
                   "-o", str(self.trace_path), *command]
         self.proc = subprocess.Popen(
             traced, cwd=self.repo, stdout=subprocess.DEVNULL, stderr=err,
@@ -368,7 +375,36 @@ class Scenario:
             raise RuntimeError(
                 f"{self.label} request {argv} failed: {reply} stderr="
                 f"{files[2].read_text(errors='replace')}")
+        request_id = reply.get("request")
+        if request_id:
+            op = ""
+            if "-op" in argv:
+                at = argv.index("-op")
+                if at + 1 < len(argv):
+                    op = argv[at + 1]
+            self.requests[request_id] = f"folder {op} reply" if op else f"{argv[0]} reply"
         return reply
+
+    def finished_requests(self) -> list[tuple[float, str]]:
+        """The daemon's client request-finish records with their wall clock."""
+        out = []
+        for line in self.log_text().splitlines():
+            if 'msg="client request finished"' not in line:
+                continue
+            time_match = re.search(r"\btime=([^ ]+)", line)
+            request_match = re.search(r"\brequest=([0-9a-f]+)", line)
+            if time_match and request_match:
+                out.append((datetime.fromisoformat(time_match.group(1)).timestamp(),
+                            request_match.group(1)))
+        return out
+
+    def observe_child(self, pid: int) -> dict:
+        """The tick child's session (setsid) and stdin as /proc reports them."""
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+        fields = stat.rsplit(")", 1)[1].split()
+        session = int(fields[3])
+        stdin = os.readlink(f"/proc/{pid}/fd/0")
+        return {"setsid": session == pid, "stdin": stdin}
 
     def fifo_open_path(self, tick_pid: int) -> bool:
         fd_dir = pathlib.Path(f"/proc/{tick_pid}/fd")
@@ -452,6 +488,7 @@ class Scenario:
             # not read it, and send two successful non-ls replies.
             tick = self.wait_for(lambda: self.tick_child_pids(), "blocked tick child")[0]
             self.wait_for(lambda: self.fifo_open_path(tick), "tick child to open the FIFO")
+            self.child = self.observe_child(tick)
             os.unlink(self.slow_path)
             self.request(["folder", "-op", "lease", "-id", "leased", "-pid", holder])
             self.request(["folder", "-op", "unlease", "-id", "leased", "-pid", holder])
@@ -553,21 +590,35 @@ def record_scenario(label: str, binary: pathlib.Path, out: pathlib.Path,
     scenario.tail.poll()
     ticks = scenario.tail.tick_events()
     warnings = scenario.warning_lines()
-    if len(ticks) != len(TRIGGERS):
+    if len(ticks) != EXPECTED_PASSES:
         raise RuntimeError(
-            f"{label} recorded {len(ticks)} tick passes, expected {len(TRIGGERS)}\n"
-            + json.dumps([t[2] for t in ticks], indent=2))
-    if len(warnings) != len(TRIGGERS):
+            f"{label} recorded {len(ticks)} tick passes, expected {EXPECTED_PASSES}\n"
+            + json.dumps([t[3] for t in ticks], indent=2))
+    if len(warnings) != len(ticks):
         raise RuntimeError(
             f"{label} recorded {len(warnings)} failure log lines, expected "
-            f"{len(TRIGGERS)}\n" + "\n".join(warnings))
+            f"{len(ticks)}\n" + "\n".join(warnings))
+    if scenario.child is None:
+        raise RuntimeError(f"{label} did not observe the held tick child")
     events = scenario.tail.events
     if not events:
         raise RuntimeError(f"{label} trace has no execve event")
-    daemon_env = dict(item.split("=", 1) for item in events[0][3] if "=" in item)
+    daemon_env = dict(item.split("=", 1) for item in events[0][4] if "=" in item)
+    finished = scenario.finished_requests()
     passes = []
-    for order, (tick, trigger, warning) in enumerate(zip(ticks, TRIGGERS, warnings)):
-        pid, path, argv, env_list = tick
+    for order, ((stamp, pid, path, argv, env_list), warning) in enumerate(zip(ticks, warnings)):
+        # The trigger is the client request(s) whose finish record fell
+        # between the previous pass's execve and this one's; no request since
+        # the previous pass is the 60-second ticker, and none before the first
+        # pass is the daemon's start pass.
+        previous = ticks[order - 1][0] if order > 0 else None
+        window = [rid for at, rid in finished if at <= stamp and (previous is None or at > previous)]
+        if not window:
+            trigger = "start" if order == 0 else "ticker"
+        elif len(window) == 1:
+            trigger = scenario.requests.get(window[0], "folder request reply")
+        else:
+            trigger = "coalesced folder replies"
         child_env = dict(item.split("=", 1) for item in env_list if "=" in item)
         passes.append({
             "order": order,
@@ -576,14 +627,25 @@ def record_scenario(label: str, binary: pathlib.Path, out: pathlib.Path,
             "env_diff": env_diff(daemon_env, child_env, scenario.base),
             "log": normalize_log(warning, scenario.base),
         })
-    result = {"coalesced_replies": COALESCED_REPLIES, "passes": passes}
-    return result
+    return {"coalesced_replies": COALESCED_REPLIES, "passes": passes,
+            "child": scenario.child}
+
+
+def run_go_probe(out: pathlib.Path, repo: pathlib.Path) -> dict:
+    probe = out / "folder_pass_probe_go"
+    subprocess.run(["go", "build", "-o", str(probe), "./tests/folder_pass_probe"],
+                   cwd=repo, env=os.environ | {"GO111MODULE": "on"}, check=True)
+    result = subprocess.run([str(probe)], check=True, capture_output=True, text=True)
+    return json.loads(result.stdout)
 
 
 def compare(golden: dict, actual: dict) -> list[str]:
     problems = []
     if golden.get("coalesced_replies") != actual.get("coalesced_replies"):
         problems.append("coalesced_replies differs")
+    if golden.get("child") != actual.get("child"):
+        problems.append(f"child differs\n  golden={json.dumps(golden.get('child'))}"
+                        f"\n  actual={json.dumps(actual.get('child'))}")
     gpasses, apasses = golden.get("passes", []), actual.get("passes", [])
     if len(gpasses) != len(apasses):
         problems.append(f"pass count differs: golden={len(gpasses)} actual={len(apasses)}")
@@ -609,17 +671,14 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     repo = args.repo.resolve() if args.repo else pathlib.Path(__file__).resolve().parents[1]
 
-    def clean_record(record: dict) -> dict:
-        return {"coalesced_replies": record["coalesced_replies"],
-                "passes": record["passes"]}
-
     if args.verify:
-        cpp_record = clean_record(record_scenario("cpp", args.cpp, out, repo))
+        cpp_record = record_scenario("cpp", args.cpp, out, repo)
         expected = json.loads(args.golden.read_text())
         problems = compare(expected, cpp_record)
         if problems:
             raise SystemExit("folder pass verify differs from golden:\n" + "\n".join(problems))
-        print(f"folder_pass cases go-equal={len(expected['passes'])}/{len(expected['passes'])}")
+        cases = len(expected["passes"]) + 1
+        print(f"folder_pass cases go-equal={cases}/{cases}")
         print(f"folder_pass out={out}")
         return 0
 
@@ -628,13 +687,19 @@ def main() -> int:
     go_binary = out / "workspaced-go"
     subprocess.run(["go", "build", "-o", str(go_binary), "./cmd/workspaced"],
                    cwd=repo, env=os.environ | {"GO111MODULE": "on"}, check=True)
-    go_record = clean_record(record_scenario("go", go_binary, out, repo))
-    cpp_record = clean_record(record_scenario("cpp", args.cpp, out, repo))
+    go_record = record_scenario("go", go_binary, out, repo)
+    probe = run_go_probe(out, repo)
+    if probe["child"] != go_record["child"]:
+        raise RuntimeError("folder pass probe and Go daemon disagree on the tick child: "
+                           f"{probe['child']} vs {go_record['child']}")
+    go_record["stop_cancel"] = probe["stop_cancel"]
+    cpp_record = record_scenario("cpp", args.cpp, out, repo)
     problems = compare(go_record, cpp_record)
     if problems:
         raise SystemExit("folder pass C++ differs from Go:\n" + "\n".join(problems))
     args.golden.write_text(json.dumps(go_record, indent=2, sort_keys=True) + "\n")
-    print(f"folder_pass cases go-equal={len(go_record['passes'])}/{len(go_record['passes'])}")
+    cases = len(go_record["passes"]) + 1
+    print(f"folder_pass cases go-equal={cases}/{cases}")
     print(f"folder_pass golden={args.golden}")
     return 0
 

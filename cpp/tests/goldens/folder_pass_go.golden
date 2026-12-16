@@ -1,4 +1,8 @@
 {
+  "child": {
+    "setsid": true,
+    "stdin": "/dev/null"
+  },
   "coalesced_replies": 2,
   "passes": [
     {
@@ -65,5 +69,8 @@
       "order": 3,
       "trigger": "coalesced folder replies"
     }
-  ]
+  ],
+  "stop_cancel": {
+    "error": "signal: terminated"
+  }
 }
