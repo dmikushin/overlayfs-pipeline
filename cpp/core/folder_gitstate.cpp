@@ -541,7 +541,7 @@ std::expected<GitStateResult, IoError> folder_git_state(const FolderRecord &fold
     if (!mask->empty()) lowers.insert(lowers.begin(), *mask);
     std::string lowerdir;
     for (const auto &lower : lowers) { if (!lowerdir.empty()) lowerdir += ':'; lowerdir += lower; }
-    auto mounted = mount_view(std::string(fuse_bin), view, "lowerdir=" + lowerdir);
+    auto mounted = mount_view(std::string(fuse_bin), folder.id, view, "lowerdir=" + lowerdir);
     if (!mounted) return std::unexpected(mounted.error());
     const std::string shadow = shadow_repo(folder);
     std::vector<std::string> alts = {*gitview + "/objects", shadow + "/objects", folder.git->canonical + "/objects"};
