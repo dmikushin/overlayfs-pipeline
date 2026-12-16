@@ -1986,11 +1986,6 @@ void log_error(int exit_code) {
     };
     const std::string record = slog_text_line(g_last_error, base);
     write_fd(STDERR_FILENO, record);
-    // folderCommand's audit setup leaves Go's deferred error record on its
-    // direct child's stderr twice; its audit file still receives one record.
-    if (g_op == "folder") {
-        write_fd(STDERR_FILENO, record);
-    }
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
@@ -4261,6 +4256,9 @@ int dispatch_main(int argc, char **argv) {
     g_op = command;
     g_audit_session.reset();
     if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
+        // ops.go setupLogging refills E before opening the audit sink, so every
+        // logged direct command creates state/.reserve/{audit-dropped,spare-0..3}.
+        fill_reserve(*g_log_cfg);
         LogConfig audit_config;
         audit_config.config_path = cfg->path;
         audit_config.config_json = cfg->config_json;
