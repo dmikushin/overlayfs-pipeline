@@ -1210,7 +1210,11 @@ std::expected<void, IoError> mount_view(const std::string &fuse, const std::stri
         }
         const std::string status = ran->exit_code < 0 ? detail
                                                      : "exit status " + std::to_string(ran->exit_code) + ": " + detail;
-        return std::unexpected(IoError(EIO, "folder " + folder_id + ": mount " + target + ": " + status));
+        IoError error(EIO, "folder " + folder_id + ": mount " + target + ": " + status);
+        if (ran->exit_code > 0) {
+            error.exit_code = ran->exit_code;
+        }
+        return std::unexpected(std::move(error));
     }
     return {};
 }

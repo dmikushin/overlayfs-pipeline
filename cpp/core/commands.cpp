@@ -4445,6 +4445,9 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     }
     const std::string &op = record->pending->op;
     const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
+        if (error.exit_code > 0) {
+            code = error.exit_code;
+        }
         const std::string after = error.to_string();
         if (g_folder_job_cancel_signal != 0) {
             write_fd(STDERR_FILENO, slog_text_line("cancelled",
