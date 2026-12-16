@@ -187,6 +187,7 @@ std::string git_commit(const std::string &revision) {
     }
     const pid_t child = ::fork();
     if (child == 0) {
+        if (::setsid() < 0) ::_exit(127);
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::close(pipefd[0]);
         ::close(pipefd[1]);
