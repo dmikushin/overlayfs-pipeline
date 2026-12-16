@@ -4465,10 +4465,24 @@ int dispatch_main(int argc, char **argv) {
                 } else if (op->second != "recover") {
                     code = fail_with("folder " + op->second + " not implemented");
                 } else {
+                    // recoverOne dials before it can remove its view. Keep the
+                    // same prerequisite here: a journal must survive a failed
+                    // plugin dial for the next recovery pass.
+                    auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
+                    if (!plugin) {
+                        code = fail_with(plugin.error());
+                        return code;
+                    }
+                    auto snapshots = SnapshotStore::open_shared(cfg->root);
+                    if (!snapshots) {
+                        code = fail_with(snapshots.error().text);
+                        return code;
+                    }
                     LifecycleWorld world;
                     world.layout = Layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.project_paths = cfg->project_paths;
+                    world.snaps = &*snapshots;
                     auto recovered = recover_folder_journals(world, id->second);
                     if (!recovered) {
                         code = fail_with(recovered.error().to_string());

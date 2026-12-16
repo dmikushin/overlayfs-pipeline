@@ -558,8 +558,11 @@ std::expected<void, IoError> remove_repo_and_mountpoints(const FolderRecord &rec
 }
 
 std::expected<void, IoError> drop_view(LifecycleWorld &world, std::string_view view) {
-    if (view.empty() || world.snaps == nullptr) {
+    if (view.empty()) {
         return {};
+    }
+    if (world.snaps == nullptr) {
+        return std::unexpected(fail(ENOTCONN, "folder_lifecycle: remove view " + std::string(view) + ": snapshot client is unavailable"));
     }
     auto removed = world.snaps->remove(view);
     if (!removed && !removed.error().is_not_found()) {
