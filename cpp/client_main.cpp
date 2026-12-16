@@ -3317,12 +3317,12 @@ BridgeResult workspace_bridge(const std::string &name, int64_t up_pid, const std
 // Go's logger.Info("cancelled", "after", err.Error(), "exit", code)
 // (main.go:132): the same slog line as report_workspace_error, level INFO,
 // with the after attribute before the exit code.
-void report_workspace_cancelled(const std::string &after) {
+void report_workspace_cancelled(const std::string &after, int exit_code) {
     const std::string invocation = ws::control::new_request_id();
     const std::string line = ws::slog_text_line(
         "cancelled",
         {{"component", "workspace"}, {"op", "workspace"}, {"request", invocation}, {"invocation", invocation},
-         {"pid", std::to_string(::getpid())}, {"after", after}, {"exit", "1"}},
+         {"pid", std::to_string(::getpid())}, {"after", after}, {"exit", std::to_string(exit_code)}},
         "INFO");
     write_stderr_text(line);
 }
@@ -3360,7 +3360,7 @@ int workspace_run_container_command(const std::vector<std::string> &args) {
     (void)::sigaction(SIGTERM, &old_term, nullptr);
     if (result.error) {
         if (result.cancelled || bridge_cancel_requested != 0) {
-            report_workspace_cancelled(result.message);
+            report_workspace_cancelled(result.message, 1);
         } else {
             report_workspace_error(result.message, 1);
         }
@@ -4390,8 +4390,8 @@ int workspace_up_name_command(const std::vector<std::string> &args) {
     (void)::sigaction(SIGTERM, &old_term, nullptr);
     if (failure) {
         if (bridge_cancel_requested != 0) {
-            report_workspace_cancelled(failure->message);
-            return 1;
+            report_workspace_cancelled(failure->message, failure->exit_code);
+            return failure->exit_code;
         }
         report_workspace_error(failure->message, failure->exit_code);
         return failure->exit_code;
