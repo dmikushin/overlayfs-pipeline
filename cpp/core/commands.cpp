@@ -4696,7 +4696,7 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) 
     DaemonRecord record;
     record.pid = sysx::get_pid();
     record.started = utc_rfc3339(sysx::realtime_clock().sec);
-    record.release = release_id("");
+    record.release = release_id(WS_RELEASE_COMMIT);
     if (auto wrote = write_daemon_record(layout, record); !wrote) {
         return std::unexpected("commands: write daemon.json: " + wrote.error().to_string());
     }

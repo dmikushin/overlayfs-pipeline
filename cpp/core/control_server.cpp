@@ -14,6 +14,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
@@ -1747,6 +1748,16 @@ int serve(const ServerOptions &options) {
                     recovery->start([] { return false; }, period);
                     space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
+                    if (auto wrote = atomic_write(options.socket_path + ".pid",
+                                                  std::to_string(sysx::get_pid()) + "\n"); !wrote) {
+                        std::fprintf(stderr, "daemon: pid file not written: a handover cannot find this daemon: path=%s error=%s\n",
+                                     (options.socket_path + ".pid").c_str(), wrote.error().to_string().c_str());
+                    }
+                    const std::string ready_state = "READY=1";
+                    if (auto notified = handover::sd_notify(ready_state); !notified) {
+                        std::fprintf(stderr, "systemd notification failed: state=%s error=%s\n", ready_state.c_str(),
+                                     notified.error().c_str());
+                    }
                     const std::string listening_line = ws::slog_text_line(
                         "daemon listening", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
                                             {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path},
