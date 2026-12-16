@@ -438,7 +438,7 @@ int main(int argc, char **argv) {
     if (!explicit_workspace_program) {
         rewrite_client_argv(request.argv);
     }
-    if (explicit_workspace_program) {
+    if (request.program == ws::control::Program::Workspace) {
         if (request.argv.empty()) {
             std::fputs(kWorkspaceUsage.data(), stderr);
             report_workspace_error("no workspace command given", 2);
@@ -452,12 +452,12 @@ int main(int argc, char **argv) {
             report_workspace_error("workspace runs with the caller's own, ordinary credentials", 2);
             return 2;
         }
-        if (request.argv[0] == "cache") {
-            return workspace_cache_command(request.argv);
-        }
-        if (!workspace_frontend(request)) {
+        if (explicit_workspace_program && !workspace_frontend(request)) {
             return 2;
         }
+    }
+    if (request.program == ws::control::Program::Workspace && !request.argv.empty() && request.argv[0] == "cache") {
+        return workspace_cache_command(request.argv);
     }
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {
