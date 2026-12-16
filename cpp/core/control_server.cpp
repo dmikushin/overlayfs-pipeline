@@ -20,7 +20,9 @@
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/snapclient.hpp"
 #include "core/snapserve.hpp"
+#include "core/store_maintenance.hpp"
 #include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
@@ -1632,7 +1634,7 @@ int serve(const ServerOptions &options) {
                     }
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
-                    std::thread([config, attempt] {
+                    std::thread([config, attempt, &plugin_server, &plugin_stop, &daemon_invocation] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1647,6 +1649,50 @@ int serve(const ServerOptions &options) {
                             (void)ws::load_restores(restore_layout);
                             if (auto prepared = commands::prepare_serving(config); !prepared) {
                                 failure = prepared.error();
+                            } else {
+                                auto listener = ws::plugin_listen(config.socket);
+                                if (!listener) {
+                                    failure = "plugin server: " + listener.error();
+                                } else {
+                                    plugin_stop.store(false);
+                                    plugin_server = std::thread([config, listener = std::move(*listener), &plugin_stop,
+                                                                 &daemon_invocation] () mutable {
+                                        const auto log = [&daemon_invocation](ws::Level level, std::string_view message,
+                                                                              const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                            std::vector<std::pair<std::string, std::string>> fields{
+                                                {"component", std::string(kProgramName)}, {"op", "daemon"},
+                                                {"invocation", std::string(daemon_invocation)}, {"pid", std::to_string(sysx::get_pid())}};
+                                            fields.insert(fields.end(), attrs.begin(), attrs.end());
+                                            std::fputs(ws::slog_text_line(message, fields,
+                                                level == ws::Level::Warn ? "WARN" : level == ws::Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+                                            std::fflush(stderr);
+                                        };
+                                        auto maintenance = [&config, &plugin_stop, log](ws::SnapshotStore &) {
+                                            commands::fill_reserve(config);
+                                            auto runner = std::make_shared<ws::StoreMaintenance>(config, log);
+                                            runner->start([&plugin_stop] { return plugin_stop.load(); });
+                                            return [runner] { runner->stop(); };
+                                        };
+                                        // The daemon owns the listener before this attempt can pass its Stat gate.
+                                        // The standalone `serve` path keeps using the same serve_plugin composition.
+                                        (void)ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
+                                                                  [&plugin_stop] { return plugin_stop.load(); }, maintenance, log);
+                                    });
+                                    auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
+                                    if (!ready) {
+                                        plugin_stop.store(true);
+                                        plugin_server.join();
+                                        if (ready.error().starts_with("plugin unresponsive: Stat timed out after ")) {
+                                            failure = "plugin server: daemon: plugin server " + config.socket +
+                                                      " did not answer a Stat within request_timeout_seconds=" +
+                                                      std::to_string(config.request_timeout_seconds) +
+                                                      " (it accepts but its store is not serving)";
+                                        } else {
+                                            failure = "plugin server: daemon: plugin server " + config.socket +
+                                                      ": readiness Stat failed: " + ready.error();
+                                        }
+                                    }
+                                }
                             }
                         }
                         {
@@ -1727,20 +1773,9 @@ int serve(const ServerOptions &options) {
                                        stderr);
                             std::fflush(stderr);
                         });
-                    const std::string serving_line = ws::slog_text_line(
-                        "serving", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
-                                    {"pid", std::to_string(sysx::get_pid())}, {"root", serving_config->root},
-                                    {"socket", serving_config->socket}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
-                    std::fputs(serving_line.c_str(), stderr);
                     reaper->start();
-                    plugin_stop.store(false);
-                    plugin_server = std::thread([config = *serving_config, &plugin_stop] {
-                        (void)ws::serve_plugin(config.root, config.socket, config.path,
-                                               [&plugin_stop] { return plugin_stop.load(); });
-                    });
-                    for (int i = 0; i < 500 && ::access(serving_config->socket.c_str(), F_OK) != 0; ++i) {
-                        ::usleep(2000);
-                    }
+                    // The plugin server emitted "serving" only after it opened
+                    // its store; its Stat above is the start gate, not a socket-file poll.
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);

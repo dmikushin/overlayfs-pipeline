@@ -108,18 +108,14 @@ std::expected<SnapListener, std::string> plugin_listen(const std::string &socket
     return out;
 }
 
-std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
-                                              std::string_view config_path,
-                                              const std::function<bool()> &stop,
-                                              const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance,
-                                              const ServeLog &log) {
-    auto listener = plugin_listen(socket, log);
-    if (!listener) {
-        return std::unexpected(listener.error());
-    }
+std::expected<void, std::string> serve_plugin_on(const std::string &root, const std::string &socket,
+                                                 std::string_view config_path, SnapListener listener,
+                                                 const std::function<bool()> &stop,
+                                                 const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance,
+                                                 const ServeLog &log) {
     // serveOn checks for orphaned snapshot directories before taking boot.lock.
     if (auto metadata = check_metadata(root); !metadata) {
-        listener->socket.reset();
+        listener.socket.reset();
         (void)::unlink(socket.c_str());
         return std::unexpected(metadata.error().text);
     }
@@ -163,19 +159,19 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         if (log) {
             log(Level::Info, "plugin server stopped before it opened the metadata store", {{"pid", std::to_string(::getpid())}});
         }
-        listener->socket.reset();
+        listener.socket.reset();
         (void)::unlink(socket.c_str());
         return {};
     }
     auto store = std::move(*opening->result);
     open_lock.unlock();
     if (!store) {
-        listener->socket.reset();
+        listener.socket.reset();
         (void)::unlink(socket.c_str());
         return std::unexpected(store.error().text);
     }
     if (stop()) {
-        listener->socket.reset();
+        listener.socket.reset();
         (void)::unlink(socket.c_str());
         return {};
     }
@@ -187,9 +183,9 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
     if (testhook::snapserve_silent()) {
         std::vector<ovl::sys::UniqueFd> held;
         while (!stop()) {
-            pollfd ready {listener->socket.as_raw_fd(), POLLIN, 0};
+            pollfd ready {listener.socket.as_raw_fd(), POLLIN, 0};
             if (::poll(&ready, 1, 20) > 0) {
-                const int client = ::accept4(listener->socket.as_raw_fd(), nullptr, nullptr, SOCK_CLOEXEC);
+                const int client = ::accept4(listener.socket.as_raw_fd(), nullptr, nullptr, SOCK_CLOEXEC);
                 if (client >= 0) {
                     held.emplace_back(client);
                 }
@@ -203,15 +199,27 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         log(Level::Info, "serving", {{"root", root}, {"socket", socket}, {"pid", std::to_string(::getpid())}});
     }
     auto served = testhook::snapserve_silent() ? std::expected<void, std::string>{} :
-                                                serve_readiness(listener->socket.as_raw_fd(), std::move(shared_store), stop);
+                                                serve_readiness(listener.socket.as_raw_fd(), std::move(shared_store), stop);
     if (stop_maintenance) {
         stop_maintenance();
     }
-    listener->socket.reset();
+    listener.socket.reset();
     if (::unlink(socket.c_str()) != 0 && errno != ENOENT && served) {
         return std::unexpected("serve: close plugin socket: " + go_errno_text(errno));
     }
     return served;
+}
+
+std::expected<void, std::string> serve_plugin(const std::string &root, const std::string &socket,
+                                              std::string_view config_path,
+                                              const std::function<bool()> &stop,
+                                              const std::function<std::function<void()>(SnapshotStore &)> &start_maintenance,
+                                              const ServeLog &log) {
+    auto listener = plugin_listen(socket, log);
+    if (!listener) {
+        return std::unexpected(listener.error());
+    }
+    return serve_plugin_on(root, socket, config_path, std::move(*listener), stop, start_maintenance, log);
 }
 
 std::expected<void, std::string> serve_readiness(int listener, SnapshotStore &store,
