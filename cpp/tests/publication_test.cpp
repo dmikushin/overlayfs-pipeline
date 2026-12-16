@@ -249,7 +249,8 @@ TEST(Publication, CheckpointReturnsExistingFlatAndRefusesShortSpaceLikeGo) {
     ASSERT_TRUE(store.commit("flat-child", "active-flat"));
     auto existing = ws::checkpoint_snapshot(layout, store, admission, no_space, dir("view"), "child", kLockWait);
     ASSERT_TRUE(existing) << existing.error().text;
-    EXPECT_EQ(*existing, "flat-child");
+    EXPECT_EQ(existing->name, "flat-child");
+    EXPECT_FALSE(existing->compacted);
 }
 
 TEST(Publication, AdmissionMaintenanceRequestMatchesGoTouch) {

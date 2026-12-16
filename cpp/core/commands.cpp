@@ -3748,6 +3748,10 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                               *headroom, cfg.view, resolved->parent,
                                               std::chrono::seconds(cfg.lock_timeout_seconds));
         if (!checkpoint) return fail_with(checkpoint.error().text);
+        if (checkpoint->compacted) {
+            log_info("compacted", {{"parent", resolved->parent}, {"layers", std::to_string(checkpoint->layers)},
+                                   {"checkpoint", checkpoint->name}, {"bytes_bound", std::to_string(checkpoint->bytes_bound)}});
+        }
         maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
                                          std::chrono::seconds(cfg.lock_timeout_seconds));
         if (!maint) return fail_with(maint.error().to_string());
