@@ -1358,10 +1358,6 @@ int serve(const ServerOptions &options) {
         std::fprintf(stderr, "control: refusing a socket path that is not absolute: %s\n", options.socket_path.c_str());
         return 2;
     }
-    if (is_live_socket(options.socket_path)) {
-        std::fprintf(stderr, "control: refusing to bind the live service socket %s\n", std::string(kLiveSocket).c_str());
-        return 2;
-    }
     ovl::sys::ignore_sigpipe();
     int pipes[2] = {-1, -1};
     int starter_stop[2] = {-1, -1};
@@ -2012,6 +2008,13 @@ int serve(const ServerOptions &options) {
     }
     std::mutex threads_mu;
     std::vector<std::thread> threads;
+    // R18: each accepted descriptor has one owning worker. A predecessor that
+    // hands over closes only its listener and waits for this count to reach
+    // zero before it stops plugin or background work.
+    std::mutex live_mu;
+    std::condition_variable live_done;
+    int live = 0;
+    std::atomic<int64_t> in_flight {0};
     std::mutex conns_mu;
     // release_unread is a copy of the admission once() held by the worker.
     // The accept loop calls it when the peer has already hung up, so the next
@@ -2046,7 +2049,9 @@ int serve(const ServerOptions &options) {
         }
     };
     std::atomic<bool> stopping{false};
+    std::atomic<bool> handed_over{false};
     std::atomic<bool> stopped{false};
+    std::atomic<bool> handover_drain{false};
     auto stop = [&] {
         if (stopped.exchange(true)) {
             return;
@@ -2054,6 +2059,9 @@ int serve(const ServerOptions &options) {
         stopping.store(true);
         ::shutdown(listen_fd, SHUT_RDWR);
         ::close(listen_fd);
+        if (handover_drain.load()) {
+            return;
+        }
         std::lock_guard lock(conns_mu);
         for (Conn &c : conns) {
             if (c.fd >= 0) {
@@ -2080,6 +2088,64 @@ int serve(const ServerOptions &options) {
             }
         }
     } on_exit{stop, &threads_mu, &threads};
+    // SIGUSR2 is buffered by the self-pipe. Like daemon.go's one-slot
+    // handoverRequests channel, one worker performs the potentially slow
+    // release validation and successor readiness while this loop keeps
+    // accepting requests. Its completion wakes this loop with 'x'.
+    std::optional<std::thread> handover_worker;
+    bool handover_running = false;
+    auto start_handover = [&] {
+        if (handover_running || handed_over.load()) {
+            return;
+        }
+        handover_running = true;
+        handover_worker.emplace([&, path = options.argv.empty() ? std::string() : options.argv.front()] {
+            std::fprintf(stderr, "handover requested: starting the daemon of the release os.Args[0] names now: %s\n", path.c_str());
+            handover::Record record;
+            record.old_pid = sysx::get_pid();
+            record.time = rfc3339_nano(sysx::realtime_clock().sec, sysx::realtime_clock().nsec);
+            std::expected<handover::Successor, handover::StartFailure> successor = std::unexpected(
+                handover::StartFailure{"this daemon's plugin server is not running (its start has not succeeded); nothing to hand over", 0, {}});
+            {
+                std::lock_guard lock(plugin_run_mu);
+                if (plugin_run != nullptr && !plugin_run->stopped.load()) {
+                    handover::StartRequest request;
+                    request.path = path;
+                    for (std::size_t i = 1; i < options.argv.size(); ++i) {
+                        request.args.push_back(options.argv[i]);
+                    }
+                    request.control_fd = listen_fd;
+                    request.control_lock_fd = instance_lock.fd;
+                    request.plugin_fd = plugin_run->listener.as_raw_fd();
+                    request.plugin_lock_fd = plugin_run->lock.as_raw_fd();
+                    successor = handover::start_successor(request);
+                }
+            }
+            record.in_flight = in_flight.load();
+            if (!successor) {
+                record.new_pid = successor.error().pid;
+                record.new_exe = successor.error().exe;
+                record.outcome = "failed: " + successor.error().error;
+                std::fprintf(stderr, "handover failed; this daemon keeps serving: %s\n", successor.error().error.c_str());
+                const std::string pid_body = std::to_string(sysx::get_pid()) + "\n";
+                (void)atomic_write(options.socket_path + ".pid", pid_body);
+            } else {
+                record.new_pid = successor->pid;
+                record.new_exe = successor->exe;
+                record.outcome = "handed over";
+            }
+            if (auto wrote = handover::write_record(options.socket_path, record); !wrote) {
+                std::fprintf(stderr, "handover: write record: %s\n", wrote.error().to_string().c_str());
+            }
+            if (successor) {
+                std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
+                handed_over.store(true);
+            }
+            const char completed = 'x';
+            const ssize_t wrote = ::write(pipes[1], &completed, 1);
+            (void)wrote;
+        });
+    };
     // startMaintenance's recoveryPass: one pass now (this server's start,
     // after the audit session opened, before the first request) and one per
     // reap interval while the server serves (daemon.go 850-866). The pass
@@ -2123,6 +2189,22 @@ int serve(const ServerOptions &options) {
                 for (ssize_t i = 0; i < count; ++i) {
                     if (bytes[i] == 'h') {
                         log_ignored_hup(daemon_invocation);
+                        continue;
+                    }
+                    if (bytes[i] == 'u') {
+                        start_handover();
+                        continue;
+                    }
+                    if (bytes[i] == 'x') {
+                        if (handover_worker) {
+                            handover_worker->join();
+                            handover_worker.reset();
+                        }
+                        handover_running = false;
+                        if (handed_over.load()) {
+                            handover_drain.store(true);
+                            stopping.store(true);
+                        }
                         continue;
                     }
                     if (bytes[i] == 'i' || bytes[i] == 't') {
@@ -2179,22 +2261,43 @@ int serve(const ServerOptions &options) {
         // that cannot start leaves no child behind: the server stops, and the
         // exit path kills this connection's child with the rest.
         try {
-            std::lock_guard lock(threads_mu);
-            threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get());
-                // Removed from the stop list before close, so stop() cannot
-                // shut down an fd number a new connection already holds.
-                {
-                    std::lock_guard lock(conns_mu);
-                    for (auto it = conns.begin(); it != conns.end(); ++it) {
-                        if (it->fd == fd) {
-                            conns.erase(it);
-                            break;
+            {
+                std::lock_guard lock(live_mu);
+                ++live;
+            }
+            in_flight.fetch_add(1);
+            try {
+                std::lock_guard lock(threads_mu);
+                threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
+                    handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get());
+                    // Removed from the stop list before close, so stop() cannot
+                    // shut down an fd number a new connection already holds.
+                    {
+                        std::lock_guard lock(conns_mu);
+                        for (auto it = conns.begin(); it != conns.end(); ++it) {
+                            if (it->fd == fd) {
+                                conns.erase(it);
+                                break;
+                            }
                         }
                     }
+                    ::close(fd);
+                    in_flight.fetch_sub(1);
+                    {
+                        std::lock_guard lock(live_mu);
+                        --live;
+                    }
+                    live_done.notify_all();
+                });
+            } catch (...) {
+                in_flight.fetch_sub(1);
+                {
+                    std::lock_guard lock(live_mu);
+                    --live;
                 }
-                ::close(fd);
-            });
+                live_done.notify_all();
+                throw;
+            }
         } catch (const std::exception &error) {
             std::fprintf(stderr, "control: stopping: worker thread: %s\n", error.what());
             {
@@ -2210,6 +2313,13 @@ int serve(const ServerOptions &options) {
             rc = 1;
             break;
         }
+    }
+    if (handover_worker) {
+        handover_worker->join();
+    }
+    if (handed_over.load()) {
+        std::unique_lock lock(live_mu);
+        live_done.wait(lock, [&] { return live == 0; });
     }
     // daemon.go:349-352 SetUnlinkOnClose(false). The socket file may be shared
     // with a handover successor; closing must not remove it. A later start
