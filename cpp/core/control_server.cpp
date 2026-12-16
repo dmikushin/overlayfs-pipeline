@@ -39,7 +39,6 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -330,36 +329,26 @@ ReadResult read_request(int fd, const std::string &socket_path, int timeout_seco
     return out;
 }
 
-void write_all(int fd, std::string_view bytes) {
+std::expected<void, int> write_all(int fd, std::string_view bytes) {
     while (!bytes.empty()) {
         const ssize_t n = ::write(fd, bytes.data(), bytes.size());
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            std::fprintf(stderr, "handover-diag write fd=%d n=%zd errno=%d\n", fd, n, errno);
-            return;
+            return std::unexpected(errno);
         }
         if (n == 0) {
-            std::fprintf(stderr, "handover-diag write fd=%d n=0 errno=%d\n", fd, errno);
-            return;
+            return std::unexpected(EIO);
         }
         bytes.remove_prefix(static_cast<std::size_t>(n));
     }
+    return {};
 }
 
-void handover_diag_fd(std::string_view reason, int fd) {
-    struct stat st {};
-    const int saved = errno;
-    const int rc = ::fstat(fd, &st);
-    std::fprintf(stderr, "handover-diag pid=%d tid=%ld reason=%.*s fd=%d fstat=%d ino=%llu errno=%d\n",
-                 static_cast<int>(::getpid()), static_cast<long>(::syscall(SYS_gettid)), static_cast<int>(reason.size()),
-                 reason.data(), fd, rc, rc == 0 ? static_cast<unsigned long long>(st.st_ino) : 0ULL, rc == 0 ? saved : errno);
-}
-
-void write_reply(int fd, const Reply &reply, int timeout_seconds) {
+std::expected<void, int> write_reply(int fd, const Reply &reply, int timeout_seconds) {
     set_timeout(fd, SO_SNDTIMEO, timeout_seconds);
-    write_all(fd, marshal_reply(reply) + "\n");
+    return write_all(fd, marshal_reply(reply) + "\n");
 }
 
 // daemon.go's startGate: the listener stays reachable before the first start
@@ -666,7 +655,7 @@ public:
         line.push_back('\n');
         std::lock_guard lock(mu_);
         if (fd_ >= 0) {
-            write_all(fd_, line);
+            (void)write_all(fd_, line);
         }
         if (inner_ != nullptr) {
             inner_->request_record(level, msg, attrs);
@@ -1020,7 +1009,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     } fds{&read.fds};
     auto reply = [&](Reply body) {
         body.request = request_id;
-        write_reply(fd, body, options.request_timeout_seconds);
+        (void)write_reply(fd, body, options.request_timeout_seconds);
     };
     // Every error reply is a "client request refused" record in the audit log
     // once, under the request's id, flushed to it before the client gets the
@@ -1552,7 +1541,7 @@ int serve(const ServerOptions &options) {
                            !refusing->count.compare_exchange_weak(held, held + 1)) {
                     }
                     if (held >= serving_config->max_clients) {
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                        (void)write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
                         ::close(fd);
                         continue;
                     }
@@ -1562,7 +1551,7 @@ int serve(const ServerOptions &options) {
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                        (void)write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
                         ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
                         std::vector<std::pair<std::string, std::string>> fields{
                             {"component", std::string(kProgramName)}, {"op", "daemon"},
@@ -1760,17 +1749,12 @@ int serve(const ServerOptions &options) {
                                         if (plugin_run != nullptr) {
                                             failure = "plugin server: previous server still running";
                                         } else {
-                                            const int socket_copy = ::fcntl(listener->socket.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
-                                            const int lock_copy = ::fcntl(listener->lock.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
-                                            if (socket_copy < 0 || lock_copy < 0) {
-                                                if (socket_copy >= 0) ::close(socket_copy);
-                                                if (lock_copy >= 0) ::close(lock_copy);
-                                                failure = "plugin server: duplicate inherited listener: " + go_errno_text(errno);
-                                            } else {
-                                                run->listener.reset(socket_copy);
-                                                run->lock.reset(lock_copy);
-                                                plugin_run = run;
-                                            }
+                                            // PluginRun becomes the sole owner of both descriptors.
+                                            // The serving thread gets a temporary duplicate below;
+                                            // it can never close a number PluginRun still owns.
+                                            run->listener = std::move(listener->socket);
+                                            run->lock = std::move(listener->lock);
+                                            plugin_run = run;
                                         }
                                     }
                                     if (!failure.empty()) {
@@ -2256,7 +2240,6 @@ int serve(const ServerOptions &options) {
             continue;
         }
         const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-        handover_diag_fd("control accept", fd);
         if (fd < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
@@ -2279,7 +2262,9 @@ int serve(const ServerOptions &options) {
         release_closed_unread();
         Admission::Hold unread = admission.connect(cred->uid);
         if (!unread.why.empty()) {
-            write_reply(fd, Reply{kExitTempfail, unread.why, {}, {}}, 1);
+            if (auto wrote = write_reply(fd, Reply{kExitTempfail, unread.why, {}, {}}, 1); !wrote) {
+                std::fprintf(stderr, "control: admission refusal reply: %s\n", go_errno_text(wrote.error()).c_str());
+            }
             ::close(fd);
             continue;
         }
@@ -2313,7 +2298,6 @@ int serve(const ServerOptions &options) {
                             }
                         }
                     }
-                    handover_diag_fd("control worker close", fd);
                     ::close(fd);
                     in_flight.fetch_sub(1);
                     {
