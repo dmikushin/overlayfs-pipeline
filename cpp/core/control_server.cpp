@@ -1386,6 +1386,11 @@ int serve(const ServerOptions &options) {
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
     ::sigaction(SIGHUP, &action, nullptr);
+    sigset_t start_signals {};
+    sigemptyset(&start_signals);
+    sigaddset(&start_signals, SIGTERM);
+    sigaddset(&start_signals, SIGINT);
+    ::sigprocmask(SIG_UNBLOCK, &start_signals, nullptr);
 
     // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
     // path, so a second process cannot remove the live socket and then fail.

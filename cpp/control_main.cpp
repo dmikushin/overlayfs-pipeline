@@ -45,6 +45,17 @@ std::string need(int &i, int argc, char **argv, const char *flag) {
 } // namespace
 
 int main(int argc, char **argv) {
+    // daemon.go installs its SIGTERM/SIGINT context before parsing and
+    // loading. The control server owns the eventual self-pipe handler, but
+    // blocking both signals here closes the exec-to-serve race: serve() can
+    // install its handler and consume a pending stop rather than dying first.
+    sigset_t start_signals {};
+    sigemptyset(&start_signals);
+    sigaddset(&start_signals, SIGTERM);
+    sigaddset(&start_signals, SIGINT);
+    if (argc > 1 && std::string_view(argv[1]) == "--control") {
+        ::sigprocmask(SIG_BLOCK, &start_signals, nullptr);
+    }
     if (argc >= 2) {
         const std::string mode = argv[1];
         if (mode == "serve") {
