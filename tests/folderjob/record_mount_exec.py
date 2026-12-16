@@ -14,8 +14,6 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
-
 
 def run(command, *, cwd=None, env=None):
     return subprocess.run(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -62,6 +60,7 @@ def normalized(record, root):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--go", type=Path, required=True)
     parser.add_argument("--cpp", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -69,11 +68,7 @@ def main():
     scratch = Path(os.environ.get("OVERLAYFS_PIPELINE_SCRATCH", Path.home() / "scratch"))
     with tempfile.TemporaryDirectory(prefix="foldermount-exec-", dir=scratch) as raw:
         work = Path(raw)
-        go = work / "workspaced"
-        built = run(["go", "-C", str(ROOT), "build", "-o", str(go), "./cmd/workspaced"],
-                    env=os.environ | {"GO111MODULE": "on"})
-        if built.returncode:
-            raise SystemExit("build Go workspaced failed:\n" + built.stderr)
+        go = args.go
         go_output, cpp_output = work / "go.json", work / "cpp.json"
         go_config = fixture(work / "go", go_output)
         cpp_config = fixture(work / "cpp", cpp_output)

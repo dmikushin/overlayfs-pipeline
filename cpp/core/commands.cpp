@@ -4307,6 +4307,9 @@ std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string
 [[noreturn]] void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
     // Go's cancelFolderJobOnSignal does not return to the interrupted job. It
     // ends the children then exits, preserving the job's on-disk interruption.
+    // The main path sees the cancelled context through this flag and owns the
+    // cancelled slog record when it finishes first.
+    g_folder_job_cancel_signal = signal;
     const std::vector<pid_t> left = end_folder_job_children(cfg, id);
     std::string message = "folder-job " + std::string(id) + ": cancelled by " +
                           std::string(signal == SIGTERM ? "SIGTERM" : "SIGINT");
