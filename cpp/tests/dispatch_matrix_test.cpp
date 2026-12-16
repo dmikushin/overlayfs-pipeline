@@ -87,6 +87,10 @@ std::string normalize(std::string text, std::string_view root) {
             if (quoted) {
                 end = text.find('"', begin);
             } else {
+                if (end == text.size() || text[end] < '0' || text[end] > '9') {
+                    at = begin + 1;
+                    continue;
+                }
                 while (end < text.size() && text[end] >= '0' && text[end] <= '9') {
                     ++end;
                 }
@@ -119,6 +123,11 @@ std::string normalize(std::string text, std::string_view root) {
     json_field("\"invocation\":\"", true);
     json_field("\"pid\":\"", true);
     json_field("\"pid\":", false);
+    for (std::size_t at = 0; (at = text.find("\"pid\":<value>", at)) != std::string::npos;) {
+        const std::size_t value = at + sizeof("\"pid\":") - 1;
+        text.replace(value, sizeof("<value>") - 1, "\"<value>\"");
+        at = value + sizeof("\"<value>\"") - 1;
+    }
     for (std::size_t at = 0; (at = text.find("(", at)) != std::string::npos;) {
         const std::size_t release = at + 1;
         const std::size_t line_end = text.find('\n', release);

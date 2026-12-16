@@ -182,9 +182,6 @@ int main(int argc, char **argv) {
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
         }
-        if (mode == "--request") {
-            return ws::commands::request_main(argc, argv);
-        }
         if (mode == "fs-read") {
             return ws::fsread::main();
         }

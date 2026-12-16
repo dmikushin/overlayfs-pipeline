@@ -798,7 +798,7 @@ std::optional<std::string> state_format_error(const EngineConfig &cfg, int *foun
         return format.error;
     }
     if (format.unsupported) {
-        return commands_detail::unsupported_format(go_rune_quote(format.shown));
+        return commands_detail::unsupported_format(go_quote(format.shown));
     }
     if (format.version > kStateFormatVersion) {
         return commands_detail::unsupported_format(std::to_string(format.version));
@@ -829,7 +829,7 @@ int run_check_state(const EngineConfig &cfg, const std::vector<std::string> &pos
         return kExitFailure;
     }
     if (format.unsupported) {
-        command_failure(unsupported_format(go_rune_quote(format.shown)), kExitRefused);
+        command_failure(unsupported_format(go_quote(format.shown)), kExitRefused);
         return kExitRefused;
     }
     if (format.version > kStateFormatVersion) {
@@ -893,7 +893,7 @@ int run_generation(const EngineConfig &cfg, const std::vector<std::string> &posi
     const ProjectRecord &record = *loaded;
     // kindOf (base_kind.go:41): a record without a kind is a git base.
     if (!record.kind.empty() && record.kind != "git" && record.kind != "overlay") {
-        command_failure("project " + record.name + ": its record names kind " + go_rune_quote(clip_client(record.kind)) +
+        command_failure("project " + record.name + ": its record names kind " + go_quote(clip_client(record.kind)) +
                             ", and this release knows \"git\" and \"overlay\"",
                         kExitFailure);
         return kExitFailure;
