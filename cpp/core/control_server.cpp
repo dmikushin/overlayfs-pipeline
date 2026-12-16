@@ -6,6 +6,7 @@
 
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/folder_pass.hpp"
 
 #include "core/audit.hpp"
 #include "core/request_updown.hpp"
@@ -970,7 +971,7 @@ void terminate_group(int pid, int cleanup_timeout_seconds) {
 }
 
 void handle_connection(const ServerOptions &options, int fd, Peer peer, Admission &admission, Admission::Hold unread,
-                       const StartGate &start_gate, SnapshotReaper *reaper) {
+                       const StartGate &start_gate, SnapshotReaper *reaper, FolderPass *folder_pass) {
     RequestAudit *sink = nullptr;
     {
         std::lock_guard lock(g_request_audit_mu);
@@ -1192,6 +1193,12 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // daemon.go triggers the shared reaper after the request process ends.
     if (reaper != nullptr) {
         reaper->trigger();
+    }
+    if (folder_pass != nullptr && code == 0 && read.request.argv.size() > 2 && read.request.argv[0] == "folder") {
+        const auto op = std::find(read.request.argv.begin(), read.request.argv.end(), "-op");
+        if (op != read.request.argv.end() && op + 1 != read.request.argv.end() && op[1] != "ls") {
+            folder_pass->kick();
+        }
     }
     // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
     replied.store(true);
@@ -1598,6 +1605,7 @@ int serve(const ServerOptions &options) {
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
+    std::unique_ptr<FolderPass> folder_pass;
     std::thread plugin_server;
     std::atomic<bool> plugin_stop{false};
     std::atomic<bool> start_stop{false};
@@ -1745,6 +1753,15 @@ int serve(const ServerOptions &options) {
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
+                    folder_pass = std::make_unique<FolderPass>(options.stub_path, options.config_path, serving_config->state,
+                        [&daemon_invocation](const std::string &message, const std::string &output) {
+                            std::vector<std::pair<std::string, std::string>> fields{
+                                {"component", std::string(kProgramName)}, {"op", "daemon"},
+                                {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())},
+                                {"error", "exit status 1"}, {"output", output}};
+                            std::fputs(slog_text_line(message, fields, "WARN").c_str(), stderr);
+                        });
+                    folder_pass->start();
                     space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
                     const std::string listening_line = ws::slog_text_line(
@@ -1943,7 +1960,7 @@ int serve(const ServerOptions &options) {
         try {
             std::lock_guard lock(threads_mu);
             threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get());
+                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get(), folder_pass.get());
                 // Removed from the stop list before close, so stop() cannot
                 // shut down an fd number a new connection already holds.
                 {
