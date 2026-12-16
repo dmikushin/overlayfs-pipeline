@@ -1,0 +1,3 @@
+tree|marked|<nil>
+ERR folder f: merge-tree conflict output has no paths: stdout="tree\n" stderr="unnamed conflict\n"
+ERR folder f: git ls-tree -r -z tree: exit status 7: ls failed

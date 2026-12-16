@@ -64,7 +64,7 @@ std::expected<void, std::string> dial_snapshot_plugin(const std::string &socket,
     if (!S_ISSOCK(info.st_mode)) {
         return std::unexpected("plugin socket " + socket + " is missing or not a socket (is `serve` running?): <nil>");
     }
-    const int seconds = timeout_seconds == 0 ? 10 : static_cast<int>(timeout_seconds);
+    const int seconds = static_cast<int>(timeout_seconds);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
@@ -131,7 +131,7 @@ std::expected<void, std::string> dial_snapshot_plugin(const std::string &socket,
             reply.pop_back();
         }
         return std::unexpected("connect to plugin " + socket + ": snapshot store: readiness reply " +
-                               control::go_quote(reply));
+                               go_quote(reply));
     }
     return {};
 }

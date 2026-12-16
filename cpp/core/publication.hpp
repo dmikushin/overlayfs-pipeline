@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 
+#include "core/archive_admission.hpp"
 #include "core/atomic_write.hpp"
 
 namespace ws {
@@ -43,10 +44,25 @@ struct BuildResolution {
 };
 
 class SnapshotStore;
+struct Layout;
 /// resolveBuild without the checkpoint side effect. The caller must hold the
 /// shared maintenance lock before it acts on this result.
 std::expected<BuildResolution, IoError> resolve_build(SnapshotStore &store, std::string_view name,
                                                        std::string_view parent, int checkpoint_depth);
+
+/// checkpoint materializes PARENT's merged view into flat-PARENT when it has
+/// reached checkpoint_depth. The caller retries resolve_build after this call,
+/// just as runBuild does. Mount execution is host-namespace dependent.
+struct CheckpointResult {
+    std::string name;
+    int layers = 0;
+    uint64_t bytes_bound = 0;
+    bool compacted = false;
+};
+std::expected<CheckpointResult, IoError> checkpoint_snapshot(const Layout &layout, SnapshotStore &store,
+                                                         const ArchiveAdmissionConfig &admission,
+                                                         const ArchiveHeadroom &headroom, std::string_view view,
+                                                         std::string_view parent, std::chrono::milliseconds lock_timeout);
 
 /// readHead: the head file's content trimmed, "" when the file is missing. An
 /// existing head that is empty or blank is an error, not "". Its IoError::text
@@ -71,6 +87,12 @@ std::expected<std::string, IoError> read_head(std::string_view state);
 /// every read-modify-write is serialized.
 std::expected<bool, IoError> count_admission(std::string_view state, int maintenance_every,
                                              std::chrono::milliseconds lock_timeout);
+
+/// admit's durable request to startStoreMaintenance: touch
+/// state/maintenance.request (maintenance.go:45-48). REASON is intentionally
+/// not persisted: Go accepts it only for logging. A serving daemon consumes the
+/// inode and owns the sweep; an admission never sweeps directly.
+std::expected<void, IoError> request_maintenance(std::string_view state);
 
 /// publishHead is a compare-and-swap of <state>/head under <state>/publish.lock:
 /// the head must be EXPECTED, then it becomes NEXT and a newline. A different

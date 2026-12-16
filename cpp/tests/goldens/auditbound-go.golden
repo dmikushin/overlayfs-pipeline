@@ -1,0 +1,13 @@
+normal="{\"msg\":\"normal\"}\n"
+hung=dropped
+dropped=1
+bound=true
+enospc-code=1
+enospc-out="{\"error\":\"append to <root>/enospc/audit.jsonl: write <root>/enospc/audit.jsonl: no space left on device\"}\n"
+enospc-err=""
+argv-dir-code=1
+argv-dir-out="{\"error\":\"open the argv file <root>/argv-dir/audit-argv.jsonl: open <root>/argv-dir/audit-argv.jsonl: is a directory\"}\n"
+argv-dir-err=""
+bad-stdin-code=2
+bad-stdin-out=""
+bad-stdin-err="audit-append: read the request on stdin: invalid character 'o' in literal null (expecting 'u')"

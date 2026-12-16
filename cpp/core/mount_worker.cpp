@@ -4,23 +4,32 @@
 #include "core/mount_worker.hpp"
 
 #include "core/json_go.hpp"
+#include "core/control_config.hpp"
 #include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/openat2.h>
+#include <net/if.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <dirent.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -52,10 +61,69 @@ void close_on_exec_above2() {
     ::closedir(fds);
 }
 
-int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
-    const pid_t child = ::fork();
-    if (child < 0) return 1;
+// syscall.writeIDMappings: open O_RDWR, write, close; the first failing call's
+// errno (0 when all succeed).
+int write_id_file(const std::string &path, std::string_view data) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return errno;
+    if (::write(fd, data.data(), data.size()) < 0) {
+        const int saved = errno;
+        ::close(fd);
+        return saved;
+    }
+    return ::close(fd) != 0 ? errno : 0;
+}
+
+// exec.LookPath for the path cmd.Run's fork/exec error names: a name with a
+// slash is itself, else the first $PATH entry holding a regular executable.
+std::string look_path(const std::string &name) {
+    if (name.find('/') != std::string::npos) return name;
+    const char *env = std::getenv("PATH");
+    std::string_view dirs = env != nullptr ? env : "";
+    for (;;) {
+        const std::size_t colon = dirs.find(':');
+        std::string dir(dirs.substr(0, colon));
+        if (dir.empty()) dir = ".";
+        const std::string path = dir + "/" + name;
+        struct stat st {};
+        if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0) return path;
+        if (colon == std::string_view::npos) break;
+        dirs.remove_prefix(colon + 1);
+    }
+    return name;
+}
+
+std::string signal_exit(int signal, bool core_dumped) {
+    std::string name = ::strsignal(signal);
+    for (char &c : name) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+    if (core_dumped) name += " (core dumped)";
+    return "signal: " + name;
+}
+
+int run_command(const std::vector<std::string> &argv, const std::string &cwd, bool isolate, std::string &error) {
+    int ready[2];
+    if (::pipe2(ready, O_CLOEXEC) != 0) return 1;
+    const int flags = isolate ? CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD : SIGCHLD;
+    const pid_t child = isolate ? static_cast<pid_t>(::syscall(SYS_clone, flags, nullptr)) : ::fork();
+    if (child < 0) {
+        const int saved = errno;
+        error = "fork/exec " + look_path(argv[0]) + ": " + go_errno_text(saved);
+        ::close(ready[0]);
+        ::close(ready[1]);
+        return 1;
+    }
     if (child == 0) {
+        ::close(ready[1]);
+        if (isolate) {
+            // Go's child reads the parent's mapping errno and execs only when
+            // the maps were written; no byte means the parent refused.
+            char byte = 0;
+            ssize_t n;
+            while ((n = ::read(ready[0], &byte, 1)) < 0 && errno == EINTR) {}
+            if (n != 1) ::_exit(1);
+        }
+        ::close(ready[0]);
+        (void)::setsid();
         std::vector<char *> words;
         words.reserve(argv.size() + 1);
         for (const std::string &word : argv) words.push_back(const_cast<char *>(word.c_str()));
@@ -68,13 +136,261 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
         std::fprintf(stderr, "%s: %s\n", argv[0].c_str(), std::strerror(errno));
         ::_exit(1);
     }
+    ::close(ready[0]);
+    int mapping_error = 0;
+    if (isolate) {
+        // syscall.writeUidGidMappings' order: uid_map, setgroups (ENOENT is
+        // no error), gid_map; root maps to root (Go's ContainerID 0 HostID 0).
+        const std::string base = "/proc/" + std::to_string(child) + "/";
+        const std::string id = "0 0 1\n";
+        mapping_error = write_id_file(base + "uid_map", id);
+        if (mapping_error == 0) {
+            mapping_error = write_id_file(base + "setgroups", "deny");
+            if (mapping_error == ENOENT) mapping_error = 0;
+        }
+        if (mapping_error == 0) mapping_error = write_id_file(base + "gid_map", id);
+        if (mapping_error == 0) (void)write_all(ready[1], "1");
+    }
+    ::close(ready[1]);
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (mapping_error != 0) {
+        // os.StartProcess's error for a child that failed before exec:
+        // &PathError{Op: "fork/exec", Path: cmd.Path, Err: errno}.
+        error = "fork/exec " + look_path(argv[0]) + ": " + go_errno_text(mapping_error);
+        return 1;
+    }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
 }
 
-int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const std::vector<std::string> &argv) {
+struct Cover {
+    std::string dir;
+    bool writable = false;
+    bool single = false;
+};
+
+struct Isolation {
+    std::vector<Cover> covers;
+    std::vector<Cover> exposes;
+    bool network = false;
+    bool minimal_root = false;
+};
+
+bool path_under(std::string_view path, std::string_view parent) {
+    return path.size() > parent.size() && path.starts_with(parent) && path[parent.size()] == '/';
+}
+
+std::string json_kind(const json::Value &value) {
+    switch (value.kind()) {
+    case json::Value::Kind::Null: return "null";
+    case json::Value::Kind::Bool: return "bool";
+    case json::Value::Kind::Int: return "number";
+    case json::Value::Kind::String: return "string";
+    case json::Value::Kind::Array: return "array";
+    case json::Value::Kind::Object: return "object";
+    }
+    return "null";
+}
+
+// encoding/json matches a key to a field name case-insensitively (ASCII here:
+// the isolation struct's names are ASCII).
+bool field_is(std::string_view key, std::string_view name) {
+    if (key.size() != name.size()) return false;
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(key[i])) != name[i]) return false;
+    }
+    return true;
+}
+
+// PATH is the element's Go path below the unnamed struct (".covers.0"). An
+// element that is not an object is refused naming the path without "Go struct
+// field" (Go: "json: cannot unmarshal number into .exposes.0 of type
+// engine.cover"); a field inside it is a struct-field refusal at PATH.field.
+bool parse_cover(const json::Value &value, Cover &cover, const std::string &path, std::string &error) {
+    if (!value.is_object()) {
+        error = "json: cannot unmarshal " + json_kind(value) + " into " + path + " of type engine.cover";
+        return false;
+    }
+    for (const auto &[raw_key, member] : value.object()) {
+        const std::string key = field_is(raw_key, "dir") ? "dir"
+                                : field_is(raw_key, "writable") ? "writable"
+                                : field_is(raw_key, "single") ? "single" : "";
+        if (key == "dir") {
+            if (member.kind() != json::Value::Kind::String && !member.is_null()) {
+                error = go_json_field_type_error(json_kind(member), std::string(path), "dir", "string");
+                return false;
+            }
+            if (member.kind() == json::Value::Kind::String) cover.dir = member.str();
+        } else if (key == "writable" || key == "single") {
+            if (member.kind() != json::Value::Kind::Bool && !member.is_null()) {
+                error = go_json_field_type_error(json_kind(member), std::string(path), key, "bool");
+                return false;
+            }
+            if (member.kind() == json::Value::Kind::Bool) {
+                if (key == "writable") cover.writable = member.boolean();
+                else cover.single = member.boolean();
+            }
+        }
+    }
+    return true;
+}
+
+bool parse_isolation(std::string_view text, Isolation &isolation, std::string &error) {
+    std::vector<std::pair<std::string, JsonMember>> members;
+    if (!go_json_members(text, "engine.isolation", members, error)) return false;
+    const auto parsed = json::parse(text);
+    if (!parsed) { error = parsed.error(); return false; }
+    for (const auto &[raw_key, value] : parsed->object()) {
+        std::string key;
+        for (const char *name : {"covers", "exposes", "network", "minimal_root"}) {
+            if (field_is(raw_key, name)) key = name;
+        }
+        if (key == "network" || key == "minimal_root") {
+            if (value.kind() != json::Value::Kind::Bool && !value.is_null()) {
+                error = go_json_field_type_error(json_kind(value), "", key, "bool");
+                return false;
+            }
+            if (value.kind() == json::Value::Kind::Bool) {
+                if (key == "network") isolation.network = value.boolean();
+                else isolation.minimal_root = value.boolean();
+            }
+            continue;
+        }
+        if (key != "covers" && key != "exposes") continue;
+        if (value.is_null()) continue;
+        if (!value.is_array()) {
+            error = go_json_field_type_error(json_kind(value), "", key, "[]engine.cover");
+            return false;
+        }
+        std::vector<Cover> *into = key == "covers" ? &isolation.covers : &isolation.exposes;
+        for (std::size_t i = 0; i < value.array().size(); ++i) {
+            Cover cover;
+            const std::string path = "." + key + "." + std::to_string(i);
+            if (!parse_cover(value.array()[i], cover, path, error)) return false;
+            into->push_back(std::move(cover));
+        }
+    }
+    return true;
+}
+
+thread_local std::string isolation_step_error;
+
+bool isolation_fail(std::string text) {
+    isolation_step_error = std::move(text) + ": " + go_errno_text(errno);
+    return false;
+}
+
+bool remount_read_only(const std::string &path) {
+    struct statfs st {};
+    if (::statfs(path.c_str(), &st) != 0) return isolation_fail("mount worker: statfs " + path);
+    constexpr unsigned long locked = MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME;
+    if (::mount("", path.c_str(), "", MS_BIND | MS_REMOUNT | MS_RDONLY | (st.f_flags & locked), "") != 0) {
+        return isolation_fail("mount worker: remount " + path + " read-only");
+    }
+    return true;
+}
+
+// os.MkdirAll(PATH, 0755): ERROR is its fs.PathError text ("mkdir P: errno").
+bool make_directories(const std::string &path, std::string &error) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) return true;
+        error = go_path_error("mkdir", path, ENOTDIR);
+        return false;
+    }
+    const std::size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0 && !make_directories(path.substr(0, slash), error)) return false;
+    if (::mkdir(path.c_str(), 0755) != 0) {
+        const int saved = errno;
+        if (::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
+        error = go_path_error("mkdir", path, saved);
+        return false;
+    }
+    return true;
+}
+
+bool bind_source(int fd, const Cover &cover, const std::string &target) {
+    if (std::string error; !make_directories(target, error)) {
+        isolation_step_error = "mount worker: make the mount point " + target + ": " + error;
+        return false;
+    }
+    const std::string source = "/proc/self/fd/" + std::to_string(fd);
+    if (::mount(source.c_str(), target.c_str(), "", MS_BIND | MS_REC, "") != 0) {
+        return isolation_fail("mount worker: bind " + target + " back");
+    }
+    return cover.writable || remount_read_only(target);
+}
+
+bool isolate_network() {
+    if (::unshare(CLONE_NEWNET) != 0) return isolation_fail("mount worker: new network namespace");
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return isolation_fail("mount worker: socket for loopback");
+    ifreq request{};
+    std::strncpy(request.ifr_name, "lo", IFNAMSIZ - 1);
+    if (::ioctl(fd, SIOCGIFFLAGS, &request) != 0) {
+        const bool result = isolation_fail("mount worker: read loopback flags");
+        ::close(fd);
+        return result;
+    }
+    request.ifr_flags |= IFF_UP;
+    if (::ioctl(fd, SIOCSIFFLAGS, &request) != 0) {
+        const bool result = isolation_fail("mount worker: bring loopback up");
+        ::close(fd);
+        return result;
+    }
+    ::close(fd);
+    return true;
+}
+
+bool apply_isolation(const Isolation &isolation) {
+    // Project minimal-root isolation requires Go's whole pivot/fork protocol;
+    // operator workers never receive it.
+    if (isolation.minimal_root) {
+        isolation_step_error = "project build isolation is not ported";
+        return false;
+    }
+    std::vector<std::pair<Cover, int>> exposes;
+    for (const Cover &cover : isolation.exposes) {
+        bool covered = false;
+        for (const Cover &parent : isolation.covers) covered = covered || path_under(cover.dir, parent.dir);
+        if (!covered) continue;
+        const int fd = ::open(cover.dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) exposes.emplace_back(cover, fd);
+        else if (errno != ENOENT) return isolation_fail("mount worker: open " + cover.dir + " to bind it back");
+    }
+    if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") != 0) {
+        return isolation_fail("mount worker: mount the build's /proc");
+    }
+    std::vector<Cover> covered;
+    for (const Cover &cover : isolation.covers) {
+        // Go skips only a directory os.Stat reports missing; any other stat
+        // failure falls through to the mount, which reports its own error.
+        if (::access(cover.dir.c_str(), F_OK) != 0 && errno == ENOENT) continue;
+        const char *mode = cover.dir == "/tmp" ? "mode=1777" : "mode=0755";
+        if (::mount("build-snapshotter-cover", cover.dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, mode) != 0) {
+            return isolation_fail("mount worker: cover " + cover.dir);
+        }
+        covered.push_back(cover);
+    }
+    for (const auto &[cover, fd] : exposes) {
+        if (!bind_source(fd, cover, cover.dir)) {
+            ::close(fd);
+            return false;
+        }
+        ::close(fd);
+    }
+    for (const Cover &cover : covered) {
+        if (!cover.writable && ::mount("", cover.dir.c_str(), "", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "") != 0) {
+            return isolation_fail("mount worker: make the cover of " + cover.dir + " read-only");
+        }
+    }
+    return true;
+}
+
+int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const Isolation *isolation,
+           const std::vector<std::string> &argv, std::string &error) {
     if (::mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) {
         std::fprintf(stderr, "mount worker: make mounts private: %s\n", std::strerror(errno));
         return 1;
@@ -124,6 +440,11 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             const pid_t fuse = ::fork();
             if (fuse < 0) return 1;
             if (fuse == 0) {
+                // Go mountFork uses sessionCommand then sets Cmd.Dir = "/".
+                // The verification daemon must not keep the request's directory
+                // as its cwd when it daemonizes, because the namespace's covers
+                // may subsequently hide that path.
+                if (::setsid() < 0 || ::chdir("/") != 0) ::_exit(127);
                 ::execl(mount.source.c_str(), mount.source.c_str(), "-o", options.c_str(), target.c_str(), nullptr);
                 ::_exit(127);
             }
@@ -139,14 +460,21 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             if (::mount(mount.source.c_str(), target.c_str(), "overlay", 0, options.c_str()) != 0) return 1;
         } else return 1;
     }
+    // Go's mounted returns these errors; main logs the error as its record.
+    if ((isolation != nullptr && !apply_isolation(*isolation)) ||
+        (isolation != nullptr && !isolation->network && !isolate_network())) {
+        error = isolation_step_error;
+        return 1;
+    }
     close_on_exec_above2();
-    return run_command(argv, target);
+    return run_command(argv, target, isolation != nullptr, error);
 }
 
 } // namespace
 
 int run_mount_worker(const std::string &target, const std::vector<SnapMount> &snapshot,
-                     const std::vector<std::string> &argv, int lease_fd) {
+                     const std::vector<std::string> &argv, std::string isolation_json, int lease_fd,
+                     volatile sig_atomic_t *child_pid) {
     if (argv.empty()) return 1;
     char self[4096];
     const ssize_t self_n = ::readlink("/proc/self/exe", self, sizeof self - 1);
@@ -157,7 +485,8 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
         if (i != 0) mounts += ',';
         const SnapMount &mount = snapshot[i];
         mounts += "{\"Type\":" + json::Value::string(mount.type).dump() + ",\"Source\":" +
-                  json::Value::string(mount.source).dump() + ",\"Target\":\"\",\"Options\":[";
+                  json::Value::string(mount.source).dump() + ",\"Target\":" +
+                  json::Value::string(mount.target).dump() + ",\"Options\":[";
         for (std::size_t j = 0; j < mount.options.size(); ++j) {
             if (j != 0) mounts += ',';
             mounts += json::Value::string(mount.options[j]).dump();
@@ -169,6 +498,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     if (::pipe2(ready, O_CLOEXEC) != 0) return 1;
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | SIGCHLD, nullptr));
     if (child < 0) { ::close(ready[0]); ::close(ready[1]); return 1; }
+    if (child_pid != nullptr) *child_pid = child;
     if (child == 0) {
         ::close(ready[1]);
         char byte;
@@ -180,7 +510,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
             ::_exit(127);
         }
         close_on_exec_above2();
-        std::vector<std::string> words{"mount-worker", target, mounts, "null"};
+        std::vector<std::string> words{"mount-worker", target, mounts, std::move(isolation_json)};
         words.insert(words.end(), argv.begin(), argv.end());
         std::vector<char *> exec_argv;
         exec_argv.reserve(words.size() + 1);
@@ -205,19 +535,20 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     ::close(ready[1]);
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (child_pid != nullptr) *child_pid = -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
 }
 
 int mount_worker_main(int argc, char **argv) {
     // mounted(ctx,args), Go main.go:938: PATH, JSON []Mount, JSON isolation,
     // then command and arguments. archiveSnapshot and restoreSnapshot pass null.
     int status = 1;
+    std::string error;
     if (argc < 4 || argv[0][0] != '/') {
         std::fprintf(stderr, "invalid mount-worker arguments\n");
         status = 2;
-    } else if (std::string_view(argv[2]) != "null") {
-        std::fprintf(stderr, "invalid character in isolation JSON\n");
     } else if (auto parsed = json::parse(argv[1]); !parsed || !parsed->is_array()) {
         std::fprintf(stderr, "invalid mount JSON\n");
     } else {
@@ -243,15 +574,27 @@ int mount_worker_main(int argc, char **argv) {
             if (!valid) break;
             mounts.push_back(std::move(mount));
         }
+        Isolation isolation;
+        const Isolation *applied = nullptr;
+        if (valid && std::string_view(argv[2]) != "null") {
+            valid = parse_isolation(argv[2], isolation, error);
+            if (valid) applied = &isolation;
+        }
         if (valid) {
             std::vector<std::string> command;
             for (int i = 3; i < argc; ++i) command.emplace_back(argv[i]);
-            status = worker(argv[0], mounts, command);
+            status = worker(argv[0], mounts, applied, command, error);
         }
     }
+    // Go's main logs mounted's error as one ERROR record: the error's own
+    // text (json, isolation step, fork/exec), else the command's "exit status N".
     if (status != 0) {
-        std::fputs(slog_text_line("exit status " + std::to_string(status),
-                                  {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
+        const bool signalled = error.empty() && status >= 128;
+        std::string msg = !error.empty() ? error
+                          : signalled   ? signal_exit(status - 128, false)
+                                        : "exit status " + std::to_string(status);
+        const int exit_code = signalled ? 1 : status;
+        std::fputs(slog_text_line(msg, {{"component", "workspaced"}, {"exit", std::to_string(exit_code)}}).c_str(), stderr);
     }
     return status;
 }

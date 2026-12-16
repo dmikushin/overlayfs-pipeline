@@ -25,6 +25,7 @@
 // outcome.
 
 #include "core/request_updown.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <linux/memfd.h>
@@ -472,240 +473,6 @@ private:
     std::string stdout_;
 };
 
-// ---- the flag package (flag.go), as main.go:349-355 uses it ----------------
-
-struct Flag {
-    std::string name;
-    char type = '\0'; // 'b' bool, 's' string, 'i' int
-    std::string usage;
-    /// PrintDefaults' " (default V)" text; empty when the zero value is the
-    /// default.
-    std::string default_text;
-};
-
-/// FlagSet is flag.NewFlagSet(COMMAND, ContinueOnError) with main.go's
-/// declarations. A value is kept as the flag's %v (an int as its decimal, a
-/// bool as true/false): the last Set of a name wins, as the flag's own
-/// variable does.
-struct FlagSet {
-    std::string name;
-    std::vector<Flag> flags;
-    std::vector<std::pair<std::string, std::string>> values;
-    std::vector<std::string> positional;
-
-    std::string str(std::string_view flag_name) const {
-        for (const auto &item : values) {
-            if (item.first == flag_name) {
-                return item.second;
-            }
-        }
-        return {};
-    }
-
-    int64_t integer(std::string_view flag_name, int64_t fallback) const {
-        const std::string text = str(flag_name);
-        return text.empty() ? fallback : std::strtoll(text.c_str(), nullptr, 10);
-    }
-
-    bool boolean(std::string_view flag_name) const { return str(flag_name) == "true"; }
-
-    /// parseOne (flag.go): false when the word stops the parse — a refusal
-    /// (REFUSAL says why) or -h/-help (REFUSAL.help), or a positional word
-    /// (REFUSAL.message empty, positional set).
-    struct Refusal {
-        std::string message;
-        bool help = false;
-    };
-
-    bool parse_one(std::size_t &i, const std::vector<std::string> &args, Refusal &refusal, std::string &value) {
-        const std::string &arg = args[i];
-        if (arg.size() < 2 || arg[0] != '-') {
-            positional.assign(args.begin() + static_cast<long>(i), args.end());
-            return false;
-        }
-        std::size_t minuses = 1;
-        if (arg[1] == '-') {
-            minuses = 2;
-            if (arg.size() == 2) {
-                positional.assign(args.begin() + static_cast<long>(i) + 1, args.end());
-                return false;
-            }
-        }
-        const std::string word = arg.substr(minuses);
-        if (word.empty() || word[0] == '-' || word[0] == '=') {
-            refusal.message = "bad flag syntax: " + arg;
-            return false;
-        }
-        const auto eq = word.find('=');
-        const std::string flag_name = word.substr(0, eq);
-        std::string raw;
-        bool has_value = eq != std::string::npos;
-        if (has_value) {
-            raw = word.substr(eq + 1);
-        }
-        const Flag *flag = find(flag_name);
-        if (flag == nullptr) {
-            if (flag_name == "help" || flag_name == "h") {
-                refusal.help = true;
-                return false;
-            }
-            refusal.message = "flag provided but not defined: -" + flag_name;
-            return false;
-        }
-        if (flag->type == 'b') {
-            if (!has_value) {
-                raw = "true";
-            }
-            auto parsed = parse_bool(raw);
-            if (!parsed) {
-                refusal.message = "invalid boolean value " + control::go_quote(raw) + " for -" + flag_name;
-                return false;
-            }
-            raw = *parsed ? "true" : "false";
-        } else if (!has_value) {
-            if (i + 1 >= args.size()) {
-                refusal.message = "flag needs an argument: -" + flag_name;
-                return false;
-            }
-            ++i;
-            raw = args[i];
-        }
-        if (flag->type == 'i') {
-            std::string message;
-            if (!parse_int(raw, message)) {
-                refusal.message = "invalid value " + control::go_quote(raw) + " for flag -" + flag_name + ": " +
-                                  message;
-                return false;
-            }
-            value = std::to_string(std::strtoll(raw.c_str(), nullptr, 0));
-        } else {
-            value = raw;
-        }
-        set(flag_name, value);
-        return true;
-    }
-
-    /// PrintDefaults (flag.go): name order, "  -name" and its type when the
-    /// name is longer than one letter, "    \tusage", " (default V)".
-    std::string usage_text() const {
-        std::string b = "Usage of " + name + ":\n";
-        std::vector<const Flag *> sorted;
-        for (const Flag &flag : flags) {
-            sorted.push_back(&flag);
-        }
-        std::sort(sorted.begin(), sorted.end(), [](const Flag *a, const Flag *b) { return a->name < b->name; });
-        for (const Flag *flag : sorted) {
-            b += "  -" + flag->name;
-            if (flag->name.size() > 1 && flag->type == 's') {
-                b += " string";
-            } else if (flag->name.size() > 1 && flag->type == 'i') {
-                b += " int";
-            }
-            b += "\n    \t" + flag->usage;
-            if (!flag->default_text.empty()) {
-                b += " (default " + flag->default_text + ")";
-            }
-            b += "\n";
-        }
-        return b;
-    }
-
-private:
-    const Flag *find(const std::string &flag_name) const {
-        for (const Flag &flag : flags) {
-            if (flag.name == flag_name) {
-                return &flag;
-            }
-        }
-        return nullptr;
-    }
-
-    void set(const std::string &flag_name, const std::string &value) {
-        for (auto &item : values) {
-            if (item.first == flag_name) {
-                item.second = value;
-                return;
-            }
-        }
-        values.emplace_back(flag_name, value);
-    }
-
-    /// strconv.ParseBool (boolValue.Set).
-    static std::optional<bool> parse_bool(const std::string &value) {
-        if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
-            return true;
-        }
-        if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" ||
-            value == "False") {
-            return false;
-        }
-        return std::nullopt;
-    }
-
-    /// strconv.ParseInt(value, 0, 0) for an int flag's Set: base 0, then the
-    /// int range. MESSAGE is the numError's Err text.
-    static bool parse_int(const std::string &value, std::string &message) {
-        if (value.empty()) {
-            message = "parse error";
-            return false;
-        }
-        std::vector<char> text(value.begin(), value.end());
-        text.push_back('\0');
-        char *end = nullptr;
-        errno = 0;
-        const long long parsed = std::strtoll(text.data(), &end, 0);
-        if (end == text.data() || *end != '\0') {
-            message = "parse error";
-            return false;
-        }
-        if (errno == ERANGE) {
-            message = "value out of range";
-            return false;
-        }
-        // Set of an int flag: strconv.Atoi's range check on the same digits.
-        errno = 0;
-        (void)std::strtol(value.c_str(), &end, 0);
-        if (errno == ERANGE) {
-            message = "value out of range";
-            return false;
-        }
-        (void)parsed;
-        return true;
-    }
-};
-
-/// The set main.go declares for COMMAND; nothing for another command.
-std::optional<FlagSet> flag_set_of(const std::string &command) {
-    FlagSet set;
-    set.name = command;
-    set.flags.push_back({"config", 's', "pipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)", ""});
-    if (command == "up") {
-        set.flags.push_back({"file-fd", 'i', "descriptor carrying the project file (required)", "-1"});
-        set.flags.push_back({"kind", 's', "kind of base: git (default) or overlay", ""});
-        set.flags.push_back(
-            {"tar-fd", 'i', "descriptor carrying a tar of the base's directory (up -kind overlay)", "-1"});
-        set.flags.push_back(
-            {"tar-bytes", 'i', "the tar's byte count, as the client declares it (up -kind overlay)", ""});
-        set.flags.push_back(
-            {"tar-sha256", 's', "the tar's sha256, as the client declares it (up -kind overlay)", ""});
-        set.flags.push_back(
-            {"objects-fd", 'i', "descriptor carrying a pack with the first published commit of a new project",
-             "-1"});
-        set.flags.push_back({"tip", 's', "the first published commit of a new project", ""});
-        set.flags.push_back(
-            {"modules-fd", 'i', "descriptor carrying a tar of packs of the submodule commits of the published tip",
-             "-1"});
-        return set;
-    }
-    if (command == "down") {
-        set.flags.push_back({"project", 's', "project name", ""});
-        set.flags.push_back(
-            {"purge", 'b', "also delete the canonical repository and the stored file (operator only)", ""});
-        return set;
-    }
-    return std::nullopt;
-}
-
 // ---- the commands (main.go:449-467) ----------------------------------------
 
 /// spool (modules.go:241-274) as the up command uses it: WHAT's stream is
@@ -765,15 +532,15 @@ OverlayConfig overlay_config_of(const EngineConfig &cfg) {
 
 /// git_source.go up through project_up (the git kind) or overlayUp through
 /// overlay_up (-kind overlay). The checks are main.go:449-462's order.
-std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const EngineConfig &cfg,
+std::optional<std::pair<Kind, std::string>> command_up(const UpDownFlags &set, const EngineConfig &cfg,
                                                        CommandLog &log) {
-    const int64_t file_fd = set.integer("file-fd", -1);
+    const int64_t file_fd = set.file_fd;
     if (file_fd < 0) {
         return std::make_pair(Kind::Usage, std::string("up requires -file-fd (the client sends the project file)"));
     }
-    const std::string kind = set.str("kind");
+    const std::string kind = set.kind;
     if (kind == "overlay") {
-        const int64_t tar_fd = set.integer("tar-fd", -1);
+        const int64_t tar_fd = set.tar_fd;
         if (tar_fd < 0) {
             return std::make_pair(Kind::Usage, std::string("up -kind overlay requires -tar-fd, -tar-bytes and "
                                                            "-tar-sha256 (the client sends its tar)"));
@@ -787,7 +554,7 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
         }
         const OverlaySeedFn seed = fill_overlay_seed(*store, overlay);
         auto result = overlay_up(overlay, static_cast<int>(file_fd), static_cast<int>(tar_fd),
-                                 set.integer("tar-bytes", 0), set.str("tar-sha256"), seed);
+                                 set.tar_bytes, set.tar_sha256, seed);
         if (!result) {
             return std::make_pair(kind_of(result.error()), result.error().to_string());
         }
@@ -797,8 +564,8 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
     if (kind != "" && kind != "git") {
         return std::make_pair(Kind::Usage, "up -kind " + kind + ": the kinds are git and overlay");
     }
-    const int64_t objects_fd = set.integer("objects-fd", -1);
-    const int64_t modules_fd = set.integer("modules-fd", -1);
+    const int64_t objects_fd = set.objects_fd;
+    const int64_t modules_fd = set.modules_fd;
     // The project file: readClientFile (daemon.go:1656-1675, called on an up
     // that carries descriptors at daemon.go:1231-1234), Go's maxRequest bound
     // and its idle cut, the port of which git_source.go:29-40 repeats inside
@@ -835,7 +602,7 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
     }
     ProjectConfig project = project_config_of(cfg);
     project.info = [&log](std::string_view msg, std::vector<Attr> attrs) { log.record(Level::Info, msg, attrs); };
-    auto result = project_up(project, file, objects, modules_fd >= 0 ? &modules : nullptr, set.str("tip"));
+    auto result = project_up(project, file, objects, modules_fd >= 0 ? &modules : nullptr, set.tip);
     if (!result) {
         return std::make_pair(kind_of(result.error()), result.error().to_string());
     }
@@ -844,9 +611,9 @@ std::optional<std::pair<Kind, std::string>> command_up(const FlagSet &set, const
 }
 
 /// git_source.go down through project_down.
-std::optional<std::pair<Kind, std::string>> command_down(const FlagSet &set, const EngineConfig &cfg,
+std::optional<std::pair<Kind, std::string>> command_down(const UpDownFlags &set, const EngineConfig &cfg,
                                                          CommandLog &log) {
-    const std::string name = set.str("project");
+    const std::string name = set.project;
     if (name.empty()) {
         return std::make_pair(Kind::Usage, std::string("down requires -project P"));
     }
@@ -855,7 +622,7 @@ std::optional<std::pair<Kind, std::string>> command_down(const FlagSet &set, con
     // The deferred finish_ups and finish_purges of this process roll a
     // project forward with the config it serves (main.go's defer).
     set_project_recovery_config(project);
-    auto result = project_down(project, name, set.boolean("purge"));
+    auto result = project_down(project, name, set.purge);
     if (!result) {
         return std::make_pair(kind_of(result.error()), result.error().to_string());
     }
@@ -931,50 +698,13 @@ UpPrecheck precheck_up(const commands::EngineConfig &cfg, const std::vector<std:
 
 bool handles(std::string_view command) { return command == "up" || command == "down"; }
 
-int run_updown(const std::vector<std::string> &argv, const EngineConfig &cfg, int line_max_bytes) {
-    const std::string command = argv.empty() ? std::string() : argv[0];
-    std::optional<FlagSet> maybe_set = flag_set_of(command);
-    if (!maybe_set) {
-        return kExitFailure;
-    }
-    FlagSet &set = *maybe_set;
-    CommandLog log(command, sysx::get_env(kRequestEnv), line_max_bytes);
-    // flag.Parse: the flags set up so far are printed before a refusal,
-    // and after one or before it -h/-help ends with 0 and no record.
-    const std::vector<std::string> args(argv.begin() + 1, argv.end());
-    std::string value;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        FlagSet::Refusal refusal;
-        if (set.parse_one(i, args, refusal, value)) {
-            continue;
-        }
-        if (refusal.help) {
-            write_fd(STDERR_FILENO, set.usage_text());
-            log.flush();
-            return 0;
-        }
-        if (!refusal.message.empty()) {
-            write_fd(STDERR_FILENO, set.usage_text());
-            log.record(Level::Error, refusal.message, {Attr::integer("exit", kExitUsage)});
-            log.flush();
-            return kExitUsage;
-        }
-        break;
-    }
-    // main.go:421-424, then the command.
+int run_updown(const UpDownFlags &set, const EngineConfig &cfg, int line_max_bytes) {
+    CommandLog log(set.command, sysx::get_env(kRequestEnv), line_max_bytes);
     std::optional<std::pair<Kind, std::string>> failure;
-    if (!set.positional.empty()) {
-        failure = std::make_pair(Kind::Usage, command + " takes no positional arguments");
-    } else if (command == "up") {
-        failure = command_up(set, cfg, log);
-    } else {
-        failure = command_down(set, cfg, log);
-    }
-    // main.go:129-135: the final error, the client's output, then the exit.
-    if (!failure) {
-        log.flush();
-        return 0;
-    }
+    if (!set.positional.empty()) failure = std::make_pair(Kind::Usage, set.command + " takes no positional arguments");
+    else if (set.command == "up") failure = command_up(set, cfg, log);
+    else failure = command_down(set, cfg, log);
+    if (!failure) { log.flush(); return 0; }
     const int code = exit_code_of(failure->first);
     log.record(Level::Error, failure->second, {Attr::integer("exit", code)});
     log.flush();

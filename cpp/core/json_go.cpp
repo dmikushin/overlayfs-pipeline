@@ -249,6 +249,15 @@ struct Parser {
             out = Value::number(digits);
             return true;
         }
+        // JSON config documents can contain uint64 values greater than int64
+        // in fields an individual helper does not consume. Keep those exact
+        // numeric tokens instead of rejecting the entire document.
+        const bool positive_out_of_int64 = digits.front() != '-' &&
+            (digits.size() > 19 || (digits.size() == 19 && digits > "9223372036854775807"));
+        if (positive_out_of_int64) {
+            out = Value::number(digits);
+            return true;
+        }
         try {
             std::size_t used = 0;
             const long long v = std::stoll(digits, &used, 10);

@@ -16,13 +16,9 @@
 // renames left that slot free; shifting from log_keep again would drop one),
 // then WS_KILL_POINT("log-rotating"), then the live file becomes .1.
 //
-// The Go helper process (workspaced audit-append, SIGKILL past the request
-// bound) is not a separate binary here. The caller does not wait on the log
-// filesystem: records are queued and one thread appends them, and the flock
-// wait is lock_within. A write that the kernel does not return is still that
-// thread's, which is the part a helper exists to cut; this slice has no
-// workspaced to exec, and a fork from the worker is unsafe while other threads
-// exist.
+// Every batch is written by a self-reexeced `audit-append` helper in its own
+// session. The parent kills that session when request_timeout_seconds expires,
+// so a kernel write blocked by the audit filesystem cannot retain this process.
 
 #pragma once
 
@@ -181,19 +177,27 @@ struct LogIdentity {
 };
 
 struct LogConfig {
+    /// Config.path: audit-append restores this unexported Go field after
+    /// decoding the complete Config supplied below.
+    std::string config_path;
     std::string log_file;
     std::string state_dir;
+    /// json.Marshal of the complete Go Config, not an audit-specific subset.
+    std::string config_json;
     int64_t log_max_bytes = 16LL << 20;
     int log_keep = 4;
     std::chrono::milliseconds lock_timeout{5000};
-    /// How long flush and the destructor wait for an append. Go's flushAudit
-    /// and Close wait fsTimeout()+2s (auditbound.go); 5s+2s is the corpus bound.
+    /// Go Config.RequestTimeoutSeconds: audit-append's exact runHelper bound
+    /// (auditbound.go cfg.fsTimeout()).
+    std::chrono::milliseconds helper_bound{5000};
+    /// Go's flushAudit and Close wait helper_bound+2s.
     std::chrono::milliseconds append_bound{7000};
 };
 
-/// Test seam: the append thread calls FN after taking a batch and before
-/// writing. Null in production. A test blocks here to make flush time out.
-void set_audit_append_block(void (*fn)());
+/// `audit-append`: one JSON request on stdin, one JSON reply on stdout.
+/// It is the bounded audit writer's isolated helper, matching Go's
+/// workspaced audit-append dispatch.
+int audit_append_main();
 
 /// Encode one slog JSONHandler record. The field order is time, level, msg,
 /// setupLogging's identity fields, then ATTRS. Callers use this one encoder for
@@ -288,7 +292,7 @@ private:
     AuditSession(LogConfig config, LogIdentity identity, std::shared_ptr<Impl> impl);
 
     static void audit_thread(std::shared_ptr<Impl> impl);
-    static void append_batch(Impl &impl, std::vector<std::string> records, std::vector<std::string> argvs);
+    static bool append_batch(Impl &impl, std::vector<std::string> records, std::vector<std::string> argvs);
     static int take_undrained(Impl &impl);
     static void count_drop(AuditDrops &drops, int n);
 

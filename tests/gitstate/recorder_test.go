@@ -39,4 +39,3 @@ func TestFolderShadowJobRecordDifferential(t *testing.T) {
 		})
 	}
 }
-

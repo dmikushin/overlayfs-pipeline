@@ -65,6 +65,11 @@ std::string daemon_record_body(const DaemonRecord &record);
 /// identity.go:158 call it.
 std::expected<void, IoError> write_format_version(const Layout &layout, int version);
 
+/// checkStateFormat (identity.go:102-112), used by each non-daemon command.
+/// The result carries the recorded version; incompatibility is an IoError with
+/// the Go refusal exit class.
+std::expected<int, IoError> check_state_format(const Layout &layout);
+
 /// readStateFormat / migrateState (identity.go:83-160), at the daemon start.
 /// A missing record means format 1 and migrate_state records it. This release
 /// has no older migration steps, so a recorded format above 1 is refused

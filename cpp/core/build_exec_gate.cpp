@@ -17,19 +17,6 @@ extern char **environ;
 namespace ws {
 namespace {
 
-std::string go_quote(std::string_view value) {
-    std::string out{"\""};
-    for (const unsigned char c : value) {
-        switch (c) {
-        case '\\': out += "\\\\"; break;
-        case '\"': out += "\\\""; break;
-        case '\n': out += "\\n"; break;
-        default: out.push_back(static_cast<char>(c)); break;
-        }
-    }
-    return out + "\"";
-}
-
 std::string look_path(const char *command) {
     if (std::strchr(command, '/') != nullptr) {
         return command;

@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "core/snapstore.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #ifndef WS_CONTROL
@@ -147,6 +148,11 @@ bool contains(const std::string &haystack, const std::string &needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
+void start_plugin(ws::PluginServer &plugin, const ws::test::TempDir &dir) {
+    std::filesystem::create_directories(dir("s"));
+    EXPECT_TRUE(plugin.start(dir("s/plugin.sock")));
+}
+
 void commit_snapshot(ws::SnapshotStore &store, const std::string &name, const std::string &parent) {
     const std::string active = name + "-active";
     if (auto prepared = store.prepare(active, parent); !prepared) {
@@ -221,6 +227,8 @@ void populate(const ws::test::TempDir &dir) {
 TEST(ControlSweepGoValues, AnUnmanagedSnapshotWarningPrecedesItsPlanRefusal) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, dir);
     {
         ws::SnapshotStore store = open_store(dir("root"));
         commit_snapshot(store, "free", "");
@@ -250,6 +258,8 @@ TEST(ControlSweepGoValues, AnUnmanagedSnapshotWarningPrecedesItsPlanRefusal) {
 TEST(ControlSweepGoValues, NoRootsIsExitOneWithTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, dir);
     const ChildRun run = request_child({"sweep", "-config", config}, daemon_env());
     EXPECT_EQ(run.code, 1) << run.err;
     EXPECT_EQ(run.out, "kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
@@ -273,6 +283,8 @@ TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     populate(dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, dir);
     const ChildRun run = request_child({"sweep", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
@@ -302,6 +314,8 @@ TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
 TEST(ControlSweepGoValues, QuietRequestHasNoIdLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, dir);
     auto env = daemon_env();
     env.emplace_back("BUILD_SNAPSHOTTER_REQUEST_QUIET", "1");
     const ChildRun run = request_child({"sweep", "-config", config}, env);
@@ -325,6 +339,8 @@ TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     populate(dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, dir);
     const ChildRun run = request_child({"sweep", "-apply", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0 leases_removed=2 apply=true\n");
@@ -407,21 +423,19 @@ TEST(ControlSweepGoValues, HelpPrintsTheUsageOnceAndExitsZero) {
     }
 }
 
-// No -config and no $BUILD_SNAPSHOTTER_CONFIG is Go's loadConfig usage
-// refusal (config.go:243), exit 2, recorded before setupLogging, so no id
-// line and no op/request/invocation/pid. (Go's dispatch has one earlier gate:
-// a client command with none named is the workspace program's, main.go:238-246.
-// This case is the operator's own `sweep` with the flag and the variable both
-// absent but the daemon's request context present, which is the config
-// loader's own refusal; the gate's sentence is not exercised here.)
+// No -config and no $BUILD_SNAPSHOTTER_CONFIG reaches main.go's earlier
+// client-command gate, which identifies sweep as the workspace program's
+// command. The gate returns exit 2 before setupLogging, so no id line or
+// op/request/invocation/pid is present.
 TEST(ControlSweepGoValues, MissingConfigIsExitTwo) {
     ws::test::TempDir dir;
     auto env = daemon_env();
     env.emplace_back("BUILD_SNAPSHOTTER_CONFIG", "");
     const ChildRun run = request_child({"sweep"}, env);
     EXPECT_EQ(run.code, 2) << run.err;
-    EXPECT_TRUE(contains(run.err, "msg=\"no config: pass -config or set $BUILD_SNAPSHOTTER_CONFIG (create "
-                                  "one with `init`)\""))
+    EXPECT_TRUE(contains(run.err, "msg=\"sweep is the workspace program's command: run `workspace sweep` as yourself, "
+                                  "or set the service's config (workspaced sweep -config FILE) to run it here as the "
+                                  "service user\""))
         << run.err;
     EXPECT_FALSE(contains(run.err, "workspaced: request")) << run.err;
 }
@@ -436,6 +450,8 @@ TEST(ControlSweepGoValues, UnopenableStoreIsRefused) {
     file << "not a directory\n";
     file.close();
     const std::string config = write_config(store_dir);
+    ws::PluginServer plugin;
+    start_plugin(plugin, store_dir);
     const ChildRun store_run = request_child({"sweep", "-config", config}, daemon_env());
     EXPECT_EQ(store_run.code, 1) << store_run.err;
     EXPECT_TRUE(contains(store_run.err, "open snapshot store " + store_dir("root") + ": ")) << store_run.err;
