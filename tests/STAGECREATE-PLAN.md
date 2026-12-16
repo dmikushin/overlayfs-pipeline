@@ -242,13 +242,17 @@ Files: `internal/engine/daemon.go:1252-1262,1326-1331,1381-1395`;
 `cpp/core/control_server.cpp:1464-1472`;
 `cpp/core/space_loop.cpp:45-190`; `cpp/core/space_ledger.cpp:131-230`.
 
-C++ status: runtime gate for `folder -op create` already runs
-(`control_server.cpp:1271-1300`, `commands.cpp:7991`); the space ledger has
-`fits`/`reservation`/view but no admission queue, `admit`, `folderCreated`,
-`dropFolder`, kick or sampler linkage. The post-reply reaper trigger exists
-(`control_server.cpp:1472`); the folder pass kick and agent-channel create/release
-sync are on `swarm/AGENTSRV` (`1c60b8a5`) but not `main`, so no create chord
-runs here yet.
+C++ status: `main` carries SPACELOOP2's ledger and its daemon wiring, so this
+step's Fix below is already in the tree: the runtime gate for `folder -op create`
+runs (`control_server.cpp:1404-1490`, `commands.cpp:8667`);
+`control_server.cpp:1548-1583` admits a checked create through
+`space_loop->admit` and ends every admitted request with `folder_created`
+(`1630-1635`); `drop_folder` runs after a successful release reply (`1652`);
+the agent channels sync after a successful create or release (`1657-1662`); the
+folder pass is kicked after every successful non-`ls` folder request
+(`1667-1672`); and `start_space_loop` starts the sampler before the gate opens
+(`commands.cpp:7655-7671`, `control_server.cpp:4050-4051`). The one hook still
+unwired is `SpaceLoopInputs::warm`, described under the gap below.
 
 Fix: on a checked `folder -op create` request admit `kind=folder` with project
 id and folder id against the ledger before spawning (`fits` handles free bytes,
@@ -268,15 +272,20 @@ proof; `RunGoParity`-style test compares the daemon reply and the space view.
 `main` now carries SPACELOOP2's `SpaceLedger` (admission, queued cond wait,
 `rateOK`/throttle, `folder_created`/`drop_folder`, the `garbage` reclaim
 step via `space_steps`, and `largest_consumers` as the consumers hook), and
-this branch deleted its duplicate `SpaceAdmissionLedger` and calls the
-merged runner through `control_server.cpp`'s admission and
-`SpaceLoopRunner::{admit,folder_created,drop_folder}`. One hook Go's
+this branch deleted its duplicate `SpaceAdmissionLedger`; the call is
+`main`'s code, `control_server.cpp`'s admission and
+`SpaceLoopRunner::{admit,folder_created,drop_folder}`, and the branch adds
+nothing there. One hook Go's
 `startSpaceLoop` sets (`spaceloop.go:1048,1083`) is still not wired:
 `commands.cpp:space_loop_inputs` leaves `SpaceLoopInputs::warm` unset, so
 `hooks.warm` is empty and `ledger_reservation` reads warm as 0: a job
 without a folder cap reserves `max(default, 0)` with `basis=default` and
 never Go's `warm tree` size. Folder creates take the folder-cap arm
-(`kind == "folder"` with `folder_cap`), so they do not reach the warm arm
-today, but a non-folder job kind or a project whose cap hook returns 0 would.
+(`kind == "folder"` with `folder_cap` set, `spaceloop.go:270-271`,
+`space_ledger.cpp:92-93`), which returns `max(cap, 1)` "folder cap" even when
+the cap is 0, and `admissionKind` (`spaceloop.go:230-239`,
+`space_ledger.cpp:728-739`) only ever returns `"folder"`; no request the
+daemon admits can therefore reach the warm arm today. The missing hook is
+only observable through a caller that reserves without a folder cap.
 Remaining work: port `warmSize`/`baseKind.WarmSize` into
 `SpaceLoopInputs::warm` in `space_loop_inputs`.

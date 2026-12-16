@@ -513,6 +513,23 @@ state/format_version 1
 state/locks/
 state/locks/folder-x
 
+[create-invalid-size]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="stored file of project p: project file: folder.max_upper_bytes: size \\"lots\\" must be a positive number with an optional K, M, G or T; folder.trash_max_bytes: size \\"3MiB\\" must be a positive number with an optional K, M, G or T" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="stored file of project p: project file: folder.max_upper_bytes: size \\"lots\\" must be a positive number with an optional K, M, G or T; folder.trash_max_bytes: size \\"3MiB\\" must be a positive number with an optional K, M, G or T" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"stored file of project p: project file: folder.max_upper_bytes: size \\"lots\\" must be a positive number with an optional K, M, G or T; folder.trash_max_bytes: size \\"3MiB\\" must be a positive number with an optional K, M, G or T","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+calls=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
 [create-no-socket]
 exit=1
 stdout=''
@@ -607,6 +624,24 @@ exit=2
 stdout=''
 stderr='fatal: Not a valid object name aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa^{commit}\ntime=<t> level=ERROR msg="folder: base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa is not a commit the service has (send it with --base from your repository)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder: base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa is not a commit the service has (send it with --base from your repository)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
 audit='{"time":"<t>","level":"ERROR","msg":"folder: base aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa is not a commit the service has (send it with --base from your repository)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+
+[create-git-objects-no-base]
+exit=128
+stdout=''
+stderr='fatal: Needed a single revision\ntime=<t> level=ERROR msg="folder: project p has no published line: git rev-parse --verify refs/heads/published^{commit}: exit status 128" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=128\ntime=<t> level=ERROR msg="folder: project p has no published line: git rev-parse --verify refs/heads/published^{commit}: exit status 128" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=128\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder: project p has no published line: git rev-parse --verify refs/heads/published^{commit}: exit status 128","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":128}\n'
+calls='--user --wait --pipe --quiet --collect --unit=create-git-objects-no-base-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop create-git-objects-no-base-folder@x.service\n--user --wait --pipe --quiet --collect --unit=create-git-objects-no-base-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop create-git-objects-no-base-folder-git@x.service\n--user --wait --pipe --quiet --collect --unit=create-git-objects-no-base-folder-job@x.<attempt>.service -p Description=overlayfs-pipeline folder x remove <self> folder-job -config <fx>/config.json -id x\n'
 disk:
 state/.reserve/
 state/.reserve/audit-dropped
