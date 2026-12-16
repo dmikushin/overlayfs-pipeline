@@ -3668,6 +3668,43 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
 std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store);
 int archive_restore_error(const IoError &error);
 
+std::expected<std::vector<SnapMount>, IoError> run_fork_mounts(std::vector<SnapMount> mounts) {
+    for (SnapMount &mount : mounts) {
+        if (mount.type != "overlay") continue;
+        std::vector<std::string> options;
+        bool has_lower = false;
+        for (const std::string &option : mount.options) {
+            if (option.starts_with("lowerdir=") || option.starts_with("upperdir=") || option.starts_with("workdir=")) {
+                options.push_back(option);
+                has_lower = has_lower || option.starts_with("lowerdir=");
+            }
+        }
+        if (!has_lower) {
+            return std::unexpected(IoError{EINVAL, "verification folder: an overlay mount without lowerdir"});
+        }
+        options.push_back("verify_cost");
+        mount.type = "fuse-overlayfs-fork";
+        mount.source = WS_FUSE_BIN;
+        mount.options = std::move(options);
+    }
+    return mounts;
+}
+
+void restore_workdirs(const std::vector<SnapMount> &mounts) {
+    for (const SnapMount &mount : mounts) {
+        for (const std::string &option : mount.options) {
+            if (!option.starts_with("workdir=")) continue;
+            const std::string path = option.substr(std::string("workdir=").size()) + "/work";
+            struct stat info {};
+            if (::lstat(path.c_str(), &info) == 0 && (info.st_mode & 0700) != 0700 && info.st_uid == ::geteuid()) {
+                if (::chmod(path.c_str(), 0700) != 0) {
+                    logger_warn("cannot restore owner access to overlay workdir", {{"path", path}, {"error", go_errno_text(errno)}});
+                }
+            }
+        }
+    }
+}
+
 int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config", "commit", "generation", "protect"}, {});
     if (flags.help) {
@@ -3681,8 +3718,35 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("run", "run requires -commit NAME -- command [args...]");
     }
     const std::string generation = flags.values.count("generation") ? flags.values.at("generation") : "";
-    const std::string protect = flags.values.count("protect") ? flags.values.at("protect") : "";
-    for (const std::string *name : {&commit->second, &generation, &protect}) {
+    std::vector<std::string> protects;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--" || arg.empty() || arg[0] != '-') {
+            break;
+        }
+        if (arg == "-protect" || arg == "--protect") {
+            if (i + 1 < args.size()) {
+                protects.push_back(args[++i]);
+            }
+        } else if (arg.starts_with("-protect=") || arg.starts_with("--protect=")) {
+            protects.push_back(arg.substr(arg.find('=') + 1));
+        } else if (arg.find('=') == std::string::npos && i + 1 < args.size()) {
+            // All run flags are strings. Skip their value, but never inspect a
+            // command argument after a positional or `--` terminates parsing.
+            ++i;
+        }
+    }
+    for (const std::string *name : {&commit->second, &generation}) {
+        if (!name->empty()) {
+            auto valid = check_snapshot_name("snapshot name", *name);
+            if (!valid) {
+                g_last_error = valid.error().text;
+                return kExitUsage;
+            }
+        }
+    }
+    for (const std::string &protect : protects) {
+        const std::string *name = &protect;
         if (!name->empty()) {
             auto valid = check_snapshot_name("snapshot name", *name);
             if (!valid) {
@@ -3700,11 +3764,14 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const std::string lease_dir = join_path(cfg.state, "leases");
     if (auto made = mkdir_all_0700(lease_dir); !made) return fail_with(made.error().to_string());
     std::vector<ovl::sys::UniqueFd> pins;
-    for (const std::string *name : {&protect, &generation}) {
-        if (name->empty()) continue;
-        auto pin = lock_verified(join_path(lease_dir, *name + ".lease"), LockMode::Shared,
-                                 std::chrono::seconds(cfg.lock_timeout_seconds), "lease " + *name);
-        if (!pin) return fail_with("pin \"" + *name + "\" for the build: " + pin.error().to_string());
+    std::vector<std::string> pinned_names = protects;
+    if (!generation.empty()) {
+        pinned_names.push_back(generation);
+    }
+    for (const std::string &name : pinned_names) {
+        auto pin = lock_verified(join_path(lease_dir, name + ".lease"), LockMode::Shared,
+                                 std::chrono::seconds(cfg.lock_timeout_seconds), "lease " + name);
+        if (!pin) return fail_with("pin \"" + name + "\" for the build: " + pin.error().to_string());
         pins.push_back(std::move(*pin));
     }
     if (const std::string paused = read_trim(join_path(cfg.state, "paused")); !paused.empty()) {
@@ -3738,20 +3805,43 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     if (!maint) return fail_with(maint.error().to_string());
     auto resolved = resolve_build(*store, commit->second, generation, cfg.checkpoint_depth);
     if (!resolved) return fail_with(resolved.error().text);
-    // Checkpoint must materialize a merged tree. Its C++ port is not present;
-    // refuse rather than substitute a host-side copy absent from Go.
-    if (resolved->compact) return fail_with("checkpoint of \"" + resolved->parent + "\" is not available");
+    if (resolved->compact) {
+        maint->reset();
+        auto checkpoint = checkpoint_snapshot(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, admission,
+                                              *headroom, cfg.view, resolved->parent,
+                                              std::chrono::seconds(cfg.lock_timeout_seconds));
+        if (!checkpoint) return fail_with(checkpoint.error().text);
+        maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
+                                         std::chrono::seconds(cfg.lock_timeout_seconds));
+        if (!maint) return fail_with(maint.error().to_string());
+        resolved = resolve_build(*store, commit->second, generation, cfg.checkpoint_depth);
+        if (!resolved) return fail_with(resolved.error().text);
+        if (resolved->compact) return fail_with("checkpoint of \"" + resolved->parent + "\" vanished before prepare");
+    }
+    // Track before Prepare: the store can complete its transaction after this
+    // request has failed, and the transient must then remove that active key.
+    active->track(active->id());
     auto mounts = store->prepare(active->id(), resolved->physical);
     maint->reset();
     if (!mounts) return fail_with("prepare build from \"" + resolved->parent + "\" (layer \"" + resolved->physical + "\"): " + mounts.error().text);
-    active->track(active->id());
     log_info("preparing build", std::vector<std::pair<std::string, std::string>>{
                                     std::pair<std::string, std::string>{"build", active->id()},
                                     std::pair<std::string, std::string>{"parent", resolved->parent},
                                     std::pair<std::string, std::string>{"layer", resolved->physical}});
-    const int status = run_mount_worker(active->mountpoint(), *mounts, flags.positional, active->lease_fd());
+    log_info("build prepared", std::vector<std::pair<std::string, std::string>>{
+                                    std::pair<std::string, std::string>{"build", active->id()},
+                                    std::pair<std::string, std::string>{"parent", resolved->parent},
+                                    std::pair<std::string, std::string>{"layer", resolved->physical},
+                                    std::pair<std::string, std::string>{"commit", commit->second}});
+    WS_KILL_POINT("vfolder-prepared");
+    auto forked = run_fork_mounts(*mounts);
+    int status = forked ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd()) : 1;
+    restore_workdirs(*mounts);
+    WS_KILL_POINT("vfolder-ran");
+    if (!forked) return fail_with(forked.error().text);
     if (status != 0) {
         g_last_error = "build command: exit status " + std::to_string(status);
+        logger_warn("build command failed", {{"error", g_last_error}});
         return status;
     }
     maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
@@ -3761,6 +3851,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return fail_with("commit snapshot \"" + commit->second + "\": " + committed.error().text);
     }
     active->forget(active->id());
+    WS_KILL_POINT("vfolder-committed");
     log_info("snapshot committed", std::vector<std::pair<std::string, std::string>>{
                                      std::pair<std::string, std::string>{"snapshot", commit->second},
                                      std::pair<std::string, std::string>{"parent", resolved->parent}});
