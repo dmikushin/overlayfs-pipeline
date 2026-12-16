@@ -1166,7 +1166,12 @@ bool overlay_tar_walk(const std::string &dir, const std::string &rel, int fd, co
         if (S_ISREG(st.st_mode)) {
             const int src = ::open(entry.path.c_str(), O_RDONLY | O_CLOEXEC);
             if (src < 0) {
-                failure = Failure{ws::go_path_error("open", entry.path, errno), 1};
+                // Go writes the header first; a walk error after it is joined
+                // with tar.Writer.Close's "missed writing N bytes" (~go
+                // workspace_overlay.go: errors.Join(walkErr, tw.Close())).
+                std::string text = ws::go_path_error("open", entry.path, errno);
+                text += "\narchive/tar: missed writing " + std::to_string(body_size) + " bytes";
+                failure = Failure{std::move(text), 1};
                 return false;
             }
             char buf[65536];
@@ -1179,7 +1184,11 @@ bool overlay_tar_walk(const std::string &dir, const std::string &rel, int fd, co
                     }
                     const int err = errno;
                     ::close(src);
-                    failure = Failure{ws::go_path_error("read", entry.path, err), 1};
+                    std::string text = ws::go_path_error("read", entry.path, err);
+                    if (total < body_size) {
+                        text += "\narchive/tar: missed writing " + std::to_string(body_size - total) + " bytes";
+                    }
+                    failure = Failure{std::move(text), 1};
                     return false;
                 }
                 if (n == 0) {

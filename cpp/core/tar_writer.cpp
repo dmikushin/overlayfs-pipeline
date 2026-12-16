@@ -170,9 +170,16 @@ std::expected<std::string, IoError> tar_entry_headers(const TarWriteEntry &entry
     }
     std::string out;
     std::map<std::string, std::string> pax = entry.pax;
-    std::string ignored_prefix, ignored_suffix;
-    if ((!ascii(entry.name) || (entry.name.size() > 100 && !split_ustar(entry.name, ignored_prefix, ignored_suffix))) &&
-        pax.find("path") == pax.end()) pax["path"] = entry.name;
+    std::string ustar_prefix, ustar_suffix;
+    const bool name_splittable = ascii(entry.name) && split_ustar(entry.name, ustar_prefix, ustar_suffix);
+    const bool long_or_non_ascii_name = !ascii(entry.name) || entry.name.size() > 100;
+    // archive/tar allowedFormats: a path/linkpath PAX record is produced for
+    // any name that does not fit plain USTAR (non-ASCII or > 100 bytes), even
+    // when it could be split: PAX is then chosen only if something else (e.g.
+    // sub-second mtime, preferPAX) rules USTAR out. With Format=FormatPAX
+    // (workspace_overlay.go ~129) USTAR stays allowed unless such a field is
+    // present.
+    if (long_or_non_ascii_name && pax.find("path") == pax.end()) pax["path"] = entry.name;
     if (!entry.linkname.empty() && (!ascii(entry.linkname) || entry.linkname.size() > 100) &&
         pax.find("linkpath") == pax.end()) pax["linkpath"] = entry.linkname;
     if (!fits_octal(8, entry.uid)) pax["uid"] = std::to_string(entry.uid);
@@ -181,6 +188,12 @@ std::expected<std::string, IoError> tar_entry_headers(const TarWriteEntry &entry
     if ((!fits_octal(12, entry.mtime) || entry.mtime_nsec != 0) && pax.find("mtime") == pax.end()) {
         pax["mtime"] = pax_time(entry.mtime, entry.mtime_nsec);
     }
+    const bool ustar_ok = ascii(entry.name) && (entry.name.size() <= 100 || name_splittable) &&
+                          ascii(entry.linkname) && entry.linkname.size() <= 100 && fits_octal(8, entry.uid) &&
+                          fits_octal(8, entry.gid) && fits_octal(12, body_size) && fits_octal(12, entry.mtime) &&
+                          entry.mtime_nsec == 0 && entry.pax.empty() && pax.find("mtime") == pax.end();
+    // USTAR selected: writeUSTARHeader ignores the collected PAX records.
+    if (ustar_ok) pax.clear();
     if (!pax.empty()) {
         std::string records;
         for (const auto &[key, value] : pax) {
