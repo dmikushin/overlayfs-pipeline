@@ -72,8 +72,12 @@ void StoreMaintenance::start(const std::function<bool()> &stop_signal) {
             }
             GcSweepConfig sweep_cfg{impl.cfg.root, impl.cfg.state, impl.cfg.projects, impl.cfg.protect};
             const auto stop_at = std::chrono::system_clock::now() + std::chrono::seconds(impl.cfg.sweep_timeout_seconds);
-            (void)gc_sweep(sweep_cfg, {}, true, false, stop_at, impl.cfg.sweep_timeout_seconds,
-                           std::chrono::milliseconds(impl.cfg.lock_timeout_seconds * 1000));
+            auto swept = gc_sweep(sweep_cfg, {}, true, false, stop_at, impl.cfg.sweep_timeout_seconds,
+                                  std::chrono::milliseconds(impl.cfg.lock_timeout_seconds * 1000));
+            if (!swept && impl.log && !swept.error().text.contains("sweep stopped after")) {
+                impl.log(Level::Warn, "automatic maintenance failed; the next round retries",
+                         {{"error", swept.error().to_string()}});
+            }
             touch(join_path(impl.cfg.state, "maintenance.ran"));
         }
     });
