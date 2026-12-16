@@ -474,6 +474,7 @@ CASES = [
     ("rc-renew-after-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-sigterm-before-spawn", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-dup-chdir-keys", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ls-case-insensitive", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -1830,6 +1831,10 @@ CASE_CONFIG = {
         "script": rc_views_script([
             rc_view("fa", "/mnt/ua", repo="/repo/a.git", repo_mount="/mnt/fa", git_store=RC_STORE),
             rc_view("fb", "/mnt/ub", repo="/repo/b.git", repo_mount="/mnt/fb", git_store=RC_STORE)])},
+    "rc-ls-case-insensitive": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
+        "script": rc_views_script(
+            None, ls_stdout=RC_FOLDER_LS.replace('"id"', '"ID"').replace('"mount"', '"Mount"'))},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):

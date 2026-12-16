@@ -491,6 +491,96 @@ std::string json_unmarshal_kind(const ws::json::Value &value) {
     return "null";
 }
 
+// Go encoding/json struct field matching (the copy workspace_record.cpp uses):
+// one rune's fold for field names; ASCII letters fold to lower case, U+212A
+// KELVIN SIGN folds to 'k' and U+017F LATIN SMALL LETTER LONG S to 's'.
+unsigned json_fold_rune(unsigned r) {
+    if (r >= 'A' && r <= 'Z') {
+        return r + ('a' - 'A');
+    }
+    if (r == 0x212a) {
+        return 'k';
+    }
+    if (r == 0x017f) {
+        return 's';
+    }
+    return r;
+}
+
+// utf8.DecodeRune: one rune at AT, or U+FFFD of width 1 for a malformed byte.
+void json_decode_utf8(std::string_view s, std::size_t at, unsigned &rune, std::size_t &width) {
+    const auto lead = static_cast<unsigned char>(s[at]);
+    if (lead < 0x80) {
+        rune = lead;
+        width = 1;
+        return;
+    }
+    std::size_t need = 0;
+    if ((lead & 0xe0) == 0xc0) {
+        need = 2;
+    } else if ((lead & 0xf0) == 0xe0) {
+        need = 3;
+    } else if ((lead & 0xf8) == 0xf0) {
+        need = 4;
+    }
+    if (need == 0 || at + need > s.size()) {
+        rune = 0xfffd;
+        width = 1;
+        return;
+    }
+    unsigned cp = lead & (need == 2 ? 0x1f : need == 3 ? 0x0f : 0x07);
+    for (std::size_t k = 1; k < need; ++k) {
+        const auto next = static_cast<unsigned char>(s[at + k]);
+        if ((next & 0xc0) != 0x80) {
+            rune = 0xfffd;
+            width = 1;
+            return;
+        }
+        cp = (cp << 6) | (next & 0x3f);
+    }
+    if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) || (need == 4 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) {
+        rune = 0xfffd;
+        width = 1;
+        return;
+    }
+    rune = cp;
+    width = need;
+}
+
+// strings.EqualFold(KEY, NAME) for one of the ASCII field names here.
+bool json_equal_fold(std::string_view key, std::string_view name) {
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < key.size() && j < name.size()) {
+        unsigned kr = 0;
+        std::size_t width = 0;
+        json_decode_utf8(key, i, kr, width);
+        if (json_fold_rune(kr) != json_fold_rune(static_cast<unsigned char>(name[j]))) {
+            return false;
+        }
+        i += width;
+        ++j;
+    }
+    return i == key.size() && j == name.size();
+}
+
+// The field of GO struct decoding: a key matches its JSON name exactly or
+// case-insensitively, and the last matching occurrence in the object wins
+// (measured with Go 1.27 encoding/json).
+const ws::json::Value *json_struct_field(const ws::json::Value &object, std::string_view key) {
+    if (!object.is_object()) {
+        return nullptr;
+    }
+    const ws::json::Value *found = nullptr;
+    for (const auto &entry : object.object()) {
+        if (json_equal_fold(entry.first, key)) {
+            found = &entry.second;
+        }
+    }
+    return found;
+}
+
 FoldersResult workspace_folders() {
     FoldersResult result;
     const ServiceResult service = workspace_service({"ls", "-json"});
@@ -2452,7 +2542,7 @@ BridgeResult workspace_lease_now(const std::string &folder, const std::string &l
             " into Go value of type struct { Lease struct { Idle float64 \"json:\\\"idle_seconds\\\"\" } "
             "\"json:\\\"lease\\\"\" }");
     }
-    const ws::json::Value *lease = parsed->field("lease");
+    const ws::json::Value *lease = json_struct_field(*parsed, "lease");
     if (lease == nullptr || lease->is_null()) {
         return {};
     }
@@ -2462,7 +2552,7 @@ BridgeResult workspace_lease_now(const std::string &folder, const std::string &l
                             " into Go struct field .lease of type struct { Idle float64 "
                             "\"json:\\\"idle_seconds\\\"\" }");
     }
-    const ws::json::Value *idle = lease->field("idle_seconds");
+    const ws::json::Value *idle = json_struct_field(*lease, "idle_seconds");
     if (idle == nullptr || idle->is_null()) {
         return {};
     }
@@ -2580,7 +2670,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
                             " into Go value of type struct { Folders []*engine.workspaceRunView "
                             "\"json:\\\"folders\\\"\" }");
     }
-    const ws::json::Value *list = parsed->field("folders");
+    const ws::json::Value *list = json_struct_field(*parsed, "folders");
     if (list == nullptr || list->is_null()) {
         return {};
     }
@@ -2602,7 +2692,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
         const std::string prefix = ".folders." + std::to_string(index) + ".";
         for (const auto &[key, target] : {std::pair{"id", &view.id}, std::pair{"mount", &view.mount},
                                           std::pair{"repo", &view.repo}, std::pair{"repo_mount", &view.repo_mount}}) {
-            const ws::json::Value *value = item.field(key);
+            const ws::json::Value *value = json_struct_field(item, key);
             if (value == nullptr || value->is_null()) {
                 continue;
             }
@@ -2612,20 +2702,20 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
             }
             *target = value->str();
         }
-        if (const ws::json::Value *lease = item.field("lease"); lease != nullptr && !lease->is_null()) {
+        if (const ws::json::Value *lease = json_struct_field(item, "lease"); lease != nullptr && !lease->is_null()) {
             if (!lease->is_object()) {
                 return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*lease) +
                                     " into Go struct field " + prefix + "lease of type engine.workspaceFolderLease");
             }
             view.has_lease = true;
-            if (const ws::json::Value *pid = lease->field("pid"); pid != nullptr && !pid->is_null()) {
+            if (const ws::json::Value *pid = json_struct_field(*lease, "pid"); pid != nullptr && !pid->is_null()) {
                 if (!json_number_fits_int64(*pid)) {
                     return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*pid) +
                                         " into Go struct field " + prefix + "lease.pid of type int");
                 }
                 view.lease_pid = pid->integer();
             }
-            if (const ws::json::Value *live = lease->field("live"); live != nullptr && !live->is_null()) {
+            if (const ws::json::Value *live = json_struct_field(*lease, "live"); live != nullptr && !live->is_null()) {
                 if (live->kind() != ws::json::Value::Kind::Bool) {
                     return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*live) +
                                         " into Go struct field " + prefix + "lease.live of type bool");
@@ -2633,7 +2723,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
                 view.lease_live = live->boolean();
             }
         }
-        if (const ws::json::Value *store = item.field("git_store"); store != nullptr && !store->is_null()) {
+        if (const ws::json::Value *store = json_struct_field(item, "git_store"); store != nullptr && !store->is_null()) {
             if (!store->is_object()) {
                 return bridge_error("json: cannot unmarshal " + json_unmarshal_kind(*store) +
                                     " into Go struct field " + prefix +
@@ -2642,7 +2732,7 @@ BridgeResult workspace_run_views(std::map<std::string, RunView> &views) {
             }
             for (const auto &[key, target] : {std::pair{"source", &view.git_source},
                                               std::pair{"target", &view.git_target}}) {
-                const ws::json::Value *value = store->field(key);
+                const ws::json::Value *value = json_struct_field(*store, key);
                 if (value == nullptr || value->is_null()) {
                     continue;
                 }
