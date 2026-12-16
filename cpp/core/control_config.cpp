@@ -58,9 +58,42 @@ std::string read_file(const std::string &path, int &err) {
     return out;
 }
 
-// Go's %q for the values a refusal names (validate uses it for every path
-// and for user_quota).
-std::string go_q(std::string_view text) { return json::Value::string(std::string(text)).dump(); }
+// strconv.Quote (%q for a string). json.Marshal differs for control bytes:
+// Go writes NUL as \x00, while JSON writes \u0000.
+std::string go_q(std::string_view text) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        const unsigned char byte = static_cast<unsigned char>(text[at]);
+        switch (byte) {
+        case '\\': out += "\\\\"; continue;
+        case '"': out += "\\\""; continue;
+        case '\a': out += "\\a"; continue;
+        case '\b': out += "\\b"; continue;
+        case '\f': out += "\\f"; continue;
+        case '\n': out += "\\n"; continue;
+        case '\r': out += "\\r"; continue;
+        case '\t': out += "\\t"; continue;
+        case '\v': out += "\\v"; continue;
+        default: break;
+        }
+        if (byte < 0x20 || byte == 0x7f) {
+            out += "\\x";
+            out += hex[byte >> 4];
+            out += hex[byte & 15];
+        } else if (byte == 0xf4 && at + 3 < text.size() &&
+                   static_cast<unsigned char>(text[at + 1]) == 0x8f &&
+                   static_cast<unsigned char>(text[at + 2]) == 0xbf &&
+                   static_cast<unsigned char>(text[at + 3]) == 0xbf) {
+            out += "\\U0010ffff";
+            at += 3;
+        } else {
+            out.push_back(static_cast<char>(byte));
+        }
+    }
+    out.push_back('"');
+    return out;
+}
 
 // strconv.QuoteRune of ONE code point, as encoding/json's scanner writes the
 // byte it broke on: scanner.go's "invalid character %q" takes a rune, and
@@ -141,6 +174,35 @@ std::string go_char_quote(std::string_view rune) {
     return out;
 }
 
+// encoding/json's foldName uses ASCII case folding plus the two Unicode simple
+// folds that can equal an ASCII field letter: long s (U+017F) and Kelvin sign
+// (U+212A). Config's JSON field names are ASCII, so no other Unicode fold can
+// match one. The parser has already replaced malformed UTF-8 before this runs.
+bool go_fold_equal(std::string_view key, std::string_view field) {
+    std::size_t at = 0;
+    std::size_t want = 0;
+    while (at < key.size() && want < field.size()) {
+        unsigned char byte = static_cast<unsigned char>(key[at]);
+        char folded = '\0';
+        if (byte < 0x80) {
+            folded = static_cast<char>(std::tolower(byte));
+            ++at;
+        } else if (key.substr(at).starts_with("\xC5\xBF")) { // U+017F
+            folded = 's';
+            at += 2;
+        } else if (key.substr(at).starts_with("\xE2\x84\xAA")) { // U+212A
+            folded = 'k';
+            at += 3;
+        } else {
+            return false;
+        }
+        if (folded != field[want++]) {
+            return false;
+        }
+    }
+    return at == key.size() && want == field.size();
+}
+
 // The keys of config.go's Config struct, which decoder.DisallowUnknownFields
 // lets through. A name absent here is not a field of that struct.
 bool known_key(std::string_view key) {
@@ -155,7 +217,7 @@ bool known_key(std::string_view key) {
         "sweep_timeout_seconds", "readonly_plugin_timeout_seconds", "restore_timeout_seconds", "quota_bytes",
     };
     for (std::string_view known : kKeys) {
-        if (known == key) {
+        if (go_fold_equal(key, known)) {
             return true;
         }
     }
@@ -361,7 +423,7 @@ bool go_type_of(std::string_view key, std::string_view &out) {
     // A field whose Go type is a struct or a map refuses every JSON value of
     // another JSON kind with its own type name; none of them is read here.
     for (const KnownField &known : kFields) {
-        if (known.key == key) {
+        if (go_fold_equal(key, known.key)) {
             out = known.go_type;
             return true;
         }
@@ -386,6 +448,7 @@ struct DocValue {
 struct DocReader {
     std::string_view in;
     std::size_t i = 0;
+    int depth = 0;
     std::string error; ///< Go's syntax sentence, when the text is not one value
 
     explicit DocReader(std::string_view text) : in(text) {}
@@ -429,10 +492,20 @@ struct DocReader {
         if (at + need > in.size()) {
             return in.size() - at;
         }
+        char32_t code = lead & (need == 2 ? 0x1f : need == 3 ? 0x0f : 0x07);
         for (std::size_t k = 1; k < need; ++k) {
-            if ((static_cast<unsigned char>(in[at + k]) & 0xc0) != 0x80) {
+            const auto next = static_cast<unsigned char>(in[at + k]);
+            if ((next & 0xc0) != 0x80) {
                 return 1;
             }
+            code = (code << 6) | (next & 0x3f);
+        }
+        // utf8.DecodeRune accepts only shortest encodings, scalar values and
+        // code points through U+10FFFF. Its RuneError,size=1 result means each
+        // bad byte becomes a separate U+FFFD in encoding/json strings.
+        if ((need == 2 && code < 0x80) || (need == 3 && code < 0x800) ||
+            (need == 4 && code < 0x10000) || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) {
+            return 1;
         }
         return need;
     }
@@ -445,10 +518,20 @@ struct DocReader {
         }
         const char ch = in[i];
         if (ch == '{') {
-            return object(out);
+            if (++depth > 10000) {
+                return fail("exceeded max depth");
+            }
+            const bool ok = object(out);
+            --depth;
+            return ok;
         }
         if (ch == '[') {
-            return array(out);
+            if (++depth > 10000) {
+                return fail("exceeded max depth");
+            }
+            const bool ok = array(out);
+            --depth;
+            return ok;
         }
         if (ch == '"') {
             out.kind = Kind::String;
@@ -907,7 +990,7 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
     auto last = [&](std::string_view key) -> const DocValue * {
         const DocValue *found = nullptr;
         for (const auto &[member, value] : object) {
-            if (member == key && value.kind != Kind::Null) {
+            if (go_fold_equal(member, key) && value.kind != Kind::Null) {
                 found = &value; // the later a key appears, the later it wins
             }
         }

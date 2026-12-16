@@ -397,22 +397,22 @@ merge_trees(const Runner &runner, const std::string &obj, const std::string &bas
     std::vector<std::string> conflicts;
     std::istringstream lines(ran->out);
     std::string line;
-    if (!std::getline(lines, line) || trim_space(line).empty()) {
+    if (!std::getline(lines, line) || line.empty()) {
         return std::unexpected(fail(EIO, "folder " + runner.record.id + ": merge-tree printed no tree"));
     }
     tree = trim_space(line);
     while (std::getline(lines, line)) {
-        if (line.empty() || line == "\r") {
+        if (line.empty()) {
             break;
         }
-        conflicts.push_back(trim_space(line));
+        conflicts.push_back(line);
     }
     if (ran->code != 0 && conflicts.empty()) {
         std::istringstream err_lines(ran->err);
         while (std::getline(err_lines, line)) {
             const auto in = line.find(" in ");
             if (line.rfind("CONFLICT ", 0) == 0 && in != std::string::npos) {
-                conflicts.push_back(trim_space(line.substr(in + 4)));
+                conflicts.push_back(line.substr(in + 4));
             }
         }
     }

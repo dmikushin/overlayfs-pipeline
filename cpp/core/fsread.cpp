@@ -327,6 +327,57 @@ std::expected<FormatReply, std::string> read_format_bounded(const std::string &c
     return out;
 }
 
+std::string go_quote(std::string_view text) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (const unsigned char byte : text) {
+        switch (byte) {
+        case '\\': out += "\\\\"; continue;
+        case '"': out += "\\\""; continue;
+        case '\a': out += "\\a"; continue;
+        case '\b': out += "\\b"; continue;
+        case '\f': out += "\\f"; continue;
+        case '\n': out += "\\n"; continue;
+        case '\r': out += "\\r"; continue;
+        case '\t': out += "\\t"; continue;
+        case '\v': out += "\\v"; continue;
+        default: break;
+        }
+        if (byte < 0x20 || byte == 0x7f) {
+            out += "\\x";
+            out += hex[byte >> 4];
+            out += hex[byte & 15];
+        } else {
+            out.push_back(static_cast<char>(byte));
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+bool go_fold_equal(std::string_view key, std::string_view field) {
+    std::size_t at = 0;
+    std::size_t want = 0;
+    while (at < key.size() && want < field.size()) {
+        unsigned char byte = static_cast<unsigned char>(key[at]);
+        char folded = '\0';
+        if (byte < 0x80) {
+            folded = static_cast<char>(std::tolower(byte));
+            ++at;
+        } else if (key.substr(at).starts_with("\xC5\xBF")) {
+            folded = 's';
+            at += 2;
+        } else if (key.substr(at).starts_with("\xE2\x84\xAA")) {
+            folded = 'k';
+            at += 3;
+        } else {
+            return false;
+        }
+        if (folded != field[want++]) return false;
+    }
+    return at == key.size() && want == field.size();
+}
+
 int main() {
     const std::string input = stdin_text();
     const std::size_t first = input.find_first_not_of(" \t\n\r");
@@ -344,23 +395,17 @@ int main() {
     std::string path;
     std::string member_error;
     for (const auto &[key, value] : members) {
-        std::string lower = key;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lower == "group") {
+        if (go_fold_equal(key, "group")) {
             if (value.kind != "string" && value.kind != "null") {
-                if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", "group", "string");
+                if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", key, "string");
             } else if (value.kind == "string") {
                 group = value.text;
-            } else {
-                group.clear();
             }
-        } else if (lower == "config_path") {
+        } else if (go_fold_equal(key, "config_path")) {
             if (value.kind != "string" && value.kind != "null") {
-                if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", "config_path", "string");
+                if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", key, "string");
             } else if (value.kind == "string") {
                 path = value.text;
-            } else {
-                path.clear();
             }
         }
     }
@@ -369,7 +414,7 @@ int main() {
         return 2;
     }
     if (group != "config" && group != "format") {
-        write_all(STDERR_FILENO, "fs-read: unknown group \"" + group + "\"\n");
+        write_all(STDERR_FILENO, "fs-read: unknown group " + go_quote(group) + "\n");
         return 2;
     }
     // json_go retains object values for the helper's config payload. Decode's
@@ -382,9 +427,7 @@ int main() {
     const json::Value *config = nullptr;
     if (request && request->is_object()) {
         for (const auto &[key, value] : request->object()) {
-            std::string lower = key;
-            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (lower == "config") config = &value;
+            if (go_fold_equal(key, "config")) config = &value;
         }
     }
     std::string state;
@@ -403,7 +446,12 @@ int main() {
     std::string error;
     bool refusal = false;
     if (group == "config") {
-        FILE *file = std::fopen(path.c_str(), "rb");
+        FILE *file = nullptr;
+        if (path.find('\0') != std::string::npos) {
+            errno = EINVAL; // os.Open rejects a NUL path before the OS sees it.
+        } else {
+            file = std::fopen(path.c_str(), "rb");
+        }
         std::string bytes;
         if (file == nullptr) {
             error = "config loader: read " + path + ": open " + path + ": " + go_errno(errno);

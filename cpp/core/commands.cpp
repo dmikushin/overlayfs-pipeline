@@ -173,7 +173,13 @@ bool atoi_file(std::string_view path, int64_t &count, bool &valid) {
     }
     const auto parsed = std::from_chars(begin, text.data() + text.size(), value);
     valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value >= 0;
-    count = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : 0;
+    if (parsed.ec == std::errc::result_out_of_range) {
+        // strconv.Atoi returns the saturated ParseInt result with ErrRange;
+        // status reports that value although valid remains false.
+        count = !text.empty() && text.front() == '-' ? INT64_MIN : INT64_MAX;
+    } else {
+        count = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : 0;
+    }
     return true;
 }
 
