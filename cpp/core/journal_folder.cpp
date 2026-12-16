@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/control_config.hpp"
 #include "core/json_go.hpp"
 
 namespace ws {
@@ -691,20 +692,59 @@ std::expected<void, IoError> write_folder_restore_journal(const Layout &layout, 
 std::expected<FolderRestoreJournal, IoError> read_folder_restore_journal(const Layout &layout,
                                                                          std::string_view id) {
     const std::string path = folder_restore_path(layout, id);
+    const std::string prefix = "folder " + std::string(id) + ": the restore journal " + path + " does not parse: ";
     auto bytes = read_exact(path);
     if (!bytes) {
         return std::unexpected(bytes.error());
     }
-    auto obj = parse_object(*bytes, path);
-    if (!obj) {
-        return std::unexpected(obj.error());
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(*bytes, "engine.restoreJournal", members, decode_error)) {
+        return std::unexpected(IoError{EINVAL, prefix + decode_error});
+    }
+    auto parsed = json::parse(*bytes);
+    if (!parsed) {
+        return std::unexpected(IoError{EINVAL, prefix + parsed.error()});
+    }
+    if (parsed->is_null()) {
+        return FolderRestoreJournal{};
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(IoError{EINVAL, prefix + "json: cannot unmarshal null into Go value of type engine.restoreJournal"});
+    }
+    const auto kind_name = [](const json::Value &v) -> std::string {
+        switch (v.kind()) {
+        case json::Value::Kind::Null:
+            return "null";
+        case json::Value::Kind::Bool:
+            return "bool";
+        case json::Value::Kind::Int:
+            return "number";
+        case json::Value::Kind::String:
+            return "string";
+        case json::Value::Kind::Array:
+            return "array";
+        case json::Value::Kind::Object:
+            return "object";
+        }
+        return "value";
+    };
+    if (const json::Value *why = parsed->field("why");
+        why != nullptr && !why->is_null() && why->kind() != json::Value::Kind::String) {
+        return std::unexpected(IoError{EINVAL, prefix + "json: cannot unmarshal " + kind_name(*why) +
+                                                  " into Go struct field restoreJournal.why of type string"});
+    }
+    if (const json::Value *restored = parsed->field("restored");
+        restored != nullptr && !restored->is_null() && !restored->is_object()) {
+        return std::unexpected(IoError{EINVAL, prefix + "json: cannot unmarshal " + kind_name(*restored) +
+                                                  " into Go struct field restoreJournal.restored of type engine.folderRestored"});
     }
     FolderRestoreJournal j;
-    auto why = take_string(*obj, "why", path);
+    auto why = take_string(*parsed, "why", path);
     if (!why) {
         return bad(path, "restore journal");
     }
-    auto restored = optional_object<FolderRestored>(*obj, "restored", path, restored_from);
+    auto restored = optional_object<FolderRestored>(*parsed, "restored", path, restored_from);
     if (!restored) {
         return std::unexpected(restored.error());
     }
