@@ -5913,8 +5913,10 @@ int dispatch_main(int argc, char **argv) {
                 // folderCreate loads the project before it chooses or validates
                 // the folder id, so a broken project wins over a bad id.
                 auto loaded = ws::load_project(project_config_of(*cfg), project);
-                if (!loaded && !ws::project_name_ok(project)) {
-                    // loadProject returns its name-rule refusal as usageError.
+                if (!loaded && loaded.error().classification == IoError::Classification::Usage) {
+                    // loadProject's error chain carries usageError (its name
+                    // rule and parseProjectFile's refusals, Go project.go:438);
+                    // errors.As reads it through the %w wrap and exits 2.
                     code = command_usage_error("folder", loaded.error().text);
                 } else if (!loaded) {
                     code = fail_with(loaded.error().text);
@@ -6161,10 +6163,14 @@ int dispatch_main(int argc, char **argv) {
                         } else {
                             auto project = ws::load_project(project_config_of(*cfg), record->project);
                             if (!project) {
-                                // loadProject's only usageError is its name rule
-                                // (project.go:424-426).
-                                if (!ws::project_name_ok(record->project)) code = command_usage_error("folder", project.error().text);
-                                else code = fail_with(project.error().text);
+                                // loadProject's error chain carries usageError
+                                // (name rule, parseProjectFile refusals;
+                                // project.go:424-426,438): Go exits 2.
+                                if (project.error().classification == IoError::Classification::Usage) {
+                                    code = command_usage_error("folder", project.error().text);
+                                } else {
+                                    code = fail_with(project.error().text);
+                                }
                             } else {
                                 // dial (main.go:596-617): the plugin's socket
                                 // and readiness probe, then the store.
