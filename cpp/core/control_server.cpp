@@ -1143,7 +1143,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         // (ops.go setupLogging). RequestLog::write is that one writer.
         log.warn("client request refused: the daemon is not serving",
                  {Attr::argv("argv", read.request.argv), Attr::str("reason", reason)});
-        reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
+        reply_refused(kExitTempfail, reason, {});
         return;
     }
     if (!read.ok) {
