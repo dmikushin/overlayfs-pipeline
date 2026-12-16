@@ -2115,8 +2115,18 @@ int serve(const ServerOptions &options) {
     // accepting requests. Its completion wakes this loop with 'x'.
     std::optional<std::thread> handover_worker;
     bool handover_running = false;
+    // daemon.go:258, 263-269: Go's SIGUSR2 goroutine deposits into a channel
+    // of capacity one, so a request arriving while startSuccessor runs is kept
+    // (one, not a count) and taken as soon as that attempt's record is
+    // written. Dropping it left a failed handover (a bad release, then the
+    // repaired one) with no retry: Handover.BadReleaseKeepsServing.
+    bool handover_pending = false;
     auto start_handover = [&] {
-        if (handover_running || handed_over.load()) {
+        if (handed_over.load()) {
+            return;
+        }
+        if (handover_running) {
+            handover_pending = true;
             return;
         }
         handover_running = true;
@@ -2229,8 +2239,12 @@ int serve(const ServerOptions &options) {
                         }
                         handover_running = false;
                         if (handed_over.load()) {
+                            handover_pending = false;
                             handover_drain.store(true);
                             stopping.store(true);
+                        } else if (handover_pending) {
+                            handover_pending = false;
+                            start_handover();
                         }
                         continue;
                     }
