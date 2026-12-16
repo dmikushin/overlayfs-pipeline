@@ -106,8 +106,11 @@ std::string duration_text(int64_t ns) {
     const bool neg = ns < 0;
     uint64_t n = neg ? uint64_t(-(ns + 1)) + 1 : uint64_t(ns);
     const auto unit = [&](uint64_t scale, std::string_view suffix) {
-        if (n % scale == 0) return std::to_string(n / scale) + std::string(suffix);
-        return std::to_string(n) + "ns";
+        const uint64_t whole = n / scale, remainder = n % scale;
+        if (remainder == 0) return std::to_string(whole) + std::string(suffix);
+        std::string fractional = std::to_string(remainder + scale).substr(1);
+        while (!fractional.empty() && fractional.back() == '0') fractional.pop_back();
+        return std::to_string(whole) + "." + fractional + std::string(suffix);
     };
     std::string out = n >= 3600000000000ULL ? unit(3600000000000ULL, "h") : n >= 60000000000ULL ? unit(60000000000ULL, "m") : n >= 1000000000ULL ? unit(1000000000ULL, "s") : n >= 1000000ULL ? unit(1000000ULL, "ms") : n >= 1000ULL ? unit(1000ULL, "us") : std::to_string(n) + "ns";
     return neg ? "-" + out : out;
@@ -165,5 +168,5 @@ int64_t FlagSet::Int64Value(std::string_view n, int64_t fallback) const { auto i
 uint64_t FlagSet::UintValue(std::string_view n, uint64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; bool range; auto v=parse_uint(it->second,10,range);return v?*v:fallback; }
 int64_t FlagSet::DurationValue(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; int64_t v; std::string why; return parse_duration(it->second,v,why)?v:fallback; }
 bool FlagSet::BoolValue(std::string_view n, bool fallback) const { auto v=parse_bool(StringValue(n));return v?*v:fallback; }
-std::string FlagSet::PrintDefaults() const { std::vector<const Flag*> sorted; for(auto const &f:flags_) sorted.push_back(&f); std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a->name<b->name;}); std::string out="Usage of "+name_+":\n"; for(const Flag *f:sorted) { out+="  -"+f->name; if(f->name.size()>1) { if(f->type==Type::String) out+=" string"; else if(f->type==Type::Int) out+=" int"; else if(f->type==Type::Int64) out+=" int"; else if(f->type==Type::Uint) out+=" uint"; else if(f->type==Type::Duration) out+=" duration"; } out+="\n    \t"+f->usage; const auto value=values_.at(f->name); const bool zero=(f->type==Type::Bool&&value=="false") || (f->type==Type::String&&value.empty()) || ((f->type==Type::Int||f->type==Type::Int64||f->type==Type::Uint||f->type==Type::Duration)&&value=="0"); if(!zero) out+=" (default "+value+")"; out+='\n'; } return out; }
+std::string FlagSet::PrintDefaults() const { std::vector<const Flag*> sorted; for(auto const &f:flags_) sorted.push_back(&f); std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a->name<b->name;}); std::string out="Usage of "+name_+":\n"; for(const Flag *f:sorted) { out+="  -"+f->name; if(f->name.size()>1) { if(f->type==Type::String) out+=" string"; else if(f->type==Type::Int || f->type==Type::Int64) out+=" int"; else if(f->type==Type::Uint) out+=" uint"; else if(f->type==Type::Duration) out+=" duration"; } out+="\n    \t"+f->usage; const auto &value=f->default_value; const bool zero=(f->type==Type::Bool&&value=="false") || (f->type==Type::String&&value.empty()) || ((f->type==Type::Int||f->type==Type::Int64||f->type==Type::Uint||f->type==Type::Duration)&&value=="0"); if(!zero) out+=" (default "+value+")"; out+='\n'; } return out; }
 } // namespace ws::goflag

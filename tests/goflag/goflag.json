@@ -1,0 +1,4377 @@
+[
+  {
+    "argv": [
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": true,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": true,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": true,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": true,
+      "s": "",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b=false",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b=false",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b=false",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b=false",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-b=bad"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid boolean value \"bad\" for -b: parse error",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid boolean value \"bad\" for -b: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-b=bad",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid boolean value \"bad\" for -b: parse error",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid boolean value \"bad\" for -b: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-b=bad",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid boolean value \"bad\" for -b: parse error",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid boolean value \"bad\" for -b: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-b=bad",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid boolean value \"bad\" for -b: parse error",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid boolean value \"bad\" for -b: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-b=bad",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid boolean value \"bad\" for -b: parse error",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid boolean value \"bad\" for -b: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-s=x"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "x",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=x",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=x",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "x",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=x",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "x",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=x",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "x",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s"
+    ],
+    "result": {
+      "ok": false,
+      "error": "flag needs an argument: -s",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "flag needs an argument: -s\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-s",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "last"
+      ],
+      "b": false,
+      "s": "-s",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": true,
+      "s": "word",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "-b",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "-i=7",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "x"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "x"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "x",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "x",
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "x",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "x",
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "x",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "x",
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "x",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "x",
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=1_000"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 1000,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=1_000",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": 1000,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=1_000",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": 1000,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=1_000",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 1000,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=1_000",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i"
+    ],
+    "result": {
+      "ok": false,
+      "error": "flag needs an argument: -i",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "flag needs an argument: -i\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-s\" for flag -i: parse error",
+      "args": [
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": 0,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"-s\" for flag -i: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"word\" for flag -i: parse error",
+      "args": [
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": 0,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"word\" for flag -i: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-b\" for flag -i: parse error",
+      "args": [
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": 0,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"-b\" for flag -i: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-i=7\" for flag -i: parse error",
+      "args": [
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": 0,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"-i=7\" for flag -i: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      " 7"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        " 7"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      " 7",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        " 7",
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      " 7",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        " 7",
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      " 7",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        " 7",
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      " 7",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        " 7",
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=0x10"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 16,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=0x10",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": 16,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=0x10",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": 16,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=0x10",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 16,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=0x10",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i=999999999999999999999999"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"999999999999999999999999\" for flag -i: value out of range",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 9223372036854775807,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"999999999999999999999999\" for flag -i: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i=999999999999999999999999",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"999999999999999999999999\" for flag -i: value out of range",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": 9223372036854775807,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"999999999999999999999999\" for flag -i: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i=999999999999999999999999",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"999999999999999999999999\" for flag -i: value out of range",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": 9223372036854775807,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"999999999999999999999999\" for flag -i: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i=999999999999999999999999",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"999999999999999999999999\" for flag -i: value out of range",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": 9223372036854775807,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"999999999999999999999999\" for flag -i: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i=999999999999999999999999",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"999999999999999999999999\" for flag -i: value out of range",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": 9223372036854775807,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"999999999999999999999999\" for flag -i: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i64=-9223372036854775808"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9223372036854775808,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i64=-9223372036854775808",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9223372036854775808,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i64=-9223372036854775808",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9223372036854775808,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i64=-9223372036854775808",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9223372036854775808,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i64=-9223372036854775808",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 8,
+      "i64": -9223372036854775808,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-i64=9223372036854775808"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"9223372036854775808\" for flag -i64: value out of range",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": 9223372036854775807,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"9223372036854775808\" for flag -i64: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i64=9223372036854775808",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"9223372036854775808\" for flag -i64: value out of range",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": 9223372036854775807,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"9223372036854775808\" for flag -i64: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i64=9223372036854775808",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"9223372036854775808\" for flag -i64: value out of range",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": 9223372036854775807,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"9223372036854775808\" for flag -i64: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i64=9223372036854775808",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"9223372036854775808\" for flag -i64: value out of range",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": 9223372036854775807,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"9223372036854775808\" for flag -i64: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-i64=9223372036854775808",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"9223372036854775808\" for flag -i64: value out of range",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": 9223372036854775807,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "invalid value \"9223372036854775808\" for flag -i64: value out of range\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-u=0xff"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 255,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-u=0xff",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 255,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-u=0xff",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 255,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-u=0xff",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 255,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-u=0xff",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 8,
+      "i64": -9,
+      "u": 255,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-u=-1"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-1\" for flag -u: parse error",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 0,
+      "d": "1.5s",
+      "usage": "invalid value \"-1\" for flag -u: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-u=-1",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-1\" for flag -u: parse error",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 0,
+      "d": "1.5s",
+      "usage": "invalid value \"-1\" for flag -u: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-u=-1",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-1\" for flag -u: parse error",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 0,
+      "d": "1.5s",
+      "usage": "invalid value \"-1\" for flag -u: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-u=-1",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-1\" for flag -u: parse error",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 0,
+      "d": "1.5s",
+      "usage": "invalid value \"-1\" for flag -u: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-u=-1",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"-1\" for flag -u: parse error",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 0,
+      "d": "1.5s",
+      "usage": "invalid value \"-1\" for flag -u: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=1.5s"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1.5s",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1.5s",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1.5s",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1.5s",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1h2m3.4s"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1h2m3.4s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1h2m3.4s",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1h2m3.4s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1h2m3.4s",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1h2m3.4s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1h2m3.4s",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1h2m3.4s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=1h2m3.4s",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1h2m3.4s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-d=bogus"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"bogus\" for flag -d: parse error",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"bogus\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=bogus",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"bogus\" for flag -d: parse error",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"bogus\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=bogus",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"bogus\" for flag -d: parse error",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"bogus\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=bogus",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"bogus\" for flag -d: parse error",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"bogus\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=bogus",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"bogus\" for flag -d: parse error",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"bogus\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=300000000000h"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"300000000000h\" for flag -d: parse error",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"300000000000h\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=300000000000h",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"300000000000h\" for flag -d: parse error",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"300000000000h\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=300000000000h",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"300000000000h\" for flag -d: parse error",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"300000000000h\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=300000000000h",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"300000000000h\" for flag -d: parse error",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"300000000000h\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-d=300000000000h",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "invalid value \"300000000000h\" for flag -d: parse error",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "0s",
+      "usage": "invalid value \"300000000000h\" for flag -d: parse error\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "--"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "--",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "--",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "--",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "--",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "word",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "---bad"
+    ],
+    "result": {
+      "ok": false,
+      "error": "bad flag syntax: ---bad",
+      "args": [
+        "---bad"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "bad flag syntax: ---bad\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "---bad",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "bad flag syntax: ---bad",
+      "args": [
+        "---bad",
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "bad flag syntax: ---bad\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "---bad",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "bad flag syntax: ---bad",
+      "args": [
+        "---bad",
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "bad flag syntax: ---bad\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "---bad",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "bad flag syntax: ---bad",
+      "args": [
+        "---bad",
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "bad flag syntax: ---bad\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "---bad",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "bad flag syntax: ---bad",
+      "args": [
+        "---bad",
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "bad flag syntax: ---bad\nUsage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-help"
+    ],
+    "result": {
+      "ok": false,
+      "error": "flag: help requested",
+      "args": [],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "Usage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-help",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": false,
+      "error": "flag: help requested",
+      "args": [
+        "-s",
+        "last"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "Usage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-help",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": false,
+      "error": "flag: help requested",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "Usage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-help",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": false,
+      "error": "flag: help requested",
+      "args": [
+        "-b",
+        "-b=false"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "Usage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-help",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": false,
+      "error": "flag: help requested",
+      "args": [
+        "-i=7",
+        "-i=8"
+      ],
+      "b": false,
+      "s": "",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": "Usage of goflag:\n  -b\tboolean flag\n  -d duration\n    \tduration flag (default 1.5s)\n  -i int\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s string\n    \tstring flag\n  -u uint\n    \tunsigned flag (default 11)\n"
+    }
+  },
+  {
+    "argv": [
+      "-s=value0"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value0",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value0",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value0",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value0",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value0",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value0",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value0",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value0",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value1"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value1",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value1",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value1",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value1",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value1",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value1",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value1",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value1",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value2"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value2",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value2",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value2",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value2",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value2",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value2",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value2",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value2",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value3"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value3",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value3",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value3",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value3",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value3",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value3",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value3",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value3",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value4"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value4",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value4",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value4",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value4",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value4",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value4",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value4",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value4",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value5"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value5",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value5",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value5",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value5",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value5",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value5",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value5",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value5",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value6"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value6",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value6",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value6",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value6",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value6",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value6",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value6",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value6",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value7"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value7",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value7",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value7",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value7",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value7",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value7",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value7",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value7",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value8",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value8",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value8",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value8",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value8",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value8",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value8",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value8",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value9"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value9",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value9",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value9",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value9",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value9",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value9",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value9",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value9",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value10"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value10",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value10",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value10",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value10",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value10",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value10",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value10",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value10",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value11"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value11",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value11",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value11",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value11",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value11",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value11",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value11",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value11",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value12"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value12",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value12",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value12",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value12",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value12",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value12",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value12",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value12",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value13"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value13",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value13",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value13",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value13",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value13",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value13",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value13",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value13",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value14"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value14",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value14",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value14",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value14",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value14",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value14",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value14",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value14",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value15"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value15",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value15",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value15",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value15",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value15",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value15",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value15",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value15",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value16"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value16",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value16",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value16",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value16",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value16",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value16",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value16",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value16",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value17"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value17",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value17",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value17",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value17",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value17",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value17",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value17",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value17",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value18"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value18",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value18",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value18",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value18",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value18",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value18",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value18",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value18",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value19"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value19",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value19",
+      "-s",
+      "last"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "last",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value19",
+      "word",
+      "-b"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [
+        "word",
+        "-b"
+      ],
+      "b": false,
+      "s": "value19",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value19",
+      "-b",
+      "-b=false"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value19",
+      "i": -7,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  },
+  {
+    "argv": [
+      "-s=value19",
+      "-i=7",
+      "-i=8"
+    ],
+    "result": {
+      "ok": true,
+      "error": "",
+      "args": [],
+      "b": false,
+      "s": "value19",
+      "i": 8,
+      "i64": -9,
+      "u": 11,
+      "d": "1.5s",
+      "usage": ""
+    }
+  }
+]
