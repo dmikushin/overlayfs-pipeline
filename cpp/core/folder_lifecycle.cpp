@@ -423,7 +423,9 @@ std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::stri
     auto bytes = read_exact(path);
     if (!bytes) {
         if (bytes.error().errno_value == ENOENT) {
-            return std::unexpected(fail(ENOENT, "folder " + std::string(id) + " does not exist"));
+            IoError missing = fail(ENOENT, "folder " + std::string(id) + " does not exist");
+            missing.classification = IoError::Classification::Usage;
+            return std::unexpected(missing);
         }
         return std::unexpected(bytes.error());
     }
@@ -1197,14 +1199,18 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
         return std::unexpected(record.error());
     }
     if (uid != static_cast<int>(::geteuid()) && uid != static_cast<int>(record->owner_uid)) {
-        return std::unexpected(fail(EPERM, "folder " + std::string(id) + " belongs to uid " +
-                                              std::to_string(record->owner_uid) + ", not to the caller (uid " +
-                                              std::to_string(uid) + ")"));
+        IoError refused = fail(EPERM, "folder " + std::string(id) + " belongs to uid " +
+                                          std::to_string(record->owner_uid) + ", not to the caller (uid " +
+                                          std::to_string(uid) + ")");
+        refused.classification = IoError::Classification::Usage;
+        return std::unexpected(refused);
     }
     if (record->lease && lease_is_live(*record->lease, world.lease_idle_seconds)) {
-        return std::unexpected(fail(
+        IoError leased = fail(
             EBUSY, "folder release " + std::string(id) + " refused: it is leased by " + lease_holder(*record->lease) +
-                       "; the holder releases it, or the lease frees when the holder exits or stops renewing"));
+                       "; the holder releases it, or the lease frees when the holder exits or stops renewing");
+        leased.classification = IoError::Classification::Usage;
+        return std::unexpected(leased);
     }
     if (auto stopped = stop_folder_daemon(*record); !stopped) {
         return std::unexpected(stopped.error());

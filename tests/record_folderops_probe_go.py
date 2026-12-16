@@ -92,6 +92,7 @@ CASES = [
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),
+    ("busy-release", ["-op", "release", "-id", "leased"], {}, {}, "folder-leased", False),
 ]
 
 

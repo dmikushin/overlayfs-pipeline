@@ -4540,8 +4540,16 @@ int dispatch_main(int argc, char **argv) {
                 world.layout = layout;
                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                 auto released = folder_release(world, caller, id->second);
-                if (!released) code = command_usage_error("folder", released.error().text);
-                else {
+                if (!released) {
+                    const IoError &error = released.error();
+                    if (error.classification == IoError::Classification::Usage) {
+                        code = command_usage_error("folder", error.text);
+                    } else if (error.errno_value == ETIMEDOUT) {
+                        code = folder_lock_failure(error);
+                    } else {
+                        code = fail_with(error.text.empty() ? error.to_string() : error.text);
+                    }
+                } else {
                     write_fd(STDOUT_FILENO, *released);
                     code = 0;
                 }
