@@ -90,6 +90,11 @@ TEST(FsRead, ConfigUsesTheRealGoConfigDecoder) {
     EXPECT_EQ(number.exit, 2);
     EXPECT_EQ(number.out, "");
     EXPECT_EQ(number.err, "fs-read: parse the config on stdin: json: cannot unmarshal number into Go value of type engine.Config\n");
+
+    const Reply large = helper("{\"group\":\"format\",\"config\":{\"log_keep\":9223372036854775808}}\n");
+    EXPECT_EQ(large.exit, 2);
+    EXPECT_EQ(large.out, "");
+    EXPECT_EQ(large.err, "fs-read: parse the config on stdin: json: cannot unmarshal number 9223372036854775808 into Go struct field Config.log_keep of type int\n");
 }
 
 TEST(FsRead, HelperRequestFailureCorpus) {
@@ -150,6 +155,9 @@ TEST(FsRead, HelperRequestFailureCorpus) {
     const Reply invalid_utf8 = helper("{\"group\":\"\xFF\xFE\"}");
     EXPECT_EQ(invalid_utf8.exit, 2);
     EXPECT_EQ(invalid_utf8.err, "fs-read: unknown group \"\xEF\xBF\xBD\xEF\xBF\xBD\"\n");
+    const Reply nonprintable = helper("{\"group\":\"\\u0080\\u200b\\u2028\\ufffe\\udbff\\udfff\"}");
+    EXPECT_EQ(nonprintable.exit, 2);
+    EXPECT_EQ(nonprintable.err, "fs-read: unknown group \"\\u0080\\u200b\\u2028\\ufffe\\U0010ffff\"\n");
 
     ws::test::TempDir dir;
     const std::string state = dir("state");

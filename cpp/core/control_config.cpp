@@ -873,6 +873,29 @@ bool go_json_members_impl(std::string_view text, std::string_view go_type,
         member.boolean = value.boolean;
         out.emplace_back(key, std::move(member));
     }
+    // RawMessage needs the source bytes of each member's JSON value. Parse a
+    // second time only to locate token boundaries: values are decoded below by
+    // their actual consumer, not parse->dump normalized here.
+    DocReader raw_reader(text);
+    raw_reader.space();
+    ++raw_reader.i; // document.kind is Object, therefore its first byte is '{'.
+    raw_reader.space();
+    for (auto &[key, member] : out) {
+        std::string ignored;
+        if (!raw_reader.string(ignored)) return false;
+        raw_reader.space();
+        ++raw_reader.i; // object parser already proved ':' exists.
+        raw_reader.space();
+        const std::size_t start = raw_reader.i;
+        DocValue raw_value;
+        if (!raw_reader.value(raw_value)) return false;
+        member.raw = std::string(text.substr(start, raw_reader.i - start));
+        raw_reader.space();
+        if (raw_reader.i < text.size() && text[raw_reader.i] == ',') {
+            ++raw_reader.i;
+            raw_reader.space();
+        }
+    }
     return true;
 }
 

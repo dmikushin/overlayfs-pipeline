@@ -168,8 +168,9 @@ bool atoi_file(std::string_view path, int64_t &count, bool &valid) {
     const std::string text = trim_space(data);
     int64_t value = 0;
     const char *begin = text.data();
-    if (begin != text.data() + text.size() && *begin == '+') {
-        ++begin; // strconv.Atoi accepts an explicit positive sign.
+    if (begin != text.data() + text.size() && *begin == '+' &&
+        begin + 1 != text.data() + text.size() && begin[1] != '-') {
+        ++begin; // strconv.Atoi accepts one explicit positive sign, never +-N.
     }
     const auto parsed = std::from_chars(begin, text.data() + text.size(), value);
     valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value >= 0;

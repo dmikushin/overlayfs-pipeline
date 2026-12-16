@@ -86,6 +86,9 @@ std::expected<ControlConfig, std::string> decode_control_config(std::string_view
 struct JsonMember {
     std::string kind;
     std::string text;
+    /// Exact JSON token supplied for this member. This is RawMessage's input:
+    /// consumers must decode it directly, never parse then re-encode it.
+    std::string raw;
     bool boolean = false;
 };
 

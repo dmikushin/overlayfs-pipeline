@@ -24,6 +24,7 @@
 #include <thread>
 
 #include "core/control_config.hpp"
+#include "core/control_sweep.hpp"
 #include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
@@ -327,34 +328,6 @@ std::expected<FormatReply, std::string> read_format_bounded(const std::string &c
     return out;
 }
 
-std::string go_quote(std::string_view text) {
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string out = "\"";
-    for (const unsigned char byte : text) {
-        switch (byte) {
-        case '\\': out += "\\\\"; continue;
-        case '"': out += "\\\""; continue;
-        case '\a': out += "\\a"; continue;
-        case '\b': out += "\\b"; continue;
-        case '\f': out += "\\f"; continue;
-        case '\n': out += "\\n"; continue;
-        case '\r': out += "\\r"; continue;
-        case '\t': out += "\\t"; continue;
-        case '\v': out += "\\v"; continue;
-        default: break;
-        }
-        if (byte < 0x20 || byte == 0x7f) {
-            out += "\\x";
-            out += hex[byte >> 4];
-            out += hex[byte & 15];
-        } else {
-            out.push_back(static_cast<char>(byte));
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
 bool go_fold_equal(std::string_view key, std::string_view field) {
     std::size_t at = 0;
     std::size_t want = 0;
@@ -414,27 +387,19 @@ int main() {
         return 2;
     }
     if (group != "config" && group != "format") {
-        write_all(STDERR_FILENO, "fs-read: unknown group " + go_quote(group) + "\n");
+        write_all(STDERR_FILENO, "fs-read: unknown group " + go_rune_quote(group) + "\n");
         return 2;
     }
-    // json_go retains object values for the helper's config payload. Decode's
-    // scanner above decides request syntax and the typed fsReadRequest fields.
-    std::expected<json::Value, std::string> request = std::unexpected("no request");
-    for (std::size_t end = first + 1; end <= input.size(); ++end) {
-        request = json::parse(std::string_view(input).substr(0, end));
-        if (request) break;
-    }
-    const json::Value *config = nullptr;
-    if (request && request->is_object()) {
-        for (const auto &[key, value] : request->object()) {
-            if (go_fold_equal(key, "config")) config = &value;
-        }
+    const JsonMember *config = nullptr;
+    for (const auto &[key, value] : members) {
+        if (go_fold_equal(key, "config")) config = &value;
     }
     std::string state;
     if (config != nullptr) {
-        // fsReadMain unmarshals RawMessage into the real Config type.  That
-        // decoder permits unknown fields and does not invoke Config.validate.
-        const auto decoded = decode_control_config(config->dump());
+        // fsReadMain decodes RawMessage into the real Config type. The request
+        // decoder retained its original JSON token so numeric range failures
+        // reach decode_control_config without a parse->dump round trip.
+        const auto decoded = decode_control_config(config->raw);
         if (!decoded) {
             write_all(STDERR_FILENO, "fs-read: parse the config on stdin: " + decoded.error() + "\n");
             return 2;
