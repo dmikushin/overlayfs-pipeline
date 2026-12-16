@@ -12,6 +12,8 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1515,6 +1517,36 @@ std::optional<std::string> plugin_socket_error(const EngineConfig &cfg) {
     }
     if (!S_ISSOCK(st.st_mode)) {
         return "plugin socket " + cfg.socket + " is missing or not a socket (is `serve` running?)";
+    }
+
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return "connect to plugin " + cfg.socket + ": " + go_errno_text(errno);
+    sockaddr_un address {};
+    address.sun_family = AF_UNIX;
+    if (cfg.socket.size() >= sizeof address.sun_path) {
+        ::close(fd);
+        return "connect to plugin " + cfg.socket + ": invalid argument";
+    }
+    std::memcpy(address.sun_path, cfg.socket.data(), cfg.socket.size());
+    if (::connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address) != 0) {
+        const std::string error = go_errno_text(errno);
+        ::close(fd);
+        return "connect to plugin " + cfg.socket + ": " + error;
+    }
+    static constexpr char probe[] = "stat\n";
+    if (::write(fd, probe, sizeof probe - 1) != sizeof probe - 1) {
+        const std::string error = go_errno_text(errno);
+        ::close(fd);
+        return "connect to plugin " + cfg.socket + ": " + error;
+    }
+    char reply[16] {};
+    const ssize_t read_count = ::read(fd, reply, sizeof reply - 1);
+    const std::string error = read_count < 0 ? go_errno_text(errno) : "snapshot store: readiness reply \"" +
+        std::string(reply, static_cast<std::size_t>(read_count)) + "\"";
+    ::close(fd);
+    if (read_count < 0 || (std::string_view(reply, static_cast<std::size_t>(read_count)) != "notfound\n" &&
+                           std::string_view(reply, static_cast<std::size_t>(read_count)) != "ok\n")) {
+        return "connect to plugin " + cfg.socket + ": " + error;
     }
     return std::nullopt;
 }
