@@ -340,26 +340,38 @@ int main() {
         write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + decode_error + "\n");
         return 2;
     }
-    const JsonMember *group_value = nullptr;
-    const JsonMember *path_value = nullptr;
+    std::string group;
+    std::string path;
+    std::string member_error;
     for (const auto &[key, value] : members) {
         std::string lower = key;
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lower == "group") group_value = &value;
-        else if (lower == "config_path") path_value = &value;
+        if (lower == "group") {
+            if (value.kind != "string" && value.kind != "null") {
+                if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", "group", "string");
+            } else if (value.kind == "string") {
+                group = value.text;
+            } else {
+                group.clear();
+            }
+        } else if (lower == "config_path") {
+            if (value.kind != "string" && value.kind != "null") {
+                if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", "config_path", "string");
+            } else if (value.kind == "string") {
+                path = value.text;
+            } else {
+                path.clear();
+            }
+        }
     }
-    if (group_value != nullptr && group_value->kind != "string" && group_value->kind != "null") {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " +
-                  go_json_field_type_error(group_value->kind, "fsReadRequest", "group", "string") + "\n");
+    if (!member_error.empty()) {
+        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + member_error + "\n");
         return 2;
     }
-    if (path_value != nullptr && path_value->kind != "string" && path_value->kind != "null") {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " +
-                  go_json_field_type_error(path_value->kind, "fsReadRequest", "config_path", "string") + "\n");
+    if (group != "config" && group != "format") {
+        write_all(STDERR_FILENO, "fs-read: unknown group \"" + group + "\"\n");
         return 2;
     }
-    const std::string group = group_value == nullptr || group_value->kind == "null" ? "" : group_value->text;
-    const std::string path = path_value == nullptr || path_value->kind == "null" ? "" : path_value->text;
     // json_go retains object values for the helper's config payload. Decode's
     // scanner above decides request syntax and the typed fsReadRequest fields.
     std::expected<json::Value, std::string> request = std::unexpected("no request");
@@ -444,9 +456,6 @@ int main() {
             }
             std::fclose(file);
         }
-    } else {
-        write_all(STDERR_FILENO, "fs-read: unknown group \"" + group + "\"\n");
-        return 2;
     }
     std::string reply = "{\"value\":" + value.dump();
     if (!error.empty()) {

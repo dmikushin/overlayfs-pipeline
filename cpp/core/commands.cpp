@@ -150,7 +150,7 @@ void add(std::vector<std::pair<std::string, json::Value>> &fields, std::string k
 
 // atoiFile: a missing file is 0, valid. A non-numeric body is the parsed
 // prefix's failure: valid is false, err is nil.
-bool atoi_file(std::string_view path, int &count, bool &valid) {
+bool atoi_file(std::string_view path, int64_t &count, bool &valid) {
     bool missing = false;
     const std::string data = read_file(path, &missing);
     if (missing) {
@@ -166,14 +166,14 @@ bool atoi_file(std::string_view path, int &count, bool &valid) {
         }
     }
     const std::string text = trim_space(data);
-    int value = 0;
+    int64_t value = 0;
     const char *begin = text.data();
     if (begin != text.data() + text.size() && *begin == '+') {
         ++begin; // strconv.Atoi accepts an explicit positive sign.
     }
     const auto parsed = std::from_chars(begin, text.data() + text.size(), value);
-    valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
-    count = valid ? value : 0;
+    valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value >= 0;
+    count = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : 0;
     return true;
 }
 
@@ -1593,7 +1593,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         }
     }
 
-    int admissions = 0;
+    int64_t admissions = 0;
     bool admissions_valid = false;
     if (atoi_file(join_path(cfg.state, "admissions"), admissions, admissions_valid)) {
         add(fields, "admissions_counter", json::Value::integer(admissions));

@@ -555,7 +555,11 @@ struct DocReader {
             }
             if (c != '\\') {
                 const std::size_t width = rune_width(i);
-                out.append(in.substr(i, width));
+                if (width == 1 && c >= 0x80) {
+                    append_utf8(out, 0xfffd);
+                } else {
+                    out.append(in.substr(i, width));
+                }
                 i += width;
                 continue;
             }

@@ -140,6 +140,16 @@ TEST(FsRead, HelperRequestFailureCorpus) {
     const Reply case_insensitive = helper("{\"GROUP\":\"config\",\"CONFIG_PATH\":\"/nonexist\"}");
     EXPECT_EQ(case_insensitive.exit, 0);
     EXPECT_EQ(case_insensitive.out, "{\"value\":\"\",\"error\":\"config loader: read /nonexist: open /nonexist: no such file or directory\"}\n");
+    const Reply first_duplicate_type_error = helper("{\"group\":5,\"GROUP\":\"config\"}");
+    EXPECT_EQ(first_duplicate_type_error.exit, 2);
+    EXPECT_EQ(first_duplicate_type_error.err,
+              "fs-read: read the request on stdin: json: cannot unmarshal number into Go struct field fsReadRequest.group of type string\n");
+    const Reply unknown_group_ignores_bad_config = helper("{\"group\":\"zzz\",\"config\":5}");
+    EXPECT_EQ(unknown_group_ignores_bad_config.exit, 2);
+    EXPECT_EQ(unknown_group_ignores_bad_config.err, "fs-read: unknown group \"zzz\"\n");
+    const Reply invalid_utf8 = helper("{\"group\":\"\xFF\xFE\"}");
+    EXPECT_EQ(invalid_utf8.exit, 2);
+    EXPECT_EQ(invalid_utf8.err, "fs-read: unknown group \"\xEF\xBF\xBD\xEF\xBF\xBD\"\n");
 
     ws::test::TempDir dir;
     const std::string state = dir("state");

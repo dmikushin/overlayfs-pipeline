@@ -8,6 +8,7 @@
 #include "core/folder_overlay.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 #include "sys/stdfs.hpp"
@@ -206,13 +207,6 @@ std::expected<RechainGitOut, IoError> rechain_git_capture(const std::string &pro
 
 namespace {
 
-std::string trim(std::string text) {
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
-        text.pop_back();
-    }
-    return text;
-}
-
 struct Runner {
     FolderRecord record;
     std::string fuse;
@@ -298,9 +292,9 @@ struct Runner {
         }
         if (ran->code != 0) {
             return std::unexpected(fail(EIO, "folder " + record.id + ": git " + args[0] + ": exit " +
-                                                 std::to_string(ran->code) + ": " + trim(ran->err)));
+                                                 std::to_string(ran->code) + ": " + trim_space(ran->err)));
         }
-        return trim(ran->out);
+        return trim_space(ran->out);
     }
 };
 
@@ -397,28 +391,28 @@ merge_trees(const Runner &runner, const std::string &obj, const std::string &bas
         return std::unexpected(ran.error());
     }
     if (ran->code != 0 && ran->code != 1) {
-        return std::unexpected(fail(EIO, "folder " + runner.record.id + ": git merge-tree: " + trim(ran->err)));
+        return std::unexpected(fail(EIO, "folder " + runner.record.id + ": git merge-tree: " + trim_space(ran->err)));
     }
     std::string tree;
     std::vector<std::string> conflicts;
     std::istringstream lines(ran->out);
     std::string line;
-    if (!std::getline(lines, line) || trim(line).empty()) {
+    if (!std::getline(lines, line) || trim_space(line).empty()) {
         return std::unexpected(fail(EIO, "folder " + runner.record.id + ": merge-tree printed no tree"));
     }
-    tree = trim(line);
+    tree = trim_space(line);
     while (std::getline(lines, line)) {
         if (line.empty() || line == "\r") {
             break;
         }
-        conflicts.push_back(trim(line));
+        conflicts.push_back(trim_space(line));
     }
     if (ran->code != 0 && conflicts.empty()) {
         std::istringstream err_lines(ran->err);
         while (std::getline(err_lines, line)) {
             const auto in = line.find(" in ");
             if (line.rfind("CONFLICT ", 0) == 0 && in != std::string::npos) {
-                conflicts.push_back(trim(line.substr(in + 4)));
+                conflicts.push_back(trim_space(line.substr(in + 4)));
             }
         }
     }
@@ -465,9 +459,9 @@ std::expected<Plan, IoError> make_plan(const Runner &runner) {
                 ENOENT,
                 "waiting: objects of HEAD or the index: not in the service's repositories (the shadow repository, the canonical objects); the engine does not read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)"));
         }
-        return std::unexpected(fail(EIO, trim(head->err)));
+        return std::unexpected(fail(EIO, trim_space(head->err)));
     }
-    const std::string h = trim(head->out);
+    const std::string h = trim_space(head->out);
     auto ht = runner.git_ok(view, obj, {"rev-parse", "HEAD^{tree}"});
     if (!ht) {
         return std::unexpected(ht.error());
@@ -494,9 +488,9 @@ std::expected<Plan, IoError> make_plan(const Runner &runner) {
                 return std::unexpected(ran.error());
             }
             if (ran->code != 0) {
-                return std::unexpected(fail(EIO, trim(ran->err)));
+                return std::unexpected(fail(EIO, trim_space(ran->err)));
             }
-            return trim(ran->out);
+            return trim_space(ran->out);
         };
         if (!file_exists(join_path(runner.view(), "index"))) {
             auto read_tree = run({"read-tree", "HEAD"});
@@ -563,7 +557,7 @@ std::expected<Plan, IoError> make_plan(const Runner &runner) {
     }
     auto diff = runner.git(view, obj, {"diff-tree", "-r", "-z", "--no-renames", shown, target});
     if (!diff || diff->code != 0) {
-        return std::unexpected(diff ? fail(EIO, trim(diff->err)) : diff.error());
+        return std::unexpected(diff ? fail(EIO, trim_space(diff->err)) : diff.error());
     }
     auto entries = parse_diff(diff->out);
     if (!entries) {
@@ -797,7 +791,7 @@ std::expected<void, IoError> ensure_shadow_repo(const FolderRecord &record) {
     auto init = rechain_git_capture("git", {"init", "-q", "--bare", tmp},
                             {{"GIT_CONFIG_NOSYSTEM", "1"}, {"GIT_CONFIG_GLOBAL", "/dev/null"}}, {}, "/");
     if (!init || init->code != 0) {
-        return std::unexpected(fail(EIO, "git init shadow: " + (init ? trim(init->err) : init.error().to_string())));
+        return std::unexpected(fail(EIO, "git init shadow: " + (init ? trim_space(init->err) : init.error().to_string())));
     }
     auto alt = write_bytes(join_path(tmp, "objects/info/alternates"), join_path(record.git->canonical, "objects") + "\n", 0600);
     if (!alt) {
@@ -898,7 +892,7 @@ std::expected<std::vector<std::string>, IoError> ignored_paths(const Runner &run
         return std::vector<std::string>{};
     }
     if (ran->code != 0) {
-        return std::unexpected(fail(EIO, trim(ran->err)));
+        return std::unexpected(fail(EIO, trim_space(ran->err)));
     }
     std::vector<std::string> out;
     std::size_t start = 0;
@@ -939,7 +933,7 @@ std::expected<RechainReport, IoError> rechain_apply(const Runner &runner, const 
         } else {
             auto blob_run = runner.git("", obj, {"cat-file", "blob", entry.blob});
             if (!blob_run || blob_run->code != 0) {
-                return std::unexpected(blob_run ? fail(EIO, trim(blob_run->err)) : blob_run.error());
+                return std::unexpected(blob_run ? fail(EIO, trim_space(blob_run->err)) : blob_run.error());
             }
             const std::string &blob = blob_run->out;
             std::string kind = "file";

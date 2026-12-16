@@ -55,6 +55,7 @@
 #include <limits.h>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -568,6 +569,27 @@ constexpr int kReplySeconds = 10;
 
 // The facts, then the reserve line and the space lines: the six consumers and
 // outside_engine, in the order breakdown.go prints them (W7-A4 divergence 1).
+TEST(StatusParity, AdmissionsCounterUsesGoAtoiInt64AndRejectsNegative) {
+    for (const auto &[body, value, valid] : std::vector<std::tuple<std::string, int64_t, bool>>{
+             {"-1", -1, false},
+             {"2147483648", 2147483648, true},
+             {"9223372036854775807", 9223372036854775807LL, true},
+         }) {
+        ws::test::TempDir dir;
+        ASSERT_FALSE(dir.path().empty());
+        const std::string config = make_fixture(dir, "off");
+        write_file(dir.path() + "/state/admissions", body);
+        ws::Server server(dir.path());
+        ASSERT_TRUE(server.start(config)) << server.log();
+        const ws::Reply reply = server.request({"status", "-json"});
+        ASSERT_EQ(reply.exit, 0) << reply.fail << " " << reply.stderr_text;
+        auto facts = ws::json::parse(reply.stdout_text);
+        ASSERT_TRUE(facts.has_value()) << reply.stdout_text;
+        EXPECT_EQ(facts->field("admissions_counter")->integer(), value) << body;
+        EXPECT_EQ(facts->field("admissions_counter_valid")->boolean(), valid) << body;
+    }
+}
+
 TEST(StatusParity, TextFormIsTheGoFieldsThenTheReserveAndSixConsumers) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
