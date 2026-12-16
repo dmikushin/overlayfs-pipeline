@@ -245,7 +245,7 @@ void sweep_mount_points(const Layout &layout);
 /// Removes regular *.lock files at repository roots and recursively below
 /// refs/, logs/, and worktrees/ when their mtime is at least one hour old
 /// (journal.go:sweepGitLocks).
-void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point now);
+void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point now, AuditRecordSink *audit = nullptr);
 
 // --- recoveryPass ----------------------------------------------------------
 //

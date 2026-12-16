@@ -809,7 +809,7 @@ void sweep_mount_points(const Layout &layout) {
     }
 }
 
-void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point now) {
+void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point now, AuditRecordSink *audit) {
     if (layout.projects.empty()) {
         return;
     }
@@ -838,6 +838,10 @@ void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point
             std::error_code ec;
             std::filesystem::remove(path, ec);
             if (!ec) {
+                const std::vector<Attr> attrs = {Attr::str("path", path.string()), Attr::integer("age_s", age)};
+                if (audit != nullptr) {
+                    audit->record(Level::Info, "stale git lock removed", attrs);
+                }
                 std::fputs(slog_text_line("stale git lock removed", {{"path", path.string()}, {"age_s", std::to_string(age)}}, "WARN").c_str(), stderr);
             }
         };
@@ -869,7 +873,7 @@ RecoveryPass::RecoveryPass(Layout layout, AuditRecordSink *audit)
     set_hook("finishUps", [audit = audit_](const Layout &layout) { finish_ups(layout, audit); });
     set_hook("finishReleases", [](const Layout &layout) { finish_releases(layout); });
     set_hook("sweepMountPoints", [](const Layout &layout) { sweep_mount_points(layout); });
-    set_hook("sweepGitLocks", [](const Layout &layout) { sweep_git_locks(layout, std::chrono::system_clock::now()); });
+    set_hook("sweepGitLocks", [audit = audit_](const Layout &layout) { sweep_git_locks(layout, std::chrono::system_clock::now(), audit); });
     set_hook("sweepAtomicTemps", [](const Layout &layout) {
         sweep_atomic_temps(layout, std::chrono::system_clock::now());
     });

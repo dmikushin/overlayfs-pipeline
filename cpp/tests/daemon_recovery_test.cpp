@@ -917,7 +917,17 @@ TEST(DaemonRecovery, SweepGitLocksRemovesOnlyGoEligibleLocks) {
     ASSERT_GE(fresh_stat.st_mtim.tv_sec, ::time(nullptr) - 1);
     ws::Layout layout;
     layout.projects = projects;
-    ws::sweep_git_locks(layout, std::chrono::system_clock::now());
+    AuditRecorder audit;
+    ws::sweep_git_locks(layout, std::chrono::system_clock::now(), &audit);
+    ASSERT_EQ(audit.lines.size(), 2u);
+    for (const auto &line : audit.lines) {
+        EXPECT_EQ(line.level, ws::Level::Info);
+        EXPECT_EQ(line.message, "stale git lock removed");
+        ASSERT_EQ(line.attrs.size(), 2u);
+        EXPECT_EQ(line.attrs[0].key, "path");
+        EXPECT_EQ(line.attrs[1].key, "age_s");
+        EXPECT_GE(line.attrs[1].i, 7200);
+    }
     EXPECT_FALSE(exists(projects + "/one.git/HEAD.lock"));
     EXPECT_FALSE(exists(projects + "/one.git/refs/heads/main.lock"));
     EXPECT_TRUE(exists(projects + "/one.git/fresh.lock"));

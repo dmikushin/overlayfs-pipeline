@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// This test is overlaid onto package engine by record.sh. It records recovery
+// fixtures without changing internal/engine, so the Go implementation remains
+// the byte-for-byte oracle for the C++ recovery pass.
+package engine
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"log/slog"
+)
+
+func TestRecordRecoveryGoValues(t *testing.T) {
+	out := os.Getenv("RECOVERY_GOLDEN")
+	if out == "" {
+		t.Fatal("RECOVERY_GOLDEN is required")
+	}
+	root := t.TempDir()
+	cfg := &Config{State: filepath.Join(root, "state"), Projects: filepath.Join(root, "projects")}
+	must := func(err error) { if err != nil { t.Fatal(err) } }
+	must(os.MkdirAll(cfg.mountDir(), 0700))
+	must(os.MkdirAll(filepath.Join(cfg.State, "leases"), 0700))
+	must(os.Mkdir(filepath.Join(cfg.mountDir(), "dead"), 0700))
+	must(os.Mkdir(filepath.Join(cfg.mountDir(), "live"), 0700))
+	live := leasePath(cfg, "live")
+	must(os.WriteFile(live, nil, 0600))
+	fd, err := os.OpenFile(live, os.O_RDWR, 0600)
+	must(err)
+	must(unix.Flock(int(fd.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+
+	repo := filepath.Join(cfg.Projects, "one.git")
+	must(os.MkdirAll(filepath.Join(repo, "refs", "heads"), 0700))
+	for _, path := range []string{filepath.Join(repo, "HEAD.lock"), filepath.Join(repo, "refs", "heads", "main.lock")} {
+		must(os.WriteFile(path, nil, 0600))
+		past := time.Now().Add(-2 * time.Hour)
+		must(os.Chtimes(path, past, past))
+	}
+	fresh := filepath.Join(repo, "fresh.lock")
+	must(os.WriteFile(fresh, nil, 0600))
+
+	var log bytes.Buffer
+	oldLogger, oldAudit := logger, auditLogger
+	logger = slog.New(slog.NewTextHandler(&log, nil))
+	auditLogger = slog.New(slog.NewTextHandler(&log, nil))
+	defer func() { logger, auditLogger = oldLogger, oldAudit; _ = fd.Close() }()
+	sweepMountPoints(cfg)
+	sweepGitLocks(cfg)
+
+	var result strings.Builder
+	for _, name := range []string{"mnt/dead", "mnt/live", "projects/one.git/HEAD.lock", "projects/one.git/refs/heads/main.lock", "projects/one.git/fresh.lock"} {
+		_, err := os.Lstat(filepath.Join(root, "state", name))
+		if strings.HasPrefix(name, "projects/") { _, err = os.Lstat(filepath.Join(root, name)) }
+		result.WriteString(name + "=")
+		if os.IsNotExist(err) { result.WriteString("gone\n") } else if err == nil { result.WriteString("kept\n") } else { t.Fatal(err) }
+	}
+	result.WriteString("log=")
+	result.WriteString(strings.ReplaceAll(log.String(), root, "<root>"))
+	must(os.WriteFile(out, []byte(result.String()), 0600))
+}
