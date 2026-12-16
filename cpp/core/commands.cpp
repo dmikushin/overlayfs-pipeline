@@ -4,6 +4,7 @@
 // the descriptors the client sent, and the exit code is the reply's exit.
 
 #include "core/commands.hpp"
+#include "core/goflag.hpp"
 #include "core/folder_overlay.hpp"
 
 #include <dirent.h>
@@ -3318,75 +3319,21 @@ int command_usage_error(std::string_view command, std::string_view message) {
 } // namespace
 
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
-                    const std::vector<std::string> &bools) {
-    RequestFlagSet out;
-    const auto is_defined = [&defined](const std::string &name) {
-        return std::find(defined.begin(), defined.end(), name) != defined.end();
-    };
-    const auto is_bool = [&bools](const std::string &name) {
-        return std::find(bools.begin(), bools.end(), name) != bools.end();
-    };
-    const auto parse_bool = [](std::string_view value) -> std::optional<bool> {
-        if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") {
-            return true;
-        }
-        if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") {
-            return false;
-        }
-        return std::nullopt;
-    };
-    std::size_t i = 0;
-    for (; i < argv.size(); ++i) {
-        const std::string &arg = argv[i];
-        if (arg == "--") {
-            ++i;
-            break;
-        }
-        if (arg.size() < 2 || arg[0] != '-' || arg == "-") {
-            break;
-        }
-        std::string name = arg.substr(1);
-        if (!name.empty() && name[0] == '-') {
-            name.erase(0, 1);
-        }
-        if (name.empty() || name[0] == '-' || name[0] == '=') {
-            out.error = "bad flag syntax: " + arg;
-            return out;
-        }
-        std::string value;
-        bool has_value = false;
-        if (const std::size_t equal = name.find('=', 1); equal != std::string::npos) {
-            value = name.substr(equal + 1);
-            name.resize(equal);
-            has_value = true;
-        }
-        if (!is_defined(name)) {
-            if (name == "h" || name == "help") {
-                out.help = true;
-                return out;
-            }
-            out.error = "flag provided but not defined: -" + name;
-            return out;
-        }
-        if (is_bool(name)) {
-            const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
-            if (!parsed) {
-                out.error = "invalid boolean value " + go_quote(value) + " for -" + name + ": parse error";
-                return out;
-            }
-            out.bools[name] = *parsed;
-            continue;
-        }
-        if (!has_value) {
-            if (i + 1 == argv.size()) {
-                out.error = "flag needs an argument: -" + name;
-                return out;
-            }
-            value = argv[++i];
-        }
-        out.values[name] = std::move(value);
+                            const std::vector<std::string> &bools) {
+    goflag::FlagSet set("request", goflag::ErrorHandling::ContinueOnError);
+    for (const std::string &name : defined) {
+        if (std::find(bools.begin(), bools.end(), name) != bools.end()) set.Bool(name, false, "");
+        else set.String(name, "", "");
     }
-    out.positional.insert(out.positional.end(), argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
+    RequestFlagSet out;
+    (void)set.Parse(argv);
+    out.error = set.error();
+    out.help = set.help();
+    out.positional = set.args();
+    for (const std::string &name : defined) {
+        if (std::find(bools.begin(), bools.end(), name) != bools.end()) out.bools[name] = set.BoolValue(name);
+        else out.values[name] = set.StringValue(name);
+    }
     return out;
 }
 

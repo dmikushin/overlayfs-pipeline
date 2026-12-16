@@ -145,6 +145,7 @@ add_library(wscore STATIC
     "${WS_CHILD_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/json_go.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/goflag.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
