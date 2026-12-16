@@ -2295,6 +2295,7 @@ int workspace_agent_command(const std::vector<std::string> &args) {
 
 struct BridgeResult {
     bool error = false;
+    bool cancelled = false;
     std::string message;
     int exit = 0;
 };
@@ -2303,6 +2304,26 @@ BridgeResult bridge_error(std::string message) {
     BridgeResult result;
     result.error = true;
     result.message = std::move(message);
+    return result;
+}
+
+// Go's Main runs the bridge under signal.NotifyContext(SIGINT, SIGTERM)
+// (main.go:113): a stop signal before the sandbox hands the bridge ctx.Err()
+// ("context canceled"), which main reports as the level=INFO "cancelled" line
+// (main.go:128-132). Before bwrap runs, SIGINT is therefore NOT ignored; inside
+// workspaceRunSandbox SIGINT becomes ignored and SIGTERM/SIGHUP are forwarded
+// to the child (workspace_bridge.go:391-395).
+volatile sig_atomic_t bridge_cancel_requested = 0;
+
+void bridge_cancel_handler(int) {
+    bridge_cancel_requested = 1;
+}
+
+BridgeResult bridge_cancelled() {
+    BridgeResult result;
+    result.error = true;
+    result.cancelled = true;
+    result.message = "context canceled";
     return result;
 }
 
@@ -2374,6 +2395,9 @@ BridgeResult workspace_wait_go(const std::string &name, int64_t up_pid) {
     std::string seen;
     char buffer[16];
     for (;;) {
+        if (bridge_cancel_requested != 0) {
+            return bridge_cancelled();
+        }
         pollfd fds[2];
         fds[0] = {go_fd.fd, POLLIN, 0};
         fds[1] = {pid_fd.fd, POLLIN, 0};
@@ -3001,7 +3025,10 @@ BridgeResult workspace_run_sandbox(const std::string &bwrap_bin, const std::stri
         return bridge_exit(WEXITSTATUS(status));
     }
     if (WIFSIGNALED(status)) {
-        return bridge_exit(-1);
+        // Go's ExitError.ExitCode() is -1 for a signaled child, and os.Exit(-1)
+        // leaves the process with status 255 (not this file's -1 sentinel for
+        // an unhandled workspace command).
+        return bridge_exit(255);
     }
     return bridge_exit(0);
 }
@@ -3061,9 +3088,19 @@ BridgeResult workspace_bridge(const std::string &name, int64_t up_pid, const std
     const std::string run_file = ws::clean_path(ws::join_path(runtime, name + ".yml"));
     const std::string ready = ws::clean_path(ws::join_path(runtime, name + ".ready"));
     const auto finish = [&](BridgeResult result) {
-        if (::unlink(run_file.c_str()) != 0 && errno != ENOENT) {
+        // os.Remove (unlink, then rmdir): empty directories are removed too.
+        int remove_error = 0;
+        if (::unlink(run_file.c_str()) != 0) {
+            remove_error = errno;
+            if (::rmdir(run_file.c_str()) == 0) {
+                remove_error = 0;
+            } else if (errno != ENOTDIR) {
+                remove_error = errno;
+            }
+        }
+        if (remove_error != 0 && remove_error != ENOENT) {
             write_stderr_text("workspace: removing " + run_file + ": " +
-                              ws::go_path_error("remove", run_file, errno) + "\n");
+                              ws::go_path_error("remove", run_file, remove_error) + "\n");
         }
         release_all();
         return result;
@@ -3080,6 +3117,19 @@ BridgeResult workspace_bridge(const std::string &name, int64_t up_pid, const std
         return finish(bridge_error("workspace: bridge " + name + ": writing " + run_file + ": " + written.message));
     }
     return finish(workspace_run_sandbox(bwrap_bin, run_file, ready));
+}
+
+// Go's logger.Info("cancelled", "after", err.Error(), "exit", code)
+// (main.go:132): the same slog line as report_workspace_error, level INFO,
+// with the after attribute before the exit code.
+void report_workspace_cancelled(const std::string &after) {
+    const std::string invocation = ws::control::new_request_id();
+    const std::string line = ws::slog_text_line(
+        "cancelled",
+        {{"component", "workspace"}, {"op", "workspace"}, {"request", invocation}, {"invocation", invocation},
+         {"pid", std::to_string(::getpid())}, {"after", after}, {"exit", "1"}},
+        "INFO");
+    write_stderr_text(line);
 }
 
 // `workspace run-container` (workspace_bridge.go:36-51).
@@ -3100,9 +3150,22 @@ int workspace_run_container_command(const std::vector<std::string> &args) {
         return 2;
     }
     const std::string bwrap_bin = workspace_bwrap_bin(flags.StringValue("bwrap"));
+    struct sigaction cancel_action {};
+    cancel_action.sa_handler = bridge_cancel_handler;
+    sigemptyset(&cancel_action.sa_mask);
+    struct sigaction old_int {}, old_term {};
+    bridge_cancel_requested = 0;
+    (void)::sigaction(SIGINT, &cancel_action, &old_int);
+    (void)::sigaction(SIGTERM, &cancel_action, &old_term);
     const BridgeResult result = workspace_bridge(positional[0], up_pid, bwrap_bin);
+    (void)::sigaction(SIGINT, &old_int, nullptr);
+    (void)::sigaction(SIGTERM, &old_term, nullptr);
     if (result.error) {
-        report_workspace_error(result.message, 1);
+        if (result.cancelled) {
+            report_workspace_cancelled(result.message);
+        } else {
+            report_workspace_error(result.message, 1);
+        }
         return 1;
     }
     return result.exit;

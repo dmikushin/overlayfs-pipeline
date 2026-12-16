@@ -14,11 +14,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import tempfile
 import threading
+import time
 
 
 CASES = [
@@ -442,6 +444,17 @@ CASES = [
     ("rc-view-lease-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-view-pid-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
     ("rc-view-store-type", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    # Part 2 step 13 (tests/WSCRC-PLAN.md): signals, cancellation and the
+    # marker/write failures. The signal cases have the fake bwrap touch
+    # tmp/started and then sleep; the recorder sends the signal once the
+    # marker exists (or once the bridge has opened the cancel case's fifo).
+    ("rc-sigterm", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-sighup", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-sigint", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-child-signaled", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-ready-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-yml-write-fail", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
+    ("rc-cancel-handshake", ["run-container", "--up-pid", "@HARNESS_PID@", "c1"]),
 ]
 
 
@@ -563,15 +576,45 @@ done
 exit @EXIT@
 """
 
+# The fake bwrap of the signal cases: it records its log, touches @START@ so
+# the recorder knows the sandbox is running, and becomes a sleep (the exec
+# makes SIGTERM to it close the inherited descriptors too).
+BWRAP_SLEEP_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+: > @START@
+exec /usr/bin/sleep @SLEEP@
+"""
 
-def install_bwrap(case_root, exit_code=0, wait_marker=None):
+# The fake bwrap of rc-child-signaled: it terminates itself with SIGTERM, so
+# the bridge's wait sees a signaled child and no bridge stop signal.
+BWRAP_SIGNAL_FIXTURE = """#!/bin/sh
+{
+  for a in "$@"; do printf 'argv=<%s>\\n' "$a"; done
+  env | LC_ALL=C sort | sed 's/^/env: /'
+  if [ -n "$1" ] && [ -f "$1" ]; then printf 'doc='; cat "$1"; else printf 'doc=<none>\\n'; fi
+} > @LOG@
+kill -TERM $$
+"""
+
+
+def install_bwrap(case_root, exit_code=0, wait_marker=None, sleep_seconds=None, start_marker=None,
+                  signal_self=False):
     bin_dir = os.path.join(case_root, "bin")
     os.makedirs(bin_dir, exist_ok=True)
     log_path = os.path.join(bin_dir, "bwrap.log")
-    if wait_marker is None:
-        script = BWRAP_FIXTURE
-    else:
+    if signal_self:
+        script = BWRAP_SIGNAL_FIXTURE
+    elif sleep_seconds is not None:
+        script = BWRAP_SLEEP_FIXTURE.replace("@START@", shlex.quote(start_marker or "")).replace(
+            "@SLEEP@", str(sleep_seconds))
+    elif wait_marker is not None:
         script = BWRAP_WAIT_FIXTURE.replace("@MARKER@", shlex.quote(wait_marker))
+    else:
+        script = BWRAP_FIXTURE
     script = script.replace("@LOG@", shlex.quote(log_path)).replace("@EXIT@", str(exit_code))
     script_path = os.path.join(bin_dir, "bwrap")
     with open(script_path, "w", encoding="utf-8") as stream:
@@ -596,21 +639,43 @@ def write_rc_record(case_root, uid=None, native=None, attachments=None, caches=N
 
 
 def rc_setup(has_record=True, uid=None, native=None, attachments=None, caches=None, go_marker=True,
-             bwrap_exit=0, control_socket=None, wait_marker=False, extra=None):
+             bwrap_exit=0, control_socket=None, wait_marker=False, go_fifo=False, sleep_seconds=None,
+             start_marker=False, signal_self=False, extra=None):
     def setup(case_root, root, repo):
         marker_path = os.path.join(case_root, "tmp", "renewed") if wait_marker else None
-        install_bwrap(case_root, bwrap_exit, marker_path)
+        start_path = os.path.join(case_root, "tmp", "started") if start_marker else None
+        install_bwrap(case_root, bwrap_exit, marker_path, sleep_seconds=sleep_seconds,
+                      start_marker=start_path, signal_self=signal_self)
         if has_record:
             write_rc_record(case_root, uid=uid, native=native, attachments=attachments,
                             caches=caches, control_socket=control_socket)
         if go_marker:
             runtime = os.path.join(case_root, "run", "overlayfs-workspace")
             os.makedirs(runtime, exist_ok=True)
-            with open(os.path.join(runtime, "c1.go"), "w", encoding="utf-8") as stream:
-                stream.write("go\n")
+            marker = os.path.join(runtime, "c1.go")
+            if go_fifo:
+                os.mkfifo(marker, 0o600)
+            else:
+                with open(marker, "w", encoding="utf-8") as stream:
+                    stream.write("go\n")
         if extra is not None:
             extra(case_root)
     return setup
+
+
+def rc_ready_fail_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT)(case_root, root, repo)
+    os.makedirs(os.path.join(case_root, "run", "overlayfs-workspace", "c1.ready"))
+    # A silent child: the ready write fails right after Start, so nothing the
+    # sandbox does before the bridge kills it may enter the golden.
+    with open(os.path.join(case_root, "bin", "bwrap"), "w", encoding="utf-8") as stream:
+        stream.write("#!/bin/sh\nexec /usr/bin/sleep 2\n")
+    os.chmod(os.path.join(case_root, "bin", "bwrap"), 0o755)
+
+
+def rc_yml_fail_setup(case_root, root, repo):
+    rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT)(case_root, root, repo)
+    os.makedirs(os.path.join(case_root, "run", "overlayfs-workspace", "c1.yml"))
 
 
 RC_NATIVE = {"options": [{"ro-bind": ["/usr", "/usr"]}, {"chdir": ["/work"]}]}
@@ -1590,6 +1655,35 @@ CASE_CONFIG = {
         "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT),
         "script": rc_views_script([], ls_stdout=json.dumps({"folders": [
             {"id": "folder-1", "mount": "/m", "lease": {"pid": 1, "live": True}, "git_store": "x"}]}))},
+    "rc-sigterm": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          sleep_seconds="2", start_marker=True),
+        "script": rc_script(),
+        "signal": {"sig": signal.SIGTERM, "after": "@CASE@/tmp/started"}},
+    "rc-sighup": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          sleep_seconds="2", start_marker=True),
+        "script": rc_script(),
+        "signal": {"sig": signal.SIGHUP, "after": "@CASE@/tmp/started"}},
+    "rc-sigint": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT,
+                          sleep_seconds="0.5", start_marker=True),
+        "script": rc_script(),
+        "signal": {"sig": signal.SIGINT, "after": "@CASE@/tmp/started"}},
+    "rc-child-signaled": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, signal_self=True),
+        "script": rc_script()},
+    "rc-ready-fail": {
+        "setup": rc_ready_fail_setup,
+        "script": rc_script()},
+    "rc-yml-write-fail": {
+        "setup": rc_yml_fail_setup,
+        "script": rc_script()},
+    "rc-cancel-handshake": {
+        "setup": rc_setup(native=RC_NATIVE, attachments=RC_ATTACHMENT, go_fifo=True),
+        "script": [],
+        "signal": {"sig": signal.SIGINT,
+                   "after_fifo": "@CASE@/run/overlayfs-workspace/c1.go"}},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -1983,7 +2077,42 @@ def run_case(program, cpp, name, args, root, repo, env):
         elif name.startswith("folder-"):
             cwd = repo
         process = subprocess.Popen(command, cwd=cwd, env=execution_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        signal_thread = None
+        signal_rule = config.get("signal")
+        if signal_rule:
+            def send_signal():
+                file_trigger = "after" in signal_rule
+                key = "after" if file_trigger else "after_fifo"
+                trigger = signal_rule[key].replace("@CASE@", case_root)
+                for _ in range(1200):
+                    if process.poll() is not None:
+                        return
+                    ready = False
+                    opened = -1
+                    if file_trigger:
+                        ready = os.path.exists(trigger)
+                    else:
+                        try:
+                            opened = os.open(trigger, os.O_WRONLY | os.O_NONBLOCK)
+                            ready = True
+                        except OSError:
+                            ready = False
+                    if ready:
+                        try:
+                            os.kill(process.pid, signal_rule["sig"])
+                        except ProcessLookupError:
+                            pass
+                        if opened >= 0:
+                            os.close(opened)
+                        return
+                    time.sleep(0.005)
+                if process.poll() is None:
+                    os.kill(process.pid, signal.SIGKILL)
+            signal_thread = threading.Thread(target=send_signal)
+            signal_thread.start()
         stdout, stderr = process.communicate()
+        if signal_thread is not None:
+            signal_thread.join()
         if receiver.is_alive():
             wake = socket.socket(socket.AF_UNIX)
             wake.connect(path)
@@ -2041,7 +2170,7 @@ def run_case(program, cpp, name, args, root, repo, env):
             else:
                 observed["bwrap"] = None
             ready_path = os.path.join(case_root, "run", "overlayfs-workspace", "c1.ready")
-            if os.path.exists(ready_path):
+            if os.path.isfile(ready_path):
                 with open(ready_path, "rb") as stream:
                     ready_text = stream.read().decode("utf-8", errors="surrogateescape")
                 observed["ready"] = normalize(ready_text.replace(str(process.pid), "PID"), root, case_root)

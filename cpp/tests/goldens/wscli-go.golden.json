@@ -6029,6 +6029,56 @@
     "stderr": "time=TIME level=ERROR msg=\"workspace: bridge c1: cache k does not exist (workspace cache create)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   },
+  "rc-cancel-handshake": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": ""
+  },
+  "rc-child-signaled": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-child-signaled.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 255,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
   "rc-control-socket": {
     "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-control-socket.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
     "disk": [
@@ -6648,6 +6698,120 @@
     "stderr": "",
     "stdout": ""
   },
+  "rc-ready-fail": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: reporting READY in CASE/run/overlayfs-workspace/c1.ready: open CASE/run/overlayfs-workspace/c1.ready: is a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "rc-sighup": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-sighup.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/",
+      "tmp/started"
+    ],
+    "exit": 129,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "rc-sigint": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-sigint.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/",
+      "tmp/started"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "rc-sigterm": {
+    "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-sigterm.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "run/overlayfs-workspace/c1.ready",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/",
+      "tmp/started"
+    ],
+    "exit": 143,
+    "payloads": [],
+    "ready": "PID\n",
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
   "rc-simple": {
     "bwrap": "argv=<CASE/run/overlayfs-workspace/c1.yml>\nenv: BUILD_SNAPSHOTTER_CONTROL=ROOT/rc-simple.sock\nenv: GIT_AUTHOR_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_AUTHOR_EMAIL=wscli@example.invalid\nenv: GIT_AUTHOR_NAME=wscli\nenv: GIT_COMMITTER_DATE=2001-02-03T04:05:06+00:00\nenv: GIT_COMMITTER_EMAIL=wscli@example.invalid\nenv: GIT_COMMITTER_NAME=wscli\nenv: GIT_CONFIG_NOSYSTEM=1\nenv: HOME=ROOT\nenv: LC_ALL=C\nenv: PATH=CASE/bin:/home/marcusmae/.local/bin:/usr/local/bin:/usr/bin:/bin\nenv: PWD=ROOT\nenv: SHLVL=1\nenv: TMPDIR=CASE/tmp\nenv: TZ=UTC\nenv: XDG_RUNTIME_DIR=CASE/run\nenv: XDG_STATE_HOME=CASE/state\nenv: _=/usr/bin/env\ndoc={\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]},{\"bind\":[\"/mnt/upper\",\"/work\"]},{\"bind\":[\"/mnt/repo\",\"/srv/canon/repo.git\"]},{\"ro-bind\":[\"/srv/canon/objects\",\"/git-store/objects\"]}]}\n",
     "disk": [
@@ -6959,6 +7123,32 @@
       "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
     ],
     "stderr": "",
+    "stdout": ""
+  },
+  "rc-yml-write-fail": {
+    "bwrap": null,
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.go",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "ready": null,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-1\",\"-pid\",\"PID\",\"-label\",\"workspace:c1\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-1\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: bridge c1: writing CASE/run/overlayfs-workspace/c1.yml: open CASE/run/overlayfs-workspace/c1.yml: is a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   },
   "rm-absent": {
