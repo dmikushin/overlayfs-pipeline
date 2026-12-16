@@ -37,7 +37,8 @@ constexpr std::string_view kUsage =
     "usage: agent sync | status | ls [-json] | explain KEY | undelete [PATH...]";
 
 bool oid(std::string_view s) {
-    if (s.size() != 40) return false;
+    // Go oidPattern (daemon.go ~53): ^([0-9a-f]{40}|[0-9a-f]{64})$.
+    if (s.size() != 40 && s.size() != 64) return false;
     for (char c : s) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
     return true;
 }
