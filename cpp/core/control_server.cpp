@@ -14,6 +14,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/fsread.hpp"
 #include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
@@ -1400,7 +1401,38 @@ int serve(const ServerOptions &options) {
     if (serving_config) {
         ws::Layout format_layout;
         format_layout.state = serving_config->state;
-        if (auto migrated = ws::migrate_state(format_layout); !migrated) {
+        // daemon.go:318 first reads through boundedFS. At format 1 the
+        // migration ladder is empty: only an absent record is written. Never
+        // reread here, because a FIFO that the helper bounded could block a
+        // second direct read forever and Go's daemon must instead listen.
+        std::expected<void, std::string> migrated;
+        auto bounded_format = fsread::read_format_bounded(options.config_path, serving_config->state,
+                                                          serving_config->request_timeout_seconds);
+        if (!bounded_format) {
+            std::string error = bounded_format.error();
+            const std::string helper = "filesystem unresponsive: fs-read format (" + serving_config->state + ")";
+            if (error.starts_with(helper)) {
+                error.replace(0, helper.size(), "filesystem unresponsive: read the state format " +
+                                                join_path(serving_config->state, "format_version"));
+                if (const std::size_t helper_pid = error.find("; its helper pid "); helper_pid != std::string::npos) {
+                    error.erase(helper_pid);
+                }
+            }
+            migrated = std::unexpected("state format: " + error);
+        } else if (!bounded_format->error.empty()) {
+            migrated = std::unexpected(bounded_format->error);
+        } else if (bounded_format->value > kStateFormatVersion) {
+            migrated = std::unexpected("state format " + std::to_string(bounded_format->value) +
+                                       " is not supported by this release (" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
+                                       " reads format " + std::to_string(kStateFormatVersion) +
+                                       " and migrates older ones at the daemon's start): activate a release that supports format " +
+                                       std::to_string(bounded_format->value));
+        } else if (!bounded_format->recorded) {
+            if (auto wrote = write_format_version(format_layout, kStateFormatVersion); !wrote) {
+                migrated = std::unexpected(wrote.error().to_string());
+            }
+        }
+        if (!migrated) {
             std::string error;
             const int listen_fd = listen_socket(options.socket_path, error);
             if (listen_fd < 0) {
@@ -1408,24 +1440,60 @@ int serve(const ServerOptions &options) {
                 return 1;
             }
             const std::string reason = migrated.error();
-            std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
-            struct RefuseState {
-                explicit RefuseState(int stop) : stop_fd(stop) {}
-                ~RefuseState() { ::close(stop_fd); }
-                std::atomic<int> count = 0;
-                int stop_fd = -1;
-            };
-            const int refuse_stop = ::fcntl(starter_stop[0], F_DUPFD_CLOEXEC, 3);
-            if (refuse_stop < 0) {
+            LogConfig refusal_log_config;
+            refusal_log_config.config_path = options.config_path;
+            refusal_log_config.config_json = serving_config->config_json;
+            refusal_log_config.log_file = serving_config->log_file;
+            refusal_log_config.state_dir = serving_config->state;
+            refusal_log_config.helper_bound = std::chrono::seconds(options.request_timeout_seconds);
+            refusal_log_config.append_bound = refusal_log_config.helper_bound + std::chrono::seconds(2);
+            // One invocation for every line, as Go's single daemon logger.
+            auto refusal_audit = AuditSession::open(
+                refusal_log_config, "daemon",
+                LogIdentity{std::string(kProgramName), "daemon", daemon_invocation, daemon_invocation, sysx::get_pid(), false});
+            if (!refusal_audit) {
+                std::fprintf(stderr, "daemon: setup logging: %s\n", refusal_audit.error().to_string().c_str());
                 ::close(listen_fd);
-                ::close(pipes[0]);
-                ::close(pipes[1]);
-                ::close(starter_stop[0]);
-                ::close(starter_stop[1]);
-                g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
                 return 1;
             }
-            const auto refusing = std::make_shared<RefuseState>(refuse_stop);
+            const auto refusal_sink = std::shared_ptr<AuditSession>(std::move(*refusal_audit));
+            const auto refusal_log = [refusal_sink](Level level, std::string_view message, std::vector<Attr> attrs = {}) {
+                const auto &identity = refusal_sink->identity();
+                std::vector<std::pair<std::string, std::string>> fields{{"component", identity.component}, {"op", identity.op},
+                                                                         {"invocation", identity.invocation}, {"pid", std::to_string(identity.pid)}};
+                for (const Attr &attr : attrs) {
+                    if (attr.kind == Attr::Kind::String) fields.emplace_back(attr.key, attr.text);
+                    if (attr.kind == Attr::Kind::Int) fields.emplace_back(attr.key, std::to_string(attr.i));
+                    if (attr.kind == Attr::Kind::Json) {
+                        if (const auto group = json::parse(attr.text); group && group->is_object()) {
+                            for (const auto &[key, value] : group->object()) {
+                                fields.emplace_back(attr.key + "." + key, value.kind() == json::Value::Kind::String ? value.str() : value.dump());
+                            }
+                        }
+                    }
+                }
+                std::fputs(slog_text_line(message, fields, level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+                refusal_sink->record(level, message, std::move(attrs));
+                refusal_sink->flush();
+            };
+            // Go's setupLogging opened the audit log before setupJobCgroups,
+            // so its cgroup record (already on stderr above) is in the audit.
+            if (!cgroups.error.empty()) {
+                refusal_sink->record(Level::Error,
+                                     "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+                                     {Attr::str("error", cgroups.error)});
+            }
+            refusal_log(Level::Error, "daemon: state not usable by this release; every request is refused", {Attr::str("error", reason)});
+            refusal_log(Level::Info, "daemon listening (refusing every request)", {Attr::str("control", options.socket_path), Attr::str("reason", reason), Attr::integer("max_clients", serving_config->max_clients)});
+            struct RefuseState {
+                std::atomic<int> count = 0;
+            };
+            const auto refusing = std::make_shared<RefuseState>();
+            // daemon.go's reserved descriptor: freed to accept, answer and
+            // close one connection while the process is out of descriptors,
+            // so the refusing daemon keeps answering.
+            int spare_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            auto last_descriptor_log = std::chrono::steady_clock::time_point{};
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
                 if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
@@ -1438,8 +1506,11 @@ int serve(const ServerOptions &options) {
                     for (ssize_t i = 0; i < count; ++i) {
                         if (bytes[i] == 'h') {
                             log_ignored_hup(daemon_invocation);
+                            refusal_sink->record(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)", {});
                         } else if (bytes[i] == 'i' || bytes[i] == 't') {
                             log_stopping(bytes[i], daemon_invocation);
+                            refusal_sink->record(Level::Info, "daemon stopping",
+                                                 {Attr::str("signal", bytes[i] == 'i' ? "interrupt" : "terminated")});
                             stop = true;
                         }
                     }
@@ -1451,35 +1522,66 @@ int serve(const ServerOptions &options) {
                     continue;
                 }
                 const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-                if (fd >= 0) {
-                    // refuseAll writes before reading, but Go runs this work
-                    // per accepted connection. An idle peer therefore holds
-                    // only its own worker, never the accept loop.
-                    int held = refusing->count.load();
-                    while (held < serving_config->max_clients &&
-                           !refusing->count.compare_exchange_weak(held, held + 1)) {
-                    }
-                    if (held >= serving_config->max_clients) {
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
-                        ::close(fd);
-                        continue;
-                    }
-                    const ServerOptions refusal_options = options;
-                    std::thread([refusing, reason, refusal_options, fd] {
-                        const int flags = ::fcntl(fd, F_GETFL);
-                        if (flags >= 0) {
-                            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                if (fd < 0) {
+                    const int accept_errno = errno;
+                    if (accept_errno == EMFILE || accept_errno == ENFILE) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_descriptor_log >= std::chrono::seconds(1)) {
+                            // Go's OpError around Accept4's syscall error.
+                            const std::string error =
+                                "accept unix " + options.socket_path + ": accept4: " + go_errno_text(accept_errno);
+                            refusal_log(Level::Warn, "out of descriptors; answering with the reserved one",
+                                        {Attr::str("error", error)});
+                            last_descriptor_log = now;
                         }
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
-                        pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
-                        const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
-                        while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
+                        if (spare_fd >= 0) {
+                            ::close(spare_fd);
+                            spare_fd = -1;
+                            if (const int reserved = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+                                reserved >= 0) {
+                                write_reply(reserved, Reply{kExitTempfail, reason, {}, {}}, 1);
+                                ::close(reserved);
+                            }
+                            spare_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                            continue;
                         }
-                        ::close(fd);
-                        --refusing->count;
-                    }).detach();
+                    }
+                    // Go sleeps 10 ms on any other accept failure before retrying.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
                 }
+                // refuseAll writes before reading, but Go runs this work
+                // per accepted connection. An idle peer therefore holds
+                // only its own worker, never the accept loop.
+                int held = refusing->count.load();
+                while (held < serving_config->max_clients &&
+                       !refusing->count.compare_exchange_weak(held, held + 1)) {
+                }
+                if (held >= serving_config->max_clients) {
+                    write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                    ::close(fd);
+                    continue;
+                }
+                const ServerOptions refusal_options = options;
+                std::thread([refusing, reason, refusal_options, fd, refusal_log, refusal_sink] {
+                    const int flags = ::fcntl(fd, F_GETFL);
+                    if (flags >= 0) {
+                        ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                    }
+                    write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                    ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
+                    close_fds(read.fds);
+                    const std::string ref = new_short_id();
+                    refusal_sink->request_command_line("argv", read.request.argv, ref, refusal_sink->identity().invocation);
+                    refusal_log(Level::Warn, "client request refused: state format",
+                                {Attr::json("argv", redacted_argv_json(read.request.argv, ref, true))});
+                    // daemon.go:640-647 closes the connection and frees its
+                    // slot at once once the request was read and logged.
+                    ::close(fd);
+                    --refusing->count;
+                }).detach();
             }
+            ::close(spare_fd);
             ::close(listen_fd);
             ::close(pipes[0]);
             ::close(pipes[1]);
@@ -1487,6 +1589,8 @@ int serve(const ServerOptions &options) {
             ::close(starter_stop[1]);
             g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
             log_stopped(daemon_invocation);
+            refusal_sink->record(Level::Info, "daemon stopped", {});
+            refusal_sink->flush();
             return 0;
         }
     }
