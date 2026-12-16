@@ -20,6 +20,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -748,6 +749,105 @@ void settle(const std::vector<const Daemon *> &daemons) {
         quiet = now;
     }
     ::usleep(200000);
+}
+
+// Sends one unframed request line with NFDS copies of /dev/null (Go's client
+// does the same with its descriptor set) and reads the reply line.
+std::string raw_request(const std::string &socket_path, const std::string &payload, int nfds,
+                        const std::function<void()> &before_send = {}) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return "SOCKET-FAILED";
+    }
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, socket_path.data(), socket_path.size());
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        const int err = errno;
+        ::close(fd);
+        return "CONNECT-FAILED errno=" + std::to_string(err);
+    }
+    if (before_send) {
+        before_send();
+    }
+    std::vector<int> fds;
+    for (int i = 0; i < nfds; ++i) {
+        fds.push_back(::open("/dev/null", O_RDWR | O_CLOEXEC));
+    }
+    iovec iov {const_cast<char *>(payload.data()), payload.size()};
+    std::vector<char> control;
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (!fds.empty()) {
+        control.resize(CMSG_SPACE(sizeof(int) * fds.size()));
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+        std::memcpy(CMSG_DATA(c), fds.data(), sizeof(int) * fds.size());
+    }
+    const ssize_t sent = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+    for (int f : fds) {
+        ::close(f);
+    }
+    std::string reply;
+    if (sent > 0) {
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = ::read(fd, buf, sizeof buf);
+            if (n <= 0) {
+                break;
+            }
+            reply.append(buf, static_cast<std::size_t>(n));
+            if (reply.find('\n') != std::string::npos) {
+                break;
+            }
+        }
+    }
+    ::close(fd);
+    return reply;
+}
+
+TEST(AgentServer, DescriptorCountRefusalMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+    const std::string scripts = make_dir(dir("scripts"));
+    ASSERT_FALSE(scripts.empty());
+    write_fake_systemd(scripts);
+
+    Daemon go{dir("go"), workspaced, scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
+    ASSERT_FALSE(prepare_side(go.root, workspaced, scripts).empty());
+    ASSERT_FALSE(prepare_side(cpp.root, workspaced, scripts).empty());
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+
+    const auto compare = [&](const char *name, const std::string &payload, int nfds, const std::string &expected) {
+        const std::string go_reply = normalize_output(raw_request(go.agent_sock("f1"), payload, nfds), go.root);
+        const std::string cpp_reply = normalize_output(raw_request(cpp.agent_sock("f1"), payload, nfds), cpp.root);
+        EXPECT_EQ(cpp_reply, go_reply) << name;
+        EXPECT_NE(go_reply.find(expected), std::string::npos) << name << " Go reply: " << go_reply;
+    };
+    compare("five-fds", "{\"argv\":[\"status\"]}\n", 5, "got 5");
+    compare("sync-three-fds", "{\"argv\":[\"sync\"]}\n", 3, "got 3");
 }
 
 TEST(AgentServer, GoAndCppStatusOverAgentChannel) {

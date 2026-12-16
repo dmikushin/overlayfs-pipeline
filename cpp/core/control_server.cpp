@@ -2908,11 +2908,13 @@ private:
             if (want_files == 4) {
                 what += " and the commit's pack";
             }
+            // close_fds empties the vector; the refusal names what arrived.
+            const std::size_t got = files.size();
             close_fds(files);
             reply(Reply{kExitUsage,
                         agent_refusal_text(id, "this request takes " + std::to_string(want_files) +
                                                    " descriptors (" + what + "), got " +
-                                                   std::to_string(files.size())),
+                                                   std::to_string(got)),
                         {}, {}});
             return;
         }
