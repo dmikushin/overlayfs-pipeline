@@ -1130,6 +1130,10 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         error = "mount path " + target + " must be empty";
         return 1;
     }
+    // Go mounted's first closeOnExecAbove2 (main.go:976), before the mounts:
+    // the fork's daemon, the fork helper and the build command must not
+    // inherit the build's lease on fd 3; the worker process itself holds it.
+    close_on_exec_above2();
     std::optional<ForkFiles> deferred;
     for (const SnapMount &mount : snapshot) {
         if (mount.type == "bind") {
@@ -1252,6 +1256,13 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
             ::_exit(127);
         }
         close_on_exec_above2();
+        // Go's os/exec clears close-on-exec on ExtraFiles when it gives the
+        // mount worker the lease as fd 3 (main.go:913); the mounting worker
+        // starts with fd 3 inherited and closeOnExecAbove2 marks it again
+        // before any child of the worker runs.
+        if (lease_fd >= 0 && ::fcntl(3, F_SETFD, 0) < 0) {
+            ::_exit(127);
+        }
         std::vector<std::string> words{"mount-worker", target, mounts, std::move(isolation_json)};
         words.insert(words.end(), argv.begin(), argv.end());
         std::vector<char *> exec_argv;
