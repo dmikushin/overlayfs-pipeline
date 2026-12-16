@@ -56,5 +56,6 @@ slice must port the project branch of `Config.isolation`
 (`internal/engine/isolation.go:93-164`), including claims, `minimal_root`, and
 its project exposes. It must then port `forkFiles` and its post-pivot helper
 mount (`internal/engine/forkmount.go:92-200`,
-`internal/engine/main.go:978-1013`), followed by the private network and the
-build's second user/mount namespace (`internal/engine/main.go:1018-1044`).
+`internal/engine/main.go:978-1013`), followed by the private network. The build's second user/mount namespace
+(`internal/engine/main.go:1030-1040`) belongs to the operator `run` path as
+well: inherited cover mounts are locked there before the command executes.

@@ -9,10 +9,13 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/openat2.h>
+#include <net/if.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -56,10 +59,17 @@ void close_on_exec_above2() {
     ::closedir(fds);
 }
 
-int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
-    const pid_t child = ::fork();
-    if (child < 0) return 1;
+int run_command(const std::vector<std::string> &argv, const std::string &cwd, bool isolate) {
+    int ready[2];
+    if (::pipe2(ready, O_CLOEXEC) != 0) return 1;
+    const int flags = isolate ? CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD : SIGCHLD;
+    const pid_t child = isolate ? static_cast<pid_t>(::syscall(SYS_clone, flags, nullptr)) : ::fork();
+    if (child < 0) { ::close(ready[0]); ::close(ready[1]); return 1; }
     if (child == 0) {
+        ::close(ready[1]);
+        if (isolate) { char byte; while (::read(ready[0], &byte, 1) < 0 && errno == EINTR) {} }
+        ::close(ready[0]);
+        (void)::setsid();
         std::vector<char *> words;
         words.reserve(argv.size() + 1);
         for (const std::string &word : argv) words.push_back(const_cast<char *>(word.c_str()));
@@ -72,6 +82,20 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd) {
         std::fprintf(stderr, "%s: %s\n", argv[0].c_str(), std::strerror(errno));
         ::_exit(1);
     }
+    ::close(ready[0]);
+    if (isolate) {
+        const std::string base = "/proc/" + std::to_string(child) + "/";
+        int setgroups = ::open((base + "setgroups").c_str(), O_WRONLY | O_CLOEXEC);
+        if (setgroups >= 0) { (void)write_all(setgroups, "deny\n"); ::close(setgroups); }
+        const std::string id = "0 " + std::to_string(::getuid()) + " 1\n";
+        int uid_map = ::open((base + "uid_map").c_str(), O_WRONLY | O_CLOEXEC);
+        int gid_map = ::open((base + "gid_map").c_str(), O_WRONLY | O_CLOEXEC);
+        const bool mapped = uid_map >= 0 && gid_map >= 0 && write_all(uid_map, id) && write_all(gid_map, id);
+        if (uid_map >= 0) ::close(uid_map);
+        if (gid_map >= 0) ::close(gid_map);
+        if (mapped) (void)write_all(ready[1], "1");
+    }
+    ::close(ready[1]);
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) return WEXITSTATUS(status);
@@ -136,13 +160,6 @@ bool parse_isolation(std::string_view text, Isolation &isolation) {
     return true;
 }
 
-int open_path_directory_no_symlinks(const std::string &path) {
-    open_how how{};
-    how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
-    how.resolve = RESOLVE_NO_SYMLINKS;
-    return static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how)));
-}
-
 bool remount_read_only(const std::string &path) {
     struct statfs st {};
     if (::statfs(path.c_str(), &st) != 0) return false;
@@ -159,65 +176,28 @@ bool make_directories(const std::string &path) {
 bool bind_source(int fd, const Cover &cover, const std::string &target) {
     if (!make_directories(target)) return false;
     const std::string source = "/proc/self/fd/" + std::to_string(fd);
-    const unsigned long flags = MS_BIND | (cover.single ? 0UL : static_cast<unsigned long>(MS_REC));
-    if (::mount(source.c_str(), target.c_str(), "", flags, "") != 0) return false;
+    if (::mount(source.c_str(), target.c_str(), "", MS_BIND | MS_REC, "") != 0) return false;
     return cover.writable || remount_read_only(target);
 }
 
-bool apply_minimal_root(const Isolation &isolation) {
-    struct Source { Cover cover; int fd; bool file; };
-    std::vector<Source> sources;
-    const std::vector<std::string> system_dirs{"/usr", "/etc", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/lib32"};
-    for (const std::string &path : system_dirs) {
-        int fd = ::open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-        if (fd >= 0) sources.push_back({{path}, fd, false});
-        else if (errno != ENOENT) return false;
-    }
-    for (const Cover &cover : isolation.exposes) {
-        int fd = open_path_directory_no_symlinks(cover.dir);
-        if (fd >= 0) sources.push_back({cover, fd, false});
-        else if (errno != ENOENT) return false;
-    }
-    for (const char *device : {"null", "zero", "full", "random", "urandom", "tty"}) {
-        const std::string path = std::string("/dev/") + device;
-        int fd = ::open(path.c_str(), O_PATH | O_CLOEXEC);
-        if (fd >= 0) sources.push_back({{path, true}, fd, true});
-        else if (errno != ENOENT) return false;
-    }
-    const std::string root = "/tmp";
-    if (::mount("build-snapshotter-root", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) return false;
-    const auto at = [&](const std::string &path) { return root + path; };
-    for (const auto &[path, mode] : std::initializer_list<std::pair<const char *, const char *>>{{"/tmp", "1777"}, {"/run", "0755"}, {"/dev/shm", "1777"}}) {
-        const std::string target = at(path);
-        if (!make_directories(target)) return false;
-        if (::mount("build-snapshotter-private", target.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, (std::string("mode=") + mode).c_str()) != 0) return false;
-    }
-    for (const Source &source : sources) {
-        const std::string target = at(source.cover.dir);
-        const std::size_t slash = target.rfind('/');
-        if (slash != std::string::npos && !make_directories(target.substr(0, slash))) return false;
-        if (source.file && ::close(::open(target.c_str(), O_CREAT | O_CLOEXEC, 0666)) != 0) return false;
-        if (!source.file && !make_directories(target)) return false;
-        if (!bind_source(source.fd, source.cover, target)) return false;
-    }
-    for (const Source &source : sources) ::close(source.fd);
-    if (!make_directories(at("/dev/pts"))) return false;
-    (void)::mount("devpts", at("/dev/pts").c_str(), "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620");
-    (void)::symlink("pts/ptmx", at("/dev/ptmx").c_str());
-    for (const auto &[link, target] : std::initializer_list<std::pair<const char *, const char *>>{{"/dev/fd", "/proc/self/fd"}, {"/dev/stdin", "/proc/self/fd/0"}, {"/dev/stdout", "/proc/self/fd/1"}, {"/dev/stderr", "/proc/self/fd/2"}}) {
-        (void)::symlink(target, at(link).c_str());
-    }
-    if (!make_directories(at("/proc"))) return false;
-    if (::mount("proc", at("/proc").c_str(), "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") != 0) return false;
-    if (!make_directories(at("/.oldroot"))) return false;
-    if (::syscall(SYS_pivot_root, root.c_str(), at("/.oldroot").c_str()) != 0 || ::chdir("/") != 0) return false;
-    if (::umount2("/.oldroot", MNT_DETACH) != 0) return false;
-    (void)::rmdir("/.oldroot");
-    return ::mount("", "/", "", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "") == 0;
+bool isolate_network() {
+    if (::unshare(CLONE_NEWNET) != 0) return false;
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    ifreq request{};
+    std::strncpy(request.ifr_name, "lo", IFNAMSIZ - 1);
+    const bool ok = ::ioctl(fd, SIOCGIFFLAGS, &request) == 0 &&
+                    ((request.ifr_flags |= IFF_UP), ::ioctl(fd, SIOCSIFFLAGS, &request) == 0);
+    const int saved = errno;
+    ::close(fd);
+    errno = saved;
+    return ok;
 }
 
 bool apply_isolation(const Isolation &isolation) {
-    if (isolation.minimal_root) return apply_minimal_root(isolation);
+    // Project minimal-root isolation requires Go's whole pivot/fork protocol;
+    // operator workers never receive it.
+    if (isolation.minimal_root) { errno = EINVAL; return false; }
     std::vector<std::pair<Cover, int>> exposes;
     for (const Cover &cover : isolation.exposes) {
         bool covered = false;
@@ -236,7 +216,10 @@ bool apply_isolation(const Isolation &isolation) {
         covered.push_back(cover);
     }
     for (const auto &[cover, fd] : exposes) {
-        if (!bind_source(fd, cover, cover.dir)) return false;
+        if (!bind_source(fd, cover, cover.dir)) {
+            ::close(fd);
+            return false;
+        }
         ::close(fd);
     }
     for (const Cover &cover : covered) {
@@ -320,8 +303,12 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         std::fprintf(stderr, "mount worker: apply isolation: %s\n", std::strerror(errno));
         return 1;
     }
+    if (isolation != nullptr && !isolation->network && !isolate_network()) {
+        std::fprintf(stderr, "mount worker: new network namespace: %s\n", std::strerror(errno));
+        return 1;
+    }
     close_on_exec_above2();
-    return run_command(argv, target);
+    return run_command(argv, target, isolation != nullptr);
 }
 
 } // namespace

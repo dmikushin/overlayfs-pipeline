@@ -8,6 +8,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -3623,10 +3624,19 @@ std::string run_isolation_json_impl(const EngineConfig &cfg) {
     if (!cfg.projects.empty()) {
         std::error_code error;
         std::vector<std::string> claims;
-        for (const auto &entry : std::filesystem::directory_iterator(cfg.projects, error)) {
-            if (error || !entry.is_regular_file(error)) continue;
-            const std::string path = entry.path().string();
-            if (path.ends_with(".claim")) claims.push_back(path);
+        // filepath.Glob(path.Join(projects, "*.claim")) treats glob metacharacters
+        // in projects as patterns; mirror it rather than iterating the literal dir.
+        const std::filesystem::path project_path(cfg.projects);
+        const std::filesystem::path parent = project_path.parent_path();
+        const std::string pattern = project_path.filename().string();
+        for (const auto &dir : std::filesystem::directory_iterator(parent.empty() ? "." : parent, error)) {
+            if (error || !dir.is_directory(error)) continue;
+            if (::fnmatch(pattern.c_str(), dir.path().filename().c_str(), 0) != 0) continue;
+            for (const auto &entry : std::filesystem::directory_iterator(dir.path(), error)) {
+                if (error || !entry.is_regular_file(error)) continue;
+                const std::string path = entry.path().string();
+                if (path.ends_with(".claim")) claims.push_back(path);
+            }
         }
         std::sort(claims.begin(), claims.end()); // filepath.Glob order
         for (const std::string &path : claims) {
@@ -3851,6 +3861,12 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     g_run_cancelled = 0;
     g_run_child = -1;
+    // Go selects project isolation from OVERLAY_LAND_PROJECT.  This C++ slice
+    // intentionally has no pivot/fork implementation, so it must not send the
+    // operator payload and weaken a project build.
+    if (const char *project = ::getenv("OVERLAY_LAND_PROJECT"); project != nullptr && *project != '\0') {
+        return fail_with("project build isolation is not ported");
+    }
     const std::string isolation_json = run_isolation_json(cfg);
     int status = forked ? run_mount_worker(cfg.view, *forked, flags.positional, isolation_json,
                                             active->lease_fd(), &g_run_child) : 1;
