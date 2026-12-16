@@ -398,7 +398,7 @@ bool workspace_frontend(ws::control::Call &request) {
                 request.extra_fds.push_back(modules);
             }
         }
-    } else if (command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
+    } else if (command != "cache" && command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
         report_workspace_error("unknown workspace command " + ws::go_quote(command), 2);
         return false;
     }
