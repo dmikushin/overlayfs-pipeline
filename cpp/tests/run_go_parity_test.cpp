@@ -318,6 +318,29 @@ void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, in
     }
 }
 
+// R23: project builds may not fall back to the operator isolation payload.
+// This refusal is intentionally removed only by the next project-path slice.
+TEST(RunGoParity, RefusesProjectBuildIsolationUntilProjectPathSlice) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    Process go_serve, cpp_serve;
+    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config,
+                                   {"-commit", "project-refused", "--", "sh", "-ec", "printf ran > result"}, "cpp", true,
+                                   {{"OVERLAY_LAND_PROJECT", "project"}});
+    go_serve.stop();
+    cpp_serve.stop();
+    EXPECT_EQ(cpp.code, 1);
+    EXPECT_TRUE(cpp.out.empty());
+    EXPECT_NE(cpp.err.find(" level=ERROR msg=\"project build isolation is not ported\" component=workspaced op=run "),
+              std::string::npos) << cpp.err;
+    // Refused before the mount worker starts: nothing ran, nothing committed.
+    EXPECT_EQ(cpp.err.find("build command"), std::string::npos) << cpp.err;
+    for (const std::string &snapshot : snapshots(fixture.dir("cpp/backend"))) {
+        EXPECT_EQ(snapshot.find("project-refused"), std::string::npos) << snapshot;
+    }
+}
+
 TEST(RunGoParity, SuccessCommitsWrittenFile) {
     Fixture fixture;
     ASSERT_TRUE(fixture.start());

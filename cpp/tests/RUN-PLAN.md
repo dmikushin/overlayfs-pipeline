@@ -49,7 +49,7 @@ No direct filesystem checkout substitutes for Go's `run -commit`: Go materialize
 inside the snapshot mount and its namespace, so doing that on the host would add
 a mechanism the reference does not have.
 
-## Next: project build isolation (restore-runtime)
+## Next: project-path build isolation (restore-runtime)
 
 The operator path deliberately has no `OVERLAY_LAND_PROJECT`. The restore-runtime
 slice must port the project branch of `Config.isolation`
