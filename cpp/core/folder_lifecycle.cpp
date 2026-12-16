@@ -1839,6 +1839,165 @@ std::expected<std::string, IoError> published_commit(const std::string &canonica
     return out;
 }
 
+std::string join_arg_words(const std::vector<std::string> &args) {
+    std::string out;
+    for (const std::string &arg : args) {
+        if (!out.empty()) {
+            out.push_back(' ');
+        }
+        out += arg;
+    }
+    return out;
+}
+
+std::string git_status_text(int status) {
+    if (WIFEXITED(status)) {
+        return "exit status " + std::to_string(WEXITSTATUS(status));
+    }
+    if (WIFSIGNALED(status)) {
+        std::string name = ::strsignal(WTERMSIG(status));
+        for (char &c : name) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return "signal: " + name;
+    }
+    return "exit status -1";
+}
+
+// Go's gitOutput(dir, args...): git args... with cmd.Dir = dir, stdout
+// captured and trimmed, and the error "git <args>: exit status N" (or the
+// fork/exec error when the directory or executable is missing). Stderr is the
+// caller's stderr when FORWARD_STDERR is set (folder.go's published line and
+// base checks).
+std::expected<std::string, IoError> git_output_go(const std::string &dir, const std::vector<std::string> &args,
+                                                   bool forward_stderr) {
+    auto spawned = sysx::spawn_piped_session("git", args, {}, dir, false);
+    if (!spawned) {
+        return std::unexpected(fail(spawned.error(), "git " + join_arg_words(args) +
+                                                          ": fork/exec /usr/bin/git: " + go_errno_text(spawned.error())));
+    }
+    ovl::sys::Spawned child = std::move(*spawned);
+    child.stdin_write.reset();
+    std::string out;
+    std::string err;
+    const auto read_all = [](std::string &dest, ovl::sys::UniqueFd &fd) {
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = ::read(fd.as_raw_fd(), buf, sizeof buf);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return;
+            }
+            if (n == 0) return;
+            dest.append(buf, static_cast<std::size_t>(n));
+        }
+    };
+    std::thread err_reader([&] { read_all(err, child.stderr_read); });
+    read_all(out, child.stdout_read);
+    err_reader.join();
+    int status = 0;
+    while (::waitpid(static_cast<pid_t>(child.pid), &status, 0) < 0 && errno == EINTR) {
+    }
+    if (forward_stderr && !err.empty()) {
+        std::size_t at = 0;
+        while (at < err.size()) {
+            const ssize_t n = ::write(STDERR_FILENO, err.data() + at, err.size() - at);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            at += static_cast<std::size_t>(n);
+        }
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return trim_go_space(out);
+    }
+    return std::unexpected(fail(EIO, "git " + join_arg_words(args) + ": " + git_status_text(status)));
+}
+
+std::string git_capture_status_text(int code) {
+    if (code < 0) {
+        return "signal: killed";
+    }
+    return "exit status " + std::to_string(code);
+}
+
+// initBorrowing (project.go:1171-1185): a bare repository borrowing canonical
+// objects. Errors are Go's.
+std::expected<void, IoError> init_borrowing(const std::string &repo, const std::string &objects) {
+    auto init = git_capture({"init", "-q", "--bare", repo});
+    if (init.code != 0) {
+        return std::unexpected(fail(EIO, "init " + repo + ": " + git_capture_status_text(init.code) + ": " +
+                                            trim_go_space(init.out + init.err)));
+    }
+    auto config = git_capture({"-C", repo, "config", "uploadpack.allowAnySHA1InWant", "true"});
+    if (config.code != 0) {
+        return std::unexpected(fail(EIO, "configure " + repo + ": " + git_capture_status_text(config.code) + ": " +
+                                            trim_go_space(config.out + config.err)));
+    }
+    auto fsync = git_capture({"config", "--file", join_path(repo, "config"), "core.fsync", std::string(kGitFsync)});
+    if (fsync.code != 0) {
+        return std::unexpected(fail(EIO, "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": " +
+                                            git_capture_status_text(fsync.code) + ": " +
+                                            trim_go_space(fsync.out + fsync.err)));
+    }
+    if (!objects.empty()) {
+        const std::string info = join_path(join_path(repo, "objects"), "info");
+        if (auto made = ensure_dir(info, 0700); !made) {
+            return std::unexpected(made.error());
+        }
+        if (auto wrote = atomic_write(join_path(info, "alternates"), objects + "\n"); !wrote) {
+            return std::unexpected(wrote.error());
+        }
+    }
+    return {};
+}
+
+// nearestGeneration (folder.go:601-618): the nearest first-parent ancestor
+// with a committed snapshot, itself first.
+std::expected<std::pair<std::string, std::string>, IoError>
+nearest_generation(const ProjectRecord &project, const std::string &repo, const std::string &commit,
+                   const SnapshotRecords &records) {
+    auto ran = git_capture({"-C", repo, "rev-list", "--first-parent", "--max-count=256", commit, "--"});
+    if (ran.code != 0) {
+        return std::unexpected(fail(EIO, "folder: list the first-parent history of " + commit + ": " +
+                                            git_capture_status_text(ran.code)));
+    }
+    const std::string prefix = project.name + "." + std::to_string(project.epoch) + ".git-";
+    std::istringstream fields(ran.out);
+    std::string oid;
+    while (fields >> oid) {
+        const std::string name = prefix + oid;
+        if (auto found = records.find(name);
+            found != records.end() && found->second == std::string(kSnapshotCommitted)) {
+            return std::make_pair(name, oid);
+        }
+        const std::string flat = "flat-" + name;
+        if (auto found = records.find(flat);
+            found != records.end() && found->second == std::string(kSnapshotCommitted)) {
+            return std::make_pair(name, oid);
+        }
+    }
+    return std::unexpected(fail(EINVAL, "folder: no snapshot " + prefix + "<oid> for " + commit +
+                                            " or any of its 256 nearest first-parent ancestors"));
+}
+
+std::expected<std::string, IoError> read_stream_fd(int fd) {
+    std::string out;
+    char buf[65536];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return std::unexpected(fail(errno, "read objects-fd: " + go_errno_text(errno)));
+        }
+        if (n == 0) {
+            return out;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+}
+
 } // namespace
 
 std::expected<FolderCreatePlan, IoError> folder_create_plan(const LifecycleWorld &world,
@@ -2019,6 +2178,7 @@ std::expected<void, IoError> folder_create_overlay(LifecycleWorld &world, Folder
     if (!gen) {
         return fail_with_undo(gen.error());
     }
+    record.lowers_null = false;
     WS_KILL_POINT("folder-create-view");
     auto job = run_folder_job(world, record, *record.pending);
     if (!job) {
@@ -2048,6 +2208,120 @@ std::expected<void, IoError> folder_create_overlay(LifecycleWorld &world, Folder
         return fail_with_undo(cleared.error());
     }
     return {};
+}
+
+std::expected<std::string, IoError> folder_create_git(LifecycleWorld &world, FolderRecord &record,
+                                                       const ProjectRecord &project, std::string_view base,
+                                                       int objects_fd) {
+    auto fail_with_undo = [&](IoError error) -> std::expected<std::string, IoError> {
+        if (auto undone = undo_create(world, record); !undone) {
+            IoError combined = fail(error.errno_value, error.to_string() + "; undoing the create: " +
+                                                             undone.error().to_string() +
+                                                             " (the next recovery pass retries)");
+            combined.classification = error.classification;
+            return std::unexpected(std::move(combined));
+        }
+        return std::unexpected(std::move(error));
+    };
+    if (!record.git) {
+        return fail_with_undo(fail(EINVAL, "folder_lifecycle: git create needs a git record"));
+    }
+    std::string resolved_base(base);
+    std::string repo = project.repo;
+    if (resolved_base.empty()) {
+        auto published = git_output_go(project.repo,
+                                       {"rev-parse", "--verify", "refs/heads/published^{commit}"}, true);
+        if (!published) {
+            return fail_with_undo(fail(published.error().errno_value,
+                                       "folder: project " + project.name + " has no published line: " +
+                                           published.error().to_string()));
+        }
+        resolved_base = *published;
+    } else if (objects_fd >= 0) {
+        record.git->sent_objects = join_path(record.store, "sent.git");
+        auto stream = read_stream_fd(objects_fd);
+        if (!stream) {
+            return fail_with_undo(stream.error());
+        }
+        if (auto init = init_borrowing(record.git->sent_objects, join_path(project.repo, "objects")); !init) {
+            return fail_with_undo(init.error());
+        }
+        if (auto received = receive_objects(record.git->sent_objects, *stream); !received) {
+            return fail_with_undo(received.error());
+        }
+        repo = record.git->sent_objects;
+    }
+    if (auto checked = git_output_go(repo, {"cat-file", "-e", resolved_base + "^{commit}"}, true); !checked) {
+        IoError refused = fail(EINVAL, "folder: base " + resolved_base +
+                                           " is not a commit the service has (send it with --base from your repository)");
+        refused.classification = IoError::Classification::Usage;
+        return fail_with_undo(std::move(refused));
+    }
+    if (world.snaps == nullptr) {
+        return fail_with_undo(fail(EINVAL, "folder_lifecycle: git create needs a snapshot store"));
+    }
+    auto records = pinned_records(*world.snaps);
+    if (!records) {
+        return fail_with_undo(records.error());
+    }
+    record.git->base = resolved_base;
+    auto generation = nearest_generation(project, repo, resolved_base, *records);
+    if (!generation) {
+        return fail_with_undo(generation.error());
+    }
+    record.generation = generation->first;
+    record.git->gen_commit = generation->second;
+    if (auto chained = chain_lowers(world, record.generation, record.view, record.lowers); !chained) {
+        return fail_with_undo(chained.error());
+    }
+    record.lowers_null = false;
+    WS_KILL_POINT("folder-create-view");
+    record.git->head = record.git->gen_commit;
+    record.pending = FolderPending{"prepare", {}, resolved_base, {}, {}};
+    if (auto saved = save_folder(world.layout, record); !saved) {
+        return fail_with_undo(saved.error());
+    }
+    auto job = run_folder_job(world, record, *record.pending);
+    if (!job) {
+        return fail_with_undo(job.error());
+    }
+    auto report = json::parse(*job);
+    if (!report || !report->is_object()) {
+        const std::string why = report ? "not an object" : report.error();
+        return fail_with_undo(fail(EIO, "folder " + record.id + ": the prepare job printed no report: " + why +
+                                           ": \"" + *job + "\""));
+    }
+    if (record.git->gen_commit != resolved_base) {
+        record.git->head = resolved_base;
+        record.git->materialized.clear();
+        for (const char *key : {"written", "deleted"}) {
+            const json::Value *value = report->field(key);
+            if (value == nullptr || !value->is_array()) continue;
+            for (const json::Value &item : value->array()) {
+                if (item.kind() == json::Value::Kind::String) {
+                    record.git->materialized.push_back(item.str());
+                }
+            }
+        }
+    }
+    record.pending.reset();
+    if (auto saved = save_folder(world.layout, record); !saved) {
+        return fail_with_undo(saved.error());
+    }
+    WS_KILL_POINT("folder-create-prepared");
+    if (world.fuse_bin.empty()) {
+        return fail_with_undo(fail(EINVAL, "folder_lifecycle: fuse binary is empty"));
+    }
+    auto mounted = start_folder_mount(world.fuse_bin, mount_request_of(record));
+    if (!mounted) {
+        return fail_with_undo(mounted.error());
+    }
+    WS_KILL_POINT("folder-create-mounted");
+    if (auto cleared = remove_folder_create_journal(world.layout, record.id); !cleared) {
+        (void)stop_folder_mount(*mounted);
+        return fail_with_undo(cleared.error());
+    }
+    return resolved_base;
 }
 
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec) {

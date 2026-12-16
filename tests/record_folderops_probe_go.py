@@ -73,6 +73,21 @@ def create_store_exists_extra(fx, state, rec):
     (fx / "root" / "folders" / "x").mkdir(parents=True)
 
 
+def git_project_repo_extra(fx, state, rec):
+    repo = fx / "projects" / "p.git"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / "f").write_text("x\n")
+    subprocess.run(["git", "-C", str(repo), "add", "f"], check=True)
+    env = os.environ | {"GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "m"], check=True, env=env)
+
+
+def quiet_env(fx):
+    return {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}
+
+
 def snapshot(fx):
     out = []
     for p in sorted((fx / "state").rglob("*")):
@@ -255,6 +270,8 @@ CASES = [
     ("create-store-exists", ["-op", "create", "-project", "p", "-id", "x"], {}, {"extra": create_store_exists_extra}, None, False),
     ("create-overlay-base-flag", ["-op", "create", "-project", "p", "-id", "x", "-base", "a" * 40], lambda fx: {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}, {}, None, "ready"),
     ("create-overlay-no-version", ["-op", "create", "-project", "p", "-id", "x"], lambda fx: {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}, {}, None, "ready"),
+    ("create-git-no-published", ["-op", "create", "-project", "p", "-id", "x"], quiet_env, {"project_kind": "git"}, None, "ready"),
+    ("create-git-base-not-commit", ["-op", "create", "-project", "p", "-id", "x", "-base", "a" * 40], quiet_env, {"project_kind": "git", "extra": git_project_repo_extra}, None, "ready"),
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),

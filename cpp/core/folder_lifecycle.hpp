@@ -335,6 +335,15 @@ std::expected<FolderCreateStarted, IoError> folder_create_start(LifecycleWorld &
 std::expected<void, IoError> folder_create_overlay(LifecycleWorld &world, FolderRecord &record,
                                                     std::string_view base);
 
+/// folderCreate's git base branch after the dial (folder.go:765-802): the
+/// published line or --base, an objects-fd pack into sent.git, the base
+/// commit check, nearestGeneration, chainLowers, the prepare job (and its
+/// materialization off the line), the mount start and the journal removal.
+/// Returns the resolved base commit. An error after the dial runs undo_create.
+std::expected<std::string, IoError> folder_create_git(LifecycleWorld &world, FolderRecord &record,
+                                                       const ProjectRecord &project, std::string_view base,
+                                                       int objects_fd);
+
 /// folderCreate. On a returned error the create is undone. A kill leaves the
 /// create journal; recover_create finishes the undo.
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec);

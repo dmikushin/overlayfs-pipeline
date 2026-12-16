@@ -5822,12 +5822,50 @@ int dispatch_main(int argc, char **argv) {
                             }
                             return 0;
                         }
-                        // Not implemented yet: leave nothing of the started
-                        // create behind, as the dial-failure cleanup does.
-                        std::error_code ignored;
-                        std::filesystem::remove_all(started->record.store, ignored);
-                        (void)ws::remove_folder_create_journal(layout, created);
-                        return fail_with("folder create not implemented");
+                        if (plan->kind == "git") {
+                            // folder.go:765-802: the git base, prepare, mount
+                            // and the create journal's removal.
+                            int objects_fd = -1;
+                            if (folder.values.contains("objects-fd")) {
+                                const std::string &text = folder.values.at("objects-fd");
+                                int parsed = 0;
+                                const auto result =
+                                    std::from_chars(text.data(), text.data() + text.size(), parsed);
+                                if (result.ec == std::errc{} && result.ptr == text.data() + text.size()) {
+                                    objects_fd = parsed;
+                                }
+                            }
+                            auto resolved_base =
+                                ws::folder_create_git(world, started->record, *loaded, base, objects_fd);
+                            if (!resolved_base) {
+                                const IoError &error = resolved_base.error();
+                                if (error.classification == IoError::Classification::Usage) {
+                                    return command_usage_error("folder", error.text);
+                                }
+                                if (error.errno_value == ETIMEDOUT) {
+                                    return folder_lock_failure(error);
+                                }
+                                return fail_with(error.text.empty() ? error.to_string() : error.text);
+                            }
+                            std::vector<Attr> attrs;
+                            attrs.push_back(Attr::str("folder", started->record.id));
+                            attrs.push_back(Attr::str("project", started->record.project));
+                            attrs.push_back(Attr::integer("owner_uid", started->record.owner_uid));
+                            attrs.push_back(Attr::str("base", *resolved_base));
+                            attrs.push_back(Attr::str("generation", started->record.generation));
+                            attrs.push_back(Attr::integer("lowers",
+                                                          static_cast<int64_t>(started->record.lowers.size())));
+                            log_record_attrs(Level::Info, "folder created", attrs);
+                            const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                            if (as_json) {
+                                write_fd(STDOUT_FILENO,
+                                         folder_view_json(*cfg, layout, started->record).dump() + "\n");
+                            } else {
+                                folder_print_text(*cfg, layout, started->record);
+                            }
+                            return 0;
+                        }
+                        return fail_with("folder_lifecycle: create kind " + plan->kind + " is neither overlay nor git");
                     }();
                 }
             } else if (op->second == "lease") {
