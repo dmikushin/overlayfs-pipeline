@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <fstream>
 #include <string>
 
 #ifndef WS_FORMATS_DIR
@@ -446,6 +447,36 @@ TEST(ProjectLifecycle, UpDownUpPurgeOnARealGitSource) {
     auto gone = ws::load_project(cfg, "demo");
     EXPECT_FALSE(gone);
     EXPECT_EQ(gone.error().errno_value, ENOENT);
+}
+
+// Go's loadProject and parseProjectFile return usageError for a missing
+// projects directory, an invalid project name and a stored project file that
+// does not parse or validate (project.go:334, 380, 408, 425), so the command
+// exits 2; a missing record and an unreadable record are ordinary failures
+// (exit 1). The measured folder -op tick exits agree.
+TEST(ProjectLoad, RefusalsCarryGoUsageClass) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    auto missing = ws::load_project(cfg, "missing");
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().classification, ws::IoError::Classification::Default);
+    EXPECT_EQ(missing.error().to_string(), "project missing does not exist on this service");
+    auto bad_name = ws::load_project(cfg, "Bad_Name");
+    ASSERT_FALSE(bad_name);
+    EXPECT_EQ(bad_name.error().classification, ws::IoError::Classification::Usage);
+    {
+        std::ofstream record(cfg.layout.projects + "/demo.json");
+        record << "{\"file\":\"version: [unclosed\\n\",\"epoch\":1}\n";
+    }
+    auto broken_file = ws::load_project(cfg, "demo");
+    ASSERT_FALSE(broken_file);
+    EXPECT_EQ(broken_file.error().classification, ws::IoError::Classification::Usage);
+    auto no_projects = cfg;
+    no_projects.layout.projects.clear();
+    auto refused = ws::load_project(no_projects, "demo");
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().classification, ws::IoError::Classification::Usage);
+    EXPECT_EQ(refused.error().to_string(), "config " + cfg.config_path + " has no projects directory");
 }
 
 // releaseProjectSnapshots takes the maintenance gate and then the maintenance

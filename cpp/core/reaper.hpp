@@ -63,8 +63,9 @@ struct ReapResult {
 /// kept_line: "folder reaper: idle folder kept" with folder, then project and
 /// owner_uid when with_project (folderReap's lines; folderTickAfter's lease
 /// line has neither), then idle_hours, idle_reap_hours, reason, and shadow,
-/// the tip Git recorded when the folder has a shadow.
-void audit_reap_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours,
+/// the tip Git recorded when the folder has a shadow. The command's record_log
+/// writes stderr and the audit session; without one the audit sink records it.
+void audit_reap_kept(LifecycleWorld &world, const FolderRecord &record, double idle, double hours,
                      const std::string &reason, bool with_project);
 
 /// reaped_line: "folder reaped" with folder, project, owner_uid, idle_hours,

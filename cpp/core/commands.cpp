@@ -70,6 +70,8 @@
 #include "core/folder_repo.hpp"
 #include "core/folder_restore.hpp"
 #include "core/folder_shadow.hpp"
+#include "core/folder_tick.hpp"
+#include "core/reaper.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -2018,6 +2020,59 @@ void log_info(std::string_view message, std::string_view snapshot) {
     log_info(message, {{"snapshot", std::string(snapshot)}});
 }
 
+// Go's logger record with typed attributes: the stderr line has TextHandler's
+// text for each attribute (a float64 is strconv.FormatFloat(v, 'g', -1, 64),
+// which keeps the exponent's two digits where encoding/json strips one), and
+// the audit session records the typed Attr values as Go's slog JSONHandler does.
+void log_record_attrs(Level level, std::string_view message, const std::vector<Attr> &attrs) {
+    const int pid = sysx::get_pid();
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.reserve(fields.size() + attrs.size());
+    for (const Attr &attr : attrs) {
+        switch (attr.kind) {
+        case Attr::Kind::String:
+            fields.emplace_back(attr.key, attr.text);
+            break;
+        case Attr::Kind::Int:
+        case Attr::Kind::Duration:
+            fields.emplace_back(attr.key, std::to_string(attr.i));
+            break;
+        case Attr::Kind::Uint:
+            fields.emplace_back(attr.key, std::to_string(attr.u));
+            break;
+        case Attr::Kind::Float: {
+            char buf[128];
+            const auto converted = std::to_chars(buf, buf + sizeof buf, attr.f, std::chars_format::general);
+            if (converted.ec == std::errc{}) {
+                fields.emplace_back(attr.key, std::string(buf, converted.ptr));
+            } else {
+                fields.emplace_back(attr.key, json_float_text(attr.f));
+            }
+            break;
+        }
+        case Attr::Kind::Bool:
+            fields.emplace_back(attr.key, attr.b ? "true" : "false");
+            break;
+        case Attr::Kind::Time:
+            fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
+            break;
+        case Attr::Kind::List:
+        case Attr::Kind::Json:
+            fields.emplace_back(attr.key, attr.text);
+            break;
+        }
+    }
+    const std::string_view level_text = level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR"
+                                     : level == Level::Debug ? "DEBUG" : "INFO";
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, level_text));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty() || !g_audit_session) return;
+    g_audit_session->record(level, message, attrs);
+    g_audit_session->flush();
+}
+
 void log_info_number(std::string_view message, std::string_view key, int64_t value) {
     const int pid = sysx::get_pid();
     write_fd(STDERR_FILENO, slog_text_line(message,
@@ -2049,6 +2104,57 @@ void log_info_compacted(std::string_view parent, int layers, std::string_view ch
                                  Attr::str("checkpoint", attrs[2].second), Attr::uinteger("bytes_bound", bytes_bound)});
         g_audit_session->flush();
     }
+}
+
+void log_folder_undelete_report(const std::string &id, const json::Value &report) {
+    const auto text_of = [&report](const char *key) {
+        const json::Value *value = report.field(key);
+        if (value == nullptr || value->is_null()) {
+            return std::string("<nil>");
+        }
+        if (value->is_array()) {
+            std::string out = "[";
+            for (std::size_t i = 0; i < value->array().size(); ++i) {
+                if (i != 0) out.push_back(' ');
+                const json::Value &item = value->array()[i];
+                out += item.kind() == json::Value::Kind::String ? item.str() : item.dump();
+            }
+            out.push_back(']');
+            return out;
+        }
+        if (value->kind() == json::Value::Kind::String) {
+            return value->str();
+        }
+        return value->dump();
+    };
+    const std::string restored = text_of("restored");
+    const std::string not_in_trash = text_of("not_in_trash");
+    const std::string exists = text_of("exists");
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO,
+             slog_text_line("folder undelete",
+                            {{"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+                             {"invocation", g_invocation}, {"pid", std::to_string(pid)}, {"folder", id},
+                             {"restored", restored}, {"not_in_trash", not_in_trash}, {"exists", exists}},
+                            "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty() || !g_audit_session) return;
+    std::vector<Attr> attrs;
+    attrs.push_back(Attr::str("folder", id));
+    for (const auto &[key, text] : std::vector<std::pair<const char *, const std::string *>>{
+             {"restored", &restored}, {"not_in_trash", &not_in_trash}, {"exists", &exists}}) {
+        const json::Value *value = report.field(key);
+        if (value != nullptr && value->is_array()) {
+            std::vector<std::string> words;
+            for (const json::Value &item : value->array()) {
+                words.push_back(item.kind() == json::Value::Kind::String ? item.str() : item.dump());
+            }
+            attrs.push_back(Attr::argv(key, words));
+        } else {
+            attrs.push_back(Attr::str(key, *text));
+        }
+    }
+    g_audit_session->record(Level::Info, "folder undelete", attrs);
+    g_audit_session->flush();
 }
 
 void log_cancelled(int exit_code) {
@@ -2611,7 +2717,7 @@ bool schema_value(std::string_view name) {
 
 /// parseFlags (argv.go): the leading flags of a request's arguments into
 /// name -> value; a boolean flag's entry is empty.
-std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+std::map<std::string, std::string> parse_request_flags_impl(const std::vector<std::string> &args) {
     std::map<std::string, std::string> out;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
@@ -4133,6 +4239,10 @@ std::expected<void, IoError> folder_rechain_rollback(LifecycleWorld &world, Fold
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
 /// first positional argument, and lets a defined flag be set repeatedly.
 } // namespace
+
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+    return parse_request_flags_impl(args);
+}
 
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                             const std::vector<std::string> &bools) {
@@ -6185,26 +6295,53 @@ int dispatch_main(int argc, char **argv) {
                     code = command_usage_error("folder", "folder undelete: " + path_error);
                 } else {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-                    auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                    if (!held) code = folder_lock_failure(held.error());
-                    else {
-                        auto record = load_folder_record(layout, id->second);
-                        if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
-                        else if (!record) code = fail_with("folder: " + record.error().text);
-                        else {
-                            const int caller = folder_caller();
-                            if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                                code = command_usage_error("folder", "folder " + record->id + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
-                            } else code = fail_with("folder undelete not implemented");
+                    LifecycleWorld world;
+                    world.layout = layout;
+                    world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    world.config_path = cfg->path;
+                    world.cancel = folder_cancel.get();
+                    {
+                        std::error_code self_ec;
+                        world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                    }
+                    world.project_paths = cfg->project_paths;
+                    world.fuse_bin = WS_FUSE_BIN;
+                    world.audit = g_audit_session.get();
+                    world.info_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs);
+                    };
+                    world.warn_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "WARN");
+                    };
+                    auto done = folder_undelete_command(world, folder_caller(), id->second, folder.positional);
+                    if (!done) {
+                        const IoError &error = done.error();
+                        if (error.classification == IoError::Classification::Usage) {
+                            code = command_usage_error("folder", error.text.empty() ? error.to_string() : error.text);
+                        } else if (error.errno_value == ETIMEDOUT) {
+                            code = folder_lock_failure(error);
+                        } else {
+                            code = fail_with(error.text.empty() ? error.to_string() : error.text);
+                        }
+                    } else {
+                        auto parsed = json::parse(*done);
+                        if (!parsed || !parsed->is_object()) {
+                            code = fail_with("folder undelete: parse the job report: " +
+                                             (parsed ? std::string("not an object") : parsed.error()));
+                        } else {
+                            log_folder_undelete_report(id->second, *parsed);
+                            write_fd(STDOUT_FILENO, parsed->dump() + "\n");
+                            code = 0;
                         }
                     }
                 }
             } else if (op->second == "recover" || op->second == "shadow" || op->second == "tick") {
                 if (!sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty()) {
                     code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
-                } else if (op->second != "recover") {
-                    code = fail_with("folder " + op->second + " not implemented");
-                } else {
+                } else if (op->second == "recover") {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     LifecycleWorld world;
                     world.layout = layout;
@@ -6228,6 +6365,13 @@ int dispatch_main(int argc, char **argv) {
                     world.warn_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "WARN");
+                    };
+                    world.error_log = [](std::string_view message,
+                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "ERROR");
+                    };
+                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
+                        log_record_attrs(level, message, attrs);
                     };
                     world.recover_rechain = [&](std::string_view recover_id,
                                                 const FolderRechainJournal &journal) -> std::expected<void, IoError> {
@@ -6284,6 +6428,142 @@ int dispatch_main(int argc, char **argv) {
                     } else {
                         code = 0;
                     }
+                } else if (op->second == "tick") {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    LifecycleWorld world;
+                    world.layout = layout;
+                    world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    // Go's folderCommand leaves folderJobWait at its zero for a
+                    // tick: a running job is deferred to the next round.
+                    world.folder_job_wait = std::chrono::milliseconds{0};
+                    world.config_path = cfg->path;
+                    world.cancel = folder_cancel.get();
+                    {
+                        std::error_code self_ec;
+                        world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                    }
+                    world.project_paths = cfg->project_paths;
+                    world.fuse_bin = WS_FUSE_BIN;
+                    world.audit = g_audit_session.get();
+                    world.plugin_socket = cfg->socket;
+                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                    world.info_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs);
+                    };
+                    world.warn_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "WARN");
+                    };
+                    world.error_log = [](std::string_view message,
+                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "ERROR");
+                    };
+                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
+                        log_record_attrs(level, message, attrs);
+                    };
+                    world.take_shadow = [&world](FolderRecord &record) -> std::expected<void, IoError> {
+                        auto took = take_folder_shadow(world, record);
+                        if (!took) return std::unexpected(took.error());
+                        return {};
+                    };
+                    const ws::ProjectConfig pcfg = project_config_of(*cfg);
+                    world.idle_hours = [pcfg](std::string_view project) -> std::expected<double, IoError> {
+                        auto loaded = ws::load_project(pcfg, project);
+                        if (!loaded) return std::unexpected(loaded.error());
+                        return ws::idle_reap_hours(loaded->file.folder.idle_reap_hours);
+                    };
+                    const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                    const TickReport report = folder_tick(world, id->second, as_json, ws::idle_reap_hours(std::nullopt), 0);
+                    write_fd(STDOUT_FILENO, report.printed);
+                    if (!report.error.empty()) {
+                        if (report.error_usage) {
+                            code = command_usage_error("folder", report.error);
+                        } else if (report.error_tempfail) {
+                            code = folder_lock_failure(IoError(ETIMEDOUT, report.error));
+                        } else {
+                            code = fail_with(report.error);
+                        }
+                    } else {
+                        code = 0;
+                    }
+                } else {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
+                    if (!held) {
+                        code = folder_lock_failure(held.error());
+                    } else {
+                        auto record = load_folder(layout, id->second);
+                        if (!record) {
+                            if (record.error().classification == IoError::Classification::Usage) {
+                                code = command_usage_error("folder", record.error().to_string());
+                            } else {
+                                code = fail_with(record.error().to_string());
+                            }
+                        } else if (record->lost) {
+                            code = fail_with("folder " + id->second + " is lost (" + record->lost->reason + "); no shadow");
+                        } else {
+                            const std::string why = folder_lost_reason(*record);
+                            if (!why.empty()) {
+                                code = fail_with("folder " + id->second + ": " + why + "; the folder pass restores it from its shadow");
+                            } else {
+                                LifecycleWorld world;
+                                world.layout = layout;
+                                world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                                // Go's folderCommand sets folderJobWait = lockTimeout for
+                                // every op except recover and tick (folder.go:429-430).
+                                world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
+                                world.config_path = cfg->path;
+                                world.cancel = folder_cancel.get();
+                                {
+                                    std::error_code self_ec;
+                                    world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                                }
+                                world.project_paths = cfg->project_paths;
+                                world.fuse_bin = WS_FUSE_BIN;
+                                world.audit = g_audit_session.get();
+                                world.plugin_socket = cfg->socket;
+                                world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                                world.info_log = [](std::string_view message,
+                                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs);
+                                };
+                                world.warn_log = [](std::string_view message,
+                                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs, "WARN");
+                                };
+                                world.error_log = [](std::string_view message,
+                                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs, "ERROR");
+                                };
+                                world.record_log = [](Level level, std::string_view message,
+                                                      const std::vector<Attr> &attrs) {
+                                    log_record_attrs(level, message, attrs);
+                                };
+                                auto took = take_folder_shadow(world, *record);
+                                if (!took) {
+                                    const IoError &error = took.error();
+                                    if (error.errno_value == ETIMEDOUT) {
+                                        code = folder_lock_failure(error);
+                                    } else {
+                                        code = fail_with(error.to_string());
+                                    }
+                                } else {
+                                    const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                                    if (as_json) {
+                                        write_fd(STDOUT_FILENO, *took);
+                                    } else if (record->git && record->git->waiting) {
+                                        write_fd(STDOUT_FILENO, id->second + "\twaiting\t" + record->git->waiting->reason + "\n");
+                                    } else if (record->git && record->git->shadow) {
+                                        write_fd(STDOUT_FILENO, id->second + "\tshadow=" + record->git->shadow->commit + "\tclean=" +
+                                                                    (record->git->shadow->clean ? "true" : "false") + "\tignored_work=" +
+                                                                    std::to_string(record->git->shadow->ignored_work.size()) + "\n");
+                                    }
+                                    code = 0;
+                                }
+                            }
+                        }
+                    }
                 }
             } else if (op->second == "release") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
@@ -6301,6 +6581,10 @@ int dispatch_main(int argc, char **argv) {
                 world.warn_log = [](std::string_view message,
                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
                     log_info(message, attrs, "WARN");
+                };
+                world.info_log = [](std::string_view message,
+                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                    log_info(message, attrs);
                 };
                 auto released = folder_release(world, caller, id->second);
                 if (!released) {
@@ -6549,29 +6833,92 @@ std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_vie
     return pids;
 }
 
+std::mutex g_folder_job_cancel_mu;
+std::condition_variable g_folder_job_cancel_cv;
+// Set by the canceller once end_folder_job_children found no child left (its
+// signalled pids reaped out of /proc); the job's own path waits for it so the
+// process never exits under its children.
+bool g_folder_job_children_ended = false;
+// Set by the job's own path once it owns the cancelled record and its exit;
+// the canceller then leaves the exit to it instead of exiting with 128+signal.
+bool g_folder_job_exiting_cancelled = false;
+
+// starttime of PID from /proc/PID/stat, to tell a signalled child from a later
+// process that reuses its number. A zombie still has its stat, so a pid that
+// died but is not reaped yet is still found.
+std::optional<std::string> process_start_time(pid_t pid) {
+    const auto data = ovl::sys::stdfs::read("/proc/" + std::to_string(pid) + "/stat");
+    if (!data) return std::nullopt;
+    const std::string text(data->begin(), data->end());
+    const std::size_t close = text.rfind(')');
+    if (close == std::string::npos) return std::nullopt;
+    const std::vector<std::string> fields = strings_fields(text.substr(close + 1));
+    // fields[0] is state (field 3); starttime is field 22.
+    if (fields.size() < 20) return std::nullopt;
+    return fields[19];
+}
+
 std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string_view id) {
     int signal = SIGTERM;
     auto deadline = std::chrono::steady_clock::now() + kFolderJobGrace;
+    // Pids already signalled, with their start times. A killed child that is
+    // reparented leaves folder_job_children's descendant walk, and a killed
+    // child stays in /proc while it is a zombie; both are still this job's to
+    // end, so they stay in the list until their /proc entry is gone.
+    std::map<pid_t, std::string> known;
     for (;;) {
         std::vector<pid_t> pids = folder_job_children(cfg, id);
+        for (auto it = known.begin(); it != known.end();) {
+            const auto now_start = process_start_time(it->first);
+            if (!now_start || *now_start != it->second) {
+                // Gone, or its number now names another process: forget it.
+                it = known.erase(it);
+                continue;
+            }
+            if (std::find(pids.begin(), pids.end(), it->first) == pids.end()) {
+                pids.push_back(it->first);
+            }
+            ++it;
+        }
         if (pids.empty()) return {};
         if (std::chrono::steady_clock::now() > deadline) {
             if (signal == SIGKILL) return pids;
             signal = SIGKILL;
             deadline = std::chrono::steady_clock::now() + kFolderJobKillWait;
         }
-        for (pid_t pid : pids) (void)::kill(pid, signal);
+        for (pid_t pid : pids) {
+            if (known.find(pid) == known.end()) {
+                if (const auto start = process_start_time(pid)) known.emplace(pid, *start);
+            }
+            (void)::kill(pid, signal);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     }
 }
 
-[[noreturn]] void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
+void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
     // Go's cancelFolderJobOnSignal does not return to the interrupted job. It
     // ends the children then exits, preserving the job's on-disk interruption.
     // The main path sees the cancelled context through this flag and owns the
     // cancelled slog record when it finishes first.
     g_folder_job_cancel_signal = signal;
     const std::vector<pid_t> left = end_folder_job_children(cfg, id);
+    {
+        std::lock_guard lock(g_folder_job_cancel_mu);
+        g_folder_job_children_ended = true;
+    }
+    g_folder_job_cancel_cv.notify_all();
+    // A job whose own path is on its way out with the cancelled record (Go's
+    // "when it finishes first") writes that record and exits itself; exiting
+    // here would cut that record short. A job whose path never reaches
+    // job_failure (stuck where the signal found it) exits here with
+    // 128+signal as Go's cancelFolderJobOnSignal does.
+    {
+        std::unique_lock lock(g_folder_job_cancel_mu);
+        g_folder_job_cancel_cv.wait_for(lock, std::chrono::milliseconds{200},
+                                        [] { return g_folder_job_exiting_cancelled; });
+        if (g_folder_job_exiting_cancelled) return;
+    }
     std::string message = "folder-job " + std::string(id) + ": cancelled by " +
                           std::string(signal == SIGTERM ? "SIGTERM" : "SIGINT");
     if (!left.empty()) {
@@ -6711,6 +7058,17 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         }
         const std::string after = error.to_string();
         if (g_folder_job_cancel_signal != 0) {
+            {
+                std::unique_lock lock(g_folder_job_cancel_mu);
+                g_folder_job_exiting_cancelled = true;
+                g_folder_job_cancel_cv.notify_all();
+                // The SIGTERM/SIGINT canceller may still be ending the job's
+                // children: the job's process must not exit under it, or a
+                // killed child is still in /proc as a zombie (and one not yet
+                // signalled would outlive the job). Go's cancelled job has
+                // ended its children before the record is written.
+                g_folder_job_cancel_cv.wait(lock, [] { return g_folder_job_children_ended; });
+            }
             write_fd(STDERR_FILENO, slog_text_line("cancelled",
                                                    {{"component", std::string(kProgramName)}, {"after", after},
                                                     {"exit", std::to_string(code)}}, "INFO"));
@@ -6864,6 +7222,8 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.line_max_bytes = source.line_max_bytes;
     cfg.request_timeout_seconds = source.request_timeout_seconds;
     cfg.max_clients = static_cast<int>(source.max_clients);
+    cfg.max_clients_per_uid = static_cast<int>(source.max_clients_per_uid);
+    cfg.read_only_clients = static_cast<int>(source.read_only_clients);
     return cfg;
 }
 

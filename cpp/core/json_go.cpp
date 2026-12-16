@@ -16,6 +16,82 @@ void append_hex4(std::string &out, unsigned code) {
     out.append(buf);
 }
 
+// UTF-8 encoding of one code point, as Go's utf8.EncodeRune. A surrogate
+// passed in by the caller is already the replacement code point.
+void append_utf8(std::string &out, unsigned cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else {
+        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+}
+
+void append_replacement(std::string &out) { out.append("\xef\xbf\xbd"); }
+
+// Four hex digits at AT decoded as a UTF-16 code unit; false when they are
+// not all hex or lie past the input.
+bool hex4_at(std::string_view in, std::size_t at, unsigned &out) {
+    if (at + 4 > in.size()) {
+        return false;
+    }
+    unsigned cp = 0;
+    for (std::size_t k = 0; k < 4; ++k) {
+        const char h = in[at + k];
+        cp <<= 4;
+        if (h >= '0' && h <= '9') {
+            cp |= static_cast<unsigned>(h - '0');
+        } else if (h >= 'a' && h <= 'f') {
+            cp |= static_cast<unsigned>(h - 'a' + 10);
+        } else if (h >= 'A' && h <= 'F') {
+            cp |= static_cast<unsigned>(h - 'A' + 10);
+        } else {
+            return false;
+        }
+    }
+    out = cp;
+    return true;
+}
+
+// utf8.DecodeRune: the width of a well-formed UTF-8 sequence at AT (shortest
+// encoding, scalar value, at most U+10FFFF), else 1 for a malformed byte.
+std::size_t utf8_rune_width(std::string_view in, std::size_t at) {
+    const auto lead = static_cast<unsigned char>(in[at]);
+    std::size_t need = 0;
+    if ((lead & 0xe0) == 0xc0) {
+        need = 2;
+    } else if ((lead & 0xf0) == 0xe0) {
+        need = 3;
+    } else if ((lead & 0xf8) == 0xf0) {
+        need = 4;
+    }
+    if (need == 0 || at + need > in.size()) {
+        return 1;
+    }
+    char32_t cp = lead & (need == 2 ? 0x1f : need == 3 ? 0x0f : 0x07);
+    for (std::size_t k = 1; k < need; ++k) {
+        const auto next = static_cast<unsigned char>(in[at + k]);
+        if ((next & 0xc0) != 0x80) {
+            return 1;
+        }
+        cp = (cp << 6) | (next & 0x3f);
+    }
+    if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) || (need == 4 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) {
+        return 1;
+    }
+    return need;
+}
+
 // encoding/json appendString, HTML escaping on (the default). U+2028 and
 // U+2029 are escaped too: Go does that so a document is safe in a <script>.
 void append_string(std::string &out, std::string_view s) {
@@ -165,32 +241,33 @@ struct Parser {
                         return fail("truncated \\u escape");
                     }
                     unsigned cp = 0;
-                    for (int k = 0; k < 4; ++k) {
-                        const char h = in[i++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') {
-                            cp |= static_cast<unsigned>(h - '0');
-                        } else if (h >= 'a' && h <= 'f') {
-                            cp |= static_cast<unsigned>(h - 'a' + 10);
-                        } else if (h >= 'A' && h <= 'F') {
-                            cp |= static_cast<unsigned>(h - 'A' + 10);
+                    if (!hex4_at(in, i, cp)) {
+                        // Report at the offending digit, as the old loop did.
+                        for (std::size_t k = 0; k < 4; ++k) {
+                            i++;
+                            const char h = in[i - 1];
+                            if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) {
+                                break;
+                            }
+                        }
+                        return fail("bad \\u hex");
+                    }
+                    i += 4;
+                    // utf16.DecodeRune, as Go's unquoteBytes applies it: a
+                    // high surrogate followed by a \u low halves combines into
+                    // one code point; any other surrogate half becomes U+FFFD
+                    // and a following escape stays for the next iteration.
+                    if (cp >= 0xd800 && cp <= 0xdfff) {
+                        unsigned low = 0;
+                        if (cp <= 0xdbff && i + 6 <= in.size() && in[i] == '\\' && in[i + 1] == 'u' &&
+                            hex4_at(in, i + 2, low) && low >= 0xdc00 && low <= 0xdfff) {
+                            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                            i += 6;
                         } else {
-                            return fail("bad \\u hex");
+                            cp = 0xfffd;
                         }
                     }
-                    if (cp >= 0xd800 && cp <= 0xdfff) {
-                        return fail("lone UTF-16 surrogate");
-                    }
-                    if (cp < 0x80) {
-                        out.push_back(static_cast<char>(cp));
-                    } else if (cp < 0x800) {
-                        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
-                        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
-                    } else {
-                        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
-                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
-                        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
-                    }
+                    append_utf8(out, cp);
                     break;
                 }
                 default:
@@ -198,11 +275,24 @@ struct Parser {
                 }
                 continue;
             }
-            if (static_cast<unsigned char>(c) < 0x20) {
+            const auto u = static_cast<unsigned char>(c);
+            if (u < 0x20) {
                 return fail("raw control character in a string");
             }
-            out.push_back(c);
-            ++i;
+            if (u < 0x80) {
+                out.push_back(c);
+                ++i;
+                continue;
+            }
+            // Raw bytes: Go's unquoteBytes coerces each malformed byte to one
+            // U+FFFD (utf8.DecodeRune width 1) and keeps well-formed sequences.
+            const std::size_t width = utf8_rune_width(in, i);
+            if (width == 1) {
+                append_replacement(out);
+            } else {
+                out.append(in.substr(i, width));
+            }
+            i += width;
         }
         return fail("unterminated string");
     }
@@ -249,12 +339,20 @@ struct Parser {
             out = Value::number(digits);
             return true;
         }
-        // JSON config documents can contain uint64 values greater than int64
-        // in fields an individual helper does not consume. Keep those exact
-        // numeric tokens instead of rejecting the entire document.
-        const bool positive_out_of_int64 = digits.front() != '-' &&
-            (digits.size() > 19 || (digits.size() == 19 && digits > "9223372036854775807"));
-        if (positive_out_of_int64) {
+        // JSON documents can contain numbers outside int64 (a uint64 past
+        // int64, or a negative magnitude past int64 min) in fields an
+        // individual helper does not consume. Keep those exact numeric tokens
+        // instead of rejecting the entire document; a typed consumer judges
+        // the text, as encoding/json does for an int field.
+        bool out_of_int64 = false;
+        if (digits.front() == '-') {
+            const std::string_view magnitude = std::string_view(digits).substr(1);
+            out_of_int64 = magnitude.size() > 19 ||
+                           (magnitude.size() == 19 && magnitude > "9223372036854775808");
+        } else {
+            out_of_int64 = digits.size() > 19 || (digits.size() == 19 && digits > "9223372036854775807");
+        }
+        if (out_of_int64) {
             out = Value::number(digits);
             return true;
         }

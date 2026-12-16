@@ -9,11 +9,13 @@
 #include "core/folder_repo.hpp"
 #include "core/folder_rechain.hpp"
 #include "core/folder_shadow.hpp"
+#include "core/git_source.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/overlay_base.hpp"
 #include "core/project.hpp"
+#include "core/reaper.hpp"
 #include "core/snapclient.hpp"
 
 #include <fcntl.h>
@@ -39,6 +41,10 @@
 
 #include "sys/stdfs.hpp"
 
+namespace ws {
+std::string go_errno_text(int error);
+}
+
 namespace {
 
 // Go's Main signal.NotifyContext for a folder command: the handler records
@@ -58,6 +64,11 @@ void folder_cancel_handler(int signal) {
 } // namespace
 
 namespace ws {
+
+/// path_util.cpp: Go's syscall errno text (os.PathError's suffix). Declared
+/// here rather than including path_util.hpp, whose join_path would join this
+/// file's own join_path in overload resolution at every call site.
+std::string go_errno_text(int error);
 
 struct FolderCancelContext::Impl {
     int read_fd = -1;
@@ -559,12 +570,16 @@ std::expected<FolderLock, IoError> lock_folder_job(const Layout &layout, std::st
 }
 
 std::string folder_lost_reason(const FolderRecord &record) {
-    if (!exists_stat(join_path(record.store, "upper"))) {
-        return "its upper " + join_path(record.store, "upper") + " is gone";
+    const std::string upper = join_path(record.store, "upper");
+    struct stat st {};
+    if (::stat(upper.c_str(), &st) != 0) {
+        const int err = errno;
+        return "its upper " + upper + " is gone (stat " + upper + ": " + go_errno_text(err) + ")";
     }
     for (const std::string &lower : record.lowers) {
-        if (!exists_stat(lower)) {
-            return "its lower " + lower + " is gone";
+        if (::stat(lower.c_str(), &st) != 0) {
+            const int err = errno;
+            return "its lower " + lower + " is gone (stat " + lower + ": " + go_errno_text(err) + ")";
         }
     }
     return {};
@@ -600,6 +615,7 @@ std::string trim_go_space(std::string_view text) {
 struct CtlRun {
     int exit_code = -1;
     std::string out;
+    std::string stdout_text;
 };
 
 // Go's hostCtl: systemd-run --user --wait --pipe --quiet --collect in a
@@ -658,6 +674,9 @@ std::expected<CtlRun, IoError> run_host_ctl(const Layout &layout, std::string_vi
             const ssize_t got = ::read(fds[which[i]]->as_raw_fd(), buf, sizeof buf);
             if (got > 0) {
                 result.out.append(buf, static_cast<std::size_t>(got));
+                if (which[i] == 0) {
+                    result.stdout_text.append(buf, static_cast<std::size_t>(got));
+                }
             } else if (got == 0 || errno != EINTR) {
                 fds[which[i]]->reset();
             }
@@ -971,7 +990,7 @@ std::vector<std::string> user_manager_env() {
 // pending operation before the unit starts (folder-job reads it), the job lock
 // is probed with the caller's wait and then held by the job process.
 std::expected<std::string, IoError> run_folder_job(LifecycleWorld &world, const FolderRecord &source,
-                                                   const FolderPending &pending) {
+                                                   const FolderPending &pending, std::string *report_out = nullptr) {
     if (world.cancel != nullptr && world.cancel->signal() != 0) {
         // Stopped before the job started (a rollback or recovery step after
         // a cancelled job): no new job; the journal stays for the next round.
@@ -1077,14 +1096,85 @@ std::expected<std::string, IoError> run_folder_job(LifecycleWorld &world, const 
                                             ") failed: " + go_wait_status_text(ran.status) + ": " +
                                             trim_go_space(ran.err)));
     }
+    if (report_out != nullptr) {
+        if (auto parsed = json::parse(ran.out); !parsed) {
+            return std::unexpected(fail(EINVAL, "folder " + source.id + ": the " + pending.op +
+                                                   " job printed no report: " + parsed.error() + ": " +
+                                                   json::Value::string(ran.out).dump()));
+        }
+        *report_out = ran.out;
+    }
     return ran.out;
+}
+
+// Go's folderUnitStateOf: hostCtl(... is-active UNIT).Output(), trimmed.
+std::string folder_unit_state_of(const Layout &layout, std::string_view id, const std::string &unit) {
+    auto ran = run_host_ctl(layout, id, {"/usr/bin/systemctl", "--user", "is-active", unit});
+    if (!ran) {
+        return {};
+    }
+    return trim_go_space(ran->stdout_text);
+}
+
+// Go's startFolderMount: start the folder's tree and repository units through
+// hostCtl when the unit is not active.
+std::expected<void, IoError> start_folder_mount_units(LifecycleWorld &world, const FolderRecord &record) {
+    std::string self = world.self_path;
+    if (self.empty()) {
+        std::error_code ec;
+        self = std::filesystem::canonical("/proc/self/exe", ec).string();
+        if (ec) {
+            return std::unexpected(fail(ec.value(), "folder " + record.id + ": start mount units: executable path: " +
+                                                         ec.message()));
+        }
+    }
+    struct MountUnit {
+        std::string unit;
+        std::string mountpoint;
+        std::string what;
+    };
+    const std::string service = control_service_name(world.layout);
+    std::vector<MountUnit> units;
+    if (record.git && !record.git->repo.empty()) {
+        units.push_back(MountUnit{service + "-folder-git@" + record.id + ".service", record.git->repo_mount,
+                                  "repository"});
+    }
+    units.push_back(MountUnit{service + "-folder@" + record.id + ".service", record.mount, "tree"});
+    for (const MountUnit &u : units) {
+        if (folder_unit_state_of(world.layout, record.id, u.unit) == "active") {
+            continue;
+        }
+        std::vector<std::string> args = {
+            "/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + u.unit,
+            "-p", "Description=overlayfs-pipeline folder " + record.id + " (" + record.project + ") " + u.what,
+            "-p", "Type=forking", "-p", "Restart=on-failure", "-p", "RestartSec=1",
+            "-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z " + u.mountpoint,
+            self, "folder-mount", "-config", world.config_path, "-id", record.id};
+        if (u.what == "repository") {
+            args.push_back("-git");
+        }
+        auto ran = run_host_ctl(world.layout, record.id, args);
+        if (!ran) {
+            return std::unexpected(ran.error());
+        }
+        if (ran->exit_code != 0) {
+            const std::string status_text = ran->exit_code < 0
+                                                ? "signal: " + std::string(::strsignal(-ran->exit_code))
+                                                : "exit status " + std::to_string(ran->exit_code);
+            return std::unexpected(fail(EIO, "folder " + record.id + ": start unit " + u.unit + ": " + status_text +
+                                                  ": " + trim_go_space(ran->out)));
+        }
+    }
+    return {};
 }
 
 std::expected<void, IoError> remove_via_folder_job(LifecycleWorld &world, const FolderRecord &record) {
     FolderPending pending;
     pending.op = "remove";
-    auto ran = run_folder_job(world, record, pending);
-    if (!ran) return std::unexpected(ran.error());
+    auto job = run_folder_job(world, record, pending);
+    if (!job) {
+        return std::unexpected(job.error());
+    }
     return {};
 }
 
@@ -1223,6 +1313,200 @@ std::expected<std::vector<std::string>, IoError> folder_chain_lowers(LifecycleWo
         return std::unexpected(lowers.error());
     }
     return *lowers;
+}
+
+// folderUndeleteCommand (folder_agent.go:545-580): stop the folder's tree
+// unit, run the undelete job, clear pending, save, start the mount units
+// again, and return the job's JSON report.
+std::expected<std::string, IoError> folder_undelete_command(LifecycleWorld &world, int uid, const std::string &id,
+                                                             const std::vector<std::string> &paths) {
+    auto held = lock_folder(world.layout, id, world.lock_timeout);
+    if (!held) {
+        return std::unexpected(held.error());
+    }
+    auto record = load_folder(world.layout, id);
+    if (!record) {
+        return std::unexpected(record.error());
+    }
+    if (uid != static_cast<int>(::geteuid()) && uid != static_cast<int>(record->owner_uid)) {
+        IoError refused = fail(EPERM, "folder " + id + " belongs to uid " + std::to_string(record->owner_uid) +
+                                          ", not to the caller (uid " + std::to_string(uid) + ")");
+        refused.classification = IoError::Classification::Usage;
+        return std::unexpected(refused);
+    }
+    const std::string unit = control_service_name(world.layout) + "-folder@" + id + ".service";
+    auto stopped = run_host_ctl(world.layout, id, {"/usr/bin/systemctl", "--user", "stop", unit});
+    if (!stopped) {
+        return std::unexpected(stopped.error());
+    }
+    if (stopped->exit_code != 0 && stopped->out.find("not loaded") == std::string::npos) {
+        return std::unexpected(fail(EIO, "folder " + id + ": stop unit " + unit + ": " +
+                                             go_exit_code_text(stopped->exit_code) + ": " +
+                                             trim_go_space(stopped->out)));
+    }
+    FolderPending pending;
+    pending.op = "undelete";
+    pending.paths = paths;
+    std::string report_text;
+    auto job = run_folder_job(world, *record, pending, &report_text);
+    record->pending.reset();
+    if (auto saved = save_folder(world.layout, *record); !saved) {
+        return std::unexpected(saved.error());
+    }
+    auto mounted = start_folder_mount_units(world, *record);
+    if (!mounted) {
+        if (!job) {
+            IoError joined = fail(job.error().errno_value,
+                                  job.error().to_string() + "\n" + mounted.error().to_string());
+            joined.classification = job.error().classification;
+            return std::unexpected(joined);
+        }
+        return std::unexpected(mounted.error());
+    }
+    if (!job) {
+        return std::unexpected(job.error());
+    }
+    return report_text;
+}
+
+std::expected<std::string, IoError> take_folder_shadow(LifecycleWorld &world, FolderRecord &record) {
+    if (!record.git || record.git->repo.empty()) {
+        return std::unexpected(fail(EINVAL, "folder " + record.id +
+                                               " has no repository of its own (created before S3, or a kind without one); no shadow"));
+    }
+    std::vector<std::string> published_argv;
+    if (!record.git->canonical.empty()) {
+        published_argv.push_back("-C");
+        published_argv.push_back(record.git->canonical);
+    }
+    published_argv.insert(published_argv.end(), {"rev-parse", "--verify", "-q", std::string(kPublishedRef) + "^{commit}"});
+    std::string published;
+    if (auto out = capture_git(published_argv); out) {
+        published = *out;
+    }
+    const std::int64_t stamp = folder_stamp(record);
+    if (auto sanitized = sanitize_folder_repo(record.git->repo, record.git->empty_hooks); !sanitized) {
+        return std::unexpected(sanitized.error());
+    }
+    FolderPending pending;
+    pending.op = "shadow";
+    pending.base = published;
+    auto job = run_folder_job(world, record, pending);
+    record.pending.reset();
+    if (!job) {
+        (void)save_folder(world.layout, record);
+        return std::unexpected(job.error());
+    }
+    const std::string &report_text = *job;
+    auto parsed = json::parse(report_text);
+    if (!parsed || !parsed->is_object()) {
+        (void)save_folder(world.layout, record);
+        std::string why = "json: not an object";
+        if (!parsed) {
+            why = parsed.error();
+        }
+        return std::unexpected(fail(EIO, "folder " + record.id + ": the shadow job printed no report: " + why +
+                                               ": \"" + report_text + "\""));
+    }
+    const json::Value &report = *parsed;
+    const auto field_string = [&](std::string_view key) -> std::string {
+        const json::Value *v = report.field(key);
+        return v != nullptr && v->kind() == json::Value::Kind::String ? v->str() : std::string();
+    };
+    const auto field_bool = [&](std::string_view key) -> bool {
+        const json::Value *v = report.field(key);
+        return v != nullptr && v->kind() == json::Value::Kind::Bool && v->boolean();
+    };
+    const auto number_text_u64 = [](const json::Value &value) -> std::uint64_t {
+        if (value.kind() != json::Value::Kind::Int) {
+            return 0;
+        }
+        try {
+            return std::stoull(value.number_text());
+        } catch (...) {
+            return 0;
+        }
+    };
+    const auto field_u64 = [&](std::string_view key) -> std::uint64_t {
+        const json::Value *v = report.field(key);
+        return v == nullptr ? 0 : number_text_u64(*v);
+    };
+    const auto field_strings = [&](std::string_view key) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        const json::Value *v = report.field(key);
+        if (v == nullptr || !v->is_array()) {
+            return out;
+        }
+        for (const json::Value &item : v->array()) {
+            if (item.kind() == json::Value::Kind::String) {
+                out.push_back(item.str());
+            }
+        }
+        return out;
+    };
+    if (const json::Value *ref = report.field("refused"); ref != nullptr && ref->is_object()) {
+        const json::Value *bytes_field = ref->field("bytes");
+        const std::uint64_t bytes = bytes_field == nullptr ? 0 : number_text_u64(*bytes_field);
+        const std::uint64_t cap = static_cast<std::uint64_t>(std::max<std::int64_t>(record.max_upper_bytes, 1));
+        record.git->shadow_refused = FolderShadowRefused{
+            utc_now(), static_cast<std::int64_t>(bytes), static_cast<std::int64_t>(cap),
+            "the shadow repository " + shadow_repo(record) + " would hold " + std::to_string(bytes) +
+                " bytes, above its cap of " + std::to_string(cap) + " (the folder's max_upper_bytes)"};
+        if (auto saved = save_folder(world.layout, record); !saved) {
+            return std::unexpected(saved.error());
+        }
+        folder_error_record(world, "folder shadow refused: over the shadow cap; the folder is not reapable",
+                            {{"folder", record.id},
+                             {"project", record.project},
+                             {"owner_uid", std::to_string(record.owner_uid)},
+                             {"bytes", std::to_string(bytes)},
+                             {"cap", std::to_string(cap)},
+                             {"repo", shadow_repo(record)}});
+        return std::unexpected(fail(EIO, "folder " + record.id + ": shadow refused: " +
+                                               record.git->shadow_refused->reason +
+                                               "; the folder is not reapable until a shadow fits"));
+    }
+    record.git->shadow_refused.reset();
+    if (const std::string why = field_string("waiting"); !why.empty()) {
+        if (!record.git->waiting || record.git->waiting->reason != why) {
+            folder_warn_record(world, "folder shadow waits for the folder's next request: objects the client has not delivered",
+                               {{"folder", record.id},
+                                {"project", record.project},
+                                {"owner_uid", std::to_string(record.owner_uid)},
+                                {"reason", why}});
+        }
+        record.git->waiting = FolderWaiting{utc_now(), why, stamp, ""};
+        if (auto saved = save_folder(world.layout, record); !saved) {
+            return std::unexpected(saved.error());
+        }
+        return report_text;
+    }
+    record.git->waiting.reset();
+    FolderShadow shadow;
+    shadow.commit = field_string("commit");
+    shadow.taken = field_string("taken");
+    shadow.checked = utc_now();
+    shadow.stamp = stamp;
+    shadow.clean = field_bool("clean");
+    shadow.ignored_work = field_strings("ignored_work");
+    shadow.git_work = field_strings("git_work");
+    shadow.gitstate = field_string("gitstate");
+    shadow.bytes = static_cast<std::int64_t>(field_u64("shadow_bytes"));
+    record.git->shadow = std::move(shadow);
+    if (auto saved = save_folder(world.layout, record); !saved) {
+        return std::unexpected(saved.error());
+    }
+    if (!field_bool("unchanged")) {
+        folder_info_record(world, "folder shadow taken",
+                           {{"folder", record.id},
+                            {"project", record.project},
+                            {"commit", record.git->shadow->commit},
+                            {"ref", std::string(kShadowRefPrefix) + record.id},
+                            {"repo", shadow_repo(record)},
+                            {"clean", record.git->shadow->clean ? "true" : "false"},
+                            {"ignored_work", std::to_string(record.git->shadow->ignored_work.size())}});
+    }
+    return report_text;
 }
 
 std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
@@ -1382,6 +1666,39 @@ void folder_warn_record(LifecycleWorld &world, std::string_view message,
         }
         world.audit->record(Level::Warn, message, std::move(record));
     }
+}
+
+void folder_error_record(LifecycleWorld &world, std::string_view message,
+                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+    if (world.error_log) {
+        world.error_log(message, attrs);
+        return;
+    }
+    if (world.audit) {
+        std::vector<Attr> record;
+        record.reserve(attrs.size());
+        for (const auto &[key, value] : attrs) {
+            record.push_back(Attr::str(key, value));
+        }
+        world.audit->record(Level::Error, message, std::move(record));
+    }
+}
+
+void folder_record_attrs(LifecycleWorld &world, Level level, std::string_view message, std::vector<Attr> attrs) {
+    if (world.record_log) {
+        world.record_log(level, message, attrs);
+        return;
+    }
+    if (world.audit) {
+        world.audit->record(level, message, std::move(attrs));
+    }
+}
+
+void folder_lost_record(LifecycleWorld &world, const FolderRecord &record, std::string_view why) {
+    folder_record_attrs(world, Level::Error, "folder lost with the store: no usable shadow, not recreated",
+                        {Attr::str("folder", record.id), Attr::str("project", record.project),
+                         Attr::integer("owner_uid", record.owner_uid), Attr::str("store", std::string(why)),
+                         Attr::str("reason", record.lost ? record.lost->reason : std::string())});
 }
 
 std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id) {
@@ -1922,6 +2239,7 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
         return std::unexpected(stopped.error());
     }
     const bool has_repo = record->git && !record->git->repo.empty();
+    std::string shadow;
     if (!record->lost && has_repo && folder_lost_reason(*record).empty()) {
         if (!world.take_shadow) {
             auto remounted = start_folder_mount(world.fuse_bin, mount_request_of(*record));
@@ -1942,10 +2260,18 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
             }
             return std::unexpected(fail(took.error().errno_value, text));
         }
+        if (record->git && record->git->shadow) {
+            shadow = record->git->shadow->commit;
+        }
     }
     if (auto removed = finish_remove(world, *record); !removed) {
         return std::unexpected(removed.error());
     }
+    folder_info_record(world, "folder released",
+                       {{"folder", std::string(id)},
+                        {"project", record->project},
+                        {"owner_uid", std::to_string(record->owner_uid)},
+                        {"shadow", shadow}});
     return "released " + std::string(id) + "\n";
 }
 

@@ -418,19 +418,25 @@ std::expected<void, IoError> list_trash_tree(int fd, std::string_view prefix, co
     if (listed < 0) return std::unexpected(io_errno(errno));
     auto stream = ovl::sys::DirStream::from_fd(ovl::sys::UniqueFd(listed));
     if (!stream) return std::unexpected(io_errno(stream.error().err));
+    std::vector<std::string> names;
     for (;;) {
         auto entry = stream->next_entry();
         if (!entry) break;
         if (entry->name == "." || entry->name == "..") continue;
+        names.push_back(entry->name);
+    }
+    // filepath.WalkDir visits each directory's entries sorted by name.
+    std::sort(names.begin(), names.end());
+    for (const std::string &name : names) {
         struct stat st {};
-        if (fstatat_nofollow(fd, entry->name.c_str(), &st) != 0) return std::unexpected(io_errno(errno));
-        const std::string rel = prefix.empty() ? entry->name : std::string(prefix) + "/" + entry->name;
+        if (fstatat_nofollow(fd, name.c_str(), &st) != 0) return std::unexpected(io_errno(errno));
+        const std::string rel = prefix.empty() ? name : std::string(prefix) + "/" + name;
         if (!is_kind(st, S_IFDIR)) {
             out.push_back({stamp, rel});
             continue;
         }
-        const int child = ::openat(fd, entry->name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (child < 0) return std::unexpected(refuse_at(fd, entry->name, "", {}, errno));
+        const int child = ::openat(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) return std::unexpected(refuse_at(fd, name, "", {}, errno));
         Fd child_fd(child);
         auto nested = list_trash_tree(child_fd.fd, rel, stamp, out);
         if (!nested) return nested;

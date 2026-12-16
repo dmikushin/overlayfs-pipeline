@@ -8,11 +8,15 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <map>
 #include <string>
 #include <thread>
 #include <utility>
 
 #include "core/folder_lifecycle.hpp"
+#include "core/folder_repo.hpp"
+#include "core/folder_shadow.hpp"
 #include "core/journal.hpp"
 #include "core/path_util.hpp"
 #include "core/space_sample.hpp"
@@ -119,6 +123,84 @@ void SpaceLoopRunner::stop() {
     started_ = false;
 }
 
+void SpaceLoopRunner::sync_folders() {
+    struct ShadowBooking {
+        std::string project;
+        uint64_t cap = 0;
+        uint64_t bytes = 0;
+        uint64_t dev = 0;
+    };
+    std::map<std::string, uint64_t> charged;
+    std::map<std::string, ShadowBooking> shadows;
+    Layout layout;
+    layout.root = inputs_.root;
+    layout.state = inputs_.folder_state_dir.substr(0, inputs_.folder_state_dir.rfind('/'));
+    for (const std::string &file : folder_record_files(inputs_.folder_state_dir)) {
+        const std::string base = file.substr(file.rfind('/') + 1);
+        auto record = load_folder(layout, base.substr(0, base.size() - 5));
+        if (!record) continue;
+        const std::string id = record->id;
+        charged[id] = dir_bytes(folder_upper(*record));
+        if (record->git && !record->git->repo.empty()) {
+            const std::string repo = shadow_repo(*record);
+            const std::string private_dir = std::filesystem::path(record->git->repo).parent_path().parent_path().string();
+            shadows.emplace(id, ShadowBooking{record->project,
+                std::max<uint64_t>(record->max_upper_bytes < 0 ? 0 : static_cast<uint64_t>(record->max_upper_bytes), 1),
+                dir_bytes(repo), sampler_.stat_device(private_dir).value_or(0)});
+        }
+    }
+    std::string view_bytes;
+    {
+        std::lock_guard lock(mu_);
+        std::map<std::string, bool> booked;
+        for (auto it = state_.ledger.live.begin(); it != state_.ledger.live.end();) {
+            if (it->kind != "folder" || !it->created) {
+                ++it;
+                continue;
+            }
+            const auto charge = charged.find(it->key);
+            if (charge == charged.end()) {
+                it = state_.ledger.live.erase(it);
+                continue;
+            }
+            if (it->shadow) {
+                booked[it->key] = true;
+                if (const auto shadow = shadows.find(it->key); shadow != shadows.end()) {
+                    it->upper = shadow->second.bytes;
+                    it->reserve = shadow->second.cap;
+                }
+            } else {
+                it->upper = charge->second;
+            }
+            ++it;
+        }
+        uint64_t next_id = 0;
+        for (const SpaceJob &job : state_.ledger.live) next_id = std::max(next_id, job.id);
+        for (const auto &[id, shadow] : shadows) {
+            if (!charged.contains(id) || booked.contains(id)) continue;
+            state_.ledger.live.push_back(SpaceJob{++next_id, "folder", shadow.project, id, shadow.cap,
+                                                  "folder shadow cap", shadow.dev, true, shadow.bytes, true});
+        }
+        // Go's syncFolders ends with l.cond.Broadcast() under l.mu and then
+        // l.publish() outside it: waiters wake to the new bookings and the
+        // status view carries them at once instead of at the next 5 s sample.
+        wake_.notify_all();
+        view_bytes = space_view_bytes(state_.ledger, state_.ledger.sample.at, state_.delegation,
+                                      state_.running, state_.episodes);
+    }
+    if (!state_path_.empty()) {
+        if (auto wrote = atomic_write(state_path_, view_bytes); !wrote) {
+            // Go's publish logs its write failure and the loop goes on.
+            std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+        }
+    }
+}
+
+std::size_t SpaceLoopRunner::live_jobs() const {
+    std::lock_guard lock(mu_);
+    return state_.ledger.live.size();
+}
+
 void SpaceLoopRunner::run() {
     // time.Ticker maintains its cadence independently of the iteration.
     std::unique_lock lock(mu_);
@@ -133,12 +215,26 @@ void SpaceLoopRunner::run() {
             next += kSpaceSampleInterval;
         }
         buffered_tick = false;
+        // Go's loop: s := l.measure() outside l.mu, observe(s) under it,
+        // publish() builds the view under l.mu and writes the file outside it
+        // (spaceloop.go ~714-717, ~617-637). A slow statfs must not hold mu_
+        // against sync_folders() or live_jobs().
         lock.unlock();
-        // The sample is the loop's own reads of the host: not a member's.
-        auto once = space_loop_once(state_, inputs_, sampler_, state_path_);
-        if (!once) {
-            // publish logs its write failure and the daemon goes on (Go).
-            std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+        const SpaceSample sample =
+            take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
+        lock.lock();
+        SpaceLedgerState &ledger = state_.ledger;
+        ledger.sample = sample;
+        (void)ledger.short_now(sample);
+        wake_.notify_all();
+        const std::string view = space_view_bytes(ledger, ledger.sample.at, state_.delegation, state_.running,
+                                                  state_.episodes);
+        lock.unlock();
+        if (!state_path_.empty()) {
+            if (auto wrote = atomic_write(state_path_, view); !wrote) {
+                // publish logs its write failure and the daemon goes on (Go).
+                std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+            }
         }
         lock.lock();
         const auto now = std::chrono::steady_clock::now();
