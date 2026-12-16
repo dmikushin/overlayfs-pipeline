@@ -104,7 +104,7 @@ Result request(const std::vector<std::string> &args, const std::string &config, 
         ::setenv("PATH", "/usr/bin:/bin", 1);
         ::setenv("BUILD_SNAPSHOTTER_REQUEST", kRequest, 1);
         ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
-        std::vector<char *> argv{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("remove")};
+        std::vector<char *> argv{const_cast<char *>(WS_CONTROL), const_cast<char *>("remove")};
         for (const std::string &arg : args) {
             argv.push_back(const_cast<char *>(arg.c_str()));
         }

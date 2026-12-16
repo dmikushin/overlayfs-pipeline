@@ -188,7 +188,6 @@ ChildRun request_child(const Fixture &f, const std::string &id, const std::vecto
         ::unsetenv("BUILD_SNAPSHOTTER_REQUEST_NESTED");
         std::vector<char *> args;
         args.push_back(const_cast<char *>(WS_CONTROL));
-        args.push_back(const_cast<char *>("--request"));
         for (const std::string &a : argv) {
             args.push_back(const_cast<char *>(a.c_str()));
         }
