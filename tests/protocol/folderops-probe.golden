@@ -1,0 +1,217 @@
+[lease-json-renewed]
+exit=0
+stdout='{"id":"leased","lease":{"at":"<time>","idle_seconds":300,"label":"","live":true,"pid":<n>,"renewed":"<time>","start":<n>,"uid":<n>}}\n'
+stderr='time=<t> level=INFO msg="folder leased" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased holder_pid=<n> holder_uid=<n> label=""\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder leased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","holder_pid":<n>,"holder_uid":<n>,"label":""}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "overlay",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "lease": {
+  "pid":<n>,
+  "start":<n>,
+  "uid":<n>,
+  "at": "<time>",
+  "renewed":<ns>
+ },
+ "git": null
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[lease-prev-dead]
+exit=0
+stdout='leased leased by pid <n> (uid <n>, label "", leased <time>)\n'
+stderr='time=<t> level=INFO msg="folder lease: previous lease is free" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased holder_pid=<n> reason="holder pid <n> no longer exists"\ntime=<t> level=INFO msg="folder leased" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased holder_pid=<n> holder_uid=<n> label=""\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder lease: previous lease is free","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","holder_pid":<n>,"reason":"holder pid <n> no longer exists"}\n{"time":"<t>","level":"INFO","msg":"folder leased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","holder_pid":<n>,"holder_uid":<n>,"label":""}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "overlay",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "lease": {
+  "pid":<n>,
+  "start":<n>,
+  "uid":<n>,
+  "at": "<time>",
+  "renewed":<ns>
+ },
+ "git": null
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[hostprocs-empty]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder lease leased refused: holder pid <n> does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder lease leased refused: holder pid <n> does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder lease leased refused: holder pid <n> does not exist","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[idle-0-never-expires]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder lease leased refused: it is leased by pid <n> (uid <n>, label \\"h\\", leased <time>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder lease leased refused: it is leased by pid <n> (uid <n>, label \\"h\\", leased <time>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder lease leased refused: it is leased by pid <n> (uid <n>, label \\"h\\", leased <time>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>, "lease": {"pid":<n>, "start":<n>, "uid":<n>, "label": "h", "at": "<time>", "renewed": 1}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[lock-busy-lease]
+exit=75
+stdout=''
+stderr='time=<t> level=ERROR msg="lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=ERROR msg="lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 1s; held by pid <n>" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\n'
+audit='{"time":"<t>","level":"ERROR","msg":"lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 1s; held by pid <n>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[op-absent]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]" component=workspaced exit=2\n'
+audit=''
+disk:
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[unlease-dead-holder-peer]
+exit=0
+stdout='unleased leased\n'
+stderr='time=<t> level=INFO msg="folder unleased" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased holder_pid=<n> by_pid=<n>\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder unleased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","holder_pid":<n>,"by_pid":<n>}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "overlay",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "git": null
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[lease-pid-zero]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder lease leased needs -pid" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder lease leased needs -pid" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder lease leased needs -pid","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[create-no-project]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="project name \\"\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and \'-\', at most 64 characters)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="project name \\"\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and \'-\', at most 64 characters)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"project name \\"\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and \'-\', at most 64 characters)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1

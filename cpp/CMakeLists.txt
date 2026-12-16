@@ -407,6 +407,14 @@ add_test(NAME FolderOps.Golden
         --expected "${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol/folderops.golden")
 set_tests_properties(FolderOps.Golden PROPERTIES
     ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+add_test(NAME FolderOps.ProbeGolden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_folderops_probe_go.py"
+        --binary "$<TARGET_FILE:wscore_control>"
+        --out "${WS_TEST_TMPDIR}/folderops-probe"
+        --golden "${WS_TEST_TMPDIR}/folderops-probe.golden"
+        --expected "${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol/folderops-probe.golden")
+set_tests_properties(FolderOps.ProbeGolden PROPERTIES
+    ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 add_test(NAME WorkspaceCache.Golden
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/record.py"
         --verify "$<TARGET_FILE:wscore_client>"
