@@ -15,6 +15,9 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,6 +47,7 @@
 #include "core/audit.hpp"
 #include "core/archive_snapshot.hpp"
 #include "core/archive_transient.hpp"
+#include "core/control_client.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
@@ -1292,6 +1296,8 @@ int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
+int fail_with(const std::string &message);
+
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
     if (flags.help) {
@@ -1934,32 +1940,68 @@ std::string g_request_id;
 std::string g_invocation;
 std::string g_op;
 EngineConfig *g_log_cfg = nullptr;
+std::unique_ptr<AuditSession> g_audit_session;
 
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
-void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
+void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+              std::string_view level = "INFO") {
     const int pid = sysx::get_pid();
     std::vector<std::pair<std::string, std::string>> fields = {
         {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
         {"invocation", g_invocation}, {"pid", std::to_string(pid)},
     };
     fields.insert(fields.end(), attrs.begin(), attrs.end());
-    write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
-    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, level));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty() || !g_audit_session) return;
+    // As Go's logger: the record goes through the request's audit session, the
+    // only writer of the audit log (auditbound.go).
+    const Level audit_level = level == "WARN" ? Level::Warn : level == "ERROR" ? Level::Error : Level::Info;
     std::vector<Attr> audit_attrs;
     audit_attrs.reserve(attrs.size());
     for (const auto &[key, value] : attrs) audit_attrs.push_back(Attr::str(key, value));
-    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
-    const std::string line = audit_json_record(identity, Level::Info, message, audit_attrs);
-    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                 std::chrono::milliseconds{5000});
-    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+    g_audit_session->record(audit_level, message, audit_attrs);
+    // Flushed before returning, so no session thread is mid-append when the
+    // caller forks (the mount worker); the order stays the queue's order.
+    g_audit_session->flush();
 }
 
 void log_info(std::string_view message, std::string_view snapshot) {
     log_info(message, {{"snapshot", std::string(snapshot)}});
+}
+
+void log_info_number(std::string_view message, std::string_view key, int64_t value) {
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO, slog_text_line(message,
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, {std::string(key), std::to_string(value)}},
+                                           "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    if (g_audit_session) {
+        g_audit_session->record(Level::Info, message, {Attr::integer(std::string(key), value)});
+        g_audit_session->flush();
+    }
+}
+
+void log_info_compacted(std::string_view parent, int layers, std::string_view checkpoint, uint64_t bytes_bound) {
+    const int pid = sysx::get_pid();
+    const std::vector<std::pair<std::string, std::string>> attrs = {
+        {"parent", std::string(parent)}, {"layers", std::to_string(layers)},
+        {"checkpoint", std::string(checkpoint)}, {"bytes_bound", std::to_string(bytes_bound)},
+    };
+    write_fd(STDERR_FILENO, slog_text_line("compacted",
+                                           {{"component", std::string(kProgramName)}, {"op", g_op},
+                                            {"request", g_request_id}, {"invocation", g_invocation},
+                                            {"pid", std::to_string(pid)}, attrs[0], attrs[1], attrs[2], attrs[3]}, "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    if (g_audit_session) {
+        g_audit_session->record(Level::Info, "compacted",
+                                {Attr::str("parent", attrs[0].second), Attr::integer("layers", layers),
+                                 Attr::str("checkpoint", attrs[2].second), Attr::uinteger("bytes_bound", bytes_bound)});
+        g_audit_session->flush();
+    }
 }
 
 void log_cancelled(int exit_code) {
@@ -1970,6 +2012,12 @@ void log_cancelled(int exit_code) {
                                             {"pid", std::to_string(pid)}, {"after", g_last_error},
                                             {"exit", std::to_string(exit_code)}},
                                            "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    if (g_audit_session) {
+        g_audit_session->record(Level::Info, "cancelled",
+                                {Attr::str("after", g_last_error), Attr::integer("exit", exit_code)});
+        g_audit_session->flush();
+    }
 }
 
 void log_error(int exit_code) {
@@ -1982,16 +2030,10 @@ void log_error(int exit_code) {
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
-    const std::string line = audit_json_record(identity, Level::Error, g_last_error,
-                                               {Attr::integer("exit", exit_code)});
-    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                 std::chrono::milliseconds{5000});
-    if (!fd) {
-        return;
+    if (g_audit_session) {
+        g_audit_session->record(Level::Error, g_last_error, {Attr::integer("exit", exit_code)});
+        g_audit_session->flush();
     }
-    (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
 }
 
 
@@ -3287,6 +3329,17 @@ std::string flag_usage(std::string_view command) {
     if (command == "ps") {
         return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    if (command == "pause") {
+        return "Usage of pause:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -reason string\n    \twhy builds are paused (required)\n";
+    }
+    if (command == "generation" || command == "project") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "resume" || command == "check-state") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     if (command == "archive") {
         return "Usage of archive:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -o string\n    \tabsolute path of the tar file to create\n";
@@ -3296,6 +3349,16 @@ std::string flag_usage(std::string_view command) {
                "  -expect string\n    \tcurrent head required by -head (empty: no head)\n"
                "  -head\n    \tpublish the restored snapshot as head (compare-and-swap)\n"
                "  -i string\n    \tabsolute path of a tar file written by archive\n";
+    }
+    if (command == "run") {
+        return "Usage of run:\n  -commit string\n    \tcommit a named snapshot without updating head\n"
+               "  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -generation string\n    \tcommitted parent; defaults to current head\n"
+               "  -protect value\n    \troot kept by automatic maintenance (repeatable)\n";
+    }
+    if (command == "restore-runtime") {
+        return "Usage of restore-runtime:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
     }
     return {};
 }
@@ -3404,15 +3467,9 @@ void logger_warn(std::string_view message, const std::vector<std::pair<std::stri
     for (const auto &item : attrs) {
         record_attrs.push_back(Attr::str(item.first, item.second));
     }
-    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, sysx::get_pid(), true};
-    const std::string line = audit_json_record(identity, Level::Warn, message, record_attrs);
-    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                 std::chrono::milliseconds{5000});
-    if (!fd) {
-        return;
+    if (g_audit_session) {
+        g_audit_session->record(Level::Warn, message, std::move(record_attrs));
     }
-    (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
 }
 
 
@@ -3581,16 +3638,12 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
-// The operator's `sweep` as a request child runs it (control_sweep.hpp): the
-// command line with the daemon's `-config FILE` already in it, its names and
-// result line on stdout, its refusal record on stderr, and its exit code.
-//
-// The id line is this file's, written once above (Go's setupLogging as the
-// child opens its logger), so the one control_sweep_run would write first is
-// dropped here: the same child, one line. It is Go's line for the request,
-// `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
-// stderr_text starts with when the request names an id and is not quiet.
 std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store);
+std::string admission_space_account(const EngineConfig &cfg, SnapshotStore &store, const ArchiveHeadroom &headroom);
+bool maintenance_interval_elapsed(const EngineConfig &cfg);
+bool wait_maintenance(const EngineConfig &cfg, std::chrono::system_clock::time_point asked,
+                      std::chrono::milliseconds bound);
+std::string go_duration(std::chrono::milliseconds duration);
 int archive_restore_error(const IoError &error);
 
 std::string run_isolation_json_impl(const EngineConfig &cfg) {
@@ -3709,6 +3762,23 @@ void restore_workdirs(const std::vector<SnapMount> &mounts) {
 }
 
 int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    // Go's request context is cancelled by SIGTERM from the start of the
+    // request (signal.NotifyContext in Main), not only while the command runs:
+    // a TERM before the build starts cancels it ("context canceled").
+    struct sigaction run_term {};
+    struct sigaction old_term {};
+    run_term.sa_handler = run_cancel;
+    ::sigemptyset(&run_term.sa_mask);
+    run_term.sa_flags = 0;
+    g_run_cancelled = 0;
+    g_run_child = -1;
+    if (::sigaction(SIGTERM, &run_term, &old_term) != 0) {
+        return fail_with("sigaction: " + std::string(std::strerror(errno)));
+    }
+    struct RestoreTerm {
+        struct sigaction old;
+        ~RestoreTerm() { (void)::sigaction(SIGTERM, &old, nullptr); }
+    } restore_term{old_term};
     const RequestFlagSet flags = parse_flags(args, {"config", "commit", "generation", "protect"}, {});
     if (flags.help) {
         write_fd(STDERR_FILENO, flag_usage("run"));
@@ -3793,21 +3863,50 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     auto due = count_admission(cfg.state, cfg.maintenance_every, std::chrono::seconds(cfg.lock_timeout_seconds));
     if (!due) return fail_with(due.error().text);
     auto headroom = archive_headroom(cfg, *store);
-    if (!headroom) return archive_restore_error(headroom.error());
     const ArchiveAdmissionConfig admission{cfg.root, cfg.min_free_bytes, cfg.max_backend_bytes};
-    const std::string shortfall = archive_shortfall(*headroom, admission, 0);
-    // Go asks the daemon's maintenance loop before its final space refusal;
-    // scheduled admissions proceed without waiting, while low-space waiting is
-    // composed once maintenance.ran is ported with the serving loop.
-    if (*due || !shortfall.empty()) {
-        const std::string reason = shortfall.empty() ? "scheduled" : "low space";
-        // publication.go: admit records the request in the build request's
-        // audit context; StoreMaintenance separately records its own round.
-        log_info("automatic maintenance", {{"reason", reason}, {"where", "background"}});
-        (void)request_maintenance(cfg.state);
+    bool low = !headroom || !archive_shortfall(*headroom, admission, 0).empty();
+    std::string waited;
+    if (*due || low) {
+        const std::string reason = low ? "low space" : "scheduled";
+        if (low && !*due && !maintenance_interval_elapsed(cfg)) {
+            logger_warn("low space; sweep skipped, last sweep is more recent than maintenance_min_interval_seconds",
+                        {{"interval_s", std::to_string(cfg.maintenance_min_interval_seconds)}});
+        } else {
+            const auto asked = std::chrono::system_clock::now();
+            log_info("automatic maintenance", {{"reason", reason}, {"where", "background"}});
+            auto requested = request_maintenance(cfg.state);
+            if (!requested) {
+                logger_warn("automatic maintenance failed; admission continues on the space check",
+                            {{"error", requested.error().to_string()}});
+            } else if (low) {
+                const auto bound = std::min(std::chrono::seconds(5), std::chrono::seconds(cfg.lock_timeout_seconds));
+                log_info_number("admission waits for the background sweep (low space)", "bound_s", bound.count());
+                if (wait_maintenance(cfg, asked, std::chrono::duration_cast<std::chrono::milliseconds>(bound))) {
+                    const auto elapsed = std::chrono::system_clock::now() - asked;
+                    waited = "background sweep finished after " +
+                             go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 elapsed + std::chrono::microseconds(500)));
+                } else {
+                    waited = "background sweep not finished within " +
+                             go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(bound)) +
+                             " (admission does not wait longer)";
+                }
+                log_info("admission waited for the background sweep", {{"result", waited}});
+                headroom = archive_headroom(cfg, *store);
+            }
+        }
     }
-    if (!shortfall.empty()) {
-        g_last_error = "admission refused (space): " + shortfall;
+    if (!headroom) {
+        g_last_error = "admission refused: " + headroom.error().text;
+        return kExitTemporary;
+    }
+    if (const std::string shortfall = archive_shortfall(*headroom, admission, 0); !shortfall.empty()) {
+        g_last_error = "admission refused (space): " + shortfall + "; " +
+                       admission_space_account(cfg, *store, *headroom);
+        if (!waited.empty()) g_last_error += "; " + waited;
+        log_error(kExitTemporary);
+        g_audit_session.reset();
+        g_recorded = true;
         return kExitTemporary;
     }
     auto active = ArchiveTransient::create(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket}, *store, "build",
@@ -3827,6 +3926,9 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                               *headroom, cfg.view, resolved->parent,
                                               std::chrono::seconds(cfg.lock_timeout_seconds));
         if (!checkpoint) return fail_with(checkpoint.error().text);
+        if (checkpoint->compacted) {
+            log_info_compacted(resolved->parent, checkpoint->layers, checkpoint->name, checkpoint->bytes_bound);
+        }
         maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
                                          std::chrono::seconds(cfg.lock_timeout_seconds));
         if (!maint) return fail_with(maint.error().to_string());
@@ -3851,16 +3953,6 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                     std::pair<std::string, std::string>{"commit", commit->second}});
     WS_KILL_POINT("vfolder-prepared");
     auto forked = run_fork_mounts(*mounts);
-    struct sigaction action {};
-    struct sigaction old_term {};
-    action.sa_handler = run_cancel;
-    ::sigemptyset(&action.sa_mask);
-    action.sa_flags = 0;
-    if (::sigaction(SIGTERM, &action, &old_term) != 0) {
-        return fail_with("sigaction: " + std::string(std::strerror(errno)));
-    }
-    g_run_cancelled = 0;
-    g_run_child = -1;
     // Go selects project isolation from OVERLAY_LAND_PROJECT.  This C++ slice
     // intentionally has no pivot/fork implementation, so it must not send the
     // operator payload and weaken a project build.
@@ -3868,30 +3960,41 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return fail_with("project build isolation is not ported");
     }
     const std::string isolation_json = run_isolation_json(cfg);
-    int status = forked ? run_mount_worker(cfg.view, *forked, flags.positional, isolation_json,
-                                            active->lease_fd(), &g_run_child) : 1;
+    // Cancelled before the command started: Go's exec refuses a done context.
+    const bool cancelled_before = g_run_cancelled != 0;
+    int status = forked && !cancelled_before
+                     ? run_mount_worker(cfg.view, *forked, flags.positional, isolation_json, active->lease_fd(),
+                                        &g_run_child)
+                     : 1;
     g_run_child = -1;
-    (void)::sigaction(SIGTERM, &old_term, nullptr);
     restore_workdirs(*mounts);
     WS_KILL_POINT("vfolder-ran");
     if (!forked) return fail_with(forked.error().text);
     if (g_run_cancelled != 0) {
-        g_last_error = "build cancelled (its request was stopped): signal: killed";
-        log_info("build cancelled", {{"build", active->id()}, {"build_exit", "signal: killed"}});
+        const std::string build_exit = cancelled_before ? "context canceled" : "signal: killed";
+        g_last_error = "build cancelled (its request was stopped): " + build_exit;
+        log_info("build cancelled", {{"build", active->id()}, {"build_exit", build_exit}});
         return kExitFailure;
     }
     if (status != 0) {
-        const std::string exit = "exit status " + std::to_string(status);
+        // mount-worker has already reported a terminating command as Go's
+        // exec.ExitError. Run itself receives its normalized exit code.
+        const int code = status >= 128 ? kExitFailure : status;
+        const std::string exit = "exit status " + std::to_string(code);
         g_last_error = "build command: " + exit;
-        // publication.go uses the client logger for this line; logger_warn
-        // below writes the corresponding audit record only.
         write_fd(STDERR_FILENO, slog_text_line("build command failed",
                                                {{"component", std::string(kProgramName)}, {"op", g_op},
                                                 {"request", g_request_id}, {"invocation", g_invocation},
                                                 {"pid", std::to_string(sysx::get_pid())}, {"build", active->id()},
                                                 {"error", exit}}, "WARN"));
-        logger_warn("build command failed", {{"build", active->id()}, {"error", exit}});
-        return status;
+        if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty() && g_audit_session) {
+            g_audit_session->record(Level::Warn, "build command failed",
+                                    {Attr::str("build", active->id()), Attr::str("error", exit)});
+        }
+        log_error(code);
+        g_audit_session.reset();
+        g_recorded = true;
+        return code;
     }
     maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
                                      std::chrono::seconds(cfg.lock_timeout_seconds));
@@ -3908,6 +4011,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
+// The sweep body receives dispatch_main's parsed flags and loaded config.
 int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
     // request_main parsed pin's flags before setupLogging, as Go does.
@@ -4015,18 +4119,11 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : kExitFailure;
 }
 
-int cmd_sweep(const std::vector<std::string> &argv) {
-    const std::string id = sysx::get_env(control::kRequestEnv);
-    const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
-    ws::ControlSweepRun run = ws::control_sweep_run(argv, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-    std::string err = run.stderr_text;
-    const std::string id_line = std::string(kProgramName) + ": request " + id + " (explain: " + std::string(kProgramName) +
-                                " explain " + id + ")\n";
-    if (!id.empty() && err.starts_with(id_line)) {
-        err.erase(0, id_line.size());
-    }
+int cmd_sweep(const EngineConfig &cfg, const RequestFlagSet &flags) {
+    const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
+    const bool everything = flags.bools.count("everything") != 0 && flags.bools.at("everything");
+    ws::ControlSweepRun run = ws::control_sweep_run(cfg, flags.positional, apply, everything);
     write_fd(STDOUT_FILENO, run.stdout_text);
-    write_fd(STDERR_FILENO, err);
     return run.code;
 }
 
@@ -4046,6 +4143,72 @@ bool snapshot_name_ok(const std::string &name) {
     static const std::regex snapshot_name("^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$");
     static const std::regex managed_name("^(build|ckpt|arch|rest)-[0-9a-f]{32}");
     return std::regex_match(name, snapshot_name) && !std::regex_search(name, managed_name);
+}
+
+std::string go_duration(std::chrono::milliseconds duration) {
+    const int64_t milliseconds = duration.count();
+    if (milliseconds == 0) return "0s";
+    const int64_t seconds = milliseconds / 1000;
+    const int64_t hours = seconds / 3600;
+    const int64_t minutes = (seconds % 3600) / 60;
+    const int64_t whole_seconds = seconds % 60;
+    std::string suffix;
+    if (milliseconds % 1000 == 0) suffix = std::to_string(whole_seconds) + "s";
+    else {
+        std::string fraction = std::to_string(milliseconds % 1000 + 1000).substr(1);
+        while (!fraction.empty() && fraction.back() == '0') fraction.pop_back();
+        suffix = std::to_string(whole_seconds) + "." + fraction + "s";
+    }
+    if (hours != 0) return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + suffix;
+    if (minutes != 0) return std::to_string(minutes) + "m" + suffix;
+    return suffix;
+}
+
+bool maintenance_interval_elapsed(const EngineConfig &cfg) {
+    struct stat stamp {};
+    const std::string path = join_path(cfg.state, "maintenance.stamp");
+    if (::stat(path.c_str(), &stamp) != 0) return true;
+    const auto modified = std::chrono::system_clock::from_time_t(stamp.st_mtim.tv_sec) +
+                          std::chrono::nanoseconds(stamp.st_mtim.tv_nsec);
+    return std::chrono::system_clock::now() - modified >=
+           std::chrono::seconds(cfg.maintenance_min_interval_seconds);
+}
+
+bool wait_maintenance(const EngineConfig &cfg, std::chrono::system_clock::time_point asked,
+                      std::chrono::milliseconds bound) {
+    const auto deadline = std::chrono::system_clock::now() + bound;
+    const std::string path = join_path(cfg.state, "maintenance.ran");
+    for (;;) {
+        struct stat ran {};
+        if (::stat(path.c_str(), &ran) == 0) {
+            const auto modified = std::chrono::system_clock::from_time_t(ran.st_mtim.tv_sec) +
+                                  std::chrono::nanoseconds(ran.st_mtim.tv_nsec);
+            if (modified >= asked) return true;
+        }
+        if (std::chrono::system_clock::now() > deadline) return false;
+        ::usleep(20 * 1000);
+    }
+}
+
+std::string admission_space_account(const EngineConfig &cfg, SnapshotStore &store, const ArchiveHeadroom &headroom) {
+    auto usage = backend_usage(store);
+    if (!usage) return "snapshot store usage unknown: " + usage.error().text;
+    std::string account = "snapshot store holds " + std::to_string(*usage) + " bytes";
+    if (headroom.quota_checked && headroom.quota_used > *usage) {
+        account += ", " + std::to_string(headroom.quota_used - *usage) +
+                   " bytes of the user quota are used outside the store and no sweep can reclaim them";
+    }
+    struct stat stamp {};
+    if (::stat(join_path(cfg.state, "maintenance.stamp").c_str(), &stamp) == 0) {
+        const auto modified = std::chrono::system_clock::from_time_t(stamp.st_mtim.tv_sec) +
+                              std::chrono::nanoseconds(stamp.st_mtim.tv_nsec);
+        const auto elapsed = std::chrono::system_clock::now() - modified;
+        account += ", last sweep " + go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(
+            elapsed + std::chrono::milliseconds(500))) +
+                   " ago (maintenance_min_interval_seconds=" +
+                   std::to_string(cfg.maintenance_min_interval_seconds) + ")";
+    }
+    return account;
 }
 
 std::expected<ArchiveHeadroom, IoError> archive_headroom(const EngineConfig &cfg, SnapshotStore &store) {
@@ -4192,18 +4355,9 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
                                             {"pid", std::to_string(sysx::get_pid())}, {"snapshot", removed->name},
                                             {"parent", removed->parent}},
                                            "INFO"));
-    if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
-        const LogIdentity identity{std::string(kProgramName), "remove", g_request_id, invocation,
-                                   sysx::get_pid(), true};
-        const std::string line = audit_json_record(identity, Level::Info, "snapshot removed",
-                                                   {Attr::str("snapshot", removed->name),
-                                                    Attr::str("parent", removed->parent)});
-        auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                     static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                     std::chrono::milliseconds{5000});
-        if (fd) {
-            (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
-        }
+    if (g_audit_session) {
+        g_audit_session->record(Level::Info, "snapshot removed",
+                                {Attr::str("snapshot", removed->name), Attr::str("parent", removed->parent)});
     }
     write_fd(STDOUT_FILENO, "removed " + snapshot + "\n");
     if (auto cleaned = gc_cleanup_backend(remove_cfg); !cleaned) {
@@ -4216,31 +4370,87 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 
 std::string run_isolation_json(const EngineConfig &cfg) { return run_isolation_json_impl(cfg); }
 
-// `--request <command> [flags...]`: the request child of the control server,
-// the engine's first process of a daemon request (setupLogging). Its stderr is
-// the client's; it prints the request banner and leaves stdout empty.
-int request_main(int argc, char **argv) {
-    if (argc < 3 || std::string_view(argv[1]) != "--request") {
-        write_fd(STDERR_FILENO, "commands: --request COMMAND is required\n");
-        return 2;
+void command_failure(std::string_view message, int) { g_last_error = message; }
+
+void command_record(std::string_view message, const std::vector<Attr> &attrs) {
+    command_record("INFO", message, attrs);
+}
+
+void command_record(std::string_view level, std::string_view message, const std::vector<Attr> &attrs) {
+    std::vector<std::pair<std::string, std::string>> fields;
+    fields.reserve(attrs.size());
+    for (const Attr &attr : attrs) {
+        fields.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
     }
-    const std::string command = argv[2];
+    log_info(message, fields, level);
+}
+
+// The one dispatch for direct invocations and control-server request children.
+// Both enter with Go's COMMAND [ARGS...] shape; no private marker changes what
+// a command's FlagSet sees.
+int dispatch_main(int argc, char **argv) {
+    if (argc < 2) {
+        write_fd(STDERR_FILENO, usage_text());
+        return kExitUsage;
+    }
+    const std::string command = argv[1];
     std::vector<std::string> args;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = 2; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // sweep owns its flags and config loading before setupLogging. Its flag and
-    // missing-config refusals therefore carry neither a request banner nor the
-    // generic request child's exit-1 config record.
-    if (command == "sweep") {
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
-        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-        write_fd(STDOUT_FILENO, run.stdout_text);
-        write_fd(STDERR_FILENO, run.stderr_text);
-        return run.code;
+    if (command == "init") return run_init(args);
+    if (command == "journal-points") return run_journal_points(args);
+    const bool known_command = command == "status" || command == "ps" || command == "list" || command == "head" ||
+                               command == "config" || command == "logs" || command == "explain" || command == "pin" ||
+                               command == "folder" || command == "sweep" || command == "remove" || command == "archive" ||
+                               command == "restore" || command == "run" || command == "restore-runtime" ||
+                               command == "pause" || command == "resume" || command == "project" ||
+                               command == "generation" || command == "check-state" || ws::request::handles(command);
+    if (!known_command) {
+        const std::string error = "unknown command \"" + command + "\"";
+        write_fd(STDERR_FILENO, usage_text());
+        write_fd(STDERR_FILENO, slog_text_line(error,
+                                               {{"component", std::string(kProgramName)},
+                                                {"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
+    // main.go's flagBefore runs before FlagSet.Parse: every client command
+    // therefore routes without letting this service reject a client-only flag.
+    const auto config_before = [&] {
+        for (const std::string &arg : args) {
+            if (arg == "--") break;
+            const std::size_t bare_at = arg.find_first_not_of('-');
+            const std::string_view bare = bare_at == std::string::npos ? std::string_view{} : std::string_view(arg).substr(bare_at);
+            if (bare_at != 0 && (bare == "config" || bare.starts_with("config="))) return true;
+        }
+        return false;
+    };
+    const bool client_command = command == "up" || command == "down" || command == "ps" || command == "config" ||
+                                command == "logs" || command == "explain" || command == "project" || command == "status" ||
+                                command == "list" || command == "head" || command == "sweep" || command == "folder";
+    if (client_command && sysx::get_env(kConfigEnv).empty() && !config_before()) {
+        if (command == "ps" || command == "down" || command == "logs") {
+            control::Call request;
+            request.program = control::Program::Workspaced;
+            request.argv.push_back(command);
+            request.argv.insert(request.argv.end(), args.begin(), args.end());
+            const control::Outcome outcome = control::call(request);
+            if (outcome.usage) {
+                write_fd(STDERR_FILENO, outcome.error + "\n");
+                return kExitUsage;
+            }
+            if (!outcome.replied) {
+                g_last_error = outcome.error;
+                log_failure(command, g_last_error, kExitFailure);
+                return kExitFailure;
+            }
+            return outcome.exit_code;
+        }
+        const std::string error = command + " is the workspace program's command: run `workspace " + command +
+                                  "` as yourself, or set the service's config (workspaced " + command +
+                                  " -config FILE) to run it here as the service user";
+        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
     }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
@@ -4281,6 +4491,21 @@ int request_main(int argc, char **argv) {
     } else if (command == "restore") {
         early_flags = parse_flags(args, {"config", "i", "expect", "head"}, {"head"});
         early_usage = flag_usage("restore");
+    } else if (command == "run") {
+        early_flags = parse_flags(args, {"config", "generation", "commit", "protect"}, {});
+        early_usage = flag_usage("run");
+    } else if (command == "restore-runtime") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage("restore-runtime");
+    } else if (command == "pause") {
+        early_flags = parse_flags(args, {"config", "reason"}, {});
+        early_usage = flag_usage("pause");
+    } else if (command == "resume" || command == "check-state") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = flag_usage(command);
+    } else if (command == "project" || command == "generation") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage(command);
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -4317,7 +4542,9 @@ int request_main(int argc, char **argv) {
     if (bounded_config && !config_path.empty()) {
         auto data = fsread::read_config_bounded(config_path);
         if (!data) {
-            cfg = std::unexpected("config loader: " + data.error());
+            // read_config_bounded is loadConfigBounded's fs-read boundary and
+            // returns the loader's complete diagnostic, including its prefix.
+            cfg = std::unexpected(data.error());
         } else {
             auto parsed = parse_control_config(config_path, *data);
             cfg = parsed ? std::expected<EngineConfig, std::string>(engine_config(*parsed))
@@ -4327,9 +4554,10 @@ int request_main(int argc, char **argv) {
         cfg = load_config(config_path);
     }
     if (!cfg) {
-        std::string error = cfg.error();
-        write_fd(STDERR_FILENO, config_refusal_text(error));
-        return kExitFailure;
+        const std::string error = cfg.error();
+        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
+        write_fd(STDERR_FILENO, config_refusal_text(error, code));
+        return code;
     }
     // main.go keeps setupLogging on its discard logger for every read-only
     // command. logs -full-argv enables its audit sink in cmd_logs because
@@ -4338,6 +4566,10 @@ int request_main(int argc, char **argv) {
     const bool read_only = bounded_config;
     if (!read_only) {
         g_log_cfg = &*cfg;
+    }
+    // check-state reports format compatibility without creating an audit record.
+    if (command == "check-state") {
+        g_log_cfg = nullptr;
     }
     // main.go enables the audit sink before dispatch for any -full-argv
     // request, so even an argument or service-only-file refusal is recorded.
@@ -4356,44 +4588,65 @@ int request_main(int argc, char **argv) {
         g_request_id = g_invocation;
     }
     g_op = command;
+    g_audit_session.reset();
+    if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
+        LogConfig audit_config;
+        audit_config.config_path = cfg->path;
+        audit_config.config_json = cfg->config_json;
+        audit_config.log_file = g_log_cfg->log_file;
+        audit_config.state_dir = g_log_cfg->state;
+        audit_config.log_max_bytes = static_cast<int64_t>(g_log_cfg->log_max_bytes);
+        audit_config.log_keep = static_cast<int>(g_log_cfg->log_keep);
+        audit_config.lock_timeout = std::chrono::seconds(g_log_cfg->lock_timeout_seconds);
+        audit_config.helper_bound = std::chrono::seconds(g_log_cfg->request_timeout_seconds);
+        audit_config.append_bound = audit_config.helper_bound + std::chrono::seconds(2);
+        const LogIdentity audit_identity{std::string(kProgramName), g_op, g_request_id, g_invocation,
+                                         sysx::get_pid(), true};
+        if (auto opened = AuditSession::open(std::move(audit_config), g_op, audit_identity)) {
+            g_audit_session = std::move(*opened);
+        }
+    }
     // setupLogging's topOfRequest branch (ops.go:89): only a request passed
     // down by the daemon emits this request-id line.
-    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1") {
+    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1" &&
+        sysx::get_env("BUILD_SNAPSHOTTER_REQUEST_NESTED").empty()) {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
     g_last_error.clear();
     g_recorded = false;
-    // main.go:390-403 gates every command except daemon/check-state through
-    // the same bounded reader; every operator therefore sees the same result.
-    if (command != "daemon" && command != "check-state") {
-        std::optional<std::string> format_error;
-        int64_t found = kStateFormatVersion;
-        bool refusal = false;
-        auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
-        if (!result) {
-            // fsRead leaves OUT unchanged on helper failure. The status gate
-            // therefore reports its initialized format value, zero.
-            found = 0;
-            format_error = "state format: " + result.error();
-            refusal = true;
-        } else {
-            found = result->value;
-            if (!result->error.empty()) {
-                format_error = result->error;
-                refusal = result->refusal;
-            }
-        }
-        if (format_error) {
-            if (command == "status") {
-                write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
-                                        std::to_string(found) + "\nstate_format_supported=" +
+    // Main runs checkStateFormat after setupLogging and before every command
+    // body except daemon and check-state. All request commands arrive here
+    // after their FlagSet and config were accepted, so this is the sole gate.
+    int state_format_version = 0;
+    if (const auto format_error = state_format_error(*cfg, &state_format_version); command != "check-state" && format_error) {
+        const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
+        if (command == "status") {
+            write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+                                        std::to_string(state_format_version) + "\nstate_format_supported=" +
                                         std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
-            }
-            const int exit = refusal ? kExitRefused : kExitFailure;
-            g_last_error = *format_error;
-            log_error(exit);
-            return exit;
+        }
+        g_last_error = *format_error;
+        // Go closes its audit session before returning this gate refusal
+        // (main.go:395-403), so Main's final stderr record is not persisted.
+        g_log_cfg = nullptr;
+        log_error(format_code);
+        return format_code;
+    }
+    // Go dials before the command switch, so these commands report an absent
+    // plugin before their command-specific positional or filesystem checks.
+    if (command == "sweep" || command == "remove" || command == "archive" || command == "restore") {
+        if (auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds); !plugin) {
+            g_last_error = plugin.error();
+            log_error(kExitFailure);
+            return kExitFailure;
+        }
+        if (auto store = SnapshotStore::open_shared(cfg->root); !store) {
+            const std::string detail = store.error().text.empty() ? IoError{store.error().errno_value}.to_string()
+                                                                   : store.error().text;
+            g_last_error = "open snapshot store " + cfg->root + ": " + detail;
+            log_error(kExitFailure);
+            return kExitFailure;
         }
     }
     int code = kExitFailure;
@@ -4413,8 +4666,6 @@ int request_main(int argc, char **argv) {
         code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
-    } else if (command == "project") {
-        return run_project(args);
     } else if (command == "folder") {
         const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
         const auto op = folder.values.find("op");
@@ -4423,14 +4674,7 @@ int request_main(int argc, char **argv) {
         }
         return 0;
     } else if (command == "sweep") {
-        // The operator's sweep (W8A, control_sweep.hpp): its run writes the
-        // request's records itself, so main.go's deferred func logs nothing
-        // more (the record of a failed request is already the sweep's).
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        code = cmd_sweep(request);
-        g_recorded = true;
+        code = cmd_sweep(*cfg, early_flags);
     } else if (ws::request::handles(command)) {
         std::vector<std::string> updown_argv;
         updown_argv.push_back(command);
@@ -4442,6 +4686,22 @@ int request_main(int argc, char **argv) {
         code = cmd_archive(*cfg, early_flags);
     } else if (command == "restore") {
         code = cmd_restore(*cfg, early_flags);
+    } else if (command == "pause") {
+        code = run_pause_resume(true, *cfg, early_flags.positional, early_flags.values["reason"]);
+    } else if (command == "resume") {
+        code = run_pause_resume(false, *cfg, early_flags.positional, "");
+    } else if (command == "project") {
+        code = run_project(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "generation") {
+        code = run_generation(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "check-state") {
+        code = run_check_state(*cfg, early_flags.positional);
+    } else if (command == "restore-runtime") {
+        if (early_flags.values["project"].empty()) {
+            code = command_usage_error(command, "restore-runtime: -project is required");
+        } else {
+            code = kExitFailure;
+        }
     } else if (command == "run") {
         code = cmd_run(*cfg, args);
     }
@@ -4450,6 +4710,8 @@ int request_main(int argc, char **argv) {
     if (code != 0 && !g_recorded) {
         if (g_pin_cancelled != 0 || g_run_cancelled != 0) {
             log_cancelled(code);
+            g_audit_session.reset();
+            g_recorded = true;
             return code;
         }
         // A command that failed without naming its error leaves main.go's
@@ -4767,6 +5029,7 @@ bool domain_command(std::string_view name) {
 EngineConfig engine_config(const ControlConfig &source) {
     EngineConfig cfg;
     cfg.path = source.path;
+    cfg.config_json = source.config_json;
     cfg.root = source.root;
     cfg.socket = source.socket;
     cfg.state = source.state;
@@ -5049,7 +5312,7 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) 
     DaemonRecord record;
     record.pid = sysx::get_pid();
     record.started = utc_rfc3339(sysx::realtime_clock().sec);
-    record.release = release_id("");
+    record.release = release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0);
     if (auto wrote = write_daemon_record(layout, record); !wrote) {
         return std::unexpected("commands: write daemon.json: " + wrote.error().to_string());
     }
@@ -5074,17 +5337,14 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     return {};
 }
 
-std::string config_refusal_text(const std::string &error) {
-    // The configuration is read before main.go's dispatch, in its config
-    // loader, so no request id is set and the package logger carries no
-    // op/request/invocation/pid: slog's TextHandler prints the message (the
-    // WHOLE loader sentence, as in config_loader_record) and the program as
-    // "component", and the loader's error wraps validate's sentence, which
-    // is not a usageError, so exitCode answers exitFailure.
+std::string config_refusal_text(const std::string &error, int code) {
+    // Configuration parsing is before dispatch, so the package logger carries
+    // no op/request/invocation/pid. Go classifies absent configuration as a
+    // usage error; malformed or unreadable configuration remains exit 1.
     if (error.starts_with("commands:")) {
         return error + "\n";
     }
-    return slog_text(error, {{"exit", std::to_string(kExitFailure)}});
+    return slog_text(error, {{"exit", std::to_string(code)}});
 }
 
 // --- maintenance ticker (daemon.go checkRuntimes / journal.go recoveryPass) --

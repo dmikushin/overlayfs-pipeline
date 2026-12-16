@@ -227,7 +227,7 @@ std::string mount_json(const std::vector<SnapMount> &mounts) {
     return out;
 }
 
-std::expected<std::string, IoError> checkpoint_snapshot(const Layout &layout, SnapshotStore &store,
+std::expected<CheckpointResult, IoError> checkpoint_snapshot(const Layout &layout, SnapshotStore &store,
                                                          const ArchiveAdmissionConfig &admission,
                                                          const ArchiveHeadroom &headroom, std::string_view view,
                                                          std::string_view parent,
@@ -254,7 +254,7 @@ std::expected<std::string, IoError> checkpoint_snapshot(const Layout &layout, Sn
         return std::unexpected(source.error());
     }
     if (source->depth == 1) {
-        return source->source;
+        return CheckpointResult{source->source, source->depth, 0, false};
     }
     auto need = chain_usage(store, source->source);
     if (!need) {
@@ -302,9 +302,7 @@ std::expected<std::string, IoError> checkpoint_snapshot(const Layout &layout, Sn
                                        "commit checkpoint \"" + name + "\": " + committed.error().text});
     }
     transient->forget(transient->id() + "-root");
-    note("INFO", "compacted parent=" + std::string(parent) + " layers=" + std::to_string(source->depth) +
-                     " checkpoint=" + name + " bytes_bound=" + std::to_string(*need));
-    return name;
+    return CheckpointResult{name, source->depth, *need, true};
 }
 
 std::expected<bool, IoError> count_admission(std::string_view state, int maintenance_every,

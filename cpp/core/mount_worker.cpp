@@ -25,6 +25,7 @@
 
 #include <dirent.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -92,6 +93,13 @@ std::string look_path(const std::string &name) {
     return name;
 }
 
+std::string signal_exit(int signal, bool core_dumped) {
+    std::string name = ::strsignal(signal);
+    for (char &c : name) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+    if (core_dumped) name += " (core dumped)";
+    return "signal: " + name;
+}
+
 int run_command(const std::vector<std::string> &argv, const std::string &cwd, bool isolate, std::string &error) {
     int ready[2];
     if (::pipe2(ready, O_CLOEXEC) != 0) return 1;
@@ -153,6 +161,7 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd, bo
         return 1;
     }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
 }
 
@@ -528,6 +537,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (child_pid != nullptr) *child_pid = -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
 }
 
@@ -579,8 +589,12 @@ int mount_worker_main(int argc, char **argv) {
     // Go's main logs mounted's error as one ERROR record: the error's own
     // text (json, isolation step, fork/exec), else the command's "exit status N".
     if (status != 0) {
-        const std::string msg = error.empty() ? "exit status " + std::to_string(status) : error;
-        std::fputs(slog_text_line(msg, {{"component", "workspaced"}, {"exit", std::to_string(status)}}).c_str(), stderr);
+        const bool signalled = error.empty() && status >= 128;
+        std::string msg = !error.empty() ? error
+                          : signalled   ? signal_exit(status - 128, false)
+                                        : "exit status " + std::to_string(status);
+        const int exit_code = signalled ? 1 : status;
+        std::fputs(slog_text_line(msg, {{"component", "workspaced"}, {"exit", std::to_string(exit_code)}}).c_str(), stderr);
     }
     return status;
 }

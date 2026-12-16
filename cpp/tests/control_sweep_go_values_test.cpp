@@ -363,24 +363,12 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         {"dup-unknown-key", "{}", {}, 1, "time=<time> level=ERROR msg=\"config loader: parse <D>/config.json: json: unknown field \\\"zzz\\\"\" component=workspaced exit=1", ",\"zzz\":1"},
         // A key twice: Go keeps the LAST value (encoding/json decodes member by
         // member), so a good second one outranks a bad first and the config is
-        // taken; a bad one last is the refusal.
-        //
-        // The good-last row is the taken config's FIRST refusal, and Go's and
-        // this port's differ there (w8a5 probe rows.log, request-dup-key-last-wins,
-        // against the row this test records): Go's `sweep` calls dial(cfg)
-        // before the sweep (main.go:530-536), so with no `serve` it stops at
-        // "plugin socket ... missing or not a socket". This port's sweep goes to
-        // the store directly (no dial), so it reaches the plan's no-roots
-        // refusal with the result line. The row records this port's answer, not
-        // Go's: what it pins is that the config was TAKEN (the loader is past
-        // its last value, at the command) and the exit, and the difference is
-        // named rather than hidden.
+        // taken; a bad one last is the refusal. The accepted configuration then
+        // reaches main.go's dial before sweep's body.
         {"dup-key-last-wins", "{}", {}, 1,
-         "time=<time> level=ERROR msg=\"sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything\" component=workspaced op=sweep request=0123456789ab invocation=<invocation> pid=<pid> exit=1",
+         "time=<time> level=ERROR msg=\"plugin socket <D>/s/plugin.sock is missing or not a socket (is `serve` running?): stat <D>/s/plugin.sock: no such file or directory\" component=workspaced op=sweep request=0123456789ab invocation=<invocation> pid=<pid> exit=1",
          ",\"checkpoint_depth\":1,\"checkpoint_depth\":2",
-         // this port's result line: its no-roots refusal comes after the
-         // plan, as Go's does after its own (which it never reaches here)
-         "kept=0 eligible=0 removed=0 failed=0 left=0 leases_removed=0 apply=false\n"},
+         ""},
         {"dup-key-last-bad", "{}", {}, 1, "time=<time> level=ERROR msg=\"config loader: <D>/config.json: checkpoint_depth must be at least 2\" component=workspaced exit=1", ",\"checkpoint_depth\":2,\"checkpoint_depth\":1"},
         // The number fields as Go types them: five uint64 (min_free_bytes,
         // max_backend_bytes, quota_bytes, default_reservation_bytes,
@@ -597,8 +585,8 @@ TEST(ControlSweepGoValues, ConfigRefusalsAreGoS) {
         EXPECT_EQ(run.code, c.code) << c.name << ": " << run.err;
         EXPECT_EQ(the_record(run.err), want) << c.name << " config " << text;
         // Every loader refusal is made before setupLogging, so no id line
-        // precedes it. The one row past the loader (dup-key-last-wins, the
-        // taken config) is the command's own refusal, after it.
+        // precedes it. The accepted duplicate-key row reaches dispatch's dial
+        // and is therefore a command refusal after setupLogging.
         const bool past_loader = std::string(c.name) == "dup-key-last-wins";
         EXPECT_EQ(run.err.starts_with("workspaced: request"), past_loader) << c.name << ": " << run.err;
         EXPECT_EQ(run.out, std::string(c.out)) << c.name << " config " << text;

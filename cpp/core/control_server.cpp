@@ -14,6 +14,7 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
@@ -744,9 +745,8 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
-    // it, and it would land between "--request" and the command name, which
-    // request_main takes as the command ("--stub-exit=0 is not a domain
-    // command of this slice").
+    // it, and it would become the command name of the direct Go-shaped child
+    // invocation ("--stub-exit=0 is not a domain command of this slice").
     if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
@@ -1255,31 +1255,8 @@ int stub_main(int argc, char **argv) {
     if (mode != "--request-stub") {
         return 2;
     }
-    // argv as the daemon forwards it: the command name starts right after the
-    // mode word. The sweep is the one command whose domain this slice runs
-    // (control_sweep.hpp); every other command keeps the stub report below,
-    // which is the shape that command's slice will replace.
     if (argc >= 3 && std::string(argv[2]) == "sweep") {
-        std::vector<std::string> request(argv + 2, argv + argc);
-        const std::string peer_uid = sysx::get_env(kPeerUidEnv);
-        ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-        // read(2) loops: a command that writes more than a pipe carries in one
-        // call must not be cut, exactly as Go's writes see every byte.
-        for (const std::string *stream : {&run.stdout_text, &run.stderr_text}) {
-            const int fd = stream == &run.stdout_text ? STDOUT_FILENO : STDERR_FILENO;
-            std::size_t at = 0;
-            while (at < stream->size()) {
-                const ssize_t n = ::write(fd, stream->data() + at, stream->size() - at);
-                if (n < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    break;
-                }
-                at += static_cast<std::size_t>(n);
-            }
-        }
-        return run.code;
+        return commands::dispatch_main(argc - 1, argv + 1);
     }
     int extras = 0;
     for (int fd = 3;; ++fd) {
@@ -1556,9 +1533,14 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<AuditSession> session;
     if (!options.log_file.empty()) {
         LogConfig log_config;
+        log_config.config_path = options.config_path;
+        log_config.config_json = serving_config->config_json;
         log_config.log_file = options.log_file;
         log_config.state_dir = options.state_dir;
-        log_config.append_bound = options.audit_bound;
+        // auditbound.go gives audit-append cfg.fsTimeout(), exactly
+        // RequestTimeoutSeconds, while flush/Close retain its +2s outer wait.
+        log_config.helper_bound = std::chrono::seconds(options.request_timeout_seconds);
+        log_config.append_bound = log_config.helper_bound + std::chrono::seconds(2);
         auto opened = AuditSession::open(log_config, "daemon");
         if (!opened) {
             std::fprintf(stderr, "control: audit log %s: %s\n", options.log_file.c_str(),
@@ -1753,6 +1735,22 @@ int serve(const ServerOptions &options) {
                                             {"socket", serving_config->socket}, {"max_clients", std::to_string(serving_config->max_clients)},
                                             {"pid", std::to_string(sysx::get_pid())}}, "INFO");
                     std::fputs(listening_line.c_str(), stderr);
+                    const std::string pid_path = options.socket_path + ".pid";
+                    if (auto wrote = atomic_write(pid_path, std::to_string(sysx::get_pid()) + "\n"); !wrote) {
+                        const std::string line = ws::slog_text_line(
+                            "daemon: pid file not written: a handover cannot find this daemon",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"path", pid_path}, {"error", wrote.error().to_string()}}, "ERROR");
+                        std::fputs(line.c_str(), stderr);
+                    }
+                    const std::string ready_state = "READY=1";
+                    if (auto notified = handover::sd_notify(ready_state); !notified) {
+                        const std::string line = ws::slog_text_line(
+                            "systemd notification failed",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"state", ready_state}, {"error", notified.error()}}, "WARN");
+                        std::fputs(line.c_str(), stderr);
+                    }
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
                         if (ready >= 0) {

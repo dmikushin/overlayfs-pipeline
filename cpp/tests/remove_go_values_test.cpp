@@ -21,6 +21,7 @@
 
 #include "core/json_go.hpp"
 #include "core/snapstore.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #ifndef WS_CONTROL
@@ -103,7 +104,7 @@ Result request(const std::vector<std::string> &args, const std::string &config, 
         ::setenv("PATH", "/usr/bin:/bin", 1);
         ::setenv("BUILD_SNAPSHOTTER_REQUEST", kRequest, 1);
         ::setenv("BUILD_SNAPSHOTTER_CONFIG", config.c_str(), 1);
-        std::vector<char *> argv{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("remove")};
+        std::vector<char *> argv{const_cast<char *>(WS_CONTROL), const_cast<char *>("remove")};
         for (const std::string &arg : args) {
             argv.push_back(const_cast<char *>(arg.c_str()));
         }
@@ -160,6 +161,9 @@ std::string string_field(const ws::json::Value &object, const char *name) {
 void run_case(const char *name, const std::vector<std::string> &args, bool held) {
     ws::test::TempDir dir;
     const std::string config = config_file(dir);
+    std::filesystem::create_directories(dir("run"));
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(dir("run/plugin.sock")));
     snapshot(dir("root"));
     const std::string lease = dir("state/leases/free.lease");
     int holder = -1;

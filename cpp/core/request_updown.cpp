@@ -947,7 +947,7 @@ int run_updown(const std::vector<std::string> &argv, const EngineConfig &cfg, in
             return 0;
         }
         if (!refusal.message.empty()) {
-            write_fd(STDERR_FILENO, set.usage_text());
+            write_fd(STDERR_FILENO, refusal.message + "\n" + set.usage_text());
             log.record(Level::Error, refusal.message, {Attr::integer("exit", kExitUsage)});
             log.flush();
             return kExitUsage;

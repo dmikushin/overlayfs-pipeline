@@ -34,9 +34,6 @@ struct ServerOptions {
     /// (a test states what the daemon records without reading the log bytes).
     /// Empty in production.
     std::string request_audit_record;
-    /// How long the daemon waits for a refusal's record to reach the log
-    /// before it answers the client (flushAudit; the sink's own bound).
-    std::chrono::milliseconds audit_bound{7000};
     /// This server's own request id, used where the request line could not be
     /// read and its id is still the one the request has in the reply
     /// (daemon.go handle: the id is chosen before the line is read). Empty:
