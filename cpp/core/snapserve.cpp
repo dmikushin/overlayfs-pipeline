@@ -13,9 +13,13 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -119,27 +123,42 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         (void)::unlink(socket.c_str());
         return std::unexpected(metadata.error().text);
     }
-    // open_plugin invokes this callback while boot.lock is exclusively held,
-    // which is the exact Go test-hook position before openMeta.
-    bool cancelled = false;
-    auto store = SnapshotStore::open_plugin(root, [&] {
-        if (log) {
-            const std::string path(config_path);
-            const std::size_t slash = path.rfind('/');
-            const std::string hook = (slash == std::string::npos ? "." : path.substr(0, slash)) +
-                                     "/test-hooks/STORE_OPEN_DELAY_SECONDS";
-            std::ifstream input(hook);
-            std::string delay((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-            const std::size_t first = delay.find_first_not_of(" \t\r\n");
-            if (first != std::string::npos) {
-                const std::size_t last = delay.find_last_not_of(" \t\r\n");
-                log(Level::Info, "test hook: store open delayed", {{"seconds", delay.substr(first, last - first + 1)}});
+    // The Go serve path waits for the store open or cancellation. If cancellation
+    // wins, the opener owns its eventual store and closes it after cleanup.
+    struct StoreOpen {
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool done = false;
+        std::optional<std::expected<SnapshotStore, SnapError>> result;
+    };
+    auto opening = std::make_shared<StoreOpen>();
+    std::thread([opening, root, config_path = std::string(config_path), stop, log] {
+        auto opened = SnapshotStore::open_plugin(root, [&] {
+            if (log) {
+                const std::size_t slash = config_path.rfind('/');
+                const std::string hook = (slash == std::string::npos ? "." : config_path.substr(0, slash)) +
+                                         "/test-hooks/STORE_OPEN_DELAY_SECONDS";
+                std::ifstream input(hook);
+                std::string delay((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+                const std::size_t first = delay.find_first_not_of(" \t\r\n");
+                if (first != std::string::npos) {
+                    const std::size_t last = delay.find_last_not_of(" \t\r\n");
+                    log(Level::Info, "test hook: store open delayed", {{"seconds", delay.substr(first, last - first + 1)}});
+                }
             }
-        }
-        cancelled = !testhook::snapserve_open_delay(config_path, stop);
-        return !cancelled;
-    }, stop);
-    if (cancelled || (!store && store.error().errno_value == ECANCELED)) {
+            return testhook::snapserve_open_delay(config_path, [] { return false; });
+        }, [] { return false; });
+        std::lock_guard lock(opening->mutex);
+        opening->result.emplace(std::move(opened));
+        opening->done = true;
+        opening->ready.notify_one();
+    }).detach();
+    std::unique_lock open_lock(opening->mutex);
+    while (!opening->done && !stop()) {
+        opening->ready.wait_for(open_lock, std::chrono::milliseconds(20));
+    }
+    if (!opening->done) {
+        open_lock.unlock();
         if (log) {
             log(Level::Info, "plugin server stopped before it opened the metadata store", {{"pid", std::to_string(::getpid())}});
         }
@@ -147,6 +166,8 @@ std::expected<void, std::string> serve_plugin(const std::string &root, const std
         (void)::unlink(socket.c_str());
         return {};
     }
+    auto store = std::move(*opening->result);
+    open_lock.unlock();
     if (!store) {
         listener->socket.reset();
         (void)::unlink(socket.c_str());
