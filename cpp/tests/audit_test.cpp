@@ -603,7 +603,17 @@ TEST(Audit, GoRecordedNormalAndHungFifoCases) {
     // copy of internal/engine. Keep the C++ conditions and expected outcome
     // coupled to Go's own auditbound behavior.
     const std::string oracle = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/auditbound-go.golden");
-    ASSERT_EQ(oracle, "normal=\"{\\\"msg\\\":\\\"normal\\\"}\\n\"\nhung=dropped\ndropped=1\nbound=true\n");
+    ASSERT_EQ(oracle,
+              "normal=\"{\\\"msg\\\":\\\"normal\\\"}\\n\"\nhung=dropped\ndropped=1\nbound=true\n"
+              "enospc-code=1\n"
+              "enospc-out=\"{\\\"error\\\":\\\"append to <root>/enospc/audit.jsonl: write <root>/enospc/audit.jsonl: no space left on device\\\"}\\n\"\n"
+              "enospc-err=\"\"\n"
+              "argv-dir-code=1\n"
+              "argv-dir-out=\"{\\\"error\\\":\\\"open the argv file <root>/argv-dir/audit-argv.jsonl: open <root>/argv-dir/audit-argv.jsonl: is a directory\\\"}\\n\"\n"
+              "argv-dir-err=\"\"\n"
+              "bad-stdin-code=2\n"
+              "bad-stdin-out=\"\"\n"
+              "bad-stdin-err=\"audit-append: read the request on stdin: invalid character 'o' in literal null (expecting 'u')\"\n");
     ScratchDir normal_dir;
     auto normal_cfg = corpus_config(normal_dir);
     auto normal = ws::AuditSession::open(normal_cfg, "corpus");
