@@ -4609,7 +4609,7 @@ int dispatch_main(int argc, char **argv) {
     if (const auto format_error = state_format_error(*cfg, &state_format_version); command != "check-state" && format_error) {
         const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
         if (command == "status") {
-            write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+            write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) + "\nstate_format_version=" +
                                         std::to_string(state_format_version) + "\nstate_format_supported=" +
                                         std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
         }

@@ -52,6 +52,9 @@ struct FormatReply {
     int64_t value = 0;
     std::string error;
     bool refusal = false;
+    /// readStateFormat reports this so migrateState writes only an absent
+    /// format record, never rewrites the current recorded format.
+    bool recorded = false;
 };
 
 /// Read the state format through the fs-read helper, bounded by

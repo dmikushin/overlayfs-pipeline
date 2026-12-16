@@ -207,7 +207,7 @@ FormatRecord read_state_format(const std::string &state) {
 
 /// unsupportedFormat (identity.go:74): a refusal (exit 75).
 std::string unsupported_format(const std::string &found) {
-    return "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
+    return "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
            " reads format " + std::to_string(kStateFormatVersion) +
            " and migrates older ones at the daemon's start): activate a release that supports format " + found;
 }
