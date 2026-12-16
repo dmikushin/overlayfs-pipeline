@@ -13,6 +13,7 @@
 #include "core/lock.hpp"
 #include "core/overlay_base.hpp"
 #include "core/project.hpp"
+#include "core/snapclient.hpp"
 
 #include <pwd.h>
 #include <sys/stat.h>
@@ -20,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -259,6 +261,7 @@ std::vector<std::string> list_suffix(const std::string &dir, std::string_view su
             out.push_back(name.substr(0, name.size() - suffix.size()));
         }
     }
+    std::sort(out.begin(), out.end());
     return out;
 }
 
@@ -673,24 +676,109 @@ std::expected<void, IoError> undo_create(LifecycleWorld &world, const FolderReco
     return cleared;
 }
 
-std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id) {
-    auto record = read_folder_create_journal(world.layout, id);
+namespace {
+
+std::string go_json_type_word(const json::Value &value) {
+    switch (value.kind()) {
+    case json::Value::Kind::Null:
+        return "null";
+    case json::Value::Kind::Bool:
+        return "bool";
+    case json::Value::Kind::Int:
+        return "number";
+    case json::Value::Kind::String:
+        return "string";
+    case json::Value::Kind::Array:
+        return "array";
+    case json::Value::Kind::Object:
+        return "object";
+    }
+    return "value";
+}
+
+// json.Unmarshal into folderRecord: the parse failure in Go's words.
+std::expected<FolderRecord, std::string> parse_journal_record(std::string_view bytes, const std::string &path) {
+    auto parsed = json::parse(bytes);
+    if (!parsed) {
+        return std::unexpected("json: " + parsed.error());
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected("json: cannot unmarshal " + go_json_type_word(*parsed) +
+                               " into Go value of type engine.folderRecord");
+    }
+    auto record = parse_folder_record_json(bytes, path);
     if (!record) {
-        if (record.error().errno_value == ENOENT) {
+        return std::unexpected(record.error().to_string());
+    }
+    return *record;
+}
+
+} // namespace
+
+std::expected<std::unique_ptr<RecoveryStore>, IoError> RecoveryStore::open(LifecycleWorld &world) {
+    auto guard = std::unique_ptr<RecoveryStore>(new RecoveryStore(world));
+    if (world.plugin_socket.empty()) {
+        return guard;
+    }
+    auto plugin = dial_snapshot_plugin(world.plugin_socket, world.plugin_timeout_seconds);
+    if (!plugin) {
+        return std::unexpected(fail(EIO, plugin.error()));
+    }
+    auto opened = SnapshotStore::open_shared(world.layout.root);
+    if (!opened) {
+        const std::string detail = opened.error().text.empty() ? "snapshot store open failed" : opened.error().text;
+        return std::unexpected(fail(opened.error().errno_value,
+                                    "open snapshot store " + world.layout.root + ": " + detail));
+    }
+    guard->owned_ = std::make_unique<SnapshotStore>(std::move(*opened));
+    world.snaps = guard->owned_.get();
+    return guard;
+}
+
+RecoveryStore::~RecoveryStore() {
+    if (world_ != nullptr) {
+        world_->snaps = previous_;
+    }
+}
+
+std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id) {
+    const std::string path = folder_create_path(world.layout, id);
+    auto bytes = read_exact(path);
+    if (!bytes) {
+        if (bytes.error().errno_value == ENOENT) {
             return {};
         }
-        return std::unexpected(record.error());
+        return std::unexpected(bytes.error());
+    }
+    auto record = parse_journal_record(*bytes, path);
+    if (!record) {
+        return std::unexpected(fail(EINVAL, "folder " + std::string(id) +
+                                              ": parse its create journal: " + record.error()));
+    }
+    auto store = RecoveryStore::open(world);
+    if (!store) {
+        return std::unexpected(store.error());
     }
     return undo_create(world, *record);
 }
 
 std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_view id) {
-    auto record = read_folder_remove_journal(world.layout, id);
+    const std::string path = folder_remove_path(world.layout, id);
+    auto bytes = read_exact(path);
+    if (!bytes) {
+        return std::unexpected(bytes.error());
+    }
+    auto record = parse_journal_record(*bytes, path);
     if (!record) {
-        return std::unexpected(record.error());
+        return std::unexpected(fail(EINVAL, "folder " + std::string(id) + ": the remove journal " + path +
+                                              " does not parse: " + record.error()));
     }
     if (auto stopped = stop_folder_daemon(*record); !stopped) {
         return stopped;
+    }
+    auto store = RecoveryStore::open(world);
+    if (!store) {
+        return std::unexpected(store.error());
     }
     return finish_remove(world, *record);
 }
@@ -704,9 +792,15 @@ std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std:
             auto held = lock_folder(world.layout, id, std::chrono::milliseconds{0});
             if (!held) {
                 const std::string message = "folder " + std::string(kind) + " recovery deferred: the folder is busy";
-                const std::string text = message + "\n";
-                (void)::write(STDERR_FILENO, text.data(), text.size());
-                if (world.audit) world.audit->record(Level::Info, message, {Attr::str("folder", id), Attr::str("error", held.error().to_string())});
+                const std::vector<std::pair<std::string, std::string>> fields{
+                    {"folder", id}, {"error", held.error().to_string()}};
+                if (world.info_log) {
+                    world.info_log(message, fields);
+                }
+                if (world.audit) {
+                    world.audit->record(Level::Info, message,
+                                        {Attr::str("folder", id), Attr::str("error", held.error().to_string())});
+                }
                 continue;
             }
             if (auto ran = recover(id); !ran) errors.push_back("folder " + id + ": " + ran.error().to_string());

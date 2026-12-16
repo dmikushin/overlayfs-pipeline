@@ -1931,10 +1931,8 @@ std::string g_op;
 EngineConfig *g_log_cfg = nullptr;
 std::unique_ptr<AuditSession> g_audit_session;
 
-// logger.Error(err, "exit", code) of the deferred func: the record on the
-// client's stderr, then in the audit log (the append is complete before this
-// returns, as flushAudit is before Go's process ends).
-void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
+// logger.Info's stderr record: setupLogging's identity fields, then ATTRS.
+void log_info_stderr(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
     const int pid = sysx::get_pid();
     std::vector<std::pair<std::string, std::string>> fields = {
         {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
@@ -1942,6 +1940,14 @@ void log_info(std::string_view message, const std::vector<std::pair<std::string,
     };
     fields.insert(fields.end(), attrs.begin(), attrs.end());
     write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
+}
+
+// logger.Error(err, "exit", code) of the deferred func: the record on the
+// client's stderr, then in the audit log (the append is complete before this
+// returns, as flushAudit is before Go's process ends).
+void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
+    const int pid = sysx::get_pid();
+    log_info_stderr(message, attrs);
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
     std::vector<Attr> audit_attrs;
     audit_attrs.reserve(attrs.size());
@@ -4486,29 +4492,18 @@ int dispatch_main(int argc, char **argv) {
                     code = fail_with("folder " + op->second + " not implemented");
                 } else {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-                    const std::string journal_dir = folder_state_dir(layout);
-                    bool has_journal = false;
-                    std::error_code journal_ec;
-                    for (const auto &entry : std::filesystem::directory_iterator(journal_dir, journal_ec)) {
-                        const std::string name = entry.path().filename().string();
-                        if (name.ends_with(".create") || name.ends_with(".remove")) { has_journal = true; break; }
-                    }
-                    std::optional<SnapshotStore> snapshots;
-                    if (has_journal) {
-                        // recoverOne dials before it can remove its view. Keep
-                        // the journal when that prerequisite cannot be met.
-                        auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
-                        if (!plugin) { code = fail_with(plugin.error()); return code; }
-                        auto opened = SnapshotStore::open_shared(cfg->root);
-                        if (!opened) { code = fail_with(opened.error().text); return code; }
-                        snapshots = std::move(*opened);
-                    }
                     LifecycleWorld world;
                     world.layout = layout;
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.project_paths = cfg->project_paths;
-                    world.snaps = snapshots ? &*snapshots : nullptr;
                     world.fuse_bin = WS_FUSE_BIN;
+                    world.audit = g_audit_session.get();
+                    world.plugin_socket = cfg->socket;
+                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                    world.info_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info_stderr(message, attrs);
+                    };
                     world.recover_rechain = [&](std::string_view recover_id) -> std::expected<void, IoError> {
                         auto record = load_folder_record(layout, recover_id);
                         if (!record) return std::unexpected(record.error());
@@ -4534,9 +4529,9 @@ int dispatch_main(int argc, char **argv) {
                     auto recovered = recover_folder_journals(world, id->second);
                     if (!recovered) {
                         code = fail_with(recovered.error().to_string());
-                    } else {
-                        code = 0;
+                        return code;
                     }
+                    code = 0;
                 }
             } else if (op->second == "release") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};

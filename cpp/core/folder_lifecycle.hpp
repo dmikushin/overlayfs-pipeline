@@ -26,9 +26,11 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/audit.hpp"
@@ -135,9 +137,37 @@ struct LifecycleWorld {
     /// The folder pass's audit sink (folderTickAfter, folderReap). Null writes
     /// nothing: the daemon passes its session, a test a recorder.
     AuditRecordSink *audit = nullptr;
+    /// The plugin endpoint recovery dials per journal, as Go's recoverCreate,
+    /// recoverRemove and folderRestoreLost call dial(cfg) themselves. Empty
+    /// leaves snaps as the caller supplied it (a test's open store).
+    std::string plugin_socket;
+    int64_t plugin_timeout_seconds = 0;
+    /// Recovery's INFO records (a busy folder's deferral): the command writes
+    /// them to stderr with its slog identity; the same record goes to audit.
+    std::function<void(std::string_view message,
+                       const std::vector<std::pair<std::string, std::string>> &attrs)>
+        info_log;
     /// folderRecover's rechain arm needs the folder-job world (project object
     /// store, views root and mount host), which the command supplies.
     std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
+};
+
+/// A snapshot store recovery dialed for one journal (Go's dial(cfg)). The
+/// world's snaps points at the dialed store until the guard goes; a world
+/// with no plugin_socket keeps the caller's store.
+class RecoveryStore {
+public:
+    static std::expected<std::unique_ptr<RecoveryStore>, IoError> open(LifecycleWorld &world);
+    ~RecoveryStore();
+    RecoveryStore(const RecoveryStore &) = delete;
+    RecoveryStore &operator=(const RecoveryStore &) = delete;
+
+private:
+    explicit RecoveryStore(LifecycleWorld &world) : world_(&world), previous_(world.snaps) {}
+
+    LifecycleWorld *world_;
+    SnapshotStore *previous_;
+    std::unique_ptr<SnapshotStore> owned_;
 };
 
 struct FolderCreateResult {

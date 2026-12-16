@@ -132,6 +132,10 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
         (void)overlay_restore_lost(*record, why);
         return {};
     }
+    auto store = RecoveryStore::open(world);
+    if (!store) {
+        return std::unexpected(store.error());
+    }
     RestoreHost host;
     host.start_mount = [&](const FolderRecord &folder) -> std::expected<void, IoError> {
         if (folder.mount.empty()) {
