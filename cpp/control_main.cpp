@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
             auto format = ws::read_state_format(layout);
             if (!format || *format > ws::kStateFormatVersion) {
                 const std::string error = format ? "state format " + std::to_string(*format) +
-                                                       " is not supported by this release (" + ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
+                                                       " is not supported by this release (" + ws::release_id(WS_RELEASE_COMMIT) +
                                                        " reads format " + std::to_string(ws::kStateFormatVersion) +
                                                        " and migrates older ones at the daemon's start): activate a release that supports format " +
                                                        std::to_string(*format) :

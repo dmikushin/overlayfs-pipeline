@@ -107,7 +107,7 @@ void make_layout(const ws::Layout &layout) {
 // The release this build carries. WS_RELEASE_COMMIT is the commit of this
 // tree as the configure step stamped it (cpp/CMakeLists.txt); configure refuses
 // a tree with no commit, so this is always a release stamp, never a fallback.
-std::string configured_release() { return ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0); }
+std::string configured_release() { return ws::release_id(WS_RELEASE_COMMIT); }
 
 } // namespace
 

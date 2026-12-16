@@ -185,7 +185,7 @@ void RunOne(const std::array<int, 40> &words, std::size_t length, int &code, std
 std::string wanted(const char *message) {
     std::string want = message;
     if (const std::size_t at = want.find("RELEASE"); at != std::string::npos) {
-        want.replace(at, 7, std::string(WS_RELEASE_COMMIT) + (WS_RELEASE_DIRTY != 0 ? "+dirty" : ""));
+        want.replace(at, 7, WS_RELEASE_COMMIT);
     }
     return want;
 }
