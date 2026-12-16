@@ -3488,6 +3488,13 @@ namespace {
 /// attributes (component, op, request, invocation, pid). auditLogger is not
 /// the client logger, so this writes JSONL only.
 void logger_warn(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
+    const int pid = sysx::get_pid();
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.insert(fields.end(), attrs.begin(), attrs.end());
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, "WARN"));
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
@@ -3809,6 +3816,10 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     // scheduled admissions proceed without waiting, while low-space waiting is
     // composed once maintenance.ran is ported with the serving loop.
     if (*due || !shortfall.empty()) {
+        const std::string reason = shortfall.empty() ? "scheduled" : "low space";
+        // publication.go: admit records the request in the build request's
+        // audit context; StoreMaintenance separately records its own round.
+        log_info("automatic maintenance", {{"reason", reason}, {"where", "background"}});
         (void)request_maintenance(cfg.state);
     }
     if (!shortfall.empty()) {
@@ -3862,7 +3873,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     if (!forked) return fail_with(forked.error().text);
     if (status != 0) {
         g_last_error = "build command: exit status " + std::to_string(status);
-        logger_warn("build command failed", {{"error", g_last_error}});
+        logger_warn("build command failed", {{"build", active->id()}, {"error", "exit status " + std::to_string(status)}});
         return status;
     }
     maint = lock_maintenance_shared(Layout{cfg.root, cfg.state, cfg.projects, cfg.socket},
@@ -3874,6 +3885,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     active->forget(active->id());
     WS_KILL_POINT("vfolder-committed");
     log_info("snapshot committed", std::vector<std::pair<std::string, std::string>>{
+                                     std::pair<std::string, std::string>{"build", active->id()},
                                      std::pair<std::string, std::string>{"snapshot", commit->second},
                                      std::pair<std::string, std::string>{"parent", resolved->parent}});
     return 0;
@@ -4720,6 +4732,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
     cfg.checkpoint_depth = static_cast<int>(source.checkpoint_depth);
     cfg.maintenance_every = static_cast<int>(source.maintenance_every);
+    cfg.maintenance_min_interval_seconds = static_cast<int>(source.maintenance_min_interval_seconds);
     cfg.readonly_plugin_timeout_seconds = source.readonly_plugin_timeout_seconds;
     cfg.maintenance_interval_seconds = static_cast<int>(source.maintenance_interval_seconds);
     cfg.sweep_timeout_seconds = static_cast<int>(source.sweep_timeout_seconds);

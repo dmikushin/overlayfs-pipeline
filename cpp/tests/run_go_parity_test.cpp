@@ -117,6 +117,7 @@ struct Process {
 };
 
 std::string normalize(std::string text) {
+    text = std::regex_replace(text, std::regex("/wscore-test-[^/]+/(go|cpp)/"), "/wscore-test-<dir>/<side>/");
     text = std::regex_replace(text, std::regex("\\\"(time|request|invocation)\\\":\\\"[^\\\"]*\\\""), "\\\"$1\\\":\\\"<value>\\\"");
     text = std::regex_replace(text, std::regex("\\\"pid\\\":[0-9]+"), "\\\"pid\\\":<value>");
     text = std::regex_replace(text, std::regex("build-[0-9a-f]{32}"), "build-<id>");
