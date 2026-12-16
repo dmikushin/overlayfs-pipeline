@@ -196,33 +196,6 @@ std::vector<std::string> pipeline_dirs(const ProjectConfig &cfg) {
     return dirs;
 }
 
-std::expected<uint64_t, std::string> parse_size(std::string text) {
-    uint64_t multiplier = 1;
-    if (!text.empty()) {
-        const char unit = text.back();
-        uint64_t factor = 0;
-        if (unit == 'K') {
-            factor = 1ULL << 10;
-        } else if (unit == 'M') {
-            factor = 1ULL << 20;
-        } else if (unit == 'G') {
-            factor = 1ULL << 30;
-        } else if (unit == 'T') {
-            factor = 1ULL << 40;
-        }
-        if (factor != 0) {
-            multiplier = factor;
-            text.pop_back();
-        }
-    }
-    int64_t value = 0;
-    if (!parse_i64(text, value) || value <= 0) {
-        return std::unexpected("size \"" + clip_client(text) +
-                               "\" must be a positive number with an optional K, M, G or T");
-    }
-    return static_cast<uint64_t>(value) * multiplier;
-}
-
 std::string double_text(double value) {
     if (value == std::trunc(value) && std::abs(value) < 1e15) {
         return std::to_string(static_cast<long long>(value));
@@ -364,6 +337,9 @@ std::expected<ProjectFile, IoError> parse_project_file_impl(const ProjectConfig 
 
 
 std::string shadow_root_of(const ProjectConfig &cfg) {
+    if (!cfg.shadow_root.empty()) {
+        return cfg.shadow_root;
+    }
     if (!cfg.layout.root.empty()) {
         struct statfs fs {};
         if (::statfs(cfg.layout.root.c_str(), &fs) == 0 && fs.f_type != kTmpfsMagic) {
@@ -621,6 +597,33 @@ struct JournalGuard {
 };
 
 } // namespace
+
+std::expected<uint64_t, std::string> parse_size(std::string text) {
+    uint64_t multiplier = 1;
+    if (!text.empty()) {
+        const char unit = text.back();
+        uint64_t factor = 0;
+        if (unit == 'K') {
+            factor = 1ULL << 10;
+        } else if (unit == 'M') {
+            factor = 1ULL << 20;
+        } else if (unit == 'G') {
+            factor = 1ULL << 30;
+        } else if (unit == 'T') {
+            factor = 1ULL << 40;
+        }
+        if (factor != 0) {
+            multiplier = factor;
+            text.pop_back();
+        }
+    }
+    int64_t value = 0;
+    if (!parse_i64(text, value) || value <= 0) {
+        return std::unexpected("size \"" + clip_client(text) +
+                               "\" must be a positive number with an optional K, M, G or T");
+    }
+    return static_cast<uint64_t>(value) * multiplier;
+}
 
 void set_project_recovery_config(std::optional<ProjectConfig> cfg) { recovery_config_slot() = std::move(cfg); }
 

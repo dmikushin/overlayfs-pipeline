@@ -873,6 +873,7 @@ ws::ProjectConfig project_config_of(const EngineConfig &cfg) {
     out.socket = cfg.socket;
     out.log_file = cfg.log_file;
     out.config_path = cfg.path;
+    out.shadow_root = cfg.shadow_root;
     out.lock_timeout = std::chrono::seconds{cfg.lock_timeout_seconds};
     out.readonly_plugin_timeout_seconds = cfg.readonly_plugin_timeout_seconds;
     return out;
@@ -5749,6 +5750,21 @@ int dispatch_main(int argc, char **argv) {
                         if (::stat(folder_record_file(layout, created).c_str(), &info) == 0) {
                             return command_usage_error("folder", "folder " + created + " exists");
                         }
+                        // folder.go:662-691: owner gid, caps, the folder kind
+                        // and the folder's work rules, refused before anything
+                        // of the folder is written.
+                        LifecycleWorld world;
+                        world.layout = layout;
+                        world.folders_dir = cfg->folders;
+                        world.shadow_root = cfg->shadow_root;
+                        world.default_worktree_reservation_bytes = cfg->default_worktree_reservation_bytes;
+                        auto plan = ws::folder_create_plan(world, *loaded, folder_caller(), created);
+                        if (!plan) {
+                            if (plan.error().classification == IoError::Classification::Usage) {
+                                return command_usage_error("folder", plan.error().text);
+                            }
+                            return fail_with(plan.error().text.empty() ? plan.error().to_string() : plan.error().text);
+                        }
                         return fail_with("folder create not implemented");
                     }();
                 }
@@ -6621,11 +6637,15 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.view = source.view;
     cfg.projects = source.projects;
     cfg.log_file = source.log_file;
+    cfg.folders = source.folders;
+    cfg.shadow_root = source.shadow_root;
+    cfg.fuse_overlayfs = source.fuse_overlayfs;
     cfg.previous_log_file = source.previous_log_file;
     cfg.user_quota = source.user_quota;
     cfg.min_free_bytes = source.min_free_bytes;
     cfg.max_backend_bytes = source.max_backend_bytes;
     cfg.quota_bytes = source.quota_bytes;
+    cfg.default_worktree_reservation_bytes = source.default_worktree_reservation_bytes;
     cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
     cfg.log_keep = static_cast<uint64_t>(source.log_keep);
     cfg.service_memory_max_bytes = source.service_memory_max_bytes == 0 ? (uint64_t{16} << 30)

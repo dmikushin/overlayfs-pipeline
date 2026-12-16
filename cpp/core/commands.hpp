@@ -51,6 +51,14 @@ struct EngineConfig {
     std::string view;
     std::string projects;
     std::string log_file;
+    /// folders (Go's Config.Folders): where agent folders are mounted; empty
+    /// is Go's foldersDir default (/run/<serviceName>-folders).
+    std::string folders;
+    /// shadow_root (Go's Config.ShadowRoot): per-project service-private
+    /// repositories; empty is Go's computed default.
+    std::string shadow_root;
+    /// fuse_overlayfs (Go's Config.FuseOverlayfs): the fork binary.
+    std::string fuse_overlayfs;
     /// previous_log_file (Go's Config PreviousLogFile): where the audit log was
     /// before log_file moved; readAudit reads its rotations first.
     std::string previous_log_file;
@@ -69,6 +77,9 @@ struct EngineConfig {
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
     uint64_t quota_bytes = 0;
+    /// default_worktree_reservation_bytes (Go's Config field): folder caps are
+    /// twice this; 0 is Go's 256 MiB default.
+    uint64_t default_worktree_reservation_bytes = 0;
     /// log_max_bytes truncates the audit log and one request transcript (Go's
     /// LogMaxBytes); log_keep is how many rotated logs (and, multiplied by
     /// log_max_bytes, the budget of the request transcripts) the reader walks

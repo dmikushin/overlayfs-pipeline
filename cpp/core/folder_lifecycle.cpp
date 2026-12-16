@@ -15,6 +15,7 @@
 #include "core/lock.hpp"
 #include "core/overlay_base.hpp"
 #include "core/project.hpp"
+#include "core/project_claim.hpp"
 #include "core/reaper.hpp"
 #include "core/snapclient.hpp"
 
@@ -23,6 +24,7 @@
 #include <pwd.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -65,6 +67,8 @@ namespace ws {
 /// here rather than including path_util.hpp, whose join_path would join this
 /// file's own join_path in overload resolution at every call site.
 std::string go_errno_text(int error);
+std::string go_quote(std::string_view text);
+std::string clean_path(const std::string &path);
 
 struct FolderCancelContext::Impl {
     int read_fd = -1;
@@ -587,6 +591,69 @@ std::string control_service_name(const Layout &layout) {
     const std::filesystem::path path(layout.control);
     const std::string base = path.parent_path().filename().string();
     return base.empty() ? "." : base;
+}
+
+// foldersDir (folder.go:187-198): config folders, else the unit's folders
+// directory beside its runtime directory.
+std::string folder_folders_dir(const LifecycleWorld &world) {
+    if (!world.folders_dir.empty()) {
+        return world.folders_dir;
+    }
+    return "/run/" + control_service_name(world.layout) + "-folders";
+}
+
+// shadowRepo's root (config.go:216-228): config shadow_root, else the
+// project's own directory, else <dir(root)>/shadow when root is not tmpfs.
+constexpr int kFolderTmpfsMagic = 0x01021994;
+std::string folder_shadow_root(const LifecycleWorld &world) {
+    if (!world.shadow_root.empty()) {
+        return world.shadow_root;
+    }
+    if (!world.layout.root.empty()) {
+        struct statfs fs {};
+        if (::statfs(world.layout.root.c_str(), &fs) == 0 && fs.f_type != kFolderTmpfsMagic) {
+            return join_path(std::filesystem::path(world.layout.root).parent_path().string(), "shadow");
+        }
+    }
+    return world.layout.projects;
+}
+
+// folderPrivate/folderRepo/folderEmptyHooks (folder_repo.go:45-53).
+std::string folder_repo_path(const LifecycleWorld &world, std::string_view project, std::string_view id) {
+    return join_path(join_path(join_path(folder_shadow_root(world), std::string(project)), "folders"),
+                     std::string(id) + ".git");
+}
+
+std::string folder_empty_hooks_path(const LifecycleWorld &world, std::string_view project) {
+    return join_path(join_path(folder_shadow_root(world), std::string(project)), "empty-hooks");
+}
+
+// filepath.Base for the project's absolute path.
+std::string folder_path_base(std::string_view path) {
+    if (path.empty()) {
+        return ".";
+    }
+    std::size_t end = path.size();
+    while (end > 0 && path[end - 1] == '/') {
+        --end;
+    }
+    if (end == 0) {
+        return "/";
+    }
+    const std::size_t slash = path.rfind('/', end - 1);
+    if (slash == std::string_view::npos) {
+        return std::string(path.substr(0, end));
+    }
+    return std::string(path.substr(slash + 1, end - slash - 1));
+}
+
+std::string folder_trim_slashes(std::string_view text) {
+    const std::size_t start = text.find_first_not_of('/');
+    if (start == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t end = text.find_last_not_of('/');
+    return std::string(text.substr(start, end - start + 1));
 }
 
 void set_env_entry(std::vector<std::string> &env, std::string_view key, const std::string &value) {
@@ -1772,6 +1839,95 @@ std::expected<std::string, IoError> published_commit(const std::string &canonica
 
 } // namespace
 
+std::expected<FolderCreatePlan, IoError> folder_create_plan(const LifecycleWorld &world,
+                                                            const ProjectRecord &project, int uid,
+                                                            std::string_view id) {
+    FolderCreatePlan plan;
+    plan.id = std::string(id);
+    plan.project = project.name;
+    plan.path_in_container = project.file.path;
+    plan.owner_uid = uid;
+    plan.owner_gid = uid;
+    if (const passwd *pw = ::getpwuid(static_cast<uid_t>(uid)); pw != nullptr && pw->pw_name != nullptr) {
+        plan.owner_gid = static_cast<int>(pw->pw_gid);
+    }
+    const std::uint64_t default_reservation =
+        world.default_worktree_reservation_bytes == 0 ? (std::uint64_t{256} << 20)
+                                                       : world.default_worktree_reservation_bytes;
+    std::uint64_t max_upper = std::uint64_t{2} * default_reservation;
+    std::uint64_t trash_max = std::uint64_t{1} << 30;
+    if (project.file.has_folder) {
+        if (!project.file.folder.max_upper_bytes.empty()) {
+            auto parsed = parse_size(project.file.folder.max_upper_bytes);
+            max_upper = parsed ? *parsed : 0;
+        }
+        if (!project.file.folder.trash_max_bytes.empty()) {
+            auto parsed = parse_size(project.file.folder.trash_max_bytes);
+            trash_max = parsed ? *parsed : 0;
+        }
+    }
+    plan.max_upper_bytes = max_upper;
+    plan.trash_max_bytes = trash_max;
+    // folderKindForBase(p.state.Kind): "" and "git" are the git kind; any
+    // other name than "overlay" is refused here.
+    if (project.kind.empty() || project.kind == "git") {
+        plan.kind = "git";
+    } else if (project.kind == "overlay") {
+        plan.kind = "overlay";
+    } else {
+        return std::unexpected(fail(EINVAL, "folder : its record names kind " + go_quote(clip_client(project.kind)) +
+                                               ", and this release knows only \"git\" and \"overlay\""));
+    }
+    // Record fields (folder.go:675-691).
+    plan.folders_dir = folder_folders_dir(world);
+    plan.parent = join_path(plan.folders_dir, plan.id);
+    plan.mount = join_path(plan.parent, folder_path_base(plan.path_in_container));
+    plan.store = join_path(join_path(world.layout.root, "folders"), plan.id);
+    plan.view = "folder-" + plan.id + "-1";
+    plan.views = 1;
+    // folderWorkRules (folder_shadow.go:105-117): folderBuildPaths then the
+    // ignored_work globs; a path with ',' or ':' cannot be passed to the fork.
+    std::vector<std::string> build;
+    if (project.file.has_folder) {
+        for (const std::string &dir : project.file.folder.build_dirs) {
+            const std::string rel = clean_path(folder_trim_slashes(dir));
+            if (rel != "." && !rel.empty() && !rel.starts_with("..") &&
+                std::find(build.begin(), build.end(), rel) == build.end()) {
+                build.push_back(rel);
+            }
+        }
+    }
+    std::sort(build.begin(), build.end());
+    std::vector<std::string> globs;
+    if (project.file.has_folder) {
+        globs = project.file.folder.ignored_work;
+    }
+    auto check_rule = [&](const std::string &entry) -> std::expected<void, IoError> {
+        if (entry.find_first_of(",:") != std::string::npos) {
+            IoError refused = fail(EINVAL, "project " + project.name +
+                                               ": folder build path or ignored_work glob " + go_quote(entry) +
+                                               " contains ',' or ':'");
+            refused.classification = IoError::Classification::Usage;
+            return std::unexpected(refused);
+        }
+        return {};
+    };
+    for (const std::string &entry : build) {
+        if (auto ok = check_rule(entry); !ok) return std::unexpected(ok.error());
+    }
+    for (const std::string &entry : globs) {
+        if (auto ok = check_rule(entry); !ok) return std::unexpected(ok.error());
+    }
+    plan.build_dirs = std::move(build);
+    plan.ignored_work = std::move(globs);
+    if (plan.kind == "git") {
+        plan.canonical = project.repo;
+        plan.repo = folder_repo_path(world, project.name, plan.id);
+        plan.empty_hooks = folder_empty_hooks_path(world, project.name);
+    }
+    return plan;
+}
+
 std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec) {
     if (spec.path_in_container.empty()) {
         return std::unexpected(fail(EINVAL, "project " + spec.project +
@@ -1810,9 +1966,9 @@ std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, 
     record.owner_gid = spec.owner_gid < 0 ? spec.owner_uid : spec.owner_gid;
     record.kind = spec.kind;
     record.store = join_path(join_path(world.layout.root, "folders"), id);
-    record.parent = join_path(world.folders_dir, id);
+    record.parent = join_path(folder_folders_dir(world), id);
     record.path_in_container = spec.path_in_container;
-    record.mount = join_path(record.parent, std::filesystem::path(spec.path_in_container).filename().string());
+    record.mount = join_path(record.parent, folder_path_base(spec.path_in_container));
     record.max_upper_bytes = spec.max_upper_bytes;
     record.trash_max_bytes = spec.trash_max_bytes;
     record.created = spec.created.empty() ? utc_now() : spec.created;
@@ -1825,7 +1981,7 @@ std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, 
         git.repo = spec.repo;
         git.empty_hooks = spec.empty_hooks;
         git.canonical = spec.canonical;
-        git.repo_parent = join_path(world.folders_dir, id + ".repo");
+        git.repo_parent = join_path(folder_folders_dir(world), id + ".repo");
         git.repo_mount = join_path(git.repo_parent, id + ".git");
         git.base = spec.base;
         git.gen_commit = spec.gen_commit;

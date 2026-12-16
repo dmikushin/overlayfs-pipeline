@@ -38,12 +38,12 @@ def clean(text, fx, binary=None):
 
 
 def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=None, extra=None,
-            record=None, raw_text=None):
+            record=None, raw_text=None, project_kind="overlay"):
     state = fx / "state"; (state / "folders").mkdir(parents=True)
     (state / "format_version").write_text("1\n")
     (fx / "projects").mkdir()
     (fx / "config.json").write_text(json.dumps({"root": str(fx / "root"), "state": str(state), "view": str(fx / "view"), "projects": str(fx / "projects"), "socket": str(fx / "socket"), "control": str(fx / "control.sock"), "log_file": str(fx / "audit.jsonl"), "log_max_bytes": 1 << 20, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "readonly_plugin_timeout_seconds": 1, "max_clients": 1, "user_quota": "off", "project_paths": ["/source"]}) + "\n")
-    (fx / "projects" / "p.json").write_text(json.dumps({"file": project_yaml, "epoch": 1, "down": False, "kind": "overlay"}) + "\n")
+    (fx / "projects" / "p.json").write_text(json.dumps({"file": project_yaml, "epoch": 1, "down": False, "kind": project_kind}) + "\n")
     rec = {"project": "p", "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}
     extra_record = record(fx) if callable(record) else (record or {})
     body = raw_text if raw_text is not None else json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid()} | ({"lease": lease} if lease else {}) | extra_record) + "\n"
@@ -208,6 +208,8 @@ CASES = [
     ("create-bad-id", ["-op", "create", "-project", "p", "-id", "Bad_Name"], {}, {}, None, False),
     ("create-exists", ["-op", "create", "-project", "p", "-id", "leased"], {}, {}, None, False),
     ("create-lock-busy", ["-op", "create", "-project", "p", "-id", "leased"], {}, {}, "folder-leased", False),
+    ("create-bad-kind", ["-op", "create", "-project", "p", "-id", "x"], {}, {"project_kind": "cache"}, None, False),
+    ("create-bad-work-rule", ["-op", "create", "-project", "p", "-id", "x"], {}, {"project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  ignored_work:\n    - \"a,b\"\n"}, None, False),
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),

@@ -40,6 +40,8 @@
 
 namespace ws {
 
+struct ProjectRecord;
+
 inline constexpr std::string_view kFolderIdPattern = "^[a-z0-9][a-z0-9-]{0,47}$";
 
 /// folder.go folderID. Empty is false.
@@ -126,7 +128,14 @@ class FolderCancelContext;
 
 struct LifecycleWorld {
     Layout layout;
+    /// config.folders (Go foldersDir): empty uses /run/<serviceName>-folders.
     std::string folders_dir;
+    /// config.shadow_root: empty uses Go's default (projects, or
+    /// <dir(root)>/shadow when root is not a tmpfs), as shadowRepo computes.
+    std::string shadow_root;
+    /// config.default_worktree_reservation_bytes: folder caps use twice this;
+    /// 0 is Go's 256 MiB default.
+    std::uint64_t default_worktree_reservation_bytes = 0;
     std::string fuse_bin;
     SnapshotStore *snaps = nullptr;
     std::chrono::milliseconds lock_timeout{0};
@@ -268,6 +277,40 @@ struct FolderCreateResult {
     /// "released" is not set. json is the one-line view when as_json, else "".
     std::string printed;
 };
+
+/// A folder create's assembled record fields after the folder lock and the
+/// existing-record refusal (Go folder.go:662-691): owner gid, caps, the
+/// project base kind's folder kind, the work rules from the project file, and
+/// the record's path fields. Refusals are Go's (folderKindForBase,
+/// folderWorkRules).
+struct FolderCreatePlan {
+    std::string id;
+    std::string project;
+    std::string kind; ///< "git" or "overlay"
+    std::string path_in_container;
+    int owner_uid = 0;
+    int owner_gid = 0;
+    std::uint64_t max_upper_bytes = 0;
+    std::uint64_t trash_max_bytes = 0;
+    std::vector<std::string> build_dirs;
+    std::vector<std::string> ignored_work;
+    std::string folders_dir;
+    std::string parent;
+    std::string mount;
+    std::string store;
+    std::string view;
+    std::int64_t views = 1;
+    std::string canonical;
+    std::string repo;
+    std::string empty_hooks;
+};
+
+/// folderCreate's record assembly from the loaded project: owner gid via
+/// getpwuid, folderCaps and folderWorkRules, folderKindForBase(p.state.Kind)
+/// and the record's paths (Go folder.go:662-691).
+std::expected<FolderCreatePlan, IoError> folder_create_plan(const LifecycleWorld &world,
+                                                            const ProjectRecord &project, int uid,
+                                                            std::string_view id);
 
 /// folderCreate. On a returned error the create is undone. A kill leaves the
 /// create journal; recover_create finishes the undo.

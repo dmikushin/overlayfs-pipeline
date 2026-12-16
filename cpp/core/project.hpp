@@ -86,6 +86,9 @@ struct ProjectConfig {
     std::string socket;
     std::string log_file;
     std::string config_path;
+    /// config.shadow_root (Go's Config.ShadowRoot): empty keeps the default
+    /// Go computes in shadowRepo (projects, or <dir(root)>/shadow).
+    std::string shadow_root;
     std::chrono::milliseconds lock_wait{5000};
     std::chrono::milliseconds lock_timeout{5000};
     /// config.readonly_plugin_timeout_seconds (0: Go's 10-second default).
@@ -109,6 +112,9 @@ std::string project_state_bytes(std::string_view file, int64_t epoch, bool down,
 
 /// parseProjectFile. The error text starts with "project file: ".
 std::expected<ProjectFile, IoError> parse_project_file(const ProjectConfig &cfg, std::string_view data);
+
+/// parseSize (project.go:386): 64G, 512M, 1024K or a plain byte count.
+std::expected<uint64_t, std::string> parse_size(std::string text);
 
 /// projectName (project.go:58): the pattern a project's name satisfies.
 bool project_name_ok(std::string_view name);
