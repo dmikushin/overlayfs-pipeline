@@ -6,10 +6,12 @@
 
 #include "core/handover.hpp"
 
+#include "core/audit.hpp"
 #include "core/control_protocol.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
@@ -267,13 +269,13 @@ std::expected<std::vector<std::string>, std::string> verify_manifest(const std::
         }
         const std::size_t cut = line.find("  ");
         if (cut == std::string::npos || line.find('/', cut + 2) != std::string::npos) {
-            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::control::go_quote(line) +
+            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::go_quote(line) +
                                    " is not `HASH  NAME`; refusing to start it");
         }
         const std::string want = line.substr(0, cut);
         const std::string name = line.substr(cut + 2);
         if (name.find('/') != std::string::npos) {
-            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::control::go_quote(line) +
+            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::go_quote(line) +
                                    " is not `HASH  NAME`; refusing to start it");
         }
         const std::string file = dir + "/" + name;
@@ -395,14 +397,35 @@ std::atomic<int> g_signal_pipe[2][2] = {{std::atomic<int> {-1}, std::atomic<int>
 namespace {
 
 void on_signal(int sig) {
+    const int saved_errno = errno;
     // The slot holds -1 or a number this process never closes (SignalPipe):
-    // the write cannot land on a number a later open took.
+    // the write cannot land on a number a later open took. The handler only
+    // writes; the serve loop logs SIGHUP and stop signals.
     const int fd = g_signal_pipe[sig == SIGUSR2 ? 1 : 0][SignalPipe::WRITE].load(std::memory_order_relaxed);
     if (fd >= 0) {
-        const char byte = sig == SIGUSR2 ? 2 : 1;
+        const char byte = sig == SIGUSR2 ? 2 : (sig == SIGHUP ? 3 : (sig == SIGINT ? 'i' : 't'));
         const ssize_t n = ::write(fd, &byte, 1);
         (void)n;
     }
+    errno = saved_errno;
+}
+
+void log_ignored_hup(std::string_view invocation) {
+    const std::string line = slog_daemon_text_line(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)",
+                                                   invocation, sysx::get_pid());
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopping(char signal, std::string_view invocation) {
+    const char *name = signal == 'i' ? "interrupt" : "terminated";
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopping", invocation, sysx::get_pid(),
+                                                   " signal=" + std::string(name));
+    std::fputs(line.c_str(), stderr);
+}
+
+void log_stopped(std::string_view invocation) {
+    const std::string line = slog_daemon_text_line(Level::Info, "daemon stopped", invocation, sysx::get_pid());
+    std::fputs(line.c_str(), stderr);
 }
 
 // A completion writes a distinct byte, so the accept loop can distinguish it
@@ -703,7 +726,7 @@ std::expected<Successor, StartFailure> start_successor(const StartRequest &reque
         return std::unexpected(StartFailure {std::move(error), pid, std::move(exe)});
     };
     if (request.path.empty() || request.path.front() != '/') {
-        return fail("the daemon was started as " + ws::control::go_quote(request.path) +
+        return fail("the daemon was started as " + ws::go_quote(request.path) +
                     ", not by an absolute path (PREFIX/current/workspaced), so the new release cannot be found");
     }
     if (auto checked = check_release(request.path); !checked) {
@@ -871,7 +894,7 @@ struct HeldFds {
     }
 };
 
-void answer(int fd) {
+void answer(int fd, std::string_view refusal = {}) {
     timeval tv {};
     tv.tv_sec = 5;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -880,7 +903,10 @@ void answer(int fd) {
     if (line.empty()) {
         return;
     }
-    const std::string reply = ws::control::marshal_reply(ws::control::Reply {}) + "\n";
+    const ws::control::Reply body = refusal.empty()
+                                        ? ws::control::Reply{}
+                                        : ws::control::Reply{75, std::string(refusal), {}};
+    const std::string reply = ws::control::marshal_reply(body) + "\n";
     write_all(fd, reply);
 }
 
@@ -896,7 +922,31 @@ int serve(const ServeOptions &options) {
                      std::string(ws::control::kLiveSocket).c_str());
         return 2;
     }
+    std::string state_refusal;
+    if (!options.state_path.empty()) {
+        ws::Layout state_layout;
+        state_layout.state = options.state_path;
+        if (auto migrated = ws::migrate_state(state_layout); !migrated) {
+            state_refusal = migrated.error();
+        }
+    }
     ovl::sys::ignore_sigpipe();
+    // Go starts signal.Notify before it creates either listener: an HUP that
+    // arrives as soon as the socket appears is ignored, not the default exit.
+    SignalPipe stop_pipe;
+    stop_pipe.make(SignalPipe::Role::Stop);
+    SignalPipe handover_pipe;
+    handover_pipe.make(SignalPipe::Role::Handover);
+    if (stop_pipe.read_end() < 0 || handover_pipe.read_end() < 0) {
+        std::fprintf(stderr, "handover: pipe: %s\n", errno_text(errno).c_str());
+        return 1;
+    }
+    struct sigaction action {};
+    action.sa_handler = on_signal;
+    ::sigaction(SIGTERM, &action, nullptr);
+    ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGHUP, &action, nullptr);
+    ::sigaction(SIGUSR2, &action, nullptr);
     auto inherited = take_inherited();
     if (!inherited) {
         std::fprintf(stderr, "%s\n", inherited.error().c_str());
@@ -975,19 +1025,6 @@ int serve(const ServeOptions &options) {
 
     // Both pipes stay open until this process exits (SignalPipe): serve() has
     // no return path that closes them, including the handover and the stop.
-    SignalPipe stop_pipe;
-    stop_pipe.make(SignalPipe::Role::Stop);
-    SignalPipe handover_pipe;
-    handover_pipe.make(SignalPipe::Role::Handover);
-    if (stop_pipe.read_end() < 0 || handover_pipe.read_end() < 0) {
-        std::fprintf(stderr, "handover: pipe: %s\n", errno_text(errno).c_str());
-        return 1;
-    }
-    struct sigaction action {};
-    action.sa_handler = on_signal;
-    ::sigaction(SIGTERM, &action, nullptr);
-    ::sigaction(SIGINT, &action, nullptr);
-    ::sigaction(SIGUSR2, &action, nullptr);
 
     if (!options.ready_path.empty()) {
         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
@@ -1006,6 +1043,7 @@ int serve(const ServeOptions &options) {
         }
     }
 
+    const std::string daemon_invocation = new_short_id();
     // Go's per-connection goroutine and its WaitGroup (daemon.go:513-578,
     // 520): each accepted descriptor is owned by the one thread that answers
     // it and closes it, and no other thread holds its number; the drain waits
@@ -1048,8 +1086,23 @@ int serve(const ServeOptions &options) {
             break;
         }
         if ((pfds[0].revents & POLLIN) != 0) {
-            stopping.store(true);
-            break;
+            char bytes[64];
+            const ssize_t count = ::read(stop_pipe.read_end(), bytes, sizeof bytes);
+            if (count > 0) {
+                for (ssize_t i = 0; i < count; ++i) {
+                    if (bytes[i] == 3) {
+                        log_ignored_hup(daemon_invocation);
+                        continue;
+                    }
+                    if (bytes[i] == 'i' || bytes[i] == 't') {
+                        log_stopping(bytes[i], daemon_invocation);
+                        stopping.store(true);
+                    }
+                }
+            }
+            if (stopping.load()) {
+                break;
+            }
         }
         if ((pfds[1].revents & POLLIN) != 0) {
             char byte = 0;
@@ -1160,8 +1213,8 @@ int serve(const ServeOptions &options) {
             std::lock_guard lock(live_mu);
             ++live;
             in_flight.fetch_add(1);
-            std::thread conn([conn = ovl::sys::UniqueFd(fd), &in_flight, &live, &live_mu, &live_done]() mutable {
-                answer(conn.as_raw_fd());
+            std::thread conn([conn = ovl::sys::UniqueFd(fd), &in_flight, &live, &live_mu, &live_done, state_refusal]() mutable {
+                answer(conn.as_raw_fd(), state_refusal);
                 ::shutdown(conn.as_raw_fd(), SHUT_RDWR);
                 conn.reset();
                 in_flight.fetch_sub(1);
@@ -1185,6 +1238,7 @@ int serve(const ServeOptions &options) {
             thread.join();
         }
     }
+    log_stopped(daemon_invocation);
     // The pipes are not closed: they close with this process.
     return 0;
 }

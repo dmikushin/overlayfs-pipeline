@@ -25,6 +25,7 @@
 // outcome.
 
 #include "core/request_updown.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <linux/memfd.h>
@@ -558,7 +559,7 @@ struct FlagSet {
             }
             auto parsed = parse_bool(raw);
             if (!parsed) {
-                refusal.message = "invalid boolean value " + control::go_quote(raw) + " for -" + flag_name;
+                refusal.message = "invalid boolean value " + go_quote(raw) + " for -" + flag_name;
                 return false;
             }
             raw = *parsed ? "true" : "false";
@@ -573,7 +574,7 @@ struct FlagSet {
         if (flag->type == 'i') {
             std::string message;
             if (!parse_int(raw, message)) {
-                refusal.message = "invalid value " + control::go_quote(raw) + " for flag -" + flag_name + ": " +
+                refusal.message = "invalid value " + go_quote(raw) + " for flag -" + flag_name + ": " +
                                   message;
                 return false;
             }

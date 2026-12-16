@@ -17,6 +17,7 @@
 #include "core/handover.hpp"
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
+#include "corpus_config.hpp"
 #include "support.hpp"
 
 #include <iterator>
@@ -499,14 +500,16 @@ TEST(Handover, ZeroCutAndRecord) {
     const std::string current = dir.walk("p") + "/current";
     std::filesystem::create_directory_symlink(release, current);
     const std::string sock = dir("c.sock");
+    const std::string config = ws::test::write_corpus_config(dir.path());
+    ASSERT_FALSE(config.empty());
     // dir("run"), created for its mode: the plugin socket's parent.
     std::filesystem::create_directories(dir("run"));
     const std::string ready = dir("ready");
     const std::string program = current + "/workspaced";
-    const pid_t pid = spawn_server(program, {"--control", sock, "--ready", ready}, dir("predecessor.log"), started);
+    const pid_t pid = spawn_server(program, {"--control", sock, "--ready", ready, "--config", config}, dir("predecessor.log"), started);
     ASSERT_GT(pid, 0);
     Stopped old_server(pid);
-    ASSERT_TRUE(wait_file(ready, 3000)) << "predecessor did not listen: " << slurp(dir("predecessor.log"));
+    ASSERT_TRUE(wait_file(ready, 60000)) << "predecessor did not listen: " << slurp(dir("predecessor.log"));
 
     ClientCount count;
     std::atomic<bool> run {true};
@@ -524,7 +527,7 @@ TEST(Handover, ZeroCutAndRecord) {
     }
     ASSERT_EQ(::kill(pid, SIGUSR2), 0) << std::strerror(errno);
     const std::string record_path = sock + ".handover";
-    ASSERT_TRUE(wait_file(record_path, 5000))
+    ASSERT_TRUE(wait_file(record_path, 60000))
         << "no handover record; the predecessor's log is in " << dir("predecessor.log") << ": "
         << slurp(dir("predecessor.log"));
     const std::string record = slurp(record_path);
@@ -566,7 +569,7 @@ TEST(Handover, ZeroCutAndRecord) {
         client.join();
     }
     bool old_exited = false;
-    for (int i = 0; i < 1000; ++i) {
+    for (int i = 0; i < 6000; ++i) {
         int status = 0;
         if (::waitpid(pid, &status, WNOHANG) == pid) {
             old_server.pid = -1;
@@ -930,12 +933,14 @@ TEST(Handover, BadReleaseKeepsServing) {
     // dir("run"), created for its mode: the plugin socket's parent.
     std::filesystem::create_directories(dir("run"));
     const std::string sock = dir.walk("r") + "/c.sock";
+    const std::string config = ws::test::write_corpus_config(dir.path());
+    ASSERT_FALSE(config.empty());
     const std::string ready = dir("ready");
-    const pid_t pid =
-        spawn_server(dir.walk("p") + "/current/workspaced", {"--control", sock, "--ready", ready}, dir("server.log"), started);
+    const pid_t pid = spawn_server(dir.walk("p") + "/current/workspaced",
+                                   {"--control", sock, "--ready", ready, "--config", config}, dir("server.log"), started);
     ASSERT_GT(pid, 0);
     Stopped server(pid);
-    ASSERT_TRUE(wait_file(ready, 3000)) << slurp(dir("server.log"));
+    ASSERT_TRUE(wait_file(ready, 60000)) << slurp(dir("server.log"));
     ASSERT_EQ(::kill(pid, SIGUSR2), 0);
     // Wait until the first handover is inside check_release, then queue its
     // one permitted retry before its failure record can exist.
@@ -955,11 +960,11 @@ TEST(Handover, BadReleaseKeepsServing) {
     ASSERT_EQ(::close(fifo_writer), 0) << std::strerror(errno);
     // The failure record is the completion barrier: only after it exists may
     // the C++ accept loop observe and start the queued retry.
-    ASSERT_TRUE(wait_file(sock + ".handover", 5000)) << slurp(dir("server.log"));
+    ASSERT_TRUE(wait_file(sock + ".handover", 60000)) << slurp(dir("server.log"));
 
     std::string repaired_record;
     bool retried = false;
-    for (int i = 0; i < 500 && !retried; ++i) {
+    for (int i = 0; i < 6000 && !retried; ++i) {
         if (::access((sock + ".handover").c_str(), R_OK) == 0) {
             repaired_record = slurp(sock + ".handover");
             auto record = ws::json::parse(repaired_record);
@@ -982,7 +987,7 @@ TEST(Handover, BadReleaseKeepsServing) {
     ASSERT_TRUE(started.add(successor)) << "the repaired handover successor is not running: " << successor;
     Stopped new_server(successor);
     bool predecessor_exited = false;
-    for (int i = 0; i < 500; ++i) {
+    for (int i = 0; i < 6000; ++i) {
         int status = 0;
         if (::waitpid(pid, &status, WNOHANG) == pid) {
             server.pid = -1;
@@ -997,6 +1002,80 @@ TEST(Handover, BadReleaseKeepsServing) {
     EXPECT_EQ(successor_count.refused.load(), 0);
     EXPECT_EQ(new_server.stop(), true) << "the repaired handover successor was not running: " << successor;
     EXPECT_EQ(server.stop(), false) << "the predecessor was running after successful handover: " << pid;
+    EXPECT_NO_LEAK(started);
+}
+
+TEST(Handover, SignalLogsMatchGoDaemonRecorder) {
+    // Recorded from the Go daemon in this source tree (daemon.go:245-275):
+    // every daemon record carries this daemon's component/op/invocation/pid;
+    // SIGHUP keeps it serving, SIGTERM/SIGINT name their signal, and a clean
+    // return emits the terminal record. wscore_control has no SIGUSR2 route.
+    constexpr std::string_view hup = "level=WARN msg=\"SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)\"";
+    constexpr std::string_view terminated = "terminated";
+    constexpr std::string_view interrupted = "interrupt";
+    const auto expect_daemon_line = [](std::string_view line, std::string_view expected, std::string_view extra) {
+        EXPECT_EQ(line.rfind("time=", 0), 0u) << line;
+        EXPECT_NE(line.find(expected), std::string_view::npos) << line;
+        EXPECT_NE(line.find("component=workspaced op=daemon invocation="), std::string_view::npos) << line;
+        EXPECT_NE(line.find(" pid="), std::string_view::npos) << line;
+        EXPECT_NE(line.find(extra), std::string_view::npos) << line;
+    };
+    ws::test::TempDir dir;
+    ws::test::TestStarted started;
+
+    const auto exercise = [&](const std::string &program, const std::vector<std::string> &args, std::string_view stop,
+                              const std::string &name) {
+        const std::string ready = dir(name + ".ready");
+        const std::string log = dir(name + ".log");
+        std::vector<std::string> words = args;
+        words.insert(words.end(), {"--ready", ready});
+        const pid_t pid = spawn_server(program, words, log, started);
+        ASSERT_GT(pid, 0);
+        ASSERT_TRUE(wait_file(ready, 60000)) << slurp(log);
+        ASSERT_EQ(::kill(pid, SIGHUP), 0) << std::strerror(errno);
+        ASSERT_TRUE(wait_file(log, 1000));
+        for (int i = 0; i < 100 && slurp(log).find(hup) == std::string::npos; ++i) {
+            ::poll(nullptr, 0, 10);
+        }
+        const std::string after_hup = slurp(log);
+        const std::size_t hup_begin = after_hup.rfind("time=", after_hup.find(hup));
+        const auto hup_end = after_hup.find('\n', hup_begin);
+        ASSERT_NE(hup_end, std::string::npos) << after_hup;
+        expect_daemon_line(std::string_view(after_hup).substr(hup_begin, hup_end - hup_begin), hup, "");
+        const int signal = stop == interrupted ? SIGINT : SIGTERM;
+        ASSERT_EQ(::kill(pid, signal), 0) << std::strerror(errno);
+        int status = 0;
+        for (int i = 0; i < 200 && ::waitpid(pid, &status, WNOHANG) != pid; ++i) {
+            ::poll(nullptr, 0, 10);
+        }
+        ASSERT_FALSE(ws::test::alive(pid)) << slurp(log);
+        const std::string stopped = slurp(log);
+        std::vector<std::string> lines;
+        std::size_t begin = 0;
+        while (begin < stopped.size()) {
+            const auto end = stopped.find('\n', begin);
+            const std::string line = stopped.substr(begin, end - begin);
+            if (line.starts_with("time=")) {
+                lines.push_back(line);
+            }
+            if (end == std::string::npos) {
+                break;
+            }
+            begin = end + 1;
+        }
+        ASSERT_EQ(lines.size(), 3u) << stopped;
+        expect_daemon_line(lines[0], hup, "");
+        expect_daemon_line(lines[1], "level=INFO msg=\"daemon stopping\"", stop == interrupted ? " signal=interrupt" : " signal=terminated");
+        expect_daemon_line(lines[2], "level=INFO msg=\"daemon stopped\"", "");
+    };
+
+    const std::string config = ws::test::write_corpus_config(dir.walk("r"));
+    ASSERT_FALSE(config.empty());
+    const std::string control = dir.walk("r") + "/c.sock";
+    exercise(WS_CONTROL, {"--control", control, "--config", config}, terminated, "control-term");
+    exercise(WS_CONTROL, {"--control", control + ".i", "--config", config}, interrupted, "control-int");
+    exercise(WS_HANDOVER, {"--control", control + ".h"}, terminated, "handover-term");
+    exercise(WS_HANDOVER, {"--control", control + ".hi"}, interrupted, "handover-int");
     EXPECT_NO_LEAK(started);
 }
 

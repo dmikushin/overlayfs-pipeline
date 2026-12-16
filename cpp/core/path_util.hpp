@@ -27,6 +27,15 @@ std::string join_path(std::string_view dir, std::string_view name);
 /// ovl::sys::create_dir_all, whose mode is 0777.
 std::expected<void, IoError> mkdir_all_0700(const std::string &path);
 
+/// Go's lowercase errno text, as fmt prints syscall errors.
+std::string go_errno_text(int error);
+
+/// Go's fs.PathError text: OP PATH: lowercase strerror(ERR).
+std::string go_path_error(std::string_view operation, std::string_view path, int error);
+
+/// utf8.DecodeRuneInString: malformed input is U+FFFD, one byte wide.
+std::pair<char32_t, std::size_t> decode_go_rune(std::string_view text, std::size_t at);
+
 /// strings.TrimSpace: leading and trailing Unicode spaces cut from TEXT.
 std::string trim_space(std::string_view text);
 
@@ -55,6 +64,10 @@ std::string slog_text_value(std::string_view value);
 
 /// strconv.IsPrint, using Go's generated Unicode print tables.
 bool go_printable(char32_t rune);
+
+/// strconv.Quote: quoted Go string literal with Go's Unicode print tables and
+/// malformed UTF-8 handling. Ported callers can use this shared implementation.
+std::string go_quote(std::string_view text);
 
 /// Go slog's TextHandler timestamp with the process's local wall-clock zone.
 std::string slog_text_time();

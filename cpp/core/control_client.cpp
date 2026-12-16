@@ -5,6 +5,7 @@
 // The fork is not edited (R9).
 
 #include "core/control_client.hpp"
+#include "core/path_util.hpp"
 
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"

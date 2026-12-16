@@ -136,97 +136,29 @@ std::string slog_line_early(std::string_view level, const std::string &message,
 // request, then invocation and pid, then the record's own attributes. The
 // request attribute is ops.go:88-98: $BUILD_SNAPSHOTTER_REQUEST, or this
 // invocation when no request named the process.
+std::string slog_attr_text(const GcSweepAttr &attr) {
+    switch (attr.kind) {
+    case GcSweepAttr::Kind::String:
+        return attr.text;
+    case GcSweepAttr::Kind::Int:
+        return std::to_string(attr.i);
+    case GcSweepAttr::Kind::Bool:
+        return attr.b ? "true" : "false";
+    }
+    return "";
+}
+
 std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
-                      const std::string &invocation,
-                      const std::vector<std::pair<std::string, std::string>> &attrs) {
+                      const std::string &invocation, const std::vector<GcSweepAttr> &attrs) {
     std::vector<std::pair<std::string, std::string>> all = {
         {"component", std::string(kProgram)}, {"op", "sweep"},
         {"request", request.empty() ? invocation : request}, {"invocation", invocation},
         {"pid", std::to_string(static_cast<long>(::getpid()))}};
-    all.insert(all.end(), attrs.begin(), attrs.end());
+    all.reserve(all.size() + attrs.size());
+    for (const GcSweepAttr &attr : attrs) {
+        all.emplace_back(attr.key, slog_attr_text(attr));
+    }
     return slog_text_line(message, all, level);
-}
-
-// strings.TrimSpace: the leading and trailing run of code points
-// unicode.IsSpace. The set is the Go toolchain's (1.27.1) unicode version:
-// the ASCII six, U+0085, U+00A0 and the White_Space ranges. Measured with
-// probe S6.
-std::size_t utf8_len(unsigned char lead) {
-    if (lead < 0x80) {
-        return 1;
-    }
-    if ((lead & 0xe0) == 0xc0) {
-        return 2;
-    }
-    if ((lead & 0xf0) == 0xe0) {
-        return 3;
-    }
-    if ((lead & 0xf8) == 0xf0) {
-        return 4;
-    }
-    return 1; // a byte that starts no code point: RuneError, one byte wide
-}
-
-// The code point at AT and its width; a malformed sequence is U+FFFD, one
-// byte wide (utf8.DecodeRuneInString).
-std::pair<char32_t, std::size_t> decode_rune(std::string_view text, std::size_t at) {
-    const auto lead = static_cast<unsigned char>(text[at]);
-    const std::size_t width = utf8_len(lead);
-    if (width == 1) {
-        return {lead < 0x80 ? static_cast<char32_t>(lead) : 0xfffd, 1};
-    }
-    if (at + width > text.size()) {
-        return {0xfffd, 1};
-    }
-    char32_t rune = lead & (width == 2 ? 0x1f : (width == 3 ? 0x0f : 0x07));
-    for (std::size_t k = 1; k < width; ++k) {
-        const auto cont = static_cast<unsigned char>(text[at + k]);
-        if ((cont & 0xc0) != 0x80) {
-            return {0xfffd, 1};
-        }
-        rune = (rune << 6) | (cont & 0x3f);
-    }
-    return {rune, width};
-}
-
-bool is_go_space(char32_t rune) {
-    switch (rune) {
-    case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x20: // '\t' '\n' '\v' '\f' '\r' ' '
-    case 0x85:  // U+0085 NEXT LINE
-    case 0xa0:  // U+00A0 NO-BREAK SPACE
-        return true;
-    default:
-        break;
-    }
-    return (rune >= 0x1680 && rune <= 0x1680) || (rune >= 0x2000 && rune <= 0x200a) || rune == 0x2028 ||
-           rune == 0x2029 || rune == 0x202f || rune == 0x205f || rune == 0x3000;
-}
-
-std::string trim_space(std::string_view text) {
-    std::size_t begin = 0;
-    while (begin < text.size()) {
-        const auto [rune, width] = decode_rune(text, begin);
-        if (!is_go_space(rune)) {
-            break;
-        }
-        begin += width;
-    }
-    std::size_t end = text.size();
-    while (end > begin) {
-        // The rune that ends at END: walk back to its lead byte.
-        std::size_t start = end - 1;
-        std::size_t back = 0;
-        while (start > begin && back < 3 && (static_cast<unsigned char>(text[start]) & 0xc0) == 0x80) {
-            --start;
-            ++back;
-        }
-        const auto [rune, width] = decode_rune(text, start);
-        if (start + width != end || !is_go_space(rune)) {
-            break;
-        }
-        end = start;
-    }
-    return std::string(text.substr(begin, end - begin));
 }
 
 // strconv.Atoi: optional sign, then digits only, and int64's range (the port
@@ -258,74 +190,6 @@ bool atoi_go_impl(std::string_view text, int64_t &out) {
     }
     out = negative ? -value : value;
     return true;
-}
-
-// strconv.Quote's printable decision is shared with the slog text writer,
-// which is also defined by Go's Unicode print tables.
-bool strconv_printable(char32_t rune) { return go_printable(rune); }
-
-// strconv.Quote of the trimmed text, which identity.go's unsupportedFormat
-// takes as its %s: a code point strconv.IsPrint does not print is written
-// as \x, \u or \U, and \a \b \f \n \r \t \v have their short forms
-// (quote.go appendEscapedRune, measured with probe S7). Public: the commands
-// of commands_ops.cpp quote their %q with it (control_sweep.hpp).
-std::string go_rune_quote_impl(std::string_view text) {
-    std::string out = "\"";
-    for (std::size_t at = 0; at < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[at]);
-        auto escape = [&](const char *form, unsigned value) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, form, value);
-            out += buf;
-        };
-        if (lead < 0x80) {
-            if (lead == '"' || lead == '\\') {
-                out.push_back('\\');
-                out.push_back(static_cast<char>(lead));
-            } else if (lead == '\a') {
-                out += "\\a";
-            } else if (lead == '\b') {
-                out += "\\b";
-            } else if (lead == '\f') {
-                out += "\\f";
-            } else if (lead == '\n') {
-                out += "\\n";
-            } else if (lead == '\r') {
-                out += "\\r";
-            } else if (lead == '\t') {
-                out += "\\t";
-            } else if (lead == '\v') {
-                out += "\\v";
-            } else if (lead >= 0x20 && strconv_printable(lead)) {
-                out.push_back(static_cast<char>(lead));
-            } else {
-                escape("\\x%02x", lead);
-            }
-            ++at;
-            continue;
-        }
-        // An invalid UTF-8 sequence is strconv.Quote's width == 1 case
-        // (quote.go: `\x%02x` per byte: Go's own audit record for a
-        // format_version of "\xff2" reads \"\\xff2\", w8ar probe
-        // s10/ff-2/requests/0123456789ab.log), not the replacement
-        // character: only DecodeRune's callers, which replace, see U+FFFD.
-        const auto [rune, width] = decode_rune(text, at);
-        if (width == 1 && rune == 0xfffd) {
-            escape("\\x%02x", static_cast<unsigned char>(text[at]));
-            at += 1;
-            continue;
-        }
-        if (strconv_printable(rune)) {
-            out.append(text.substr(at, width));
-        } else if (rune < 0x10000) {
-            escape("\\u%04x", static_cast<unsigned>(rune));
-        } else {
-            escape("\\U%08x", static_cast<unsigned>(rune));
-        }
-        at += width;
-    }
-    out.push_back('"');
-    return out;
 }
 
 // checkStateFormat (identity.go:83-113): <state>/format_version, a missing
@@ -363,7 +227,7 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
                          shown};
     };
     if (!numeric || found < 1) {
-        return std::unexpected(unsupported(go_rune_quote(text)));
+        return std::unexpected(unsupported(go_quote(text)));
     }
     // identity.go:105-113: a format this release reads (1) migrates the
     // older ones; the port reads 1, so only the record is not kept, as is.
@@ -374,10 +238,6 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
 }
 
 } // namespace
-
-// The two helpers commands_ops.cpp shares (control_sweep.hpp): at namespace ws,
-// outside the anonymous namespace above, because the ported commands call them.
-std::string go_rune_quote(std::string_view text) { return ::ws::go_rune_quote_impl(text); }
 
 bool atoi_go(std::string_view text, int64_t &out) { return ::ws::atoi_go_impl(text, out); }
 
@@ -411,9 +271,9 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         run.stderr_text += flags.error + "\n" + flag_usage();
         return fail_early(Fault{ErrorKind::Usage, flags.error});
     }
-    // The config (main.go:364-372): an empty -config value deliberately falls
-    // back to BUILD_SNAPSHOTTER_CONFIG in Go's loadConfig.
-    const std::string config_path = flags.values.count("config") != 0 && !flags.values.at("config").empty()
+    // Go's loadConfig performs the empty -config fallback itself; preserve its
+    // empty argument here so a cleared environment reaches the same usage error.
+    const std::string config_path = flags.values.count("config") != 0
                                         ? flags.values.at("config")
                                         : sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
     auto cfg = load_control_config(config_path);
@@ -430,23 +290,26 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         run.stderr_text += std::string(kProgram) + ": request " + request + " (explain: " + std::string(kProgram) +
                             " explain " + request + ")\n";
     }
+    std::unique_ptr<AuditSession> audit;
+    if (!cfg->log_file.empty()) {
+        LogConfig log_config;
+        log_config.log_file = cfg->log_file;
+        log_config.state_dir = cfg->state;
+        log_config.log_max_bytes = cfg->log_max_bytes;
+        log_config.log_keep = static_cast<int>(cfg->log_keep);
+        log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
+        LogIdentity identity{std::string(kProgramName), "sweep", request, invocation, sysx::get_pid(), true};
+        if (auto opened = AuditSession::open(std::move(log_config), "sweep", std::move(identity))) {
+            audit = std::move(*opened);
+        }
+    }
     auto fail = [&](const Fault &fault) {
         const int code = exit_code_of(fault);
         run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
-                                     {{"exit", std::to_string(code)}});
-        if (!cfg->log_file.empty()) {
-            LogConfig log_config;
-            log_config.log_file = cfg->log_file;
-            log_config.state_dir = cfg->state;
-            log_config.log_max_bytes = cfg->log_max_bytes;
-            log_config.log_keep = static_cast<int>(cfg->log_keep);
-            log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
-            log_config.helper_bound = std::chrono::seconds(cfg->request_timeout_seconds);
-            log_config.append_bound = log_config.helper_bound + std::chrono::seconds(2);
-            if (auto audit = AuditSession::open(std::move(log_config), "sweep")) {
-                (*audit)->record(Level::Error, fault.text, {Attr::integer("exit", code)});
-                (*audit)->flush();
-            }
+                                     {GcSweepAttr::integer("exit", code)});
+        if (audit) {
+            audit->record(Level::Error, fault.text, {Attr::integer("exit", code)});
+            audit->flush();
         }
         run.code = code;
         return run;
@@ -484,10 +347,34 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
         // error record below.
         result.logs = swept.error().logs;
     }
-    // The sweep's own records on stderr, in the order the sweep made them
-    // (gc.go:266, 300, 308, 313, 323, 333, 347), each a full slog line.
+    // The sweep's own records go to stderr and the request audit in the order
+    // gc.go emits them (266, 300, 308, 313, 323, 333, 347).
     for (const GcSweepLog &record : result.logs) {
         run.stderr_text += slog_line(record.level, record.msg, request, invocation, record.attrs);
+        if (audit) {
+            Level level = Level::Info;
+            if (record.level == "WARN") {
+                level = Level::Warn;
+            } else if (record.level == "ERROR") {
+                level = Level::Error;
+            }
+            std::vector<Attr> attrs;
+            attrs.reserve(record.attrs.size());
+            for (const GcSweepAttr &attr : record.attrs) {
+                switch (attr.kind) {
+                case GcSweepAttr::Kind::String:
+                    attrs.push_back(Attr::str(attr.key, attr.text));
+                    break;
+                case GcSweepAttr::Kind::Int:
+                    attrs.push_back(Attr::integer(attr.key, attr.i));
+                    break;
+                case GcSweepAttr::Kind::Bool:
+                    attrs.push_back(Attr::boolean(attr.key, attr.b));
+                    break;
+                }
+            }
+            audit->record(level, record.msg, std::move(attrs));
+        }
     }
     // main.go:540-544: the first batch's plan names go out first, one per
     // line, whatever the outcome (a refusal that stopped the sweep still
@@ -502,6 +389,9 @@ ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long pee
                   flags.bools.count("apply") != 0 && flags.bools.at("apply") ? "true" : "false");
     run.stdout_text += line;
     if (swept) {
+        if (audit) {
+            audit->flush();
+        }
         run.code = 0;
         return run;
     }

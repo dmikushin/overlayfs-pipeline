@@ -65,17 +65,30 @@ struct ControlConfig {
     uint64_t default_reservation_bytes = 0;
     uint64_t default_worktree_reservation_bytes = 0;
     std::vector<std::string> protect;
+    bool protect_present = false; // distinguish Go's nil slice from an empty JSON array
+    std::string folders;
+    std::string fuse_overlayfs;
 };
 
 /// loadConfig (config.go:238): the file at PATH, else $BUILD_SNAPSHOTTER_CONFIG.
 /// The error text is Go's: a usage sentence without a config path, else
 /// "config loader: ..." naming the operation that failed.
 std::expected<ControlConfig, std::string> load_control_config(const std::string &path);
+/// Decode and validate DATA read from PATH. The fs-read parent uses this after
+/// its helper has bounded the filesystem operation, so it never reopens PATH.
+std::expected<ControlConfig, std::string> parse_control_config(const std::string &path, std::string_view data,
+                                                               bool reject_unknown = true, bool validate = true);
+/// Decode JSON into Config without config.go's subsequent validate step. The
+/// fs-read helper uses this encoding/json phase for its stdin Config.
+std::expected<ControlConfig, std::string> decode_control_config(std::string_view data);
 
 /// One member of a JSON document decoded by Go's encoding/json contract.
 struct JsonMember {
     std::string kind;
     std::string text;
+    /// Exact JSON token supplied for this member. This is RawMessage's input:
+    /// consumers must decode it directly, never parse then re-encode it.
+    std::string raw;
     bool boolean = false;
 };
 
@@ -83,6 +96,11 @@ struct JsonMember {
 /// member order and ERROR is encoding/json's full refusal sentence.
 bool go_json_members(std::string_view text, std::string_view go_type,
                      std::vector<std::pair<std::string, JsonMember>> &out, std::string &error);
+
+/// json.Decoder.Decode one object-like Go struct. It consumes only the first
+/// value and emits Decoder's EOF and syntax wording rather than Unmarshal's.
+bool go_json_decode_members(std::string_view text, std::string_view go_type,
+                            std::vector<std::pair<std::string, JsonMember>> &out, std::string &error);
 
 /// encoding/json's refusal at a named Go struct field.
 std::string go_json_field_type_error(std::string_view kind, std::string_view go_struct, std::string_view field,

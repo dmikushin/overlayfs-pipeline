@@ -20,6 +20,7 @@
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/overlay_base.hpp"
+#include "core/path_util.hpp"
 #include "core/project_claim.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
@@ -50,7 +51,7 @@ struct Fail {
 
 Fail fail(int errno_value, std::string text = {}) { return Fail{errno_value, std::move(text)}; }
 
-std::string join_path(std::string_view dir, std::string_view name) {
+std::string project_join_path(std::string_view dir, std::string_view name) {
     if (dir.empty()) {
         return std::string(name);
     }
@@ -76,7 +77,7 @@ std::string directory_of(std::string_view path) {
     return std::string(path.substr(0, slash));
 }
 
-std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
+std::expected<void, IoError> project_mkdir_all_0700(const std::string &path) {
     if (path.empty() || path == "/") {
         return {};
     }
@@ -157,31 +158,6 @@ std::pair<int, bool> peer_uid() {
     return {static_cast<int>(uid), true};
 }
 
-
-std::string go_quote(std::string_view s) {
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else if (c == '\t') {
-            out += "\\t";
-        } else if (c < 0x20) {
-            constexpr char hex[] = "0123456789abcdef";
-            out += "\\x";
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 0xf]);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
-    return out;
-}
 
 
 std::string name_rule() {
@@ -386,7 +362,7 @@ std::string shadow_root_of(const ProjectConfig &cfg) {
     if (!cfg.layout.root.empty()) {
         struct statfs fs {};
         if (::statfs(cfg.layout.root.c_str(), &fs) == 0 && fs.f_type != kTmpfsMagic) {
-            return join_path(directory_of(cfg.layout.root), "shadow");
+            return project_join_path(directory_of(cfg.layout.root), "shadow");
         }
     }
     return cfg.layout.projects;
@@ -448,7 +424,7 @@ std::expected<UpLockHold, IoError> project_up_lock(const Layout &layout, std::st
     if (hold || hold.error().errno_value != ETIMEDOUT) {
         return hold;
     }
-    const std::string marker = join_path(join_path(layout.state, "runtime"), std::string(name) + ".up.json");
+    const std::string marker = project_join_path(project_join_path(layout.state, "runtime"), std::string(name) + ".up.json");
     auto bytes = read_exact(marker);
     if (bytes) {
         auto parsed = json::parse(*bytes);
@@ -473,7 +449,7 @@ std::expected<ovl::sys::UniqueFd, IoError> state_lock(const ProjectConfig &cfg, 
 }
 
 std::string record_path(const Layout &layout, std::string_view name) {
-    return join_path(layout.projects, std::string(name) + ".json");
+    return project_join_path(layout.projects, std::string(name) + ".json");
 }
 
 void warn_line(std::string_view msg, std::string_view project, std::string_view extra = {}) {
@@ -520,7 +496,7 @@ std::vector<ClaimedProject> recorded_claims(const ProjectConfig &cfg) {
 GitSourceProject git_project(const ProjectConfig &cfg, const ProjectFile &file) {
     GitSourceProject project;
     project.name = file.project;
-    project.repo = join_path(cfg.layout.projects, file.project + ".git");
+    project.repo = project_join_path(cfg.layout.projects, file.project + ".git");
     project.projects = cfg.layout.projects;
     project.state = cfg.layout.state;
     project.path = file.path;
@@ -677,7 +653,7 @@ std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std
     }
     ProjectRecord record;
     record.name = std::string(name);
-    record.repo = join_path(cfg.layout.projects, std::string(name) + ".git");
+    record.repo = project_join_path(cfg.layout.projects, std::string(name) + ".git");
     const std::string path = record_path(cfg.layout, name);
     auto bytes = ovl::sys::stdfs::read_to_string(path);
     if (!bytes) {
@@ -756,7 +732,7 @@ std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std
 }
 
 std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const ProjectRecord &record) {
-    if (auto made = mkdir_all_0700(cfg.layout.projects); !made) {
+    if (auto made = project_mkdir_all_0700(cfg.layout.projects); !made) {
         return made;
     }
     return atomic_write(record_path(cfg.layout, record.name),
@@ -782,16 +758,16 @@ std::expected<void, IoError> purge_refusal(std::string_view name, int64_t owner,
 
 std::vector<std::string> git_purge_paths(const ProjectConfig &cfg, std::string_view name) {
     const std::string shadow = shadow_root_of(cfg);
-    const std::string repo = join_path(shadow, std::string(name) + ".shadow.git");
+    const std::string repo = project_join_path(shadow, std::string(name) + ".shadow.git");
     return {
-        join_path(cfg.layout.projects, std::string(name) + ".git"),
+        project_join_path(cfg.layout.projects, std::string(name) + ".git"),
         record_path(cfg.layout, name),
-        join_path(cfg.layout.projects, std::string(name) + ".modules"),
-        join_path(cfg.layout.projects, std::string(name) + ".live"),
+        project_join_path(cfg.layout.projects, std::string(name) + ".modules"),
+        project_join_path(cfg.layout.projects, std::string(name) + ".live"),
         claim_path(cfg.layout, name),
         repo,
         repo + ".lock",
-        join_path(directory_of(repo), name),
+        project_join_path(directory_of(repo), name),
     };
 }
 
@@ -817,20 +793,20 @@ std::expected<void, IoError> run_purge(const Layout &layout, std::string_view na
 
 std::expected<ovl::sys::UniqueFd, IoError> lock_maintenance(const Layout &layout,
                                                             std::chrono::milliseconds lock_timeout) {
-    const std::string locks = join_path(layout.state, "locks");
-    if (auto made = mkdir_all_0700(locks); !made) {
+    const std::string locks = project_join_path(layout.state, "locks");
+    if (auto made = project_mkdir_all_0700(locks); !made) {
         return std::unexpected(made.error());
     }
     // lockMaintenance (ops.go:252-259): the gate in the same mode, then the
     // maintenance lock; the gate is released once the lock is held, so no new
     // shared holder passes while this one waits. Both waits are LOCK_TIMEOUT,
     // not zero, and both are lock_verified (the inode re-check, lockFile).
-    auto gate = lock_verified(join_path(locks, "maintenance.gate"), LockMode::Exclusive, lock_timeout,
+    auto gate = lock_verified(project_join_path(locks, "maintenance.gate"), LockMode::Exclusive, lock_timeout,
                               "maintenance gate");
     if (!gate) {
         return std::unexpected(gate.error());
     }
-    return lock_verified(join_path(locks, "maintenance.lock"), LockMode::Exclusive, lock_timeout, "maintenance");
+    return lock_verified(project_join_path(locks, "maintenance.lock"), LockMode::Exclusive, lock_timeout, "maintenance");
 }
 
 std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name,
@@ -870,7 +846,7 @@ std::expected<int, IoError> release_project_snapshots(const Layout &layout, std:
                 std::find(parents.begin(), parents.end(), info.name) != parents.end()) {
                 continue;
             }
-            const std::string lease = join_path(join_path(layout.state, "leases"), lease_key(info.name) + ".lease");
+            const std::string lease = project_join_path(project_join_path(layout.state, "leases"), lease_key(info.name) + ".lease");
             LeaseHold held = probe_lease(lease);
             if (held.failed || held.held) {
                 continue;
@@ -1181,8 +1157,8 @@ std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cf
             seeded = true;
         }
         WS_KILL_POINT("up-seeded");
-        const std::string maint = join_path(join_path(cfg.layout.state, "locks"), "maintenance.lock");
-        if (auto made = mkdir_all_0700(directory_of(maint)); !made) {
+        const std::string maint = project_join_path(project_join_path(cfg.layout.state, "locks"), "maintenance.lock");
+        if (auto made = project_mkdir_all_0700(directory_of(maint)); !made) {
             return std::unexpected(made.error());
         }
         auto maintenance = lock_verified(maint, LockMode::Shared, cfg.lock_wait, "maintenance");

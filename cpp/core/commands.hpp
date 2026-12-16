@@ -29,6 +29,7 @@
 
 namespace ws {
 class AuditRecordSink;
+struct ControlConfig;
 }
 
 namespace ws::commands {
@@ -74,6 +75,7 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    int max_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;
@@ -96,12 +98,15 @@ bool domain_command(std::string_view name);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+/// Convert the validated config decoder's document into request-command fields.
+EngineConfig engine_config(const ControlConfig &source);
 
-/// What the Go daemon writes before it serves: daemon.json, the reserve pool
-/// (fillReserve: counter and four spares), an empty snapshot store, the lease
-/// directory, and a space view so status can copy daemon_memory_max out.
-/// The sampler loop is not this slice; the view is the ledger's published
-/// document with a zero sample, which is enough for the keys status copies.
+/// daemon.go writes daemon.json and fills the initial reserve after a usable
+/// state-format migration and before it binds the control listener.
+std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
+
+/// The retryable portion of a start attempt. It opens the snapshot store,
+/// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
 /// The operator and client commands this slice added to main.go's dispatch:

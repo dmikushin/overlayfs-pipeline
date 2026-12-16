@@ -38,6 +38,7 @@
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/fsread.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
 #include "core/identity.hpp"
@@ -75,6 +76,7 @@ constexpr int64_t kDefaultLogMaxBytes = 16LL << 20;
 // usage error (exit 2); anything else that fails is exit 1.
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
+constexpr int kExitRefused = 75;
 constexpr int kExitTemporary = 75;
 
 // g_recorded: the record of this process's failure has been written already
@@ -148,7 +150,7 @@ void add(std::vector<std::pair<std::string, json::Value>> &fields, std::string k
 
 // atoiFile: a missing file is 0, valid. A non-numeric body is the parsed
 // prefix's failure: valid is false, err is nil.
-bool atoi_file(std::string_view path, int &count, bool &valid) {
+bool atoi_file(std::string_view path, int64_t &count, bool &valid) {
     bool missing = false;
     const std::string data = read_file(path, &missing);
     if (missing) {
@@ -164,10 +166,21 @@ bool atoi_file(std::string_view path, int &count, bool &valid) {
         }
     }
     const std::string text = trim_space(data);
-    int value = 0;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    int64_t value = 0;
+    const char *begin = text.data();
+    if (begin != text.data() + text.size() && *begin == '+' &&
+        begin + 1 != text.data() + text.size() && begin[1] != '-') {
+        ++begin; // strconv.Atoi accepts one explicit positive sign, never +-N.
+    }
+    const auto parsed = std::from_chars(begin, text.data() + text.size(), value);
     valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value >= 0;
-    count = valid ? value : 0;
+    if (parsed.ec == std::errc::result_out_of_range) {
+        // strconv.Atoi returns the saturated ParseInt result with ErrRange;
+        // status reports that value although valid remains false.
+        count = !text.empty() && text.front() == '-' ? INT64_MIN : INT64_MAX;
+    } else {
+        count = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : 0;
+    }
     return true;
 }
 
@@ -529,12 +542,6 @@ std::string project_repo(const EngineConfig &cfg, std::string_view name);
 std::string project_load_error_text(const IoError &err);
 
 
-/// fmt's %q of the string V: quoted, Go's escapes, a byte that is not valid
-/// UTF-8 written as \xNN. breakdown.go prints reclaim=%q, whose argument is a
-/// string held in an interface, so Go quotes its bytes.
-std::string go_quote(std::string_view v);
-
-
 /// oneLine (project.go): a multi-line error folded into one line. A first
 /// line that ends in a colon is followed by a space, the others by "; ".
 std::string one_line(std::string_view text);
@@ -894,126 +901,6 @@ std::string parent_dir_of(std::string_view path) {
     return trimmed.substr(0, slash);
 }
 
-bool unicode_print(uint32_t rune) {
-    if (rune == 0x00A0) {
-        return true;
-    }
-    if (rune == 0x1680 || (rune >= 0x2000 && rune <= 0x200A) || rune == 0x2028 || rune == 0x2029 ||
-        rune == 0x202F || rune == 0x205F || rune == 0x3000) {
-        return false;
-    }
-    return rune >= 0xA0 && rune <= 0x10FFFF && !(rune >= 0xD800 && rune <= 0xDFFF);
-}
-
-/// quote_dir_path is Go's `%q` of a path in an unreadable_dirs entry
-/// (breakdown.go measures the path with fmt.Sprintf("%q", path)). The
-/// visible width of a non-ASCII rune is not modelled: those runes print as
-/// themselves.
-std::string go_quote(std::string_view v) {
-    std::string out = "\"";
-    std::size_t i = 0;
-    while (i < v.size()) {
-        const unsigned char c = static_cast<unsigned char>(v[i]);
-        if (c < 0x80) {
-            switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\a':
-                out += "\\a";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            case '\v':
-                out += "\\v";
-                break;
-            default:
-                if (c < 0x20 || c == 0x7f) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof buf, "\\x%02x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-            }
-            ++i;
-            continue;
-        }
-        // utf8.DecodeRuneInString: one sequence, or RuneError of width 1 for a
-        // byte it cannot use; IsPrint(rune) then keeps or escapes it.
-        uint32_t rune = 0;
-        int width = 1;
-        if (c >= 0xC2 && c <= 0xDF) {
-            if (i + 1 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80) {
-                rune = (static_cast<uint32_t>(c) & 0x1F) << 6 | (static_cast<unsigned char>(v[i + 1]) & 0x3F);
-                width = 2;
-            }
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            if (i + 2 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x0F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F);
-                if (candidate >= 0x800 && !(candidate >= 0xD800 && candidate <= 0xDFFF)) {
-                    rune = candidate;
-                    width = 3;
-                }
-            }
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            if (i + 3 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 3]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x07) << 18 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 3]) & 0x3F);
-                if (candidate >= 0x10000 && candidate <= 0x10FFFF) {
-                    rune = candidate;
-                    width = 4;
-                }
-            }
-        }
-        if (width == 1) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out += buf;
-            ++i;
-            continue;
-        }
-        if (unicode_print(rune)) {
-            out.append(v.substr(i, static_cast<std::size_t>(width)));
-        } else if (rune < 0x10000) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(rune));
-            out += buf;
-        } else {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\U%08x", static_cast<unsigned>(rune));
-            out += buf;
-        }
-        i += static_cast<std::size_t>(width);
-    }
-    out.push_back('"');
-    return out;
-}
-
 std::string reserve_text(const ReserveState &st) {
     std::string text = "reserve dir=" + st.dir + " spares=" + std::to_string(st.spares) + "/" + std::to_string(st.want) +
                        " free_bytes=" + std::to_string(st.free_bytes) + " ok=" + (st.ok ? "true" : "false");
@@ -1350,7 +1237,11 @@ void log_failure(std::string_view command, std::string_view message, int code) {
 std::string flag_usage(std::string_view command);
 int command_usage_error(std::string_view command, std::string_view message);
 
-int cmd_head(const EngineConfig &cfg) {
+int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("head", flags.error.empty() ? "head takes no positional arguments" : flags.error);
+    }
     auto head = read_head(cfg);
     if (!head) {
         log_failure("head", head.error(), kExitFailure);
@@ -1401,7 +1292,11 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
-int cmd_ps(const EngineConfig &cfg) {
+int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    const RequestFlagSet flags = parse_flags(args, {"config"}, {});
+    if (!flags.error.empty() || !flags.positional.empty()) {
+        return command_usage_error("ps", flags.error.empty() ? "ps takes no positional arguments" : flags.error);
+    }
     std::string list_error;
     const std::vector<std::string> names = project_names(cfg, list_error);
     if (!list_error.empty()) {
@@ -1579,7 +1474,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         }
     }
 
-    int admissions = 0;
+    int64_t admissions = 0;
     bool admissions_valid = false;
     if (atoi_file(join_path(cfg.state, "admissions"), admissions, admissions_valid)) {
         add(fields, "admissions_counter", json::Value::integer(admissions));
@@ -3318,6 +3213,12 @@ std::string flag_usage(std::string_view command) {
         return "Usage of explain:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -full-argv\n    \tprint the requests' full command lines (audited); default: command, project and argument count\n";
     }
+    if (command == "head") {
+        return "Usage of head:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
+    if (command == "ps") {
+        return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     return {};
 }
 
@@ -3386,7 +3287,7 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
         if (is_bool(name)) {
             const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
             if (!parsed) {
-                out.error = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error";
+                out.error = "invalid boolean value " + go_quote(value) + " for -" + name + ": parse error";
                 return out;
             }
             out.bools[name] = *parsed;
@@ -3786,6 +3687,19 @@ int request_main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
+    // sweep owns its flags and config loading before setupLogging. Its flag and
+    // missing-config refusals therefore carry neither a request banner nor the
+    // generic request child's exit-1 config record.
+    if (command == "sweep") {
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
+        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
+        write_fd(STDOUT_FILENO, run.stdout_text);
+        write_fd(STDERR_FILENO, run.stderr_text);
+        return run.code;
+    }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
     RequestFlagSet early_flags;
@@ -3813,6 +3727,9 @@ int request_main(int argc, char **argv) {
     } else if (command == "explain") {
         early_flags = parse_flags(args, {"config", "full-argv"}, {"full-argv"});
         early_usage = flag_usage("explain");
+    } else if (command == "head" || command == "ps") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = flag_usage(command);
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
@@ -3837,22 +3754,29 @@ int request_main(int argc, char **argv) {
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
     // banner and no second record: the loader wrote its own.
-    const std::string config_path = early_flags.values.count("config") != 0 &&
-                                            !early_flags.values.at("config").empty()
+    const std::string config_path = early_flags.values.count("config") != 0
                                         ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
-    auto cfg = load_config(config_path);
     // main.go's status plus readOnlyHelped commands load through
-    // loadConfigBounded. That helper adds exactly one outer "config loader:"
-    // only when its fs-read operation could not read the file; parseConfig's
-    // refusal remains unchanged.
+    // loadConfigBounded. The helper owns the filesystem operation; this
+    // parent parses only its returned bytes and never reopens config_path.
     const bool bounded_config = command == "status" || command == "ps" || command == "list" ||
                                 command == "head" || command == "config" || command == "logs" || command == "explain";
+    std::expected<EngineConfig, std::string> cfg = std::unexpected("");
+    if (bounded_config && !config_path.empty()) {
+        auto data = fsread::read_config_bounded(config_path);
+        if (!data) {
+            cfg = std::unexpected("config loader: " + data.error());
+        } else {
+            auto parsed = parse_control_config(config_path, *data);
+            cfg = parsed ? std::expected<EngineConfig, std::string>(engine_config(*parsed))
+                         : std::expected<EngineConfig, std::string>(std::unexpected(parsed.error()));
+        }
+    } else {
+        cfg = load_config(config_path);
+    }
     if (!cfg) {
         std::string error = cfg.error();
-        if (bounded_config && error.starts_with("config loader: read ")) {
-            error = "config loader: " + error;
-        }
         write_fd(STDERR_FILENO, config_refusal_text(error));
         return kExitFailure;
     }
@@ -3864,6 +3788,13 @@ int request_main(int argc, char **argv) {
     if (!read_only) {
         g_log_cfg = &*cfg;
     }
+    // Go's setupLogging opens the deferred stderr record after loading the
+    // config, before the format gate. Read-only request children still write
+    // that record; their ordinary command output remains unaudited.
+    const bool format_gate_record = read_only;
+    if (format_gate_record) {
+        g_log_cfg = &*cfg;
+    }
     // main.go enables the audit sink before dispatch for any -full-argv
     // request, so even an argument or service-only-file refusal is recorded.
     if (command == "logs" || command == "explain") {
@@ -3873,7 +3804,13 @@ int request_main(int argc, char **argv) {
         }
     }
     g_request_id = sysx::get_env(control::kRequestEnv);
+    const bool daemon_request = !g_request_id.empty();
     g_invocation = control::new_request_id();
+    // setupLogging (ops.go:83-92): a command invoked outside the daemon owns
+    // its request, so every record names this invocation as its request.
+    if (!daemon_request) {
+        g_request_id = g_invocation;
+    }
     g_op = command;
     g_audit_session.reset();
     if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
@@ -3889,23 +3826,55 @@ int request_main(int argc, char **argv) {
             g_audit_session = std::move(*opened);
         }
     }
-    // setupLogging's topOfRequest branch (ops.go): only daemon requests have
-    // a request id and therefore an id line; operator invocations do not.
-    if (!g_request_id.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
+    // setupLogging's topOfRequest branch (ops.go:89): only a request passed
+    // down by the daemon emits this request-id line.
+    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1") {
         write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
                                     std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
     g_last_error.clear();
     g_recorded = false;
+    // main.go:390-403 gates every command except daemon/check-state through
+    // the same bounded reader; every operator therefore sees the same result.
+    if (command != "daemon" && command != "check-state") {
+        std::optional<std::string> format_error;
+        int64_t found = kStateFormatVersion;
+        bool refusal = false;
+        auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
+        if (!result) {
+            // fsRead leaves OUT unchanged on helper failure. The status gate
+            // therefore reports its initialized format value, zero.
+            found = 0;
+            format_error = "state format: " + result.error();
+            refusal = true;
+        } else {
+            found = result->value;
+            if (!result->error.empty()) {
+                format_error = result->error;
+                refusal = result->refusal;
+            }
+        }
+        if (format_error) {
+            if (command == "status") {
+                write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+                                        std::to_string(found) + "\nstate_format_supported=" +
+                                        std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
+            }
+            const int exit = refusal ? kExitRefused : kExitFailure;
+            g_last_error = *format_error;
+            log_error(exit);
+            return exit;
+        }
+    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
     } else if (command == "ps") {
-        code = cmd_ps(*cfg);
+        code = cmd_ps(*cfg, args);
     } else if (command == "list") {
         code = cmd_list(*cfg, args);
     } else if (command == "head") {
-        code = cmd_head(*cfg);
+        code = cmd_head(*cfg, args);
     } else if (command == "config") {
         code = cmd_config(*cfg, args);
     } else if (command == "logs") {
@@ -3914,6 +3883,15 @@ int request_main(int argc, char **argv) {
         code = cmd_pin(*cfg, args);
     } else if (command == "explain") {
         code = cmd_explain(*cfg, args);
+    } else if (command == "project") {
+        return run_project(args);
+    } else if (command == "folder") {
+        const RequestFlagSet folder = parse_flags(args, {"config", "op", "project", "id", "base", "objects-fd", "pid", "label"}, {"json"});
+        const auto op = folder.values.find("op");
+        if (!folder.error.empty() || !folder.positional.empty() || op == folder.values.end() || op->second != "ls") {
+            return command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
+        }
+        return 0;
     } else if (command == "sweep") {
         // The operator's sweep (W8A, control_sweep.hpp): its run writes the
         // request's records itself, so main.go's deferred func logs nothing
@@ -3931,9 +3909,8 @@ int request_main(int argc, char **argv) {
     } else if (command == "remove") {
         code = cmd_remove(*cfg, remove_flags);
     }
-    // Flag-parser refusals returned before setupLogging. Command argument
-    // refusals reach main.go's deferred logger; pin has its own audited usage
-    // error path through the same deferred record.
+    // Flag-parser refusals returned before setupLogging; command argument
+    // refusals reach main.go's deferred logger through log_error below.
     if (code != 0 && !g_recorded) {
         if (g_pin_cancelled != 0) {
             log_cancelled(code);
@@ -3982,6 +3959,7 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.control = source.control;
     cfg.line_max_bytes = source.line_max_bytes;
     cfg.request_timeout_seconds = source.request_timeout_seconds;
+    cfg.max_clients = static_cast<int>(source.max_clients);
     return cfg;
 }
 
@@ -4219,19 +4197,10 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg) {
     return runner;
 }
 
-std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
+std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) {
     if (auto made = mkdir_all_0700(cfg.state); !made) {
         return std::unexpected("commands: create state: " + made.error().to_string());
     }
-    // No mkdir of <state>/leases: Go's start does not make it. Measured on
-    // this tree's Go daemon (workspaced -tags testhooks, fresh store at
-    // ~/scratch/wst/w7a7/leaseprobe/probe.py): after the start and a status,
-    // <state> holds .reserve boot-id daemon.json format_version space.json
-    // store-id and no leases, and the status omits lease_files. A lease
-    // directory that is there when the C++ daemon starts is counted as
-    // before (tests/protocol/status.golden records lease_files=0 from the Go
-    // daemon on an inited store); Go makes the directory in acquireLease
-    // (ops.go:301) and in init, never in the daemon's start.
     Layout layout;
     layout.root = cfg.root;
     layout.state = cfg.state;
@@ -4244,23 +4213,19 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     if (auto wrote = write_daemon_record(layout, record); !wrote) {
         return std::unexpected("commands: write daemon.json: " + wrote.error().to_string());
     }
-    auto drops = AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
-    if (!drops) {
-        return std::unexpected("commands: fill reserve counter: " + drops.error().to_string());
-    }
-    if (cfg.error.empty()) {
-        // Go's start does not build the reserve for a document its loader
-        // refuses: the refusal is validate's, found before the pool is filled.
-        // Filling it here put four 64 KiB spares into a state directory whose
-        // document names no root, and every later daemon on that directory
-        // walked them again (13.8 s in one measured start, hang/trace4.txt).
-        fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
-    }
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+    return {};
+}
+
+std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
     }
     store->close();
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
     return publish_space_loop(cfg);
 }
 
