@@ -8,6 +8,7 @@ It never uses a socket below /run.  `--record` runs only the Go oracle;
 """
 import argparse
 import base64
+import fcntl
 import json
 import os
 import re
@@ -213,6 +214,52 @@ CASES = [
     ("overlay-ls-project-refused", ["overlay", "ls"]),
     ("overlay-ls-folder-fails", ["overlay", "ls"]),
     ("overlay-ls-folder-bad-json", ["overlay", "ls"]),
+    # `workspace ps` (workspace.go:workspacePs): argument refusal, empty
+    # list, records in the various unit states, unit query errors, record
+    # errors, blocked state directory and missing systemctl.
+    ("ps", ["ps"]),
+    ("ps-extra", ["ps", "x"]),
+    ("ps-help", ["ps", "-h"]),
+    ("ps-records", ["ps"]),
+    ("ps-name-field", ["ps"]),
+    ("ps-unit-error", ["ps"]),
+    ("ps-unit-noactive", ["ps"]),
+    ("ps-unit-error-notfound", ["ps"]),
+    ("ps-record-invalid", ["ps"]),
+    ("ps-record-dir", ["ps"]),
+    ("ps-state-blocked", ["ps"]),
+    ("ps-no-systemctl", ["ps"]),
+    ("ps-home-missing", ["ps"]),
+    # `workspace down` (workspace.go:workspaceDown): argument refusals, the
+    # record lock, the stop+show unit confirmation, reset-failed, the folder
+    # lease drop through `folder -op ls -json` and `folder -op unlease`, the
+    # down line, and the failures of record, state directory, systemctl and
+    # folder replies.
+    ("down-noargs", ["down"]),
+    ("down-two", ["down", "a", "b"]),
+    ("down-absent", ["down", "vola"]),
+    ("down-bad-name", ["down", "Bad"]),
+    ("down-name-slash", ["down", "a/b"]),
+    ("down-record-invalid", ["down", "c1"]),
+    ("down-record-dir", ["down", "c1"]),
+    ("down-state-blocked", ["down", "c1"]),
+    ("down-home-missing", ["down", "c1"]),
+    ("down-active", ["down", "c1"]),
+    ("down-inactive", ["down", "c1"]),
+    ("down-failed", ["down", "c1"]),
+    ("down-notfound", ["down", "c1"]),
+    ("down-error-notfound", ["down", "c1"]),
+    ("down-sticky", ["down", "c1"]),
+    ("down-stop-fail", ["down", "c1"]),
+    ("down-unit-error", ["down", "c1"]),
+    ("down-unit-noactive", ["down", "c1"]),
+    ("down-folders-fails", ["down", "c1"]),
+    ("down-folders-bad-json", ["down", "c1"]),
+    ("down-folders-lease-string", ["down", "c1"]),
+    ("down-folders-lease-pid-string", ["down", "c1"]),
+    ("down-lock-busy", ["down", "c1"]),
+    ("down-uid-other", ["down", "c1"]),
+    ("down-no-systemctl", ["down", "c1"]),
     # `workspace logs` (internal/engine/workspace_logs.go): argv and name
     # refusals, the record lookup and uid refusal, the log file (content,
     # empty, missing, directory), and the unit's systemd result lines.
@@ -320,12 +367,12 @@ CASES = [
 ]
 
 
-def write_workspace_record(case_root, name, attachments, uid=None, unit=None):
+def write_workspace_record(case_root, name, attachments, uid=None, unit=None, caches=None):
     directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
     os.makedirs(directory, exist_ok=True)
     record = {"name": name, "uid": os.getuid() if uid is None else uid,
               "unit": "overlayfs-workspace-" + name + ".service" if unit is None else unit,
-              "attachments": attachments, "caches": []}
+              "attachments": attachments, "caches": [] if caches is None else caches}
     with open(os.path.join(directory, name + ".json"), "w", encoding="utf-8") as stream:
         json.dump(record, stream, indent=1)
         stream.write("\n")
@@ -350,6 +397,21 @@ state=
 while read -r u st; do
   if [ "$u" = "$rest" ]; then state=$st; fi
 done < "$units_file"
+if [ "$verb" = "stop" ]; then
+  case $state in
+  active|failed)
+    tmp=$units_file.tmp
+    while read -r u st; do
+      if [ "$u" = "$rest" ]; then printf '%s inactive\\n' "$u"; else printf '%s %s\\n' "$u" "$st"; fi
+    done < "$units_file" > "$tmp"
+    mv "$tmp" "$units_file"
+    ;;
+  sticky) exit 0 ;;
+  stop-fail) printf 'stop refused\\n' >&2; exit 1 ;;
+  esac
+  exit 0
+fi
+if [ "$verb" = "reset-failed" ]; then exit 0; fi
 case $state in
 active) printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
 activating) printf 'ActiveState=activating\\nSubState=start\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
@@ -357,6 +419,7 @@ deactivating) printf 'ActiveState=deactivating\\nSubState=stop\\nMainPID=4242\\n
 reloading) printf 'ActiveState=reloading\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
 failed) printf 'ActiveState=failed\\nSubState=dead\\nMainPID=0\\nResult=exit-code\\nExecMainStatus=1\\nLoadState=loaded\\n' ;;
 inactive) printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
+sticky|stop-fail) printf 'ActiveState=active\\nSubState=running\\nMainPID=4242\\nResult=success\\nExecMainStatus=0\\nLoadState=loaded\\n' ;;
 partial) printf 'ActiveState=active\\nLoadState=loaded\\n' ;;
 noactive) printf 'LoadState=loaded\\n' ;;
 error) printf 'unit query failed\\n' >&2; exit 1 ;;
@@ -385,8 +448,11 @@ def install_systemctl(case_root, units):
 def logs_setup(units=(), records=(), log=None, log_name="c1", extra=None):
     def setup(case_root, root, repo):
         install_systemctl(case_root, units)
-        for name, uid, unit in records:
-            write_workspace_record(case_root, name, [], uid=uid, unit=unit)
+        for entry in records:
+            name, uid, unit = entry[0], entry[1], entry[2]
+            attachments = entry[3] if len(entry) > 3 else []
+            caches = entry[4] if len(entry) > 4 else None
+            write_workspace_record(case_root, name, attachments, uid=uid, unit=unit, caches=caches)
         if log is not None:
             runtime = os.path.join(case_root, "run", "overlayfs-workspace")
             os.makedirs(runtime, exist_ok=True)
@@ -526,6 +592,31 @@ def setup_records(*records):
 
 def folders_json(*folders):
     return json.dumps({"folders": [{"id": fid, "project": project} for fid, project in folders]})
+
+
+def setup_ps_name_field(case_root):
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "filediff.json"), "w", encoding="utf-8") as stream:
+        json.dump({"name": "shown", "uid": os.getuid(), "unit": "overlayfs-workspace-alpha.service",
+                   "attachments": [], "caches": []}, stream, indent=1)
+        stream.write("\n")
+
+
+HELD_FDS = []
+
+
+def hold_record_lock(name="c1"):
+    def extra(case_root):
+        path = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", name + ".lock")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        HELD_FDS.append(fd)
+    return extra
+
+
+def folder_ls(folders):
+    return [{"argv": ["folder", "-op", "ls", "-json"], "stdout": json.dumps({"folders": folders})}]
 
 
 CASE_CONFIG = {
@@ -689,6 +780,151 @@ CASE_CONFIG = {
         {"argv": ["project"], "stdout": ""},
         {"argv": ["folder", "-op", "ls", "-json"], "stdout": "{"},
     ]},
+    "down-absent": {"setup": logs_setup(records=[])},
+    "down-bad-name": {"setup": logs_setup(records=[])},
+    "down-name-slash": {"setup": logs_setup(records=[])},
+    "down-record-invalid": {"setup": logs_setup(
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        extra=lambda case_root: open(
+            os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "c1.json"), "w",
+            encoding="utf-8").write("{\"uid\":\"x\"}"))},
+    "down-record-dir": {"setup": logs_setup(
+        records=[],
+        extra=lambda case_root: make_dir(case_root, "state/overlayfs-pipeline/workspaces/c1.json"))},
+    "down-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
+    "down-home-missing": {"env": {"XDG_STATE_HOME": None, "HOME": None}},
+    "down-active": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "active")],
+            records=[("c1", None, "overlayfs-workspace-c1.service",
+                      [{"kind": "git", "git": "p", "target": "/work", "folder": "folder-1"},
+                       {"kind": "overlay", "git": "q", "target": "/over", "folder": "folder-2"}])]),
+        "script": [{"argv": ["folder", "-op", "ls", "-json"], "stdout": json.dumps({"folders": [
+            {"id": "folder-1", "project": "p", "mount": "/m", "lease": {"pid": 1, "live": False}},
+            {"id": "folder-2", "project": "q", "mount": "/m2", "lease": None}]})}]},
+    "down-inactive": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", None, "overlayfs-workspace-c1.service",
+                      [{"git": "p", "target": "/work", "folder": "folder-1"}])]),
+        "script": folder_ls([{"id": "folder-1", "project": "p", "mount": "/m"}])},
+    "down-failed": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "failed")],
+            records=[("c1", None, "overlayfs-workspace-c1.service", [])]),
+        "script": folder_ls([])},
+    "down-notfound": {
+        "setup": logs_setup(
+            units=[],
+            records=[("c1", None, "overlayfs-workspace-c1.service", [])]),
+        "script": folder_ls([])},
+    "down-error-notfound": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "error-notfound")],
+            records=[("c1", None, "overlayfs-workspace-c1.service", [])]),
+        "script": folder_ls([])},
+    "down-sticky": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "sticky")],
+        records=[("c1", None, "overlayfs-workspace-c1.service", [])])},
+    "down-stop-fail": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "stop-fail")],
+        records=[("c1", None, "overlayfs-workspace-c1.service", [])])},
+    "down-unit-error": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "error")],
+        records=[("c1", None, "overlayfs-workspace-c1.service", [])])},
+    "down-unit-noactive": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "noactive")],
+        records=[("c1", None, "overlayfs-workspace-c1.service", [])])},
+    "down-folders-fails": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", None, "overlayfs-workspace-c1.service",
+                      [{"git": "p", "target": "/work", "folder": "folder-1"}])]),
+        "script": [{"argv": ["folder", "-op", "ls", "-json"], "exit": 2, "stdout": "bad\n"}]},
+    "down-folders-bad-json": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", None, "overlayfs-workspace-c1.service",
+                      [{"git": "p", "target": "/work", "folder": "folder-1"}])]),
+        "script": [{"argv": ["folder", "-op", "ls", "-json"], "stdout": "{"}]},
+    "down-folders-lease-string": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", None, "overlayfs-workspace-c1.service",
+                      [{"git": "p", "target": "/work", "folder": "folder-1"}])]),
+        "script": [{"argv": ["folder", "-op", "ls", "-json"],
+                    "stdout": "{\"folders\":[{\"id\":\"folder-1\",\"lease\":\"x\"}]}"}]},
+    "down-folders-lease-pid-string": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", None, "overlayfs-workspace-c1.service",
+                      [{"git": "p", "target": "/work", "folder": "folder-1"}])]),
+        "script": [{"argv": ["folder", "-op", "ls", "-json"],
+                    "stdout": "{\"folders\":[{\"id\":\"folder-1\",\"lease\":{\"pid\":\"x\",\"live\":false}}]}"}]},
+    "down-lock-busy": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "inactive")],
+        records=[("c1", None, "overlayfs-workspace-c1.service", [])],
+        extra=hold_record_lock("c1"))},
+    "down-uid-other": {
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", 4242, "overlayfs-workspace-c1.service",
+                      [{"git": "g", "target": "/t", "folder": "f1"}])]),
+        "script": folder_ls([])},
+    "down-no-systemctl": {
+        "env": {"PATH": "ROOT/tmp"},
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "active")],
+            records=[("c1", None, "overlayfs-workspace-c1.service", [])])},
+    "ps-records": {"setup": logs_setup(
+        units=[("overlayfs-workspace-alpha.service", "active"),
+               ("overlayfs-workspace-beta.service", "failed"),
+               ("overlayfs-workspace-gamma.service", "inactive"),
+               ("overlayfs-workspace-delta.service", "partial")],
+        records=[
+            ("zeta", None, "overlayfs-workspace-zeta.service", [], []),
+            ("alpha", None, "overlayfs-workspace-alpha.service",
+             [{"kind": "git", "git": "vola", "target": "/a", "folder": "folder-1"},
+              {"kind": "overlay", "git": "volb", "target": "/b/sub", "folder": "folder-2"}],
+             [{"cache": "cache-a", "target": "/c", "socket": "/s/a.sock"},
+              {"cache": "cache-b", "target": "/d", "socket": "/s/b.sock"}]),
+            ("gamma", None, "overlayfs-workspace-gamma.service", [], None),
+            ("delta", None, "overlayfs-workspace-delta.service",
+             [{"git": "volc", "target": "/c", "folder": "folder-3"}], None),
+            ("beta", None, "overlayfs-workspace-beta.service", [], []),
+        ],
+        extra=lambda case_root: open(
+            os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "notes.txt"),
+            "w", encoding="utf-8").write("ignored\n"))},
+    "ps-name-field": {"setup": logs_setup(
+        units=[("overlayfs-workspace-alpha.service", "active")],
+        records=[],
+        extra=setup_ps_name_field)},
+    "ps-unit-error": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "error")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")])},
+    "ps-unit-noactive": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "noactive")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")])},
+    "ps-unit-error-notfound": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "error-notfound")],
+        records=[("c1", None, "overlayfs-workspace-c1.service")])},
+    "ps-record-invalid": {"setup": logs_setup(
+        units=[],
+        records=[("c1", None, "overlayfs-workspace-c1.service")],
+        extra=lambda case_root: open(
+            os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "c1.json"), "w",
+            encoding="utf-8").write("{\"uid\":\"x\"}"))},
+    "ps-record-dir": {"setup": logs_setup(
+        units=[], records=[],
+        extra=lambda case_root: make_dir(case_root, "state/overlayfs-pipeline/workspaces/c1.json"))},
+    "ps-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
+    "ps-no-systemctl": {
+        "env": {"PATH": "ROOT/tmp"},
+        "setup": logs_setup(
+            units=[("overlayfs-workspace-c1.service", "active")],
+            records=[("c1", None, "overlayfs-workspace-c1.service")])},
+    "ps-home-missing": {"env": {"XDG_STATE_HOME": None, "HOME": None}},
     "logs-other-uid": {"setup": logs_setup(
         units=[("overlayfs-workspace-c1.service", "active")],
         records=[("c1", os.getuid() + 1, "overlayfs-workspace-c1.service")],
@@ -959,12 +1195,12 @@ def normalize(text, root=None, case_root=None):
     return re.sub(r"\(default [0-9]+\)", "(default PID)", text)
 
 
-def normalize_request(text):
+def normalize_request(text, extra_pids=()):
     request = json.loads(text)
     argv = request.get("argv", [])
-    default_pid = str(os.getpid())
+    pids = {str(os.getpid()), *(str(pid) for pid in extra_pids if pid is not None)}
     for index, word in enumerate(argv):
-        if word == "-pid" and index + 1 < len(argv) and argv[index + 1] == default_pid:
+        if word == "-pid" and index + 1 < len(argv) and argv[index + 1] in pids:
             argv[index + 1] = "PID"
         elif re.fullmatch(r"alpha-[0-9a-f]{8}", word):
             argv[index] = "alpha-ID"
@@ -1104,10 +1340,13 @@ def run_case(program, cpp, name, args, root, repo, env):
         agent_listener = socket.socket(socket.AF_UNIX)
         agent_listener.bind(agent_path)
         agent_listener.listen(8)
-    local_case = (name.startswith("git-") or name.startswith("overlay-") or
-                  name.startswith("logs-") or name.startswith("rm-") or agent_case)
+    ps_case = name == "ps" or name.startswith("ps-")
+    down_case = name == "down" or name.startswith("down-")
+    rm_case = name.startswith("rm-")
     logs_case = name.startswith("logs-")
-    systemctl_case = name.startswith("logs-") or name.startswith("rm-")
+    local_case = (name.startswith("git-") or name.startswith("overlay-") or
+                  logs_case or rm_case or ps_case or down_case or agent_case)
+    systemctl_case = logs_case or rm_case or ps_case or down_case
     config = CASE_CONFIG.get(name, {})
     case_root = os.path.join(root, "cases", name)
     os.makedirs(case_root, exist_ok=True)
@@ -1192,7 +1431,8 @@ def run_case(program, cpp, name, args, root, repo, env):
             agent_receiver.join()
         requests = received or [None]
         final = requests[-1]
-        request = None if final is None else normalize_request(final["line"].decode("utf-8", errors="surrogateescape"))
+        request = None if final is None else normalize_request(final["line"].decode("utf-8", errors="surrogateescape"),
+                                                               (process.pid,))
         payloads = [] if final is None else final["payloads"]
         observed = {"exit": process.returncode,
                     "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape"), root,
@@ -1203,7 +1443,8 @@ def run_case(program, cpp, name, args, root, repo, env):
         if project or local_case:
             observed["payloads"] = payloads
         if local_case:
-            observed["requests"] = [normalize_request(item["line"].decode("utf-8", errors="surrogateescape"))
+            observed["requests"] = [normalize_request(item["line"].decode("utf-8", errors="surrogateescape"),
+                                                      (process.pid,))
                                     for item in received]
             observed["disk"] = disk_snapshot(case_root)
         if agent_case:
