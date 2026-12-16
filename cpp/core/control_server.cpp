@@ -1486,22 +1486,9 @@ int serve(const ServerOptions &options) {
             refusal_log(Level::Error, "daemon: state not usable by this release; every request is refused", {Attr::str("error", reason)});
             refusal_log(Level::Info, "daemon listening (refusing every request)", {Attr::str("control", options.socket_path), Attr::str("reason", reason), Attr::integer("max_clients", serving_config->max_clients)});
             struct RefuseState {
-                explicit RefuseState(int stop) : stop_fd(stop) {}
-                ~RefuseState() { ::close(stop_fd); }
                 std::atomic<int> count = 0;
-                int stop_fd = -1;
             };
-            const int refuse_stop = ::fcntl(starter_stop[0], F_DUPFD_CLOEXEC, 3);
-            if (refuse_stop < 0) {
-                ::close(listen_fd);
-                ::close(pipes[0]);
-                ::close(pipes[1]);
-                ::close(starter_stop[0]);
-                ::close(starter_stop[1]);
-                g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
-                return 1;
-            }
-            const auto refusing = std::make_shared<RefuseState>(refuse_stop);
+            const auto refusing = std::make_shared<RefuseState>();
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
                 if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
@@ -1551,14 +1538,13 @@ int serve(const ServerOptions &options) {
                         }
                         write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
                         ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
+                        close_fds(read.fds);
                         const std::string ref = new_short_id();
                         refusal_sink->request_command_line("argv", read.request.argv, ref, refusal_sink->identity().invocation);
                         refusal_log(Level::Warn, "client request refused: state format",
                                     {Attr::json("argv", redacted_argv_json(read.request.argv, ref, true))});
-                        pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
-                        const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
-                        while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
-                        }
+                        // daemon.go:640-647 closes the connection and frees its
+                        // slot at once once the request was read and logged.
                         ::close(fd);
                         --refusing->count;
                     }).detach();
