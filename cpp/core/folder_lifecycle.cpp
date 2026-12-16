@@ -696,25 +696,29 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
 
 std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view only) {
     const std::string dir = folder_state_dir(world.layout);
-    std::string errors;
-    auto take = [&](std::string_view suffix, auto &&recover) {
+    std::vector<std::string> errors;
+    auto take = [&](std::string_view suffix, auto &&recover, std::string_view kind) {
         for (const std::string &id : list_suffix(dir, suffix)) {
-            if (!only.empty() && id != only) {
-                continue;
-            }
+            if (!only.empty() && id != only) continue;
             auto held = lock_folder(world.layout, id, std::chrono::milliseconds{0});
             if (!held) {
+                const std::string message = "folder " + std::string(kind) + " recovery deferred: the folder is busy";
+                const std::string text = message + "\n";
+                (void)::write(STDERR_FILENO, text.data(), text.size());
+                if (world.audit) world.audit->record(Level::Info, message, {Attr::str("folder", id), Attr::str("error", held.error().to_string())});
                 continue;
             }
-            if (auto ran = recover(id); !ran) {
-                errors += "folder " + id + ": " + ran.error().to_string() + "\n";
-            }
+            if (auto ran = recover(id); !ran) errors.push_back("folder " + id + ": " + ran.error().to_string());
         }
     };
-    take(".create", [&](const std::string &id) { return recover_create(world, id); });
-    take(".remove", [&](const std::string &id) { return recover_remove(world, id); });
+    take(".create", [&](const std::string &id) { return recover_create(world, id); }, "create");
+    take(".remove", [&](const std::string &id) { return recover_remove(world, id); }, "remove");
+    // restore and rechain have their own recovery worlds (folder_tick and
+    // folder_rechain); this lifecycle pass currently has no job hosts for them.
     if (!errors.empty()) {
-        return std::unexpected(fail(EIO, errors));
+        std::string joined;
+        for (const auto &error : errors) { if (!joined.empty()) joined += "\n"; joined += error; }
+        return std::unexpected(fail(EIO, joined));
     }
     return {};
 }
