@@ -44,12 +44,11 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    container meaning of `logs`.  **Ported and Go-recorded**: the front end
    dispatches the alias before the generic relay; `service-logs` with a request
    id, project positional, and flags is byte-equal to Go's `logs` request.
-7. **`sweep` with `-apply` before a `--` separator** — Go refuses locally with
-   its exact usage error and sends no request.  C++ has no front-end refusal:
-   **not ported**.  Port and record both `-apply` spellings accepted by Go's
-   `flagBefore` behavior.
-8. **`sweep` without that refusal** — Go sends `sweep` and its tail unchanged.
-   C++ has no front-end branch: **not ported**.  Port and record.
+7. **`sweep` with `-apply` before a `--` separator** — **Ported and
+   Go-recorded.** C++ makes Go's local refusal and sends no request; the oracle
+   includes both an ordinary `-apply` refusal and `-- -apply`, which relays.
+8. **`sweep` without that refusal** — **Ported and Go-recorded.** C++ sends
+   `sweep` and its tail unchanged.
 9. **`agent`** — **SKIPPED: separate agent transport.** Go calls the separate
    agent socket client, not the control socket.  This slice excludes that
    transport, and routing it to the control recorder would invent a Go-absent
