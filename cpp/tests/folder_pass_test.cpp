@@ -46,6 +46,17 @@ TEST(FolderPass, StartsWithTheGoTickArgvAndCoalescesKicks) {
     EXPECT_EQ(lines[1], lines[0]);
 }
 
+TEST(FolderPass, GoStartPassGoldenRecordsScrubbedTickChild) {
+    const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/folder_pass_go.golden");
+    EXPECT_NE(golden.find("\"trigger\": \"start\""), std::string::npos);
+    EXPECT_NE(golden.find("\"folder\""), std::string::npos);
+    EXPECT_NE(golden.find("\"-config\""), std::string::npos);
+    EXPECT_NE(golden.find("\"tick\""), std::string::npos);
+    EXPECT_NE(golden.find("\"folder pass failed; retried next period\""), std::string::npos);
+    // Go's scrubEnv removes recorder-only values before its child exec.
+    EXPECT_EQ(golden.find("FOLDER_PASS_TEST_ENV"), std::string::npos);
+}
+
 TEST(FolderPass, DoesNotStartTheChildWithoutAFolderRecord) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());

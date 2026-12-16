@@ -1,0 +1,47 @@
+{
+  "argv": [
+    "folder",
+    "-config",
+    "<config>",
+    "-op",
+    "tick"
+  ],
+  "env": [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "COLORTERM",
+    "COREPACK_ENABLE_AUTO_PIN",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "GIT_EDITOR",
+    "HOME",
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "LANG",
+    "LOGNAME",
+    "MANAGERPID",
+    "MANAGERPIDFDID",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+    "NoDefaultCurrentDirectoryInExePath",
+    "PATH",
+    "PWD",
+    "SHELL",
+    "SHLVL",
+    "SYSTEMD_EXEC_PID",
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "TMUX",
+    "TMUX_PANE",
+    "TMUX_PLUGIN_MANAGER_PATH",
+    "USER",
+    "XDG_RUNTIME_DIR",
+    "_"
+  ],
+  "logs": [
+    "folder pass failed; retried next period"
+  ],
+  "order": 0,
+  "trigger": "start"
+}
