@@ -105,9 +105,9 @@ struct SpaceLoopState {
 /// (loadFolder), booked at max(its MaxUpperBytes, 1) on the store's device
 /// (bookFolder). A record that does not load is skipped, as Go's is.
 ///
-/// startSpaceLoop also sets l.warm and l.ceiling before booking the folders,
-/// and the reads run in that order; neither changes the view this port
-/// publishes (see space_loop_start).
+/// startSpaceLoop also sets l.warm (space_loop_inputs' warm hook) and l.ceiling
+/// (SpaceLoopRunner's) before booking the folders; neither changes the view
+/// this port publishes (see space_loop_start).
 SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sampler);
 
 } // namespace ws

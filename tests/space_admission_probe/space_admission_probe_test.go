@@ -15,9 +15,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -224,6 +229,237 @@ type sp2Golden struct {
 	Triggers  []sp2EpisodeRow `json:"triggers"`
 	Releases  []sp2Scenario   `json:"releases"`
 	Backoff   []sp2BackoffRow `json:"backoff"`
+	Warm      []sp2WarmRow    `json:"warm"`
+}
+
+type sp2WarmRow struct {
+	Name     string `json:"name"`
+	Project  string `json:"project"`
+	SocketOK bool   `json:"socket_ok"`
+	Warm     uint64 `json:"warm"`
+}
+
+func sp2WarmGit(t *testing.T, repo string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-C", repo}, args...)
+	out, err := exec.Command("git", full...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// sp2WarmRows builds one fixture store, two projects of each base kind and a
+// fake readiness plugin socket, then records Go's own warmSize for every row.
+// cpp/tests/space_warm_test.cpp builds the same fixture and compares.
+func sp2WarmRows(t *testing.T, dir string) []sp2WarmRow {
+	t.Helper()
+	root := filepath.Join(dir, "warmfx")
+	_ = os.RemoveAll(root)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	projects := filepath.Join(root, "projects")
+	storeDir := filepath.Join(root, "store")
+	for _, sub := range []string{projects, storeDir, filepath.Join(root, "state")} {
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", sub, err)
+		}
+	}
+	socket := filepath.Join(root, "p.sock")
+
+	writeProject := func(name string, epoch int, kind string) {
+		file := "version: 1\nproject: " + name + "\n"
+		data, err := json.Marshal(map[string]any{"file": file, "epoch": epoch, "down": false, "kind": kind})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projects, name+".json"), append(data, '\n'), 0o600); err != nil {
+			t.Fatalf("write project %s: %v", name, err)
+		}
+	}
+	writeVersions := func(name string, epoch int, ns []int) {
+		dir := filepath.Join(projects, name+".overlay")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		type version struct {
+			N      int    `json:"n"`
+			Key    string `json:"key"`
+			SHA256 string `json:"sha256"`
+			Bytes  int64  `json:"bytes"`
+		}
+		doc := struct {
+			Versions []version `json:"versions"`
+		}{}
+		for _, n := range ns {
+			doc.Versions = append(doc.Versions, version{
+				N: n, Key: fmt.Sprintf("%s.%d.dir-%d", name, epoch, n), SHA256: "00", Bytes: 1024,
+			})
+		}
+		data, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "versions.json"), append(data, '\n'), 0o644); err != nil {
+			t.Fatalf("write versions %s: %v", name, err)
+		}
+	}
+	makeRepo := func(name string) string {
+		repo := filepath.Join(projects, name+".git")
+		if err := os.MkdirAll(repo, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sp2WarmGit(t, repo, "init", "-q")
+		return repo
+	}
+	commit := func(repo, content string) string {
+		if err := os.WriteFile(filepath.Join(repo, "f"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"-c", "user.name=warm", "-c", "user.email=warm@example", "-c", "commit.gpgsign=false",
+				"-c", "core.hooksPath=/dev/null", "add", "f"},
+			{"-c", "user.name=warm", "-c", "user.email=warm@example", "-c", "commit.gpgsign=false",
+				"-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "m"},
+		} {
+			sp2WarmGit(t, repo, args...)
+		}
+		return sp2WarmGit(t, repo, "rev-parse", "HEAD")
+	}
+	publish := func(repo, oid string) {
+		sp2WarmGit(t, repo, "update-ref", "refs/heads/published", oid)
+	}
+
+	writeProject("alpha", 1, "")
+	alpha := makeRepo("alpha")
+	alphaFirst := commit(alpha, "a1\n")
+	publish(alpha, commit(alpha, "a2\n"))
+
+	writeProject("bravo", 1, "git")
+	bravo := makeRepo("bravo")
+	bravoTip := commit(bravo, "b1\n")
+	publish(bravo, bravoTip)
+
+	writeProject("charlie", 1, "git")
+	charlie := makeRepo("charlie")
+	charlieTip := commit(charlie, "c1\n")
+	publish(charlie, charlieTip)
+
+	writeProject("foxtrot", 1, "")
+	foxtrot := makeRepo("foxtrot")
+	foxtrotTip := commit(foxtrot, "f1\n")
+	publish(foxtrot, foxtrotTip)
+
+	writeProject("delta", 2, "overlay")
+	writeVersions("delta", 2, []int{1, 2})
+	writeProject("echo", 1, "overlay")
+	writeVersions("echo", 1, []int{1})
+	writeProject("golf", 1, "overlay")
+	writeProject("zeta", 1, "bogus")
+
+	type snap struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Parent  string `json:"parent"`
+		Kind    string `json:"kind"`
+		Size    int64  `json:"size"`
+		Inodes  int64  `json:"inodes"`
+		Created int64  `json:"created"`
+		Updated int64  `json:"updated"`
+	}
+	doc := struct {
+		Version int    `json:"version"`
+		Next    int    `json:"next"`
+		Snaps   []snap `json:"snaps"`
+	}{Version: 1, Next: 8, Snaps: []snap{
+		{ID: "1", Name: "alpha.1.git-" + alphaFirst, Kind: "committed", Size: 1111111, Inodes: 1},
+		{ID: "2", Name: "bravo.1.git-" + bravoTip, Kind: "committed", Size: 2222222, Inodes: 1},
+		{ID: "3", Name: "charlie.1.git-" + charlieTip, Kind: "committed", Size: 3333333, Inodes: 1},
+		{ID: "4", Name: "flat-charlie.1.git-" + charlieTip, Kind: "committed", Size: 4444444, Inodes: 1},
+		{ID: "5", Name: "delta.2.dir-1", Kind: "committed", Size: 555, Inodes: 1},
+		{ID: "6", Name: "delta.2.dir-2", Kind: "committed", Size: 6666666, Inodes: 1},
+		{ID: "7", Name: "foxtrot.1.git-" + foxtrotTip, Kind: "active", Size: 7777777, Inodes: 1},
+	}}
+	data, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "metadata.db"), append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write metadata.db: %v", err)
+	}
+
+	stopPlugin := sp2WarmPlugin(t, socket)
+	defer stopPlugin()
+	cfg := &Config{
+		Root:                         storeDir,
+		Socket:                       socket,
+		State:                        filepath.Join(root, "state"),
+		Projects:                     projects,
+		ProjectPaths:                 []string{root},
+		ReadonlyPluginTimeoutSeconds: 2,
+		LockTimeoutSeconds:           5,
+	}
+	cases := []struct {
+		name     string
+		project  string
+		socketOK bool
+	}{
+		{"git-history-parent", "alpha", true},
+		{"git-flat-name", "bravo", true},
+		{"git-generation-before-flat", "charlie", true},
+		{"overlay-current-version", "delta", true},
+		{"overlay-missing-version-snapshot", "echo", true},
+		{"overlay-no-versions", "golf", true},
+		{"git-no-committed-snapshot", "foxtrot", true},
+		{"unknown-kind", "zeta", true},
+		{"missing-project", "nosuch", true},
+		{"missing-plugin-socket", "alpha", false},
+	}
+	rows := make([]sp2WarmRow, 0, len(cases))
+	for _, c := range cases {
+		use := cfg
+		if !c.socketOK {
+			missing := *cfg
+			missing.Socket = filepath.Join(root, "missing.sock")
+			use = &missing
+		}
+		rows = append(rows, sp2WarmRow{
+			Name: c.name, Project: c.project, SocketOK: c.socketOK,
+			Warm: warmSize(context.Background(), use, c.project),
+		})
+	}
+	return rows
+}
+
+func sp2WarmPlugin(t *testing.T, socket string) func() {
+	t.Helper()
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatalf("listen %s: %v", socket, err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				buf := make([]byte, 32)
+				_, _ = conn.Read(buf)
+				_, _ = conn.Write([]byte("notfound\n"))
+			}(conn)
+		}
+	}()
+	return func() {
+		_ = ln.Close()
+		wg.Wait()
+	}
 }
 
 type sp2State struct {
@@ -1014,6 +1250,7 @@ func TestSpaceAdmissionProbe(t *testing.T) {
 			Fixture: triggerFixture(40*mib, sp2Step{Name: "garbage"}),
 		}),
 	}
+	golden.Warm = sp2WarmRows(t, filepath.Dir(out))
 	data, err := json.MarshalIndent(golden, "", " ")
 	if err != nil {
 		t.Fatalf("marshal golden: %v", err)

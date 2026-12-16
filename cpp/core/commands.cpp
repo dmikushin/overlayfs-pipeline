@@ -7484,6 +7484,98 @@ bool has_fields_word(const std::string &text, std::string_view want) {
     return false;
 }
 
+/// warmSize/warmSizeOf (spaceloop.go:1083-1110): the base's warm tree, the
+/// generation's stored snapshot usage, through kindOf(p).WarmSize. Every
+/// failure (project load, dial, walk, unknown kind, no generation, usage)
+/// answers 0, as Go's warmSize does.
+uint64_t warm_size(const EngineConfig &cfg, const ProjectConfig &project_cfg, const std::string &project) {
+    auto loaded = ws::load_project(project_cfg, project);
+    if (!loaded) {
+        return 0;
+    }
+    const int64_t timeout = cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds;
+    if (!dial_snapshot_plugin(cfg.socket, timeout)) {
+        return 0;
+    }
+    auto store = SnapshotStore::open_shared(cfg.root);
+    if (!store) {
+        return 0;
+    }
+    std::map<std::string, SnapKind> records;
+    auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        records.emplace(info.name, info.kind);
+        return {};
+    });
+    if (!walked) {
+        return 0;
+    }
+    // kindOf (base_kind.go:41): "" and "git" are the git kind, "overlay" the
+    // overlay kind; an unknown kind makes warmSizeOf answer 0.
+    const std::string &kind = loaded->kind;
+    if (!kind.empty() && kind != "git" && kind != "overlay") {
+        return 0;
+    }
+    // kind.WarmSize dials again (git_base.go:44, overlay_base.go:474).
+    if (!dial_snapshot_plugin(cfg.socket, timeout)) {
+        return 0;
+    }
+    auto usage_store = SnapshotStore::open_shared(cfg.root);
+    if (!usage_store) {
+        return 0;
+    }
+    // rctx: context.WithTimeout(ctx, cfg.readonlyPluginTimeout()).
+    CancelContext rctx;
+    rctx.has_deadline = true;
+    rctx.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+    std::string generation;
+    if (kind == "overlay") {
+        OverlayConfig overlay;
+        overlay.layout.root = cfg.root;
+        overlay.layout.state = cfg.state;
+        overlay.layout.projects = cfg.projects;
+        overlay.layout.control = cfg.control;
+        overlay.project_paths = cfg.project_paths;
+        overlay.lock_timeout = std::chrono::seconds{cfg.lock_timeout_seconds};
+        OverlayProject base;
+        base.name = loaded->name;
+        base.epoch = loaded->epoch;
+        base.owner = loaded->owner;
+        base.kind = loaded->kind;
+        base.down = loaded->down;
+        base.file = loaded->file_text;
+        base.path = loaded->file.path;
+        SnapshotRecords snapshots;
+        for (const auto &[name, snap_kind] : records) {
+            snapshots.emplace(name, std::string(snap_kind_label(snap_kind)));
+        }
+        auto computed = overlay_generation(overlay, base, snapshots);
+        if (!computed || computed->empty()) {
+            return 0;
+        }
+        generation = *computed;
+    } else {
+        std::vector<std::pair<std::string, SnapKind>> list(records.begin(), records.end());
+        auto computed = generation_of(loaded->repo, loaded->name, loaded->epoch, list, &rctx);
+        if (!computed || computed->empty()) {
+            return 0;
+        }
+        generation = *computed;
+    }
+    for (const std::string &name : {generation, "flat-" + generation}) {
+        if (records.find(name) == records.end()) {
+            continue;
+        }
+        if (rctx.done()) {
+            return 0;
+        }
+        auto usage = usage_store->usage(name);
+        if (usage) {
+            return usage->size > 0 ? static_cast<uint64_t>(usage->size) : 0;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 /// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
@@ -7514,6 +7606,11 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgr
             max_upper = parsed ? *parsed : 0;
         }
         return max_upper;
+    };
+    // Go's startSpaceLoop sets l.warm to warmSize(ctx, cfg, project)
+    // (spaceloop.go:1048), ignoring the job kind.
+    inputs.warm = [cfg, project_cfg](std::string_view, const std::string &project) -> uint64_t {
+        return warm_size(cfg, project_cfg, project);
     };
     SpaceReclaimConfig reclaim;
     reclaim.socket = cfg.socket;
