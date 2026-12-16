@@ -49,9 +49,9 @@ int main(int argc, char **argv) {
     if (argc >= 2) {
         const std::string mode = argv[1];
         if (mode == "-version" || mode == "--version" || mode == "version") {
-            std::printf("workspaced commit=%s built=unknown state_format=%d testhooks=%s\n",
-                        ws::release_id(WS_RELEASE_COMMIT).c_str(), ws::kStateFormatVersion,
-                        ws::testhooks_built() ? "on" : "off");
+            std::printf("workspaced commit=%s built=%s state_format=%d testhooks=%s\n",
+                        ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0).c_str(), WS_RELEASE_DATE,
+                        ws::kStateFormatVersion, ws::testhooks_built() ? "on" : "off");
             return 0;
         }
         if (mode == "serve") {
