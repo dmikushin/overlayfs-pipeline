@@ -28,8 +28,8 @@ The expected command path is:
 | `-protect`, parent, destination leases | ported | `run` retains shared leases for every `-protect`, generation, and destination; active build lease owns cleanup. |
 | admission | partly present | `count_admission`, pause refusal, archive-headroom space check, and `maintenance.request` touch are in the run composition; low-space waiting for `maintenance.ran`, maintenance interval suppression, space-account diagnostic, and Go log records remain. |
 | active snapshot prepare/commit/abort | ported | active key is tracked before `prepare`, transient cleanup removes it on every error, then success restores workdirs and commits the destination. Host-only success/failure/kill scenarios remain. |
-| checkpoint | ported, host-only success path pending | `checkpoint_snapshot` uses Go's checkpoint lease, shared maintenance lock, chain-usage space admission, transient view/root, fork mount, `cp -a`, and commit; Go-equal existing-flat and short-space controls pass. |
-| audit/log records | partly present | run emits preparing, prepared, command-failed, and committed records; exact Go audit comparison remains. |
+| checkpoint | ported, host-only success path pending | `checkpoint_snapshot` uses Go's checkpoint lease, shared maintenance lock, chain-usage space admission, transient view/root, fork mount, `cp -a`, and commit; it returns compaction facts so `run` emits Go's `compacted` record through the request logger. Go-equal existing-flat and short-space controls pass. |
+| audit/log records | partly present | run emits preparing, prepared, command-failed, committed, and checkpoint-compacted records; exact Go audit comparison remains. |
 | snapshot mount and command execution | ported, host-only | `run_mount_worker` receives the forked snapshot and active lease; host policy currently refuses its user namespace, so the success path requires the coordinator's namespace host. |
 | `build-exec-gate` | independently port-able | Go `main.go:1077-1096`: fd 3 byte gate then exec. Its meaningful success path is exercised by ARCH's mount worker; unit refusal/argument cases can be ported now. |
 
