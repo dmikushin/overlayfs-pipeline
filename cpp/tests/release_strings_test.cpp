@@ -28,7 +28,8 @@ namespace {
 const char *const kHookNames[] = {"BUILD_SNAPSHOTTER_TEST_KILL_AT",
                                   "BUILD_SNAPSHOTTER_TEST_KILL_ONCE",
                                   "BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT",
-                                  "BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS"};
+                                  "BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS",
+                                  "BUILD_SNAPSHOTTER_TEST_PLUGIN_SILENT"};
 
 // Go TestReleaseBinaryHasNoTestHooks also forbids this prefix. It is not a
 // name this library compiles in either configuration.

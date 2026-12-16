@@ -29,6 +29,7 @@
 
 namespace ws {
 class AuditRecordSink;
+class SnapshotStore;
 }
 
 namespace ws::commands {
@@ -80,6 +81,9 @@ struct EngineConfig {
     int cleanup_timeout_seconds = 0;
     /// readonly_plugin_timeout_seconds (0: Go's 10-second default).
     int64_t readonly_plugin_timeout_seconds = 0;
+    int maintenance_interval_seconds = 0;
+    int sweep_timeout_seconds = 0;
+    std::vector<std::string> protect;
     int max_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
@@ -115,6 +119,10 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
 /// The retryable portion of a start attempt. It opens the snapshot store,
 /// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
+
+/// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
+/// fillReserve does. A full filesystem leaves the pool short.
+void fill_reserve(const EngineConfig &cfg);
 
 /// The operator and client commands this slice added to main.go's dispatch:
 /// pause, resume, generation, project, check-state and journal-points. Each
@@ -183,7 +191,7 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
 /// checkRuntimes' first operation, dropStaleLeases (storeloss.go): remove an
 /// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
 /// Go's auditLogger; the daemon log is written to stderr alongside it.
-void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit);
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, ws::SnapshotStore *store = nullptr);
 
 /// The pass the daemon runs: at the start attempt and every reap interval,
 /// until PANIC returns (the server's stop pipe). It runs one pass at once,
@@ -191,7 +199,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit);
 /// it starts the ticker. Join it before the AuditSession it writes to closes.
 class RecoveryRunner {
 public:
-    RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit);
+    RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit, ws::SnapshotStore *store = nullptr);
     ~RecoveryRunner();
     RecoveryRunner(const RecoveryRunner &) = delete;
     RecoveryRunner &operator=(const RecoveryRunner &) = delete;
@@ -205,6 +213,7 @@ private:
     EngineConfig cfg_;
     AuditRecordSink *audit_ = nullptr;
     bool needs_audit_ = false;
+    ws::SnapshotStore *store_ = nullptr;
     std::function<bool()> panic_;
     std::chrono::seconds interval_{0};
     std::mutex mu_;
