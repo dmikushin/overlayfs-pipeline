@@ -29,6 +29,7 @@
 
 namespace ws {
 class AuditRecordSink;
+struct ControlConfig;
 class SnapshotStore;
 }
 
@@ -111,6 +112,8 @@ std::optional<std::string> state_format_error(const EngineConfig &cfg);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+/// Convert the validated config decoder's document into request-command fields.
+EngineConfig engine_config(const ControlConfig &source);
 
 /// daemon.go writes daemon.json and fills the initial reserve after a usable
 /// state-format migration and before it binds the control listener.

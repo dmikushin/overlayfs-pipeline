@@ -43,6 +43,7 @@
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/fsread.hpp"
 #include "core/folder_restore_state.hpp"
 #include "core/gc_sweep.hpp"
 #include "core/git_source.hpp"
@@ -90,6 +91,7 @@ constexpr int64_t kDefaultLogMaxBytes = 16LL << 20;
 // usage error (exit 2); anything else that fails is exit 1.
 constexpr int kExitUsage = 2;
 constexpr int kExitFailure = 1;
+constexpr int kExitRefused = 75;
 constexpr int kExitTemporary = 75;
 
 // g_recorded: the record of this process's failure has been written already
@@ -164,7 +166,7 @@ void add(std::vector<std::pair<std::string, json::Value>> &fields, std::string k
 
 // atoiFile: a missing file is 0, valid. A non-numeric body is the parsed
 // prefix's failure: valid is false, err is nil.
-bool atoi_file(std::string_view path, int &count, bool &valid) {
+bool atoi_file(std::string_view path, int64_t &count, bool &valid) {
     bool missing = false;
     const std::string data = read_file(path, &missing);
     if (missing) {
@@ -180,10 +182,21 @@ bool atoi_file(std::string_view path, int &count, bool &valid) {
         }
     }
     const std::string text = trim_space(data);
-    int value = 0;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    int64_t value = 0;
+    const char *begin = text.data();
+    if (begin != text.data() + text.size() && *begin == '+' &&
+        begin + 1 != text.data() + text.size() && begin[1] != '-') {
+        ++begin; // strconv.Atoi accepts one explicit positive sign, never +-N.
+    }
+    const auto parsed = std::from_chars(begin, text.data() + text.size(), value);
     valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value >= 0;
-    count = valid ? value : 0;
+    if (parsed.ec == std::errc::result_out_of_range) {
+        // strconv.Atoi returns the saturated ParseInt result with ErrRange;
+        // status reports that value although valid remains false.
+        count = !text.empty() && text.front() == '-' ? INT64_MIN : INT64_MAX;
+    } else {
+        count = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : 0;
+    }
     return true;
 }
 
@@ -550,12 +563,6 @@ std::string project_repo(const EngineConfig &cfg, std::string_view name);
 std::string project_load_error_text(const IoError &err);
 
 
-/// fmt's %q of the string V: quoted, Go's escapes, a byte that is not valid
-/// UTF-8 written as \xNN. breakdown.go prints reclaim=%q, whose argument is a
-/// string held in an interface, so Go quotes its bytes.
-std::string go_quote(std::string_view v);
-
-
 /// oneLine (project.go): a multi-line error folded into one line. A first
 /// line that ends in a colon is followed by a space, the others by "; ".
 std::string one_line(std::string_view text);
@@ -913,126 +920,6 @@ std::string parent_dir_of(std::string_view path) {
         return "/";
     }
     return trimmed.substr(0, slash);
-}
-
-bool unicode_print(uint32_t rune) {
-    if (rune == 0x00A0) {
-        return true;
-    }
-    if (rune == 0x1680 || (rune >= 0x2000 && rune <= 0x200A) || rune == 0x2028 || rune == 0x2029 ||
-        rune == 0x202F || rune == 0x205F || rune == 0x3000) {
-        return false;
-    }
-    return rune >= 0xA0 && rune <= 0x10FFFF && !(rune >= 0xD800 && rune <= 0xDFFF);
-}
-
-/// quote_dir_path is Go's `%q` of a path in an unreadable_dirs entry
-/// (breakdown.go measures the path with fmt.Sprintf("%q", path)). The
-/// visible width of a non-ASCII rune is not modelled: those runes print as
-/// themselves.
-std::string go_quote(std::string_view v) {
-    std::string out = "\"";
-    std::size_t i = 0;
-    while (i < v.size()) {
-        const unsigned char c = static_cast<unsigned char>(v[i]);
-        if (c < 0x80) {
-            switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\a':
-                out += "\\a";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            case '\v':
-                out += "\\v";
-                break;
-            default:
-                if (c < 0x20 || c == 0x7f) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof buf, "\\x%02x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-            }
-            ++i;
-            continue;
-        }
-        // utf8.DecodeRuneInString: one sequence, or RuneError of width 1 for a
-        // byte it cannot use; IsPrint(rune) then keeps or escapes it.
-        uint32_t rune = 0;
-        int width = 1;
-        if (c >= 0xC2 && c <= 0xDF) {
-            if (i + 1 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80) {
-                rune = (static_cast<uint32_t>(c) & 0x1F) << 6 | (static_cast<unsigned char>(v[i + 1]) & 0x3F);
-                width = 2;
-            }
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            if (i + 2 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x0F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F);
-                if (candidate >= 0x800 && !(candidate >= 0xD800 && candidate <= 0xDFFF)) {
-                    rune = candidate;
-                    width = 3;
-                }
-            }
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            if (i + 3 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 3]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x07) << 18 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 3]) & 0x3F);
-                if (candidate >= 0x10000 && candidate <= 0x10FFFF) {
-                    rune = candidate;
-                    width = 4;
-                }
-            }
-        }
-        if (width == 1) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out += buf;
-            ++i;
-            continue;
-        }
-        if (unicode_print(rune)) {
-            out.append(v.substr(i, static_cast<std::size_t>(width)));
-        } else if (rune < 0x10000) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(rune));
-            out += buf;
-        } else {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\U%08x", static_cast<unsigned>(rune));
-            out += buf;
-        }
-        i += static_cast<std::size_t>(width);
-    }
-    out.push_back('"');
-    return out;
 }
 
 std::string reserve_text(const ReserveState &st) {
@@ -1613,7 +1500,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         }
     }
 
-    int admissions = 0;
+    int64_t admissions = 0;
     bool admissions_valid = false;
     if (atoi_file(join_path(cfg.state, "admissions"), admissions, admissions_valid)) {
         add(fields, "admissions_counter", json::Value::integer(admissions));
@@ -3459,7 +3346,7 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
         if (is_bool(name)) {
             const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
             if (!parsed) {
-                out.error = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error";
+                out.error = "invalid boolean value " + go_quote(value) + " for -" + name + ": parse error";
                 return out;
             }
             out.bools[name] = *parsed;
@@ -4073,18 +3960,26 @@ int request_main(int argc, char **argv) {
     const std::string config_path = early_flags.values.count("config") != 0
                                         ? early_flags.values.at("config")
                                         : sysx::get_env(kConfigEnv);
-    auto cfg = load_config(config_path);
     // main.go's status plus readOnlyHelped commands load through
-    // loadConfigBounded. That helper adds exactly one outer "config loader:"
-    // only when its fs-read operation could not read the file; parseConfig's
-    // refusal remains unchanged.
+    // loadConfigBounded. The helper owns the filesystem operation; this
+    // parent parses only its returned bytes and never reopens config_path.
     const bool bounded_config = command == "status" || command == "ps" || command == "list" ||
                                 command == "head" || command == "config" || command == "logs" || command == "explain";
+    std::expected<EngineConfig, std::string> cfg = std::unexpected("");
+    if (bounded_config && !config_path.empty()) {
+        auto data = fsread::read_config_bounded(config_path);
+        if (!data) {
+            cfg = std::unexpected("config loader: " + data.error());
+        } else {
+            auto parsed = parse_control_config(config_path, *data);
+            cfg = parsed ? std::expected<EngineConfig, std::string>(engine_config(*parsed))
+                         : std::expected<EngineConfig, std::string>(std::unexpected(parsed.error()));
+        }
+    } else {
+        cfg = load_config(config_path);
+    }
     if (!cfg) {
         std::string error = cfg.error();
-        if (bounded_config && error.starts_with("config loader: read ")) {
-            error = "config loader: " + error;
-        }
         write_fd(STDERR_FILENO, config_refusal_text(error));
         return kExitFailure;
     }
@@ -4104,27 +3999,55 @@ int request_main(int argc, char **argv) {
             g_log_cfg = &*cfg;
         }
     }
-    g_invocation = control::new_request_id();
     g_request_id = sysx::get_env(control::kRequestEnv);
-    const bool top_of_request = !g_request_id.empty() && sysx::get_env(control::kRequestNestedEnv).empty();
-    if (g_request_id.empty()) {
-        // ops.go setupLogging gives an operator invocation its invocation id as
-        // requestID; only a daemon request brings an already assigned id.
+    const bool daemon_request = !g_request_id.empty();
+    g_invocation = control::new_request_id();
+    // setupLogging (ops.go:83-92): a command invoked outside the daemon owns
+    // its request, so every record names this invocation as its request.
+    if (!daemon_request) {
         g_request_id = g_invocation;
     }
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go): a daemon-provided request
-    // id prints once, before a nested child marks itself; operator invocations
-    // still record their own request id but never print a banner.
-    if (top_of_request) {
-        ::setenv(std::string(control::kRequestNestedEnv).c_str(), "1", 1);
-        if (sysx::get_env(control::kRequestQuietEnv).empty()) {
-            write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
-                                        std::string(kProgramName) + " explain " + g_request_id + ")\n");
-        }
+    // setupLogging's topOfRequest branch (ops.go:89): only a request passed
+    // down by the daemon emits this request-id line.
+    if (daemon_request && sysx::get_env(control::kRequestQuietEnv) != "1") {
+        write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
+                                    std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
     g_last_error.clear();
     g_recorded = false;
+    // main.go:390-403 gates every command except daemon/check-state through
+    // the same bounded reader; every operator therefore sees the same result.
+    if (command != "daemon" && command != "check-state") {
+        std::optional<std::string> format_error;
+        int64_t found = kStateFormatVersion;
+        bool refusal = false;
+        auto result = fsread::read_format_bounded(cfg->path, cfg->state, cfg->request_timeout_seconds);
+        if (!result) {
+            // fsRead leaves OUT unchanged on helper failure. The status gate
+            // therefore reports its initialized format value, zero.
+            found = 0;
+            format_error = "state format: " + result.error();
+            refusal = true;
+        } else {
+            found = result->value;
+            if (!result->error.empty()) {
+                format_error = result->error;
+                refusal = result->refusal;
+            }
+        }
+        if (format_error) {
+            if (command == "status") {
+                write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+                                        std::to_string(found) + "\nstate_format_supported=" +
+                                        std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
+            }
+            const int exit = refusal ? kExitRefused : kExitFailure;
+            g_last_error = *format_error;
+            log_error(exit);
+            return exit;
+        }
+    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
@@ -4308,7 +4231,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     }
     const std::string id = flags.values.count("id") != 0 ? flags.values.at("id") : std::string();
     if (!folder_id_ok(id)) {
-        return refuse(std::string(command) + ": -id " + control::go_quote(id) + " must match " +
+        return refuse(std::string(command) + ": -id " + go_quote(id) + " must match " +
                       std::string(kFolderIdPattern), kExitUsage);
     }
     const std::string config_path = flags.values.count("config") != 0 ? flags.values.at("config") : std::string();
@@ -4479,7 +4402,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         }
         return 0;
     }
-    return refuse("folder-job: unknown operation " + control::go_quote(op), kExitFailure);
+    return refuse("folder-job: unknown operation " + go_quote(op), kExitFailure);
 }
 
 bool domain_command(std::string_view name) {

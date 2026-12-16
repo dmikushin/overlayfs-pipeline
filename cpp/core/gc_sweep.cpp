@@ -681,11 +681,11 @@ std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, 
     }
     const auto found = records.find(std::string(name));
     if (found == records.end()) {
-        return std::unexpected(IoError{0, "remove: snapshot " + control::go_quote(name) + " does not exist"});
+        return std::unexpected(IoError{0, "remove: snapshot " + go_quote(name) + " does not exist"});
     }
     const SnapInfo info = found->second;
     if (info.kind != SnapKind::Committed) {
-        return std::unexpected(IoError{0, "remove refuses non-committed snapshot " + control::go_quote(name) + " (" +
+        return std::unexpected(IoError{0, "remove refuses non-committed snapshot " + go_quote(name) + " (" +
                                          std::string(snap_kind_label(info.kind)) +
                                          "); abandoned transients are reclaimed by sweep"});
     }
@@ -704,15 +704,15 @@ std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, 
     roots->insert(roots->end(), generations->begin(), generations->end());
     for (const std::string &root : *roots) {
         if (name == root || name == gc_resolve_root(records, root)) {
-            return std::unexpected(IoError{0, "remove refuses " + control::go_quote(name) + ": it is protected root " +
-                                             control::go_quote(root) +
+            return std::unexpected(IoError{0, "remove refuses " + go_quote(name) + ": it is protected root " +
+                                             go_quote(root) +
                                              " (head, config protect, named root or project generation)"});
         }
     }
     for (const auto &[other_name, other] : records) {
         if (other.parent == name) {
-            return std::unexpected(IoError{0, "remove refuses " + control::go_quote(name) + ": it is the parent of " +
-                                             control::go_quote(other_name) + "; remove leaves first or use sweep"});
+            return std::unexpected(IoError{0, "remove refuses " + go_quote(name) + ": it is the parent of " +
+                                             go_quote(other_name) + "; remove leaves first or use sweep"});
         }
     }
     const std::string path = gc_sweep_lease_path(cfg, name);
@@ -724,7 +724,7 @@ std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, 
         auto opened = ovl::sys::stdfs::open(path, O_RDONLY | O_CLOEXEC, 0);
         const Holders holders = opened ? lock_holders(opened->as_raw_fd()) : Holders{"", "unknown"};
         const std::string listed = !holders.why.empty() ? holders.why : (holders.pids.empty() ? "unknown" : holders.pids);
-        return std::unexpected(IoError{0, "remove refuses " + control::go_quote(name) + ": lease " + path +
+        return std::unexpected(IoError{0, "remove refuses " + go_quote(name) + ": lease " + path +
                                          " is held by pids " + listed});
     }
     if (!apply) {
@@ -732,7 +732,7 @@ std::expected<GcRemoveResult, IoError> gc_safe_remove(const GcSweepConfig &cfg, 
     }
     auto removed = backend_remove(*store, name);
     if (!removed) {
-        return std::unexpected(IoError{0, "remove snapshot " + control::go_quote(name) + ": " + snap_text(removed.error())});
+        return std::unexpected(IoError{0, "remove snapshot " + go_quote(name) + ": " + snap_text(removed.error())});
     }
     WS_KILL_POINT("remove-snapshot-removed");
     if (lease.fd.is_valid()) {
