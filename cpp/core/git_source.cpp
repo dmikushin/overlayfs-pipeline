@@ -14,6 +14,7 @@
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/modules.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/io.hpp"
 #include "sys/process.hpp"
@@ -47,25 +48,6 @@ bool is_hex_oid(std::string_view s, bool tip) {
         return false;
     }
     return std::all_of(s.begin(), s.end(), hex);
-}
-
-std::string go_quote(std::string_view s) {
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c < 0x20 || c == 0x7f) {
-            constexpr char hex[] = "0123456789abcdef";
-            out += "\\x";
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 0xf]);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
-    return out;
 }
 
 std::string exit_text(int code) {
