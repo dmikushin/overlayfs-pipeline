@@ -2,6 +2,7 @@
 
 #include "core/folder_overlay.hpp"
 
+#include "core/path_util.hpp"
 #include "sys/dir.hpp"
 #include "sys/stdfs.hpp"
 #include "sys/xattr.hpp"
@@ -441,7 +442,8 @@ std::expected<std::vector<TrashEntry>, IoError> trash_entries(const FolderRecord
     Fd root(::open((record.store + "/trash").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (root.fd < 0) {
         if (errno == ENOENT) return std::vector<TrashEntry>{};
-        return std::unexpected(io_errno(errno));
+        const int err = errno;
+        return std::unexpected(IoError(err, "open " + record.store + "/trash: " + go_errno_text(err)));
     }
     const int listed = ::dup(root.fd);
     if (listed < 0) return std::unexpected(io_errno(errno));

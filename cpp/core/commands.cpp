@@ -4312,8 +4312,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         cancel_folder_job_on_signal(*cfg, id);
         held = lock_folder_job(layout, id, std::chrono::milliseconds{0});
         if (!held) {
-            write_fd(STDERR_FILENO, "folder-job: " + held.error().to_string() + "\n");
-            return kExitFailure;
+            return refuse("folder-job: " + held.error().to_string(), kExitFailure);
         }
     }
     auto record = load_folder(layout, id);
@@ -4341,17 +4340,14 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         std::vector<std::string> argv;
         if (git_mount) {
             if (!record->git) {
-                write_fd(STDERR_FILENO, "folder-mount: folder " + record->id + " has no repository\n");
-                return kExitFailure;
+                return refuse("folder-mount: folder " + record->id + " has no repository", kExitFailure);
             }
             if (auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks); !sanitized) {
-                write_fd(STDERR_FILENO, sanitized.error().to_string() + "\n");
-                return kExitFailure;
+                return refuse(sanitized.error().to_string(), kExitFailure);
             }
             const std::string work = record->store + "/git-work";
             if (auto emptied = empty_dir(work); !emptied) {
-                write_fd(STDERR_FILENO, emptied.error().to_string() + "\n");
-                return kExitFailure;
+                return refuse(emptied.error().to_string(), kExitFailure);
             }
             std::string options = "lowerdir=" + record->store + "/git-lower,upperdir=" + record->git->repo + ",workdir=" + work;
             options += ",allow_other,squash_to_uid=" + std::to_string(record->owner_uid);
@@ -4363,8 +4359,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
             argv = {fuse, "-o", std::move(options), record->git->repo_mount};
         } else {
             if (auto emptied = empty_dir(record->store + "/work"); !emptied) {
-                write_fd(STDERR_FILENO, emptied.error().to_string() + "\n");
-                return kExitFailure;
+                return refuse(emptied.error().to_string(), kExitFailure);
             }
             FolderMountRequest request;
             request.id = record->id; request.store = record->store; request.lowers = record->lowers;
@@ -4378,8 +4373,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         for (const std::string &word : argv) raw.push_back(const_cast<char *>(word.c_str()));
         raw.push_back(nullptr);
         ::execve(fuse.c_str(), raw.data(), environ);
-        write_fd(STDERR_FILENO, std::strerror(errno) + std::string("\n"));
-        return kExitFailure;
+        return refuse(ws::go_errno_text(errno), kExitFailure);
     }
     if (!record->pending) {
         return refuse("folder-job: folder " + record->id + " has no pending operation", kExitFailure);
@@ -4392,7 +4386,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
                                                    {{"component", std::string(kProgramName)}, {"after", after},
                                                     {"exit", std::to_string(code)}}, "INFO"));
         } else {
-            write_fd(STDERR_FILENO, after + "\n");
+            return refuse(after, code);
         }
         return code;
     };
@@ -4407,15 +4401,13 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
             project_cfg.config_path = cfg->path;
             auto project = load_project(project_cfg, record->project);
             if (!project) {
-                write_fd(STDERR_FILENO, project.error().to_string() + "\n");
-                return kExitFailure;
+                return refuse(project.error().to_string(), kExitFailure);
             }
             object_store = project->repo + "/objects";
         }
         auto done = folder_prepare_job(*record, fuse, object_store);
         if (!done) {
-            write_fd(STDERR_FILENO, done.error().to_string() + "\n");
-            return kExitFailure;
+            return refuse(done.error().to_string(), kExitFailure);
         }
         write_fd(STDOUT_FILENO, *done);
         return 0;
@@ -4429,14 +4421,12 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         project_cfg.config_path = cfg->path;
         auto project = load_project(project_cfg, record->project);
         if (!project) {
-            write_fd(STDERR_FILENO, project.error().to_string() + "\n");
-            return kExitFailure;
+            return refuse(project.error().to_string(), kExitFailure);
         }
         if (record->git && !record->git->repo.empty()) {
             auto sanitized = sanitize_folder_repo(record->git->repo, record->git->empty_hooks);
             if (!sanitized) {
-                write_fd(STDERR_FILENO, sanitized.error().to_string() + "\n");
-                return kExitFailure;
+                return refuse(sanitized.error().to_string(), kExitFailure);
             }
         }
         auto ran = run_rechain(*record, fuse, "rechain", project->repo + "/objects", record->lowers,
@@ -4449,19 +4439,18 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     }
     if (op == "remove") {
         auto done = folder_remove_job(*record);
-        if (!done) { write_fd(STDERR_FILENO, done.error().to_string() + "\n"); return kExitFailure; }
+        if (!done) return refuse(done.error().to_string(), kExitFailure);
         return 0;
     }
     if (op == "restore") {
         auto done = run_restore_job(*record, record->pending->old_base);
-        if (!done) { write_fd(STDERR_FILENO, done.error().text); return done.error().status; }
+        if (!done) return refuse(done.error().text, done.error().status);
         write_fd(STDOUT_FILENO, *done); return 0;
     }
     if (op == "undelete") {
         auto done = folder_undelete(*record);
         if (!done) {
-            write_fd(STDERR_FILENO, done.error().to_string() + "\n");
-            return kExitFailure;
+            return refuse(done.error().to_string(), kExitFailure);
         }
         write_fd(STDOUT_FILENO, *done);
         return 0;
@@ -4474,8 +4463,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
             std::error_code ec;
             std::filesystem::remove_all(path, ec);
             if (ec) {
-                write_fd(STDERR_FILENO, "folder-job: remove " + path + ": " + ec.message() + "\n");
-                return kExitFailure;
+                return refuse("folder-job: remove " + path + ": " + ec.message(), kExitFailure);
             }
         }
         return 0;
