@@ -29,7 +29,7 @@
 
 namespace {
 struct Result { int code; std::string out, err; };
-Result invoke(const char *bin, const std::vector<std::string>& words, const std::string& dir, bool cpp) {
+Result invoke(const char *bin, const std::vector<std::string>& words, const std::string& dir) {
     const std::string out = dir + "/out", err = dir + "/err";
     int ofd = ::open(out.c_str(), O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC, 0600);
     int efd = ::open(err.c_str(), O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC, 0600);
@@ -37,7 +37,6 @@ Result invoke(const char *bin, const std::vector<std::string>& words, const std:
     if (p == 0) {
         ::dup2(ofd, STDOUT_FILENO); ::dup2(efd, STDERR_FILENO);
         std::vector<char*> a{const_cast<char*>(bin)};
-        if (cpp) a.push_back(const_cast<char*>("--request"));
         for (const auto& w: words) a.push_back(const_cast<char*>(w.c_str()));
         a.push_back(nullptr); ::execv(bin, a.data()); ::_exit(127);
     }
@@ -172,7 +171,7 @@ WorkerProbe mount_worker_available(const ws::test::TempDir &dir, std::string *er
     // mount-worker CLI deliberately omits that parent setup.
     Process probe;
     if (!probe.start(WS_CONTROL,
-                     {"--request", "run", "-config", cfg, "-commit", "probe", "--", "/bin/true"}, probe_dir)) {
+                     {"run", "-config", cfg, "-commit", "probe", "--", "/bin/true"}, probe_dir)) {
         *error = "mount-worker probe: start run: " + std::string(std::strerror(probe.start_errno));
         return WorkerProbe::LaunchFailed;
     }
@@ -279,9 +278,8 @@ struct Fixture {
     }
 
     Result run(const char *bin, const std::string &cfg, const std::vector<std::string> &tail,
-               const std::string &side, bool cpp, const std::vector<std::pair<std::string, std::string>> &env = {}) {
+               const std::string &side, const std::vector<std::pair<std::string, std::string>> &env = {}) {
         std::vector<std::string> args;
-        if (cpp) args.push_back("--request");
         args.insert(args.end(), {"run", "-config", cfg});
         args.insert(args.end(), tail.begin(), tail.end());
         Process child;
@@ -301,7 +299,7 @@ void equal_refusal(std::vector<std::string> tail, bool plugin_present = true) {
         ASSERT_TRUE(plugin.start(d("s/p.sock")));
     }
     std::vector<std::string> args{"run", "-config", c}; args.insert(args.end(), tail.begin(), tail.end());
-    auto go=invoke(WS_GO_WORKSPACED,args,d("go"),false); auto cpp=invoke(WS_CONTROL,args,d("cpp"),true);
+    auto go=invoke(WS_GO_WORKSPACED,args,d("go")); auto cpp=invoke(WS_CONTROL,args,d("cpp"));
     EXPECT_EQ(cpp.code,go.code); EXPECT_EQ(cpp.out,go.out); EXPECT_EQ(normalize(cpp.err),normalize(go.err));
 }
 TEST(RunGoParity, RefusesNoCommand) { equal_refusal({"-commit", "name"}); }
@@ -314,7 +312,7 @@ TEST(RunGoParity, RefusesPausedBuild) {
     std::filesystem::create_directories(d("state")); std::ofstream(d("state/paused")) << "maintenance";
     ws::PluginServer plugin; ASSERT_TRUE(plugin.start(d("s/p.sock")));
     const std::vector<std::string> a{"run", "-config", c, "-commit", "name", "--", "true"};
-    auto go=invoke(WS_GO_WORKSPACED,a,d("go"),false); auto cpp=invoke(WS_CONTROL,a,d("cpp"),true);
+    auto go=invoke(WS_GO_WORKSPACED,a,d("go")); auto cpp=invoke(WS_CONTROL,a,d("cpp"));
     EXPECT_EQ(cpp.code,go.code); EXPECT_EQ(cpp.out,go.out);
     EXPECT_EQ(normalize(cpp.err), normalize(go.err));
 }
@@ -322,8 +320,8 @@ void assert_equal_run(Fixture &fixture, const std::vector<std::string> &args, in
                       const std::string &expected_file = {}) {
     Process go_serve, cpp_serve;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
-    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go", false);
-    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp", true);
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go");
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp");
     go_serve.stop();
     cpp_serve.stop();
     ASSERT_EQ(go.code, expected_exit) << go.err;
@@ -365,8 +363,8 @@ TEST(RunGoParity, LowSpaceWaitsForBackgroundSweep) {
     fixture.set_min_free_bytes(UINT64_MAX);
     Process go_serve, cpp_serve;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
-    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, {"-commit", "short", "--", "/bin/true"}, "go", false);
-    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, {"-commit", "short", "--", "/bin/true"}, "cpp", true);
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, {"-commit", "short", "--", "/bin/true"}, "go");
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, {"-commit", "short", "--", "/bin/true"}, "cpp");
     go_serve.stop();
     cpp_serve.stop();
     ASSERT_EQ(go.code, 75) << go.err;
@@ -395,9 +393,9 @@ TEST(RunGoParity, KillPointRecoversActiveSnapshot) {
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     const std::vector<std::string> args{"-commit", "killed", "--", "sh", "-ec", "printf partial > result"};
-    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go", false,
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config, args, "go",
                                   {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", "vfolder-ran"}});
-    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp", true,
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config, args, "cpp",
                                    {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", "vfolder-ran"}});
     EXPECT_EQ(cpp.code, go.code);
     EXPECT_EQ(normalize(cpp.err), normalize(go.err));
