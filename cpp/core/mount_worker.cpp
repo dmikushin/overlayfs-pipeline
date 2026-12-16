@@ -213,44 +213,82 @@ bool parse_isolation(std::string_view text, Isolation &isolation, std::string &e
     return true;
 }
 
-bool remount_read_only(const std::string &path) {
-    struct statfs st {};
-    if (::statfs(path.c_str(), &st) != 0) return false;
-    constexpr unsigned long locked = MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME;
-    return ::mount("", path.c_str(), "", MS_BIND | MS_REMOUNT | MS_RDONLY | (st.f_flags & locked), "") == 0;
+thread_local std::string isolation_step_error;
+
+bool isolation_fail(std::string text) {
+    isolation_step_error = std::move(text) + ": " + go_errno_text(errno);
+    return false;
 }
 
-bool make_directories(const std::string &path) {
-    std::error_code error;
-    std::filesystem::create_directories(path, error);
-    return !error;
+bool remount_read_only(const std::string &path) {
+    struct statfs st {};
+    if (::statfs(path.c_str(), &st) != 0) return isolation_fail("mount worker: statfs " + path);
+    constexpr unsigned long locked = MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME;
+    if (::mount("", path.c_str(), "", MS_BIND | MS_REMOUNT | MS_RDONLY | (st.f_flags & locked), "") != 0) {
+        return isolation_fail("mount worker: remount " + path + " read-only");
+    }
+    return true;
+}
+
+// os.MkdirAll(PATH, 0755): ERROR is its fs.PathError text ("mkdir P: errno").
+bool make_directories(const std::string &path, std::string &error) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) return true;
+        error = go_path_error("mkdir", path, ENOTDIR);
+        return false;
+    }
+    const std::size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0 && !make_directories(path.substr(0, slash), error)) return false;
+    if (::mkdir(path.c_str(), 0755) != 0) {
+        const int saved = errno;
+        if (::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
+        error = go_path_error("mkdir", path, saved);
+        return false;
+    }
+    return true;
 }
 
 bool bind_source(int fd, const Cover &cover, const std::string &target) {
-    if (!make_directories(target)) return false;
+    if (std::string error; !make_directories(target, error)) {
+        isolation_step_error = "mount worker: make the mount point " + target + ": " + error;
+        return false;
+    }
     const std::string source = "/proc/self/fd/" + std::to_string(fd);
-    if (::mount(source.c_str(), target.c_str(), "", MS_BIND | MS_REC, "") != 0) return false;
+    if (::mount(source.c_str(), target.c_str(), "", MS_BIND | MS_REC, "") != 0) {
+        return isolation_fail("mount worker: bind " + target + " back");
+    }
     return cover.writable || remount_read_only(target);
 }
 
 bool isolate_network() {
-    if (::unshare(CLONE_NEWNET) != 0) return false;
+    if (::unshare(CLONE_NEWNET) != 0) return isolation_fail("mount worker: new network namespace");
     const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
+    if (fd < 0) return isolation_fail("mount worker: socket for loopback");
     ifreq request{};
     std::strncpy(request.ifr_name, "lo", IFNAMSIZ - 1);
-    const bool ok = ::ioctl(fd, SIOCGIFFLAGS, &request) == 0 &&
-                    ((request.ifr_flags |= IFF_UP), ::ioctl(fd, SIOCSIFFLAGS, &request) == 0);
-    const int saved = errno;
+    if (::ioctl(fd, SIOCGIFFLAGS, &request) != 0) {
+        const bool result = isolation_fail("mount worker: read loopback flags");
+        ::close(fd);
+        return result;
+    }
+    request.ifr_flags |= IFF_UP;
+    if (::ioctl(fd, SIOCSIFFLAGS, &request) != 0) {
+        const bool result = isolation_fail("mount worker: bring loopback up");
+        ::close(fd);
+        return result;
+    }
     ::close(fd);
-    errno = saved;
-    return ok;
+    return true;
 }
 
 bool apply_isolation(const Isolation &isolation) {
     // Project minimal-root isolation requires Go's whole pivot/fork protocol;
     // operator workers never receive it.
-    if (isolation.minimal_root) { errno = EINVAL; return false; }
+    if (isolation.minimal_root) {
+        isolation_step_error = "project build isolation is not ported";
+        return false;
+    }
     std::vector<std::pair<Cover, int>> exposes;
     for (const Cover &cover : isolation.exposes) {
         bool covered = false;
@@ -258,14 +296,20 @@ bool apply_isolation(const Isolation &isolation) {
         if (!covered) continue;
         const int fd = ::open(cover.dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
         if (fd >= 0) exposes.emplace_back(cover, fd);
-        else if (errno != ENOENT) return false;
+        else if (errno != ENOENT) return isolation_fail("mount worker: open " + cover.dir + " to bind it back");
     }
-    if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") != 0) return false;
+    if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") != 0) {
+        return isolation_fail("mount worker: mount the build's /proc");
+    }
     std::vector<Cover> covered;
     for (const Cover &cover : isolation.covers) {
-        if (::access(cover.dir.c_str(), F_OK) != 0) { if (errno == ENOENT) continue; return false; }
+        // Go skips only a directory os.Stat reports missing; any other stat
+        // failure falls through to the mount, which reports its own error.
+        if (::access(cover.dir.c_str(), F_OK) != 0 && errno == ENOENT) continue;
         const char *mode = cover.dir == "/tmp" ? "mode=1777" : "mode=0755";
-        if (::mount("build-snapshotter-cover", cover.dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, mode) != 0) return false;
+        if (::mount("build-snapshotter-cover", cover.dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, mode) != 0) {
+            return isolation_fail("mount worker: cover " + cover.dir);
+        }
         covered.push_back(cover);
     }
     for (const auto &[cover, fd] : exposes) {
@@ -276,13 +320,15 @@ bool apply_isolation(const Isolation &isolation) {
         ::close(fd);
     }
     for (const Cover &cover : covered) {
-        if (!cover.writable && ::mount("", cover.dir.c_str(), "", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "") != 0) return false;
+        if (!cover.writable && ::mount("", cover.dir.c_str(), "", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "") != 0) {
+            return isolation_fail("mount worker: make the cover of " + cover.dir + " read-only");
+        }
     }
     return true;
 }
 
 int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const Isolation *isolation,
-           const std::vector<std::string> &argv) {
+           const std::vector<std::string> &argv, std::string &error) {
     if (::mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) {
         std::fprintf(stderr, "mount worker: make mounts private: %s\n", std::strerror(errno));
         return 1;
@@ -352,12 +398,10 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             if (::mount(mount.source.c_str(), target.c_str(), "overlay", 0, options.c_str()) != 0) return 1;
         } else return 1;
     }
-    if (isolation != nullptr && !apply_isolation(*isolation)) {
-        std::fprintf(stderr, "mount worker: apply isolation: %s\n", std::strerror(errno));
-        return 1;
-    }
-    if (isolation != nullptr && !isolation->network && !isolate_network()) {
-        std::fprintf(stderr, "mount worker: new network namespace: %s\n", std::strerror(errno));
+    // Go's mounted returns these errors; main logs the error as its record.
+    if ((isolation != nullptr && !apply_isolation(*isolation)) ||
+        (isolation != nullptr && !isolation->network && !isolate_network())) {
+        error = isolation_step_error;
         return 1;
     }
     close_on_exec_above2();
@@ -476,7 +520,7 @@ int mount_worker_main(int argc, char **argv) {
         if (valid) {
             std::vector<std::string> command;
             for (int i = 3; i < argc; ++i) command.emplace_back(argv[i]);
-            status = worker(argv[0], mounts, applied, command);
+            status = worker(argv[0], mounts, applied, command, error);
         }
     }
     // Go's main logs mounted's error as one ERROR record: the error's own

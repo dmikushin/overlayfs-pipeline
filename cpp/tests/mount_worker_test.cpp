@@ -85,6 +85,70 @@ TEST(MountWorker, IsolationDecodeErrorsMatchGo) {
     }
 }
 
+namespace {
+
+#ifndef WS_GO_WORKSPACED
+#define WS_GO_WORKSPACED "/home/marcusmae/scratch/overlayfs-pipeline/swarm/run3/workspaced"
+#endif
+
+struct WorkerRun { int code; std::string log; };
+
+// BIN's mount-worker as the init of a new PID namespace in a new user and
+// mount namespace (what run_mount_worker gives it), the user namespace built
+// by unshare(1) with UNSHARE_MAPS. The log's time= is the only varying field.
+WorkerRun namespaced_worker(const char *bin, const std::vector<std::string> &maps, const std::string &target,
+                            const std::string &isolation, const std::vector<std::string> &command,
+                            const std::string &log) {
+    std::vector<std::string> args{"-U", "-m", "-p", "--fork"};
+    args.insert(args.end(), maps.begin(), maps.end());
+    args.insert(args.end(), {bin, "mount-worker", target, "[]", isolation});
+    args.insert(args.end(), command.begin(), command.end());
+    ws::test::Exec child("/usr/bin/unshare", args, {}, ws::test::ExecEnv::Inherit, log);
+    const int code = child.wait();
+    std::string text = ws::test::read_file(log);
+    if (text.starts_with("time=")) text.erase(0, text.find(' '));
+    return {code, text};
+}
+
+} // namespace
+
+// isolation.apply's per-step errors (isolation.go apply): a cover over a file
+// is "mount worker: cover F: not a directory", an expose that is a file below
+// a cover is "mount worker: open F to bind it back: not a directory".
+TEST(MountWorker, IsolationStepErrorsMatchGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string covered = dir.walk("covered");
+    { std::ofstream(covered + "/file") << "x"; }
+    { std::ofstream(dir("plain")) << "x"; }
+    const auto payload = [](const std::string &covers, const std::string &exposes) {
+        return "{\"covers\":[" + covers + "],\"exposes\":[" + exposes +
+               "],\"network\":true,\"forbidden\":[],\"minimal_root\":false}";
+    };
+    const auto cover = [](const std::string &path) { return "{\"dir\":\"" + path + "\",\"writable\":false}"; };
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {payload(cover(dir("plain")), ""), "mount worker: cover " + dir("plain") + ": not a directory"},
+        {payload(cover(covered), cover(covered + "/file")),
+         "mount worker: open " + covered + "/file to bind it back: not a directory"},
+    };
+    const std::vector<std::string> maps{"--map-root-user"};
+    int index = 0;
+    for (const auto &[isolation, want] : cases) {
+        SCOPED_TRACE(want);
+        std::vector<std::string> logs;
+        for (const auto &[side, bin] : {std::pair<std::string, const char *>{"go", WS_GO_WORKSPACED}, {"cpp", WS_CONTROL}}) {
+            const std::string name = side + std::to_string(index);
+            const WorkerRun got = namespaced_worker(bin, maps, dir.walk(name + "-target"), isolation, {"/bin/true"},
+                                                    dir(name + ".log"));
+            EXPECT_EQ(got.code, 1) << side;
+            logs.push_back(got.log);
+        }
+        EXPECT_EQ(logs[0], " level=ERROR msg=" + ws::slog_text_value(want) + " component=workspaced exit=1\n");
+        EXPECT_EQ(logs[1], logs[0]);
+        ++index;
+    }
+}
+
 TEST(MountWorker, ControlBinaryReturnsGoMountFailureBeforeCommand) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
