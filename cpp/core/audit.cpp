@@ -6,6 +6,8 @@
 #include "core/audit.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <charconv>
@@ -14,8 +16,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "core/fsread.hpp"
+#include "core/handover.hpp"
+#include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
@@ -530,6 +536,19 @@ std::string encode_attr(const Attr &attr) {
     return "null";
 }
 
+void write_all_fd(int fd, std::string_view text) {
+    while (!text.empty()) {
+        const ssize_t n = ::write(fd, text.data(), text.size());
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return;
+        }
+        text.remove_prefix(static_cast<std::size_t>(n));
+    }
+}
+
 std::string drop_note(int lost, std::string_view component, int pid) {
     // dropNote's %q of an RFC3339Nano stamp is the same bytes as a JSON string:
     // the stamp has no quote, backslash or control character.
@@ -585,6 +604,82 @@ std::string slog_daemon_text_line(Level level, std::string_view message, std::st
 }
 
 std::string audit_rfc3339_now() { return local_audit_rfc3339_now(); }
+
+int audit_append_main() {
+    std::string input;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        input.append(buf, static_cast<std::size_t>(n));
+    }
+    const auto request = json::parse(input);
+    if (!request || !request->is_object()) {
+        write_all_fd(STDERR_FILENO, "audit-append: read the request on stdin: invalid character\n");
+        return 2;
+    }
+    const json::Value *config_path = request->field("config_path");
+    const json::Value *config = request->field("config");
+    if (config_path == nullptr || config_path->kind() != json::Value::Kind::String || config == nullptr) {
+        write_all_fd(STDERR_FILENO, "audit-append: parse the config on stdin: invalid character\n");
+        return 2;
+    }
+    const json::Value *log_file = config->field("log_file");
+    const json::Value *log_max = config->field("log_max_bytes");
+    const json::Value *log_keep = config->field("log_keep");
+    const json::Value *lock_timeout = config->field("lock_timeout_seconds");
+    if (log_file == nullptr || log_file->kind() != json::Value::Kind::String || log_max == nullptr ||
+        log_max->kind() != json::Value::Kind::Int || log_keep == nullptr ||
+        log_keep->kind() != json::Value::Kind::Int || lock_timeout == nullptr ||
+        lock_timeout->kind() != json::Value::Kind::Int) {
+        write_all_fd(STDERR_FILENO, "audit-append: parse the config on stdin: invalid character\n");
+        return 2;
+    }
+    const auto records = request->field("records");
+    const auto argvs = request->field("argv");
+    std::string error;
+    auto append = [&](const json::Value *lines, std::string_view path, uint32_t mode, bool lock) {
+        if (lines == nullptr || !lines->is_array() || lines->array().empty() || !error.empty()) {
+            return;
+        }
+        auto file = open_rotating_path(path, log_max->integer(), static_cast<int>(log_keep->integer()), mode,
+                                       std::chrono::seconds(lock_timeout->integer()));
+        if (!file) {
+            error = std::string(lock ? "open the audit log " : "open the argv file ") + std::string(path) + ": " +
+                    file.error().to_string();
+            return;
+        }
+        if (lock && ::flock(file->as_raw_fd(), LOCK_EX) != 0) {
+            error = "lock the audit log " + std::string(path) + ": " + ovl::sys::stdfs::io_error_text(errno);
+            return;
+        }
+        for (const json::Value &line : lines->array()) {
+            if (line.kind() != json::Value::Kind::String) {
+                continue;
+            }
+            if (auto wrote = ovl::sys::stdfs::write_all(file->as_raw_fd(), line.str()); !wrote && error.empty()) {
+                error = "append to " + std::string(path) + ": write " + std::string(path) + ": " +
+                        ovl::sys::stdfs::io_error_text(wrote.error());
+            }
+        }
+        if (lock) {
+            (void)::flock(file->as_raw_fd(), LOCK_UN);
+        }
+    };
+    append(records, log_file->str(), kAuditLogMode, true);
+    append(argvs, argv_file_path(log_file->str()), kArgvFileMode, false);
+    std::string reply = "{}\n";
+    if (!error.empty()) {
+        reply = "{\"error\":" + json::Value::string(error).dump() + "}\n";
+    }
+    write_all_fd(STDOUT_FILENO, reply);
+    return error.empty() ? 0 : 1;
+}
 
 // One line of the argv file (argv.go argvSink.write): the full words, the
 // key they were redacted under, the ref, the request and the time. NO_WORDS
@@ -880,40 +975,14 @@ struct AuditSession::Impl {
     int generation = 0;
     int drained = 0;
     bool closed = false;
-    // The batch the append thread has taken was counted by a timed-out flush
-    // or destructor. The thread skips writing it.
-    bool drop_inflight = false;
-    int inflight = 0;
     bool finished = false;
 };
 
-namespace {
-
-std::mutex g_block_mu;
-void (*g_block)() = nullptr;
-
-void call_block() {
-    void (*fn)() = nullptr;
-    {
-        std::lock_guard lock(g_block_mu);
-        fn = g_block;
-    }
-    if (fn != nullptr) {
-        fn();
-    }
-}
-
-} // namespace
-
-// The caller holds IMPL.mu. The returned count is what the caller adds to the
-// drop counter after releasing the mutex.
+// The caller holds IMPL.mu. Go's flushAudit only counts records that remain
+// queued: its in-flight helper owns its batch and accounts a failed append.
 int AuditSession::take_undrained(Impl &impl) {
-    const int n = static_cast<int>(impl.queue.size()) + impl.inflight;
+    const int n = static_cast<int>(impl.queue.size());
     impl.queue.clear();
-    if (impl.inflight > 0) {
-        impl.drop_inflight = true;
-    }
-    impl.inflight = 0;
     impl.drained = impl.generation;
     return n;
 }
@@ -922,6 +991,24 @@ void AuditSession::count_drop(AuditDrops &drops, int n) {
     if (n > 0) {
         (void)drops.update([n](int v) { return v + n; });
     }
+}
+
+void audit_drop_warning(const LogConfig &config, int records, int argvs, std::string_view error) {
+    const auto duration_text = config.helper_bound.count() % 1000 == 0
+                                   ? std::to_string(config.helper_bound.count() / 1000) + "s"
+                                   : std::to_string(config.helper_bound.count()) + "ms";
+    const sysx::Realtime ts = sysx::realtime_clock();
+    const sysx::LocalTime local = sysx::local_time(ts.sec);
+    const int millis = ts.nsec / 1000000;
+    const std::string time = local.ok
+                                 ? format_rfc3339_nano(local.year, local.month, local.day, local.hour, local.minute,
+                                                       local.second, millis * 1000000, local.offset_seconds)
+                                 : format_rfc3339_nano(1970, 1, 1, 0, 0, 0, 0, 0);
+    const std::string line = "time=" + time + " level=WARN msg=" + slog_json_string("audit record dropped") +
+                             " component=" + std::string(kProgramName) + " op=" + config.config_path +
+                             " records=" + std::to_string(records) + " argvs=" + std::to_string(argvs) +
+                             " error=" + slog_json_string(error) + " bound=" + duration_text + "\n";
+    std::fputs(line.c_str(), stderr);
 }
 
 void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
@@ -938,17 +1025,6 @@ void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
             }
             batch.swap(impl->queue);
             gen = impl->generation;
-            impl->inflight = static_cast<int>(batch.size());
-        }
-        call_block();
-        {
-            std::lock_guard lock(impl->mu);
-            if (impl->drop_inflight) {
-                impl->drop_inflight = false;
-                impl->inflight = 0;
-                impl->drained_cv.notify_all();
-                continue;
-            }
         }
         std::vector<std::string> records;
         std::vector<std::string> argvs;
@@ -965,15 +1041,9 @@ void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
             if (gen > impl->drained) {
                 impl->drained = gen;
             }
-            impl->inflight = 0;
         }
         impl->drained_cv.notify_all();
     }
-}
-
-void set_audit_append_block(void (*fn)()) {
-    std::lock_guard lock(g_block_mu);
-    g_block = fn;
 }
 
 AuditSession::AuditSession(LogConfig config, LogIdentity identity, std::shared_ptr<Impl> impl)
@@ -1161,61 +1231,50 @@ void AuditSession::flush() {
     count_drop(impl_->drops, dropped);
 }
 
-void AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
+bool AuditSession::append_batch(Impl &impl, std::vector<std::string> records,
                                 std::vector<std::string> argvs) {
     const auto counted = impl.drops.count();
     const int lost = counted.second ? counted.first : 0;
-    std::vector<std::string> lines;
     if (lost > 0) {
-        lines.push_back(drop_note(lost, impl.identity.component, impl.identity.pid));
+        records.insert(records.begin(), drop_note(lost, impl.identity.component, impl.identity.pid));
     }
-    for (std::string &line : records) {
-        lines.push_back(std::move(line));
-    }
-    std::expected<void, IoError> err;
-    if (!lines.empty()) {
-        auto file = open_rotating_path(impl.config.log_file, impl.config.log_max_bytes, impl.config.log_keep,
-                                       kAuditLogMode, impl.config.lock_timeout);
-        if (!file) {
-            err = std::unexpected(file.error());
-        } else if (auto held = lock_within(file->as_raw_fd(), LockMode::Exclusive, impl.config.lock_timeout,
-                                           "audit log", impl.config.log_file);
-                   !held) {
-            err = std::unexpected(held.error());
-        } else {
-            for (const std::string &line : lines) {
-                // err is engaged until the first failure; operator bool is that.
-                if (auto w = ovl::sys::stdfs::write_all(file->as_raw_fd(), line); !w && err) {
-                    err = fail(w.error());
-                }
-            }
+    // Production copies Config's original complete JSON document. Unit sinks
+    // have no Config document, so construct only their synthetic fixture here.
+    const std::string config = !impl.config.config_json.empty()
+                                   ? impl.config.config_json
+                                   : json::Value::object({{"log_file", json::Value::string(impl.config.log_file)},
+                                                          {"log_max_bytes", json::Value::integer(impl.config.log_max_bytes)},
+                                                          {"log_keep", json::Value::integer(impl.config.log_keep)},
+                                                          {"lock_timeout_seconds", json::Value::integer(impl.config.lock_timeout.count() / 1000)}})
+                                         .dump();
+    const std::string config_path = !impl.config.config_path.empty() ? impl.config.config_path : impl.config.state_dir;
+    std::string request = "{\"config_path\":" + json::Value::string(config_path).dump() + ",\"config\":" + config +
+                          ",\"records\":" + json::Value::strings(records).dump() + ",\"argv\":" +
+                          json::Value::strings(argvs).dump() + "}";
+    const std::string op = "audit-append (" + impl.config.state_dir + ")";
+    auto ran = fsread::run_helper(op, fsread::fs_read_name("audit-append", impl.config.state_dir), {"audit-append"}, {}, request,
+                                  static_cast<int>(impl.config.helper_bound.count()));
+    std::string error;
+    if (!ran) {
+        error = ran.error();
+    } else {
+        const auto parsed = json::parse(ran->stdout_text);
+        const json::Value *reply_error = parsed && parsed->is_object() ? parsed->field("error") : nullptr;
+        if (!parsed || !parsed->is_object()) {
+            error = op + ": the helper gave no reply (invalid character; exit " +
+                    std::to_string(ran->exit_status) + "): " + trim_space(ran->stderr_text);
+        } else if (reply_error != nullptr && reply_error->kind() == json::Value::Kind::String) {
+            error = reply_error->str();
         }
     }
-    // err is engaged on success. operator bool is that, so a failed open above
-    // (err disengaged) must not be followed by an argv write that hides it.
-    if (err && !argvs.empty()) {
-        auto file = open_rotating_path(argv_file_path(impl.config.log_file), impl.config.log_max_bytes,
-                                       impl.config.log_keep, kArgvFileMode, impl.config.lock_timeout);
-        if (!file) {
-            err = std::unexpected(file.error());
-        } else {
-            for (const std::string &line : argvs) {
-                if (auto w = ovl::sys::stdfs::write_all(file->as_raw_fd(), line); !w && err) {
-                    err = fail(w.error());
-                }
-            }
-        }
+    if (!error.empty()) {
+        const int dropped = static_cast<int>(records.size() + argvs.size()) - (lost > 0 ? 1 : 0);
+        count_drop(impl.drops, dropped);
+        audit_drop_warning(impl.config, dropped, 0, error);
+        return false;
     }
-    if (err) {
-        if (lost > 0) {
-            (void)impl.drops.update([lost](int n) { return n - lost; });
-        }
-        return;
-    }
-    const int n = static_cast<int>(records.size() + argvs.size());
-    if (n > 0) {
-        (void)impl.drops.update([n](int v) { return v + n; });
-    }
+    if (lost > 0) (void)impl.drops.update([lost](int n) { return n - lost; });
+    return true;
 }
 
 ClientWriter::ClientWriter(std::string name, std::function<void(std::string_view)> out, int depth)

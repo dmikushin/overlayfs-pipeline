@@ -9,7 +9,9 @@
 #include "core/build_exec_gate.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/fsread.hpp"
 #include "core/identity.hpp"
+#include "core/killpoint.hpp"
 #include "core/mount_worker.hpp"
 #include "core/quota.hpp"
 #include "core/path_util.hpp"
@@ -63,14 +65,58 @@ int main(int argc, char **argv) {
     }
     if (argc >= 2) {
         const std::string mode = argv[1];
+        if (mode == "-version" || mode == "--version" || mode == "version") {
+            std::printf("workspaced commit=%s built=%s state_format=%d testhooks=%s\n",
+                        ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0).c_str(), WS_RELEASE_DATE,
+                        ws::kStateFormatVersion, ws::testhooks_built() ? "on" : "off");
+            return 0;
+        }
+        if (mode == "handover") {
+            // checkRelease executes this probe against the release that a
+            // daemon will exec. The operator-side pid scan is dispatched by
+            // workspace; this is the daemon binary's compatibility marker.
+            std::fprintf(stderr, "usage: workspaced handover PREFIX (absolute; the daemons run PREFIX/current/workspaced)\n");
+            return 2;
+        }
         if (mode == "serve") {
+            // Main's FlagSet parses serve before loading config, logging and
+            // the shared state-format gate. No serve-specific hand parser.
             std::string config_path;
+            bool help = false;
+            std::string flag_error;
+            std::vector<std::string> positional;
             for (int i = 2; i < argc; ++i) {
-                if (std::string(argv[i]) == "-config" && i + 1 < argc) {
+                const std::string arg = argv[i];
+                if (arg == "-h" || arg == "-help" || arg == "--help") {
+                    help = true;
+                    break;
+                }
+                if (arg == "-config" || arg == "--config") {
+                    if (i + 1 >= argc) {
+                        flag_error = "flag needs an argument: -config";
+                        break;
+                    }
                     config_path = argv[++i];
                     continue;
                 }
-                std::fprintf(stderr, "serve: unexpected argument %s\n", argv[i]);
+                if (arg.starts_with("-config=") || arg.starts_with("--config=")) {
+                    config_path = arg.substr(arg.find('=') + 1);
+                    continue;
+                }
+                if (arg.size() > 1 && arg[0] == '-') {
+                    flag_error = "flag provided but not defined: " + arg;
+                    break;
+                }
+                positional.push_back(arg);
+            }
+            const std::string usage = "Usage of serve:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+            if (help) {
+                std::fputs(usage.c_str(), stderr);
+                return 0;
+            }
+            if (!flag_error.empty()) {
+                std::fputs((flag_error + "\n" + usage).c_str(), stderr);
+                std::fputs(ws::slog_text_line(flag_error, {{"component", "workspaced"}, {"exit", "2"}}).c_str(), stderr);
                 return 2;
             }
             auto cfg = ws::commands::load_serving_config(config_path);
@@ -82,7 +128,11 @@ int main(int argc, char **argv) {
             ::umask(0027);
             ws::Layout layout;
             layout.state = cfg->state;
-            ws::LogConfig logging{cfg->log_file, cfg->state};
+            ws::LogConfig logging;
+            logging.config_path = cfg->path;
+            logging.config_json = cfg->config_json;
+            logging.log_file = cfg->log_file;
+            logging.state_dir = cfg->state;
             auto audit = ws::AuditSession::open(logging, "serve");
             if (!audit) {
                 std::fprintf(stderr, "serve: setup logging: %s\n", audit.error().to_string().c_str());
@@ -111,6 +161,10 @@ int main(int argc, char **argv) {
                 const int code = format ? 75 : 1;
                 report(ws::Level::Error, error, code);
                 return code;
+            }
+            if (!positional.empty()) {
+                report(ws::Level::Error, "serve takes no positional arguments", 2);
+                return 2;
             }
             // AuditSession::open fills state/.reserve before serveOn accepts.
             serve_stopped = 0;
@@ -155,8 +209,11 @@ int main(int argc, char **argv) {
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
         }
-        if (mode == "--request") {
-            return ws::commands::request_main(argc, argv);
+        if (mode == "audit-append") {
+            return ws::audit_append_main();
+        }
+        if (mode == "fs-read") {
+            return ws::fsread::main();
         }
         if (mode == "mount-worker") {
             return ws::mount_worker_main(argc - 2, argv + 2);
@@ -164,23 +221,20 @@ int main(int argc, char **argv) {
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
         }
+        if (mode == "folder-mount" || mode == "folder-job") {
+            std::vector<std::string> args;
+            for (int i = 2; i < argc; ++i) {
+                args.emplace_back(argv[i]);
+            }
+            return ws::commands::run_folder_unit(mode, args, argv[0]);
+        }
         if (mode == "build-exec-gate") {
             return ws::build_exec_gate_main(argc - 1, argv + 1);
         }
         const bool daemon_request = std::getenv("BUILD_SNAPSHOTTER_REQUEST") != nullptr;
         if (ws::commands::domain_command(mode) || mode == "folder" ||
             (mode == "project" && daemon_request) || ws::request::handles(mode)) {
-            // daemon.go starts `<self> COMMAND -config FILE ARGV...`. Keep the
-            // command and every following word intact while adapting only the
-            // request_main entry marker; in particular, -config is part of the
-            // request child's Go command shape, not a server-only option.
-            std::vector<char *> request;
-            request.reserve(static_cast<std::size_t>(argc) + 1);
-            request.push_back(argv[0]);
-            request.push_back(const_cast<char *>("--request"));
-            request.insert(request.end(), argv + 1, argv + argc);
-            request.push_back(nullptr);
-            return ws::commands::request_main(argc + 1, request.data());
+            return ws::commands::dispatch_main(argc, argv);
         }
         // main.go's dispatch of the operator commands. Each word after the
         // command belongs to that command's flag set; journal-points and init
@@ -195,31 +249,48 @@ int main(int argc, char **argv) {
         if (mode == "check-quota-mount") {
             return ws::check_quota_mount_main(args);
         }
-        if (mode == "pause") {
-            return ws::commands::run_pause(args);
-        }
-        if (mode == "resume") {
-            return ws::commands::run_resume(args);
-        }
-        if (mode == "generation") {
-            return ws::commands::run_generation(args);
-        }
-        if (mode == "project") {
-            return ws::commands::run_project(args);
-        }
-        if (mode == "check-state") {
-            return ws::commands::run_check_state(args);
-        }
-        if (mode == "journal-points") {
-            return ws::commands::run_journal_points(args);
-        }
-        if (mode == "init") {
-            return ws::commands::run_init(args);
+        if (mode == "pause" || mode == "resume" || mode == "generation" || mode == "project" ||
+            mode == "check-state" || mode == "journal-points" || mode == "init" ||
+            (mode != "daemon" && !mode.starts_with('-'))) {
+            // Go main's FlagSet default prints Main's usage for an unknown
+            // command before it can be mistaken for a control-server option.
+            // daemon is not one of them: main.go:441 runs it through daemon(),
+            // which the control server below serves (main.go:304 admits it in
+            // the FlagSet switch), and a Go handover execs the successor with
+            // the predecessor's own argv, `daemon -config FILE`.
+            return ws::commands::dispatch_main(argc, argv);
         }
     }
     ws::control::ServerOptions options;
     options.stub_path = argc > 0 ? argv[0] : "";
-    for (int i = 1; i < argc; ++i) {
+    for (int i = 0; i < argc; ++i) {
+        options.argv.emplace_back(argv[i] == nullptr ? "" : argv[i]);
+    }
+    const bool daemon = argc >= 2 && std::string(argv[1]) == "daemon";
+    int option_start = daemon ? 2 : 1;
+    std::string daemon_config;
+    if (daemon) {
+        // main.go's serviceUmask for daemon (main.go:249-255), before anything
+        // the daemon creates.
+        (void)::umask(0027);
+        for (int i = option_start; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if ((arg == "-config" || arg == "--config") && i + 1 < argc) {
+                daemon_config = argv[++i];
+            } else if (arg.starts_with("-config=") || arg.starts_with("--config=")) {
+                daemon_config = arg.substr(arg.find('=') + 1);
+            }
+        }
+        auto cfg = ws::commands::load_serving_config(daemon_config);
+        if (!cfg || !cfg->error.empty()) {
+            std::fputs(ws::commands::config_refusal_text(cfg ? cfg->error : cfg.error()).c_str(), stderr);
+            return 1;
+        }
+        options.socket_path = cfg->control;
+        options.config_path = daemon_config;
+        return ws::control::serve(options);
+    }
+    for (int i = option_start; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--control") {
             options.socket_path = need(i, argc, argv, "--control");

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "core/journal_folder.hpp"
 
 namespace ws {
 
@@ -49,6 +50,11 @@ std::expected<void, IoError> chmod_shown(const std::string &upper, const std::ve
                                          std::string_view rel, uint32_t mode);
 
 std::expected<void, IoError> check_puts(const std::string &upper, const std::vector<OverlayPutEntry> &entries);
+
+/// folderUndelete: restore the newest trashed regular file or symlink for each
+/// requested path, unless the merged folder already shows it. Each operation
+/// uses no-follow walks rooted at the folder's trusted upper and trash.
+std::expected<std::string, IoError> folder_undelete(const FolderRecord &record);
 
 /// sameAsLower. A missing upper or lower entry is false, not an error.
 std::expected<bool, IoError> same_as_lower(const std::string &upper, std::string_view rel, const std::string &lower);

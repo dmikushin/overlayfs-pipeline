@@ -1,0 +1,1 @@
+{"notifications":["READY=1","BARRIER=1"],"daemon_record_keys":["pid","started","release"],"daemon_record_mode":384,"pid_file_mode":384,"pid_file_suffix":"\n","after_stop":{"daemon_record":true,"pid_file":true,"control_socket":true}}

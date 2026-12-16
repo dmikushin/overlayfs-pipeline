@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "core/journal.hpp"
 #include "core/publication.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
@@ -224,6 +225,51 @@ TEST(Publication, ResolveBuildMatchesGoParentRules) {
     EXPECT_EQ(missing.error().text, "inspect parent \"absent\": snapshot: not found");
 }
 
+TEST(Publication, CheckpointReturnsExistingFlatAndRefusesShortSpaceLikeGo) {
+    ws::test::TempDir dir;
+    const ws::Layout layout{dir("root"), dir("state"), dir("projects"), dir("control.sock")};
+    auto opened = ws::SnapshotStore::open_meta(layout.root);
+    ASSERT_TRUE(opened) << opened.error().text;
+    ws::SnapshotStore store = std::move(*opened);
+    ASSERT_TRUE(store.prepare("active-root", ""));
+    ASSERT_TRUE(store.commit("root", "active-root"));
+    ASSERT_TRUE(store.prepare("active-child", "root"));
+    ASSERT_TRUE(store.commit("child", "active-child"));
+
+    const ws::ArchiveAdmissionConfig admission{layout.root, 1, 0};
+    const ws::ArchiveHeadroom no_space{};
+    auto refused = ws::checkpoint_snapshot(layout, store, admission, no_space, dir("view"), "child", kLockWait);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().text,
+              "checkpoint of \"child\" (2 layers, up to 0 bytes) refused: filesystem of " + layout.root +
+                  " has 0 bytes available, need 1");
+    EXPECT_FALSE(store.stat("flat-child"));
+
+    ASSERT_TRUE(store.prepare("active-flat", ""));
+    ASSERT_TRUE(store.commit("flat-child", "active-flat"));
+    auto existing = ws::checkpoint_snapshot(layout, store, admission, no_space, dir("view"), "child", kLockWait);
+    ASSERT_TRUE(existing) << existing.error().text;
+    EXPECT_EQ(existing->name, "flat-child");
+    EXPECT_FALSE(existing->compacted);
+}
+
+TEST(Publication, AdmissionMaintenanceRequestMatchesGoTouch) {
+    ws::test::TempDir dir;
+    const std::string state = dir("state");
+    ASSERT_EQ(::mkdir(state.c_str(), 0700), 0);
+    ASSERT_TRUE(ws::request_maintenance(state));
+    const std::string request = state + "/maintenance.request";
+    struct stat st {};
+    ASSERT_EQ(::stat(request.c_str(), &st), 0);
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(st.st_mode & 07777, 0600u);
+    EXPECT_TRUE(ws::test::read_file(request).empty());
+    // Go's touch takes the existing-file Chtimes branch: its inode and bytes
+    // survive a second request rather than an admission writing a payload.
+    ASSERT_TRUE(ws::request_maintenance(state));
+    EXPECT_TRUE(ws::test::read_file(request).empty());
+}
+
 TEST(Publication, CounterAfterEveryAdmissionMatchesGoGolden) {
     ws::test::TempDir dir;
     // The state does not exist yet: countAdmission's MkdirAll of the lock
@@ -277,6 +323,16 @@ TEST(Publication, CounterDefaultsToZeroWhenTheFileIsMissingOrInvalid) {
     ASSERT_TRUE(eighth);
     EXPECT_FALSE(*eighth);
     EXPECT_EQ(counter_of(state), 8);
+
+    // strconv.Atoi accepts both signs; atoiFile then rejects only the negative
+    // result, while an explicitly positive counter remains valid.
+    out.open(ws::admissions_path(state), std::ios::binary | std::ios::trunc);
+    out << "+5\n";
+    out.close();
+    auto sixth = ws::count_admission(state, 10, kLockWait);
+    ASSERT_TRUE(sixth);
+    EXPECT_FALSE(*sixth);
+    EXPECT_EQ(counter_of(state), 6);
 }
 
 // Go's counter is an int64 and (count + 1) wraps at MaxInt64; the C++ port

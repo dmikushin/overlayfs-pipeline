@@ -28,6 +28,7 @@
 #include "sys/stdfs.hpp"
 
 namespace ws {
+std::string go_quote(std::string_view text);
 namespace {
 
 struct Fail {
@@ -51,7 +52,7 @@ Fail wrap(const IoError &err, std::string prefix) {
 /// release does not read is answered with, FOUND already as the sentence
 /// quotes it. Its class is refusal, which exitCode gives 75.
 IoError unsupported_format(const std::string &found) {
-    return IoError{ETIMEDOUT, "state format " + found + " is not supported by this release (" + release_id("") +
+    return IoError{ETIMEDOUT, "state format " + found + " is not supported by this release (" + release_id(WS_RELEASE_COMMIT) +
                                  " reads format " + std::to_string(kStateFormatVersion) +
                                  " and migrates older ones at the daemon's start): activate a release that "
                                  "supports format " +
@@ -81,7 +82,7 @@ std::expected<int, IoError> read_state_format_for_check(const Layout &layout) {
     const bool number = !text.empty() && ((errno = 0), value = std::strtol(text.c_str(), &end, 10),
                                           end != text.c_str() && *end == '\0' && errno != ERANGE && value <= INT_MAX);
     if (!number || value < 1) {
-        return std::unexpected(unsupported_format(control::go_quote(text)));
+        return std::unexpected(unsupported_format(::ws::go_quote(text)));
     }
     return static_cast<int>(value);
 }
@@ -94,7 +95,7 @@ std::expected<int, IoError> check_state_format(const Layout &layout) {
         return std::unexpected(found.error());
     }
     if (*found != kStateFormatVersion) {
-        return std::unexpected(unsupported_format("\"" + std::to_string(*found) + "\""));
+        return std::unexpected(unsupported_format(std::to_string(*found)));
     }
     return found;
 }

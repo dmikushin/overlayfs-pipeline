@@ -1,0 +1,47 @@
+[
+  {
+    "name": "wrong-network",
+    "input": "{\"covers\":[],\"exposes\":null,\"network\":\"no\",\"forbidden\":[],\"minimal_root\":false}",
+    "error": "json: cannot unmarshal string into Go struct field .network of type bool"
+  },
+  {
+    "name": "number-network",
+    "input": "{\"network\":1}",
+    "error": "json: cannot unmarshal number into Go struct field .network of type bool"
+  },
+  {
+    "name": "partial-object",
+    "input": "{\"covers\":",
+    "error": "unexpected end of JSON input"
+  },
+  {
+    "name": "syntax",
+    "input": "xyz",
+    "error": "invalid character 'x' looking for beginning of value"
+  },
+  {
+    "name": "top-array",
+    "input": "[1]",
+    "error": "json: cannot unmarshal array into Go value of type engine.isolation"
+  },
+  {
+    "name": "wrong-covers",
+    "input": "{\"covers\":\"a\"}",
+    "error": "json: cannot unmarshal string into Go struct field .covers of type []engine.cover"
+  },
+  {
+    "name": "cover-dir-number",
+    "input": "{\"covers\":[{\"dir\":5}]}",
+    "error": "json: cannot unmarshal number into Go struct field .covers.0.dir of type string"
+  },
+  {
+    "name": "wrong-minimal-root",
+    "input": "{\"minimal_root\":\"x\"}",
+    "error": "json: cannot unmarshal string into Go struct field .minimal_root of type bool"
+  },
+  {
+    "name": "expose-number",
+    "input": "{\"exposes\":[1]}",
+    "error": "json: cannot unmarshal number into .exposes.0 of type engine.cover"
+  }
+]

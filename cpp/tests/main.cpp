@@ -63,6 +63,9 @@ int helper_main(int argc, char **argv) {
     // --rotate PATH MAX KEEP MODE RECORD: open_rotating_path then append RECORD.
     // A process whose BUILD_SNAPSHOTTER_TEST_KILL_AT is log-rotating dies inside
     // the rotation, after the gap shift and before the live file is renamed.
+    if (mode == "audit-append") {
+        return ws::audit_append_main();
+    }
     if (mode == "--rotate" && argc == 7) {
         const int64_t max_bytes = std::stoll(argv[3]);
         const int keep = std::stoi(argv[4]);

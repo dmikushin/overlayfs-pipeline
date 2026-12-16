@@ -10,6 +10,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/audit.hpp"
 
@@ -34,9 +35,6 @@ struct ServerOptions {
     /// (a test states what the daemon records without reading the log bytes).
     /// Empty in production.
     std::string request_audit_record;
-    /// How long the daemon waits for a refusal's record to reach the log
-    /// before it answers the client (flushAudit; the sink's own bound).
-    std::chrono::milliseconds audit_bound{7000};
     /// This server's own request id, used where the request line could not be
     /// read and its id is still the one the request has in the reply
     /// (daemon.go handle: the id is chosen before the line is read). Empty:
@@ -56,6 +54,9 @@ struct ServerOptions {
     bool stub_hold = false;
     /// Engine config for this daemon and every request child.
     std::string config_path;
+    /// Original daemon argv, including argv[0]. A release handover execs this
+    /// exact invocation after PREFIX/current has changed, as Go does.
+    std::vector<std::string> argv;
 };
 
 /// Listen, answer, and return when the process is asked to stop (SIGTERM or

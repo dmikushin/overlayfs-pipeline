@@ -145,6 +145,7 @@ add_library(wscore STATIC
     "${WS_CHILD_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/json_go.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/goflag.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
@@ -188,6 +189,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/fsread.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/supervisor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/commands.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/request_updown.cpp"
@@ -209,13 +211,17 @@ endif()
 add_executable(wscore_control "${CMAKE_CURRENT_SOURCE_DIR}/control_main.cpp")
 target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
-add_executable(wscore_handover "${CMAKE_CURRENT_SOURCE_DIR}/handover_main.cpp")
-target_link_libraries(wscore_handover PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
-
 add_executable(wscore_client "${CMAKE_CURRENT_SOURCE_DIR}/client_main.cpp")
 target_link_libraries(wscore_client PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 add_executable(wscore_snap_helper "${CMAKE_CURRENT_SOURCE_DIR}/snapstore_helper.cpp")
 target_link_libraries(wscore_snap_helper PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# The JSON differential driver links only the production shared decoder.
+add_executable(wscore_jsondiff "${CMAKE_CURRENT_SOURCE_DIR}/jsondiff_main.cpp")
+target_link_libraries(wscore_jsondiff PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+add_executable(wscore_quote "${CMAKE_CURRENT_SOURCE_DIR}/quote_main.cpp")
+target_link_libraries(wscore_quote PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
 # The same link group the fork's own daemon uses for its two static libraries
@@ -339,7 +345,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
-    "WS_HANDOVER=\"$<TARGET_FILE:wscore_handover>\""
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
@@ -368,12 +373,27 @@ if(NOT WS_RELEASE_COMMIT)
                 "printed no commit; pass -DWS_RELEASE_COMMIT=<12 hex>")
     endif()
 endif()
+# Go's debug.ReadBuildInfo records the checked-out commit time as vcs.time and
+# appends +dirty when the source tree has modifications.  Derive both during
+# configure so `wscore_control version` states the same release identity.
+execute_process(COMMAND env TZ=UTC git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD
+    OUTPUT_VARIABLE WS_RELEASE_DATE OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _ws_date_rc ERROR_QUIET)
+if(NOT _ws_date_rc EQUAL 0 OR WS_RELEASE_DATE STREQUAL "")
+    message(FATAL_ERROR "wscore: git show did not provide the release timestamp")
+endif()
+execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." status --porcelain
+    OUTPUT_VARIABLE _ws_status OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(_ws_status STREQUAL "")
+    set(WS_RELEASE_DIRTY 0)
+else()
+    set(WS_RELEASE_DIRTY 1)
+endif()
 # The library names the release where Go's own words carry it (the state
 # format refusal: "<commit> reads format 1", identity.go:74-78), so the request
 # child needs the same stamp the tests assert against.
-target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
-target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
-target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
+target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
+target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
+target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 add_test(NAME WorkspaceCache.Golden
@@ -382,6 +402,14 @@ add_test(NAME WorkspaceCache.Golden
         --golden "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/golden.json")
 set_tests_properties(WorkspaceCache.Golden PROPERTIES
     ENVIRONMENT "OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+add_test(NAME JsonDiff.MatchesGo
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/verify.py"
+        "$<TARGET_FILE:wscore_jsondiff>" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/corpus.jsonl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/go.golden.jsonl")
+add_test(NAME Quote.MatchesGo
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote_verify.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote_reference.go" "$<TARGET_FILE:wscore_quote>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote.corpus.hex")
 # The refusal: a test binary started with no TMPDIR must fail the test that asks
 # for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
 # is replaced here, which is also how a caller's TMPDIR stops mattering.

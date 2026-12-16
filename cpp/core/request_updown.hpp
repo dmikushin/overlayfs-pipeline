@@ -59,12 +59,25 @@ struct UpPrecheck {
 UpPrecheck precheck_up(const commands::EngineConfig &cfg, const std::vector<std::string> &argv,
                        std::vector<int> &fds);
 
-/// `up` (git and overlay) and `down` (incl. -purge). ARGV is the request's
-/// words with the command first; CFG is the loaded engine config, whose path
-/// is the file it was read from (main.go loads it before dispatch).
-/// LINE_MAX_BYTES is the config's line_max_bytes (0: Go's default, 1 MiB),
-/// the bound of one pending stderr line (ops.go setupLogging:141-146).
-/// Returns the process's exit status.
-int run_updown(const std::vector<std::string> &argv, const commands::EngineConfig &cfg, int line_max_bytes);
+/// The up/down FlagSet output dispatch_main parsed before loading configuration.
+struct UpDownFlags {
+    std::string command;
+    std::vector<std::string> positional;
+    int64_t file_fd = -1;
+    std::string kind;
+    int64_t tar_fd = -1;
+    int64_t tar_bytes = 0;
+    std::string tar_sha256;
+    int64_t objects_fd = -1;
+    std::string tip;
+    int64_t modules_fd = -1;
+    std::string project;
+    bool purge = false;
+};
+
+/// `up` (git and overlay) and `down` (incl. -purge), after dispatch_main has
+/// parsed their flags once and loaded CFG. LINE_MAX_BYTES is the config's
+/// line_max_bytes (0: Go's default, 1 MiB).
+int run_updown(const UpDownFlags &flags, const commands::EngineConfig &cfg, int line_max_bytes);
 
 } // namespace ws::request
