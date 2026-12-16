@@ -88,6 +88,27 @@ def quiet_env(fx):
     return {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}
 
 
+def overlay_snapshot_extra(fx, state, rec):
+    (fx / "root" / "snapshots" / "1" / "fs").mkdir(parents=True)
+    (fx / "root" / "metadata.db").write_text(json.dumps({
+        "version": 1,
+        "next": 2,
+        "snaps": [{"id": "1", "name": "p.1.dir-1", "parent": "", "kind": "committed",
+                   "size": 0, "inodes": 1, "created": 0, "updated": 0}],
+    }) + "\n")
+    overlay = fx / "projects" / "p.overlay"
+    overlay.mkdir()
+    (overlay / "versions.json").write_text(
+        json.dumps({"versions": [{"n": 1, "key": "p.1.dir-1"}]}) + "\n")
+
+
+def unit_env(binname):
+    def make(fx):
+        return {"PATH": str(fx.parent / binname) + ":" + os.environ.get("PATH", ""),
+                "FAKE_LOG": str(fx / "fake.log")}
+    return make
+
+
 def snapshot(fx):
     out = []
     for p in sorted((fx / "state").rglob("*")):
@@ -272,6 +293,8 @@ CASES = [
     ("create-overlay-no-version", ["-op", "create", "-project", "p", "-id", "x"], lambda fx: {"PATH": str(fx.parent / "quietbin") + ":" + os.environ.get("PATH", "")}, {}, None, "ready"),
     ("create-git-no-published", ["-op", "create", "-project", "p", "-id", "x"], quiet_env, {"project_kind": "git"}, None, "ready"),
     ("create-git-base-not-commit", ["-op", "create", "-project", "p", "-id", "x", "-base", "a" * 40], quiet_env, {"project_kind": "git", "extra": git_project_repo_extra}, None, "ready"),
+    ("create-overlay-active", ["-op", "create", "-project", "p", "-id", "x"], unit_env("activebin"), {"extra": overlay_snapshot_extra}, None, "ready"),
+    ("create-overlay-mount-fail", ["-op", "create", "-project", "p", "-id", "x"], unit_env("failbin"), {"extra": overlay_snapshot_extra}, None, "ready"),
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),
@@ -369,6 +392,31 @@ exit 0
     quiet.mkdir()
     (quiet / "systemd-run").write_text("#!/bin/sh\nexit 0\n")
     os.chmod(quiet / "systemd-run", 0o755)
+    active = out / "activebin"
+    active.mkdir()
+    (active / "systemd-run").write_text("""#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+*"/usr/bin/systemctl"*)
+  case "$*" in *"is-active"*) echo active ;; esac
+  exit 0 ;;
+*-folder-job@*) echo '{"mode":"prepare","written":[]}'; exit 0 ;;
+esac
+exit 0
+""")
+    os.chmod(active / "systemd-run", 0o755)
+    failing = out / "failbin"
+    failing.mkdir()
+    (failing / "systemd-run").write_text("""#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+*"/usr/bin/systemctl"*) exit 0 ;;
+*folder-mount*) echo "fake mount failed" >&2; exit 1 ;;
+*-folder-job@*) echo '{"mode":"prepare","written":[]}'; exit 0 ;;
+esac
+exit 0
+""")
+    os.chmod(failing / "systemd-run", 0o755)
     for name, cmd, env, opts, hold, silent in cases:
         fx = out / name
         fx.mkdir()
