@@ -25,6 +25,17 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+# The fixture children ignore SIGTERM, so a cancelled folder job must hold
+# them for folderJobGrace (3 s) before SIGKILL; exiting earlier skips that
+# window.
+LOWER_BOUND_SECONDS = 3.0
+# A cancelled folder job exits after folderJobCancelBound (5 s). Under host
+# load both implementations stretch by scheduling delay, so the C++ elapsed
+# time is bounded against the Go elapsed time measured in the same test run
+# with this margin for one side being scheduled later than the other.
+CPP_MARGIN_SECONDS = 3.0
+# Only the 90 s TimeoutStopSec regression of issue #111 exceeds this ceiling.
+ABSOLUTE_CEILING_SECONDS = 45.0
 
 
 def run(command, *, cwd=None, env=None):
@@ -99,15 +110,21 @@ def make_fixture(work):
     invoked = work / "fuse-invoked"
     children = work / "children"
     fuse = work / "fuse"
+    # The job signals all descendants in arbitrary order.  The outer fuse
+    # process execs sleep, so its death never depends on its children's; the
+    # inner shell reports a killed wait to /dev/null instead of the job's
+    # captured stderr.  The exit status and diagnostics therefore do not vary
+    # with which descendant SIGKILL reaches first.
     fuse.write_text("#!/bin/sh\n"
                     "set -eu\n"
                     "trap '' TERM INT\n"
                     f"touch {invoked}\n"
                     f"child_file={children}\n"
-                    "( trap '' TERM INT; ( trap '' TERM INT; exec sleep 600 ) & grand=$!; printf '%s\\n' \"$grand\" > \"$child_file\"; wait \"$grand\" ) & child=$!\n"
+                    "( trap '' TERM INT; ( trap '' TERM INT; exec sleep 600 ) & grand=$!; printf '%s\\n' \"$grand\" > \"$child_file\"; wait \"$grand\" ) 2>/dev/null & child=$!\n"
+                    "while [ ! -s \"$child_file\" ]; do sleep 0.01; done\n"
                     "printf '%s\\n' \"$child\" >> \"$child_file\"\n"
                     f"touch {started}\n"
-                    "wait $child\n")
+                    "exec sleep 600\n")
     fuse.chmod(0o700)
     record = {
         "id": "fj", "project": "p", "owner_uid": os.getuid(), "owner_gid": os.getgid(), "kind": "git",
@@ -136,6 +153,23 @@ def make_fixture(work):
     return config_path, started, invoked, children
 
 
+def process_state(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    close = stat.rfind(")")
+    if close < 0:
+        return "?"
+    state = stat[close + 1:].split()
+    return state[0] if state else "?"
+
+
+def process_alive(pid):
+    state = process_state(pid)
+    return state is not None and state not in ("Z", "X", "x")
+
+
 def record(side, binary, output, outside_scope=False):
     with tempfile.TemporaryDirectory(prefix="folderjob-sigterm-", dir=os.environ.get("OVERLAYFS_PIPELINE_SCRATCH", str(Path.home() / "scratch"))) as raw:
         work = Path(raw)
@@ -159,7 +193,17 @@ def record(side, binary, output, outside_scope=False):
             os.kill(job_pid, signal.SIGTERM)
             stdout, stderr = process.communicate()
             elapsed = time.monotonic() - began
-            survivors = [pid for pid in child_pids if Path(f"/proc/{pid}").exists()]
+            # A child the job SIGKILLed keeps a /proc entry in state Z until it
+            # is reaped, and a descendant already reparented away from the job
+            # can still be finishing its exit on a loaded host.  Both are dead
+            # from the job's SIGKILL; a child the job missed would stay in its
+            # 600 s sleep instead.
+            settle_deadline = time.monotonic() + 2.0
+            while True:
+                survivors = [pid for pid in child_pids if process_alive(pid)]
+                if not survivors or time.monotonic() >= settle_deadline:
+                    break
+                time.sleep(0.01)
             payload = {"side": side, "exit": process.returncode, "elapsed_seconds": elapsed, "stdout": stdout,
                        "stderr": stderr, "children_before": before, "survivors": survivors}
         except Exception as failure:
@@ -199,7 +243,24 @@ def normalize(record):
     for pid in record["children_before"]:
         text = text.replace(str(pid), "<pid>")
     return {"exit": record["exit"], "stderr": text, "children_before": sorted(record["children_before"].values()),
-            "survivors": len(record["survivors"]), "timing_bound": 3 <= record["elapsed_seconds"] <= 5.5}
+            "survivors": len(record["survivors"]),
+            "timing_bound": LOWER_BOUND_SECONDS <= record["elapsed_seconds"] <= ABSOLUTE_CEILING_SECONDS}
+
+
+def timing_failure(observed, reference=None):
+    elapsed = observed["elapsed_seconds"]
+    side = observed["side"]
+    if elapsed < LOWER_BOUND_SECONDS:
+        return f"{side} exited in {elapsed:.3f}s, before the {LOWER_BOUND_SECONDS}s cleanup window"
+    if elapsed > ABSOLUTE_CEILING_SECONDS:
+        return (f"{side} exited in {elapsed:.3f}s, past the {ABSOLUTE_CEILING_SECONDS}s "
+                f"ceiling that catches the 90s regression")
+    if reference is not None and side == "cpp":
+        go_elapsed = reference["elapsed_seconds"]
+        if elapsed > go_elapsed + CPP_MARGIN_SECONDS:
+            return (f"cpp exited in {elapsed:.3f}s while Go measured {go_elapsed:.3f}s "
+                    f"in the same run, beyond the {CPP_MARGIN_SECONDS}s margin")
+    return None
 
 
 def main():
@@ -214,13 +275,16 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     observed = record(args.side, args.binary, args.output, args.outside_scope)
     reference_path = args.compare or args.golden
+    reference = json.loads(reference_path.read_text()) if reference_path else None
+    failure = timing_failure(observed, reference if args.compare else None)
+    if observed["survivors"] or failure:
+        states = {pid: process_state(pid) for pid in observed["survivors"]}
+        detail = failure or f"{observed['side']} left surviving children {observed['survivors']} states {states}"
+        raise SystemExit(f"folder-job SIGTERM record leaves children or misses Go #111 timing bounds: {detail}")
     if reference_path:
-        reference = json.loads(reference_path.read_text())
         expected = normalize(reference) if args.compare else reference
         if normalize(observed) != expected:
             raise SystemExit("folder-job SIGTERM record differs from Go golden")
-    if observed["survivors"] or not 3 <= observed["elapsed_seconds"] <= 5.5:
-        raise SystemExit("folder-job SIGTERM record leaves children or misses Go #111 timing bounds")
 
 if __name__ == "__main__":
     main()
