@@ -61,11 +61,12 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     a tar source descriptor.** Go calls `workspaceOverlayMain`; this slice does
     not add container/base creation beyond the existing tar writer and therefore
     excludes overlay subcommands.
-12. **`up` with no `-name` before `--`** — Go sends `up` and its tail through
-    `client`, whose special `clientUp` behavior is a separate route.  C++ has
-    no front-end dispatch: **not ported**.  Record exact bytes before porting.
-13. **`up` with `-name` before `--`** — Go calls `workspaceUpArgs` for a
-    container.  This slice excludes container commands: **out of scope**.
+12. **`up` with no `-name` before `--`** — **Ported and Go-recorded.** C++
+    follows Go's separate `clientUp` route; the recorder compares the project
+    source descriptor and the nested-module descriptors byte for byte.
+13. **`up` with `-name` before `--`** — **SKIPPED: this is the local container
+    creation command.** Go calls `workspaceUpArgs`; this slice does not run or
+    emulate container commands.
 14. **`run-container`** — **SKIPPED: container bridge requires its FIFO,
     workspace record, leases, and bwrap runtime.** Go calls
     `workspaceBridgeArgs`; no stand-in control socket can establish this local
