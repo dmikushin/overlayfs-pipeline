@@ -34,6 +34,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -46,6 +47,7 @@
 
 #include "core/audit.hpp"
 #include "core/archive_snapshot.hpp"
+#include "core/child_env.hpp"
 #include "core/control_client.hpp"
 #include "core/control_config.hpp"
 #include "core/control_protocol.hpp"
@@ -80,6 +82,8 @@
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
 #include "sys/stdfs.hpp"
+
+extern char **environ;
 
 namespace ws::commands {
 namespace {
@@ -3438,6 +3442,404 @@ std::string folder_rfc3339(std::chrono::system_clock::time_point value, bool nan
 
 std::string folder_now_rfc3339() { return folder_rfc3339(std::chrono::system_clock::now(), false); }
 
+// folder.go serviceName / folderUnit / folderCtlUnit: the control socket's
+// parent directory names the service instance.
+std::string folder_service_name(const Layout &layout) {
+    const std::filesystem::path path(layout.control);
+    const std::string base = path.parent_path().filename().string();
+    return base.empty() ? "." : base;
+}
+
+std::string folder_unit_name(const Layout &layout, std::string_view id) {
+    return folder_service_name(layout) + "-folder@" + std::string(id) + ".service";
+}
+
+std::string folder_ctl_unit_name(const Layout &layout, std::string_view id) {
+    return folder_service_name(layout) + "-folder-ctl@" + std::string(id) + "-" +
+           new_short_id().substr(0, 6) + ".service";
+}
+
+std::string trim_go_space(std::string_view text) {
+    std::size_t begin = 0;
+    std::size_t end = text.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(text[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+    return std::string(text.substr(begin, end - begin));
+}
+
+// folderUnitStateOf: hostCtl(cfg.folderCtlUnit(id), systemctl --user
+// is-active UNIT).Output(), trimmed; a failed query reads as empty.
+std::string folder_unit_state(const Layout &layout, std::string_view id) {
+    const std::string run = "/run/user/" + std::to_string(::geteuid());
+    std::vector<std::string> env;
+    if (environ != nullptr) {
+        for (char **entry = environ; *entry != nullptr; ++entry) {
+            env.emplace_back(*entry);
+        }
+    }
+    env = scrub_env(env);
+    const auto set_env = [&env](std::string_view key, const std::string &value) {
+        const std::string prefix = std::string(key) + "=";
+        for (std::string &kv : env) {
+            if (kv.rfind(prefix, 0) == 0) {
+                kv = prefix + value;
+                return;
+            }
+        }
+        env.push_back(prefix + value);
+    };
+    set_env("XDG_RUNTIME_DIR", run);
+    set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + run + "/bus");
+    const std::vector<std::string> args = {
+        "--user", "--wait", "--pipe", "--quiet", "--collect",
+        "--unit=" + folder_ctl_unit_name(layout, id),
+        "-E", "XDG_RUNTIME_DIR=" + run,
+        "-E", "DBUS_SESSION_BUS_ADDRESS=unix:path=" + run + "/bus",
+        "/usr/bin/systemctl", "--user", "is-active", folder_unit_name(layout, id),
+    };
+    auto spawned = sysx::spawn_replaced_env_session("systemd-run", args, env, "/", false, false);
+    if (!spawned) {
+        return {};
+    }
+    spawned->stdin_write.reset();
+    const int out_fd = spawned->stdout_read.as_raw_fd();
+    const int err_fd = spawned->stderr_read.as_raw_fd();
+    std::string out;
+    bool out_open = true;
+    bool err_open = true;
+    while (out_open || err_open) {
+        pollfd pfds[2] = {};
+        nfds_t count = 0;
+        int which[2] = {-1, -1};
+        if (out_open) {
+            which[count] = 0;
+            pfds[count++] = pollfd{.fd = out_fd, .events = POLLIN, .revents = 0};
+        }
+        if (err_open) {
+            which[count] = 1;
+            pfds[count++] = pollfd{.fd = err_fd, .events = POLLIN, .revents = 0};
+        }
+        const int ready = ::poll(pfds, count, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (nfds_t i = 0; i < count; ++i) {
+            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+            char buf[4096];
+            const ssize_t got = ::read(pfds[i].fd, buf, sizeof buf);
+            if (got > 0) {
+                if (which[i] == 0) out.append(buf, static_cast<std::size_t>(got));
+            } else if (got == 0 || errno != EINTR) {
+                if (which[i] == 0) out_open = false;
+                else err_open = false;
+            }
+        }
+    }
+    spawned->stdout_read.reset();
+    spawned->stderr_read.reset();
+    int status = 0;
+    while (::waitpid(static_cast<pid_t>(spawned->pid), &status, 0) < 0 && errno == EINTR) {
+    }
+    return trim_go_space(out);
+}
+
+double folder_lease_idle_of(const EngineConfig &cfg, const FolderRecord &record) {
+    auto project = ws::load_project(project_config_of(cfg), record.project);
+    if (project && project->file.folder.lease_idle_seconds) {
+        return *project->file.folder.lease_idle_seconds;
+    }
+    return 300.0;
+}
+
+std::string folder_duration_string(int64_t seconds) {
+    if (seconds < 0) seconds = 0;
+    const int64_t hours = seconds / 3600;
+    const int64_t minutes = (seconds % 3600) / 60;
+    const int64_t secs = seconds % 60;
+    if (hours > 0) {
+        return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + std::to_string(secs) + "s";
+    }
+    if (minutes > 0) {
+        return std::to_string(minutes) + "m" + std::to_string(secs) + "s";
+    }
+    return std::to_string(secs) + "s";
+}
+
+std::string folder_seconds_text(double seconds) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.0f", seconds);
+    return buf;
+}
+
+// folder_lease.go leaseLive: why the lease no longer holds ("" when live).
+std::string folder_lease_live_reason(const FolderLease &lease, double idle) {
+    auto identity = folder_proc_identity(static_cast<pid_t>(lease.pid));
+    if (!identity) {
+        return "holder pid " + std::to_string(lease.pid) + " no longer exists";
+    }
+    if (static_cast<int64_t>(identity->first) != lease.start) {
+        return "holder pid " + std::to_string(lease.pid) + " was reused by another process (start " +
+               std::to_string(identity->first) + ", leased by start " + std::to_string(lease.start) + ")";
+    }
+    if (idle > 0) {
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        const int64_t since_ns = now_ns - lease.renewed;
+        if (static_cast<double>(since_ns) > idle * 1e9) {
+            const int64_t rounded = (since_ns + 500'000'000LL) / 1'000'000'000LL;
+            return "not renewed for " + folder_duration_string(rounded) + " (lease_idle_seconds " +
+                   folder_seconds_text(idle) + ")";
+        }
+    }
+    return {};
+}
+
+json::Value folder_string_list_or_null(const std::vector<std::string> &list) {
+    return list.empty() ? json::Value::null() : json::Value::strings(list);
+}
+
+json::Value folder_cleaned_json(const FolderCleaned &cleaned) {
+    return json::Value::object({{"base", json::Value::string(cleaned.base)},
+                                {"files", json::Value::integer(cleaned.files)},
+                                {"bytes", json::Value::integer(cleaned.bytes)}});
+}
+
+json::Value folder_shadow_json(const FolderShadow &shadow) {
+    std::vector<std::pair<std::string, json::Value>> fields;
+    fields.emplace_back("commit", json::Value::string(shadow.commit));
+    fields.emplace_back("taken", json::Value::string(shadow.taken));
+    fields.emplace_back("checked", json::Value::string(shadow.checked));
+    fields.emplace_back("stamp", json::Value::integer(shadow.stamp));
+    fields.emplace_back("clean", json::Value::boolean(shadow.clean));
+    if (!shadow.ignored_work.empty()) fields.emplace_back("ignored_work", json::Value::strings(shadow.ignored_work));
+    if (!shadow.git_work.empty()) fields.emplace_back("git_work", json::Value::strings(shadow.git_work));
+    if (!shadow.gitstate.empty()) fields.emplace_back("gitstate", json::Value::string(shadow.gitstate));
+    if (shadow.bytes != 0) fields.emplace_back("bytes", json::Value::integer(shadow.bytes));
+    return json::Value::object(std::move(fields));
+}
+
+json::Value folder_lost_json(const FolderLost &lost) {
+    return json::Value::object({{"at", json::Value::string(lost.at)},
+                                {"reason", json::Value::string(lost.reason)},
+                                {"store", json::Value::string(lost.store)}});
+}
+
+json::Value folder_restored_json(const FolderRestored &restored) {
+    std::vector<std::pair<std::string, json::Value>> fields;
+    fields.emplace_back("at", json::Value::string(restored.at));
+    fields.emplace_back("shadow", json::Value::string(restored.shadow));
+    fields.emplace_back("shadow_taken", json::Value::string(restored.shadow_taken));
+    fields.emplace_back("old_base", json::Value::string(restored.old_base));
+    fields.emplace_back("base", json::Value::string(restored.base));
+    fields.emplace_back("head", json::Value::string(restored.head));
+    fields.emplace_back("written", json::Value::integer(restored.written));
+    if (!restored.conflicts.empty()) fields.emplace_back("conflicts", json::Value::strings(restored.conflicts));
+    fields.emplace_back("kept", json::Value::strings(restored.kept));
+    fields.emplace_back("lost", json::Value::strings(restored.lost));
+    return json::Value::object(std::move(fields));
+}
+
+json::Value folder_waiting_json(const FolderWaiting &waiting) {
+    std::vector<std::pair<std::string, json::Value>> fields;
+    fields.emplace_back("at", json::Value::string(waiting.at));
+    fields.emplace_back("reason", json::Value::string(waiting.reason));
+    if (waiting.stamp != 0) fields.emplace_back("stamp", json::Value::integer(waiting.stamp));
+    if (!waiting.base.empty()) fields.emplace_back("base", json::Value::string(waiting.base));
+    return json::Value::object(std::move(fields));
+}
+
+json::Value folder_lease_view(const EngineConfig &cfg, const FolderRecord &record) {
+    if (!record.lease) {
+        return json::Value::null();
+    }
+    const double idle = folder_lease_idle_of(cfg, record);
+    const std::string why = folder_lease_live_reason(*record.lease, idle);
+    std::vector<std::pair<std::string, json::Value>> fields;
+    fields.emplace_back("at", json::Value::string(record.lease->at));
+    if (!why.empty()) fields.emplace_back("expired", json::Value::string(why));
+    fields.emplace_back("idle_seconds", json::Value::number(json_float_text(idle)));
+    fields.emplace_back("label", json::Value::string(record.lease->label));
+    fields.emplace_back("live", json::Value::boolean(why.empty()));
+    fields.emplace_back("pid", json::Value::integer(record.lease->pid));
+    fields.emplace_back(
+        "renewed",
+        json::Value::string(folder_rfc3339(
+            std::chrono::system_clock::time_point{std::chrono::nanoseconds{record.lease->renewed}}, true)));
+    fields.emplace_back("start", json::Value::integer(record.lease->start));
+    fields.emplace_back("uid", json::Value::integer(record.lease->uid));
+    return sorted_object(std::move(fields));
+}
+
+std::uint64_t folder_upper_bytes(const FolderRecord &record) {
+    const std::string root = ws::join_path(record.store, "upper");
+    std::set<unsigned long long> seen;
+    std::uint64_t total = 0;
+    const auto account = [&](const struct stat &st) {
+        if (seen.insert(static_cast<unsigned long long>(st.st_ino)).second) {
+            total += static_cast<std::uint64_t>(st.st_blocks) * 512;
+        }
+    };
+    std::function<void(const std::string &)> walk = [&](const std::string &dir) {
+        auto entries = ovl::sys::stdfs::read_dir(dir);
+        if (!entries) return;
+        for (const auto &entry : *entries) {
+            const std::string path = ws::join_path(dir, entry.name);
+            struct stat st {};
+            if (::lstat(path.c_str(), &st) != 0) continue;
+            account(st);
+            if (S_ISDIR(st.st_mode)) walk(path);
+        }
+    };
+    struct stat root_st {};
+    if (::lstat(root.c_str(), &root_st) == 0) {
+        account(root_st);
+        if (S_ISDIR(root_st.st_mode)) walk(root);
+    }
+    return total;
+}
+
+json::Value folder_view_json(const EngineConfig &cfg, const Layout &layout, const FolderRecord &record) {
+    const FolderGit empty_git{};
+    const FolderGit &git = record.git ? *record.git : empty_git;
+    const std::string state = folder_unit_state(layout, record.id);
+    std::vector<std::pair<std::string, json::Value>> fields;
+    fields.emplace_back("agent_socket", json::Value::string(ws::join_path(record.parent, "agent.sock")));
+    fields.emplace_back("base", json::Value::string(git.base));
+    fields.emplace_back("bind", sorted_object({{"source", json::Value::string(record.parent)},
+                                                {"target", json::Value::string(parent_dir_of(record.path_in_container))}}));
+    fields.emplace_back("build_dirs", folder_string_list_or_null(record.build_dirs));
+    fields.emplace_back("caps", sorted_object({{"max_upper_bytes", json::Value::integer(record.max_upper_bytes)},
+                                                {"trash_max_bytes", json::Value::integer(record.trash_max_bytes)}}));
+    fields.emplace_back("cleaned", git.cleaned ? folder_cleaned_json(*git.cleaned) : json::Value::null());
+    fields.emplace_back("conflicts", folder_string_list_or_null(git.conflicts));
+    fields.emplace_back("created", json::Value::string(record.created));
+    fields.emplace_back("generation", json::Value::string(record.generation));
+    fields.emplace_back("git_store", sorted_object({{"source", json::Value::string(git.canonical)},
+                                                     {"target", json::Value::string("/git-store")}}));
+    fields.emplace_back("head", json::Value::string(git.head));
+    fields.emplace_back("id", json::Value::string(record.id));
+    fields.emplace_back("lease", folder_lease_view(cfg, record));
+    fields.emplace_back("limits", sorted_object({{"git_refs", json::Value::string("HEAD")},
+                                                  {"lockfile", json::Value::boolean(true)}}));
+    fields.emplace_back("lost", record.lost ? folder_lost_json(*record.lost) : json::Value::null());
+    fields.emplace_back("materialized", folder_string_list_or_null(git.materialized));
+    fields.emplace_back("mount", json::Value::string(record.mount));
+    fields.emplace_back("owner_uid", json::Value::integer(record.owner_uid));
+    fields.emplace_back("parent", json::Value::string(record.parent));
+    fields.emplace_back("path_in_container", json::Value::string(record.path_in_container));
+    fields.emplace_back("project", json::Value::string(record.project));
+    fields.emplace_back("rechains", json::Value::integer(git.rechains));
+    fields.emplace_back("repo", json::Value::string(git.repo));
+    fields.emplace_back("repo_bind", sorted_object({{"source", json::Value::string(git.repo_parent)},
+                                                     {"target", json::Value::string(parent_dir_of(git.repo))}}));
+    fields.emplace_back("repo_mount", json::Value::string(git.repo_mount));
+    fields.emplace_back("restored", record.restored ? folder_restored_json(*record.restored) : json::Value::null());
+    fields.emplace_back("shadow", git.shadow ? folder_shadow_json(*git.shadow) : json::Value::null());
+    fields.emplace_back("space", sorted_object({{"booked", json::Value::integer(record.max_upper_bytes)},
+                                                 {"charged", json::Value::integer(static_cast<int64_t>(folder_upper_bytes(record)))}}));
+    fields.emplace_back("state", json::Value::string(state));
+    fields.emplace_back("unit", json::Value::string(folder_unit_name(layout, record.id)));
+    fields.emplace_back("waiting", git.waiting ? folder_waiting_json(*git.waiting) : json::Value::null());
+    fields.emplace_back("waiting_rechain",
+                        git.waiting_rechain ? folder_waiting_json(*git.waiting_rechain) : json::Value::null());
+    return sorted_object(std::move(fields));
+}
+
+void folder_print_text(const EngineConfig &cfg, const Layout &layout, const FolderRecord &record) {
+    const FolderGit empty_git{};
+    const FolderGit &git = record.git ? *record.git : empty_git;
+    write_fd(STDOUT_FILENO, record.id + "\t" + record.project + "\t" + record.mount + "\tbase=" + git.base +
+                                "\thead=" + git.head + "\tconflicts=" + std::to_string(git.conflicts.size()) + "\t" +
+                                folder_unit_state(layout, record.id) + "\n");
+    if (record.lost) {
+        write_fd(STDOUT_FILENO, "\tlost\t" + record.lost->at + ": " + record.lost->reason + " (store: " +
+                                    record.lost->store + ")\n");
+    }
+    if (record.restored) {
+        const FolderRestored &restored = *record.restored;
+        write_fd(STDOUT_FILENO, "\trestored\t" + restored.at + " from shadow " + restored.shadow + " of " +
+                                    restored.shadow_taken + " onto " + restored.base + "\n");
+        for (const std::string &lost : restored.lost) {
+            write_fd(STDOUT_FILENO, "\tlost\t" + lost + "\n");
+        }
+    }
+    for (const std::string &conflict : git.conflicts) {
+        write_fd(STDOUT_FILENO, "\tconflict\t" + conflict + "\n");
+    }
+    if (git.waiting) {
+        write_fd(STDOUT_FILENO, "\twaiting\tshadow since " + git.waiting->at + ": " + git.waiting->reason + "\n");
+    }
+    if (git.waiting_rechain) {
+        write_fd(STDOUT_FILENO, "\twaiting\trechain onto " + git.waiting_rechain->base + " since " +
+                                    git.waiting_rechain->at + ": " + git.waiting_rechain->reason + "\n");
+    }
+    if (record.lease) {
+        const double idle = folder_lease_idle_of(cfg, record);
+        const std::string why = folder_lease_live_reason(*record.lease, idle);
+        if (!why.empty()) {
+            write_fd(STDOUT_FILENO,
+                     "\tlease\tfree: " + folder_lease_holder(*record.lease) + ": " + why + "\n");
+        } else {
+            write_fd(STDOUT_FILENO,
+                     "\tleased\t" + folder_lease_holder(*record.lease) + " (not reaped, not released)\n");
+        }
+    }
+    if (git.cleaned) {
+        std::string build_dirs;
+        for (const std::string &dir : record.build_dirs) {
+            if (!build_dirs.empty()) build_dirs.push_back(':');
+            build_dirs += dir;
+        }
+        write_fd(STDOUT_FILENO, "\tcleaned\tfiles=" + std::to_string(git.cleaned->files) + "\tbytes=" +
+                                    std::to_string(git.cleaned->bytes) + "\tbuild_dirs=" + build_dirs +
+                                    "\trechain=" + git.cleaned->base + "\n");
+    }
+}
+
+std::expected<void, IoError> folder_list_cmd(const EngineConfig &cfg, const Layout &layout, int uid,
+                                             const std::string &only, bool as_json) {
+    const std::string dir = folder_state_dir(layout);
+    std::vector<std::string> ids;
+    std::error_code ec;
+    if (std::filesystem::is_directory(dir, ec)) {
+        std::filesystem::directory_iterator it(dir, ec);
+        const std::filesystem::directory_iterator end;
+        while (!ec && it != end) {
+            const std::string name = it->path().filename().string();
+            if (name.size() > 5 && name.ends_with(".json")) {
+                ids.push_back(name.substr(0, name.size() - 5));
+            }
+            it.increment(ec);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    std::vector<json::Value> views;
+    for (const std::string &id : ids) {
+        auto record = ws::load_folder(layout, id);
+        if (!record) {
+            return std::unexpected(record.error());
+        }
+        if (uid != static_cast<int>(::geteuid()) && uid != static_cast<int>(record->owner_uid)) {
+            continue;
+        }
+        if (!only.empty() && record->id != only) {
+            continue;
+        }
+        if (as_json) {
+            views.push_back(folder_view_json(cfg, layout, *record));
+        } else {
+            folder_print_text(cfg, layout, *record);
+        }
+    }
+    if (as_json) {
+        const json::Value list = views.empty() ? json::Value::null() : json::Value::array(std::move(views));
+        write_fd(STDOUT_FILENO, sorted_object({{"folders", list}}).dump() + "\n");
+    }
+    return {};
+}
+
 /// parse_flags implements flag.RequestFlagSet.Parse with ContinueOnError for the
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
 /// first positional argument, and lets a defined flag be set repeatedly.
@@ -4590,6 +4992,20 @@ int dispatch_main(int argc, char **argv) {
                         }
                     }
                 }
+            } else if (op->second == "ls") {
+                const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                auto listed = folder_list_cmd(*cfg, layout, folder_caller(), id->second, as_json);
+                if (!listed) {
+                    const IoError &error = listed.error();
+                    if (error.classification == IoError::Classification::Usage) {
+                        code = command_usage_error("folder", error.text);
+                    } else {
+                        code = fail_with(error.text.empty() ? error.to_string() : error.text);
+                    }
+                } else {
+                    code = 0;
+                }
             } else if (op->second == "status") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 auto record = load_folder_record(layout, id->second);
@@ -4597,7 +5013,7 @@ int dispatch_main(int argc, char **argv) {
                 else if (!record) code = fail_with("folder: " + record.error().text);
                 else code = fail_with("folder status not implemented");
             } else {
-                code = 0;
+                code = fail_with("folder " + op->second + " not implemented");
             }
         }
     } else if (command == "sweep") {
