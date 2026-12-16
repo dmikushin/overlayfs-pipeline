@@ -858,6 +858,279 @@ bool run_daemon_release(const std::string &root, const std::vector<std::string> 
     return true;
 }
 
+struct BackoffLogs {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<ws::json::Value> records;
+    int finished = 0;
+};
+
+ws::json::Value backoff_result_value(const ws::SpaceLedgerSnapshot &snap, const std::vector<std::string> &order,
+                                     const std::vector<ws::json::Value> &logs, int admitted, int refused,
+                                     const std::string &refusal, int episodes_after_idle) {
+    const std::uint64_t sample_free =
+        snap.state.sample.filesystems.empty() ? 0 : snap.state.sample.filesystems.front().free;
+    return ws::json::Value::object({
+        {"admitted", ws::json::Value::integer(admitted)},
+        {"refused", ws::json::Value::integer(refused)},
+        {"refusal", ws::json::Value::string(refusal)},
+        {"steps_run", ws::json::Value::strings(order)},
+        {"logs", ws::json::Value::array(logs)},
+        {"episodes", ws::json::Value::number(std::to_string(snap.episodes))},
+        {"episode_starts", ws::json::Value::number(std::to_string(snap.episode_starts))},
+        {"exhausted_seq", ws::json::Value::number(std::to_string(snap.exhausted_seq))},
+        {"throttled", ws::json::Value::boolean(snap.throttled)},
+        {"admitted_at", ws::json::Value::integer(static_cast<int64_t>(snap.admitted_at))},
+        {"live", ws::json::Value::integer(static_cast<int64_t>(snap.state.live.size()))},
+        {"queue", ws::json::Value::integer(static_cast<int64_t>(snap.state.queue.size()))},
+        {"healthy", ws::json::Value::boolean(snap.state.healthy(snap.state.sample))},
+        {"sample_free", ws::json::Value::number(std::to_string(sample_free))},
+        {"episodes_after_idle_tick", ws::json::Value::integer(episodes_after_idle)},
+    });
+}
+
+ws::json::Value make_log_record(std::string_view level, std::string_view message,
+                                const std::vector<std::pair<std::string, std::string>> &attrs) {
+    std::vector<ws::json::Value> attr_values;
+    for (const auto &[key, value] : attrs) {
+        attr_values.push_back(ws::json::Value::object({
+            {"key", ws::json::Value::string(key)},
+            {"value", ws::json::Value::string(value)},
+        }));
+    }
+    return ws::json::Value::object({
+        {"level", ws::json::Value::string(std::string(level))},
+        {"message", ws::json::Value::string(std::string(message))},
+        {"attrs", ws::json::Value::array(std::move(attr_values))},
+    });
+}
+
+void backoff_log(BackoffLogs &capture, std::string_view level, std::string_view message,
+                 const std::vector<std::pair<std::string, std::string>> &attrs) {
+    ws::json::Value record = make_log_record(level, message, attrs);
+    {
+        std::scoped_lock lock(capture.mu);
+        capture.records.push_back(std::move(record));
+        if (message == "reclaim finished") {
+            capture.finished++;
+        }
+    }
+    capture.cv.notify_all();
+}
+
+bool wait_backoff_finished(BackoffLogs &capture, int want, std::chrono::seconds timeout) {
+    std::unique_lock lock(capture.mu);
+    return capture.cv.wait_for(lock, timeout, [&] { return capture.finished >= want; });
+}
+
+void fill_ledger_hooks(const FixtureSpec &spec, const std::shared_ptr<MutableState> &state,
+                       const std::shared_ptr<BackoffLogs> &capture, SpaceLedgerHooks &hooks) {
+    auto sample_spec = std::make_shared<SampleSpec>(spec.sample);
+    hooks.measure = [state, sample_spec] {
+        std::scoped_lock lock(state->mu);
+        return sample_of(*sample_spec, state->free);
+    };
+    hooks.dev_of = [](std::string_view, const std::string &) -> uint64_t { return 1; };
+    hooks.warm = [warm = spec.warm](std::string_view, const std::string &) -> uint64_t { return warm; };
+    hooks.default_reserve = spec.default_reserve;
+    if (spec.has_folder_cap) {
+        hooks.folder_cap = [cap = spec.folder_cap](const std::string &) -> uint64_t { return cap; };
+    }
+    if (spec.has_ceiling) {
+        hooks.ceiling = [ceiling = spec.ceiling, reason = spec.ceiling_reason](
+                            std::string_view, const std::string &) -> std::pair<uint64_t, std::string> {
+            return {ceiling, reason};
+        };
+    }
+    if (!spec.consumers.empty()) {
+        hooks.consumers = [consumers = spec.consumers](const FsView &, bool) -> std::string { return consumers; };
+    }
+    hooks.log = [capture](std::string_view level, std::string_view message,
+                          const std::vector<std::pair<std::string, std::string>> &attrs) {
+        backoff_log(*capture, level, message, attrs);
+    };
+    for (const StepSpec &step : spec.steps) {
+        hooks.steps.push_back(ReclaimStep{step.name, [state, step](const ws::CancelContext *) -> std::string {
+            std::scoped_lock lock(state->mu);
+            state->free = static_cast<uint64_t>(static_cast<int64_t>(state->free) + step.free_delta);
+            state->order.push_back(step.name);
+            return step.error;
+        }});
+    }
+}
+
+ws::json::Value run_backoff(const ws::json::Value &row) {
+    const std::string mode = json_str(row, "mode");
+    const FixtureSpec spec = parse_fixture(*row.field("fixture"));
+    auto state = std::make_shared<MutableState>();
+    if (!spec.sample.filesystems.empty()) {
+        state->free = spec.sample.filesystems[0].free;
+    }
+    auto capture = std::make_shared<BackoffLogs>();
+    if (mode == "refuse" || mode == "throttle") {
+        SpaceLedgerHooks hooks;
+        fill_ledger_hooks(spec, state, capture, hooks);
+        SpaceLedger ledger(std::move(hooks));
+        if (mode == "refuse") {
+            std::atomic<bool> stop{false};
+            std::thread driver([&] {
+                while (!stop.load()) {
+                    if (!ledger.wait_kick(&stop) || stop.load()) break;
+                    ledger.episode(nullptr);
+                }
+            });
+            int admitted = 0;
+            auto result = ledger.admit(nullptr, "job", "p", "");
+            const std::string refusal = result ? std::string() : result.error();
+            if (result) admitted++;
+            EXPECT_TRUE(wait_backoff_finished(*capture, 1, std::chrono::seconds(3)))
+                << "reclaim finished not logged";
+            stop.store(true);
+            ledger.kick();
+            driver.join();
+            std::vector<std::string> order;
+            {
+                std::scoped_lock lock(state->mu);
+                order = state->order;
+            }
+            std::vector<ws::json::Value> logs;
+            {
+                std::scoped_lock lock(capture->mu);
+                logs = capture->records;
+            }
+            return backoff_result_value(ledger.snapshot(), order, logs, admitted, result ? 0 : 1, refusal, 0);
+        }
+        std::atomic<bool> cancelled{false};
+        ws::CancelContext ctx;
+        ctx.cancelled = &cancelled;
+        std::vector<std::expected<SpaceJob, std::string>> results(5);
+        std::vector<std::thread> admitters;
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            admitters.emplace_back([&, i] { results[i] = ledger.admit(&ctx, "job", "p", ""); });
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (;;) {
+            const ws::SpaceLedgerSnapshot snap = ledger.snapshot();
+            if (snap.state.queue.size() >= 5 || std::chrono::steady_clock::now() >= deadline) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::atomic<bool> stop{false};
+        std::thread driver([&] {
+            while (!stop.load()) {
+                if (!ledger.wait_kick(&stop) || stop.load()) break;
+                ledger.episode(nullptr);
+            }
+        });
+        while (ledger.snapshot().state.live.size() < 4 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        cancelled.store(true);
+        {
+            std::scoped_lock lock(state->mu);
+            state->free = spec.sample.filesystems.empty() ? 0 : spec.sample.filesystems[0].free;
+        }
+        for (std::thread &thread : admitters) thread.join();
+        EXPECT_TRUE(wait_backoff_finished(*capture, 1, std::chrono::seconds(2)))
+            << "reclaim finished not logged";
+        stop.store(true);
+        ledger.kick();
+        driver.join();
+        int admitted = 0, refused = 0;
+        std::string refusal;
+        for (const auto &result : results) {
+            if (result) {
+                admitted++;
+            } else {
+                refused++;
+                if (refusal.empty()) refusal = result.error();
+            }
+        }
+        std::vector<std::string> order;
+        {
+            std::scoped_lock lock(state->mu);
+            order = state->order;
+        }
+        std::vector<ws::json::Value> logs;
+        {
+            std::scoped_lock lock(capture->mu);
+            logs = capture->records;
+        }
+        return backoff_result_value(ledger.snapshot(), order, logs, admitted, refused, refusal, 0);
+    }
+
+    // idle: SpaceLoopRunner with the same fake sampler as the trigger rows.
+    FsView base_fs;
+    if (!spec.sample.filesystems.empty()) {
+        base_fs = spec.sample.filesystems[0];
+    }
+    ws::Sampler sampler = ws::Sampler::on_this_host();
+    sampler.paths.proc_meminfo = "/sp2-nonexistent/meminfo";
+    sampler.paths.proc_pressure_dir = "/sp2-nonexistent/pressure";
+    sampler.paths.proc_self_cgroup = "/sp2-nonexistent/cgroup";
+    sampler.paths.proc_self_fd = "/sp2-nonexistent/fd";
+    sampler.paths.proc_self_mountinfo = "/sp2-nonexistent/mountinfo";
+    sampler.paths.fuse_conf = "/sp2-nonexistent/fuse.conf";
+    sampler.clock = [] { return int64_t{1737000000}; };
+    const uint64_t dev = base_fs.dev == 0 ? uint64_t{1} : base_fs.dev;
+    sampler.stat_device = [dev](std::string_view) -> std::optional<uint64_t> { return dev; };
+    std::atomic<int> statfs_calls{0};
+    sampler.statfs = [state, base_fs, &statfs_calls](std::string_view) {
+        statfs_calls.fetch_add(1);
+        std::scoped_lock lock(state->mu);
+        ws::FsView view = base_fs;
+        view.free = state->free;
+        return view;
+    };
+    ws::SpaceLoopInputs inputs;
+    inputs.engine_paths = base_fs.paths.empty() ? std::vector<std::string>{"/fake/store"} : base_fs.paths;
+    inputs.root = inputs.engine_paths.front();
+    inputs.quota.user_quota = "off";
+    inputs.folder_state_dir = "/sp2-nonexistent/folders";
+    inputs.default_reserve = spec.default_reserve;
+    for (const StepSpec &step : spec.steps) {
+        inputs.steps.push_back(ws::ReclaimStep{
+            step.name, [state, step](const ws::CancelContext *) -> std::string {
+                std::scoped_lock lock(state->mu);
+                state->free = static_cast<uint64_t>(static_cast<int64_t>(state->free) + step.free_delta);
+                state->order.push_back(step.name);
+                return step.error;
+            }});
+    }
+    inputs.log = [capture](std::string_view level, std::string_view message,
+                           const std::vector<std::pair<std::string, std::string>> &attrs) {
+        backoff_log(*capture, level, message, attrs);
+    };
+    ws::SpaceLoopState loop_state = ws::space_loop_start(inputs, sampler);
+    ws::SpaceLoopRunner runner(std::move(loop_state), inputs, sampler, "");
+    runner.start();
+    runner.kick();
+    EXPECT_TRUE(wait_backoff_finished(*capture, 1, std::chrono::seconds(3)))
+        << "first reclaim episode did not finish";
+    const int baseline = statfs_calls.load();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    while (statfs_calls.load() <= baseline && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int after_idle = static_cast<int>(runner.snapshot().episodes);
+    runner.kick();
+    EXPECT_TRUE(wait_backoff_finished(*capture, 2, std::chrono::seconds(3)))
+        << "kick did not bypass the idle suppression";
+    runner.stop();
+    const ws::SpaceLedgerSnapshot snap = runner.snapshot();
+    std::vector<std::string> order;
+    {
+        std::scoped_lock lock(state->mu);
+        order = state->order;
+    }
+    std::vector<ws::json::Value> logs;
+    {
+        std::scoped_lock lock(capture->mu);
+        logs = capture->records;
+    }
+    return backoff_result_value(snap, order, logs, 0, 0, "", after_idle);
+}
+
 } // namespace
 
 TEST(SpaceAdmission, GoRecordedKindAndAdmitRows) {
@@ -1105,5 +1378,31 @@ TEST(SpaceRelease, GoRecordedDropAndDaemonRows) {
                       << "\nwant: " << daemon_golden->dump();
     }
     std::cout << "space-release rows=" << rows_equal << "/" << rows_total << std::endl;
+    EXPECT_EQ(rows_equal, rows_total);
+}
+
+TEST(SpaceBackoff, GoRecordedBackoffRows) {
+    const auto golden = ws::json::parse(
+        ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/space_admission_go.json"));
+    ASSERT_TRUE(golden.has_value()) << (golden ? "" : golden.error());
+    ASSERT_TRUE(golden->is_object());
+    const ws::json::Value *rows = golden->field("backoff");
+    ASSERT_NE(rows, nullptr);
+    ASSERT_TRUE(rows->is_array());
+    int rows_equal = 0;
+    int rows_total = 0;
+    for (const ws::json::Value &row : rows->array()) {
+        SCOPED_TRACE(json_str(row, "name"));
+        const ws::json::Value got = run_backoff(row);
+        const ws::json::Value *want = row.field("result");
+        ASSERT_NE(want, nullptr);
+        ++rows_total;
+        if (got.dump() == want->dump()) {
+            ++rows_equal;
+        } else {
+            ADD_FAILURE() << "backoff row differs\n got: " << got.dump() << "\nwant: " << want->dump();
+        }
+    }
+    std::cout << "space-backoff rows=" << rows_equal << "/" << rows_total << std::endl;
     EXPECT_EQ(rows_equal, rows_total);
 }

@@ -1910,5 +1910,386 @@
     }
    ]
   }
+ ],
+ "backoff": [
+  {
+   "name": "exhausted-refusal-state",
+   "mode": "refuse",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 14680064,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 52428800,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 1,
+    "folder_cap": null,
+    "warm": 10485760,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "result": {
+    "admitted": 0,
+    "refused": 1,
+    "refusal": "admission refused (space): job of project p reserves 10485760 bytes (warm tree); filesystem (user quota 67108864 bytes, 52428800 used) of /fake/store: free 14680064 of 1048576000 bytes, booked 10485760 over 1 jobs (a folder's cap each), E=3355443, LOW=6710886: free - booked - E = 838861 \u003c= LOW; largest consumers: /fake/filler 900 bytes",
+    "steps_run": [
+     "garbage"
+    ],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "14680064"
+       },
+       {
+        "key": "free_after",
+        "value": "14680064"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "false"
+       },
+       {
+        "key": "steps_run",
+        "value": "1"
+       },
+       {
+        "key": "free",
+        "value": "14680064"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "0"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 1,
+    "throttled": false,
+    "admitted_at": 0,
+    "live": 0,
+    "queue": 0,
+    "healthy": false,
+    "sample_free": 14680064,
+    "episodes_after_idle_tick": 0
+   }
+  },
+  {
+   "name": "throttled-after-reclaim-four-of-five",
+   "mode": "throttle",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 10485760,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 56623104,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 1,
+    "folder_cap": null,
+    "warm": 10485760,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 104857600
+     }
+    ]
+   },
+   "result": {
+    "admitted": 4,
+    "refused": 1,
+    "refusal": "admission refused (space): job of project p reserves 10485760 bytes (warm tree); filesystem (user quota 67108864 bytes, 56623104 used) of /fake/store: free 10485760 of 1048576000 bytes, booked 52428800 over 5 jobs (a folder's cap each), E=3355443, LOW=6710886: free - booked - E = -45298483 \u003c= LOW; largest consumers: /fake/filler 900 bytes",
+    "steps_run": [
+     "garbage"
+    ],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "10485760"
+       },
+       {
+        "key": "free_after",
+        "value": "115343360"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "true"
+       },
+       {
+        "key": "steps_run",
+        "value": "1"
+       },
+       {
+        "key": "free",
+        "value": "115343360"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "0"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 0,
+    "throttled": true,
+    "admitted_at": 4,
+    "live": 4,
+    "queue": 0,
+    "healthy": false,
+    "sample_free": 10485760,
+    "episodes_after_idle_tick": 0
+   }
+  },
+  {
+   "name": "idle-suppresses-retry-until-kick",
+   "mode": "idle",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 41943040,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 0,
+     "mem_source": "",
+     "mem_size": 0,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "result": {
+    "admitted": 0,
+    "refused": 0,
+    "refusal": "",
+    "steps_run": [
+     "garbage",
+     "garbage"
+    ],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "41943040"
+       },
+       {
+        "key": "free_after",
+        "value": "41943040"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "false"
+       },
+       {
+        "key": "steps_run",
+        "value": "1"
+       },
+       {
+        "key": "free",
+        "value": "41943040"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "0"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "0"
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "41943040"
+       },
+       {
+        "key": "free_after",
+        "value": "41943040"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "false"
+       },
+       {
+        "key": "steps_run",
+        "value": "1"
+       },
+       {
+        "key": "free",
+        "value": "41943040"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "0"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "0"
+       }
+      ]
+     }
+    ],
+    "episodes": 2,
+    "episode_starts": 2,
+    "exhausted_seq": 2,
+    "throttled": false,
+    "admitted_at": 0,
+    "live": 0,
+    "queue": 0,
+    "healthy": false,
+    "sample_free": 41943040,
+    "episodes_after_idle_tick": 1
+   }
+  }
  ]
 }

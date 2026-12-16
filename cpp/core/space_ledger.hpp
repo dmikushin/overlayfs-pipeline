@@ -373,6 +373,11 @@ class SpaceLedger {
     /// holds. No-op while another episode runs.
     void episode(const CancelContext *ctx);
 
+    /// idle_retry_suppressed is the loop's idle condition (spaceloop.go:723):
+    /// after an exhausted episode the sampler alone retries once per P, only
+    /// while not kicked, exhaustedAt is set and recent, and the queue is empty.
+    bool idle_retry_suppressed(bool kicked) const;
+
     /// publish (spaceloop.go:617): write the view to hooks.state_path.
     void publish();
 

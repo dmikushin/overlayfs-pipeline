@@ -298,11 +298,10 @@ void SpaceLoopRunner::run() {
                 std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
             }
         }
-        (void)kicked;
-        if (short_now && !stop_requested_.load()) {
-            // spaceloop.go:725-727: a short sample starts the ordered reclaim
-            // episode; the idle suppression after an exhausted episode is the
-            // next slice.
+        if (short_now && !stop_requested_.load() && !runtime_->idle_retry_suppressed(kicked)) {
+            // spaceloop.go:720-727: a short sample starts the ordered reclaim
+            // episode unless the sampler's idle retry is suppressed after an
+            // exhausted episode (once per P, queue empty, not kicked).
             CancelContext episode_ctx;
             episode_ctx.cancelled = &stop_requested_;
             runtime_->episode(&episode_ctx);

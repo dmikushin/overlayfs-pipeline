@@ -1041,6 +1041,14 @@ void SpaceLedger::episode(const CancelContext *ctx) {
     log_reclaim_finished(hooks_.log, run);
 }
 
+bool SpaceLedger::idle_retry_suppressed(bool kicked) const {
+    std::lock_guard lock(lock_mutex());
+    if (kicked || exhausted_at_ == std::chrono::steady_clock::time_point{} || !state().queue.empty()) {
+        return false;
+    }
+    return std::chrono::steady_clock::now() - exhausted_at_ < kReclaimPeriod;
+}
+
 void SpaceLedger::publish() {
     if (hooks_.state_path.empty()) {
         return;

@@ -191,6 +191,31 @@ func sp2SlogValue(value slog.Value) string {
 	}
 }
 
+type sp2BackoffResult struct {
+	Admitted              int            `json:"admitted"`
+	Refused               int            `json:"refused"`
+	Refusal               string         `json:"refusal"`
+	StepsRun              []string       `json:"steps_run"`
+	Logs                  []sp2LogRecord `json:"logs"`
+	Episodes              uint64         `json:"episodes"`
+	EpisodeStarts         uint64         `json:"episode_starts"`
+	ExhaustedSeq          uint64         `json:"exhausted_seq"`
+	Throttled             bool           `json:"throttled"`
+	AdmittedAt            int            `json:"admitted_at"`
+	Live                  int            `json:"live"`
+	Queue                 int            `json:"queue"`
+	Healthy               bool           `json:"healthy"`
+	SampleFree            uint64         `json:"sample_free"`
+	EpisodesAfterIdleTick int            `json:"episodes_after_idle_tick"`
+}
+
+type sp2BackoffRow struct {
+	Name    string           `json:"name"`
+	Mode    string           `json:"mode"`
+	Fixture sp2Fixture       `json:"fixture"`
+	Result  sp2BackoffResult `json:"result"`
+}
+
 type sp2Golden struct {
 	Kind      []sp2KindRow    `json:"kind"`
 	Scenarios []sp2Scenario   `json:"scenarios"`
@@ -198,12 +223,14 @@ type sp2Golden struct {
 	Garbage   []sp2GarbageRow `json:"garbage"`
 	Triggers  []sp2EpisodeRow `json:"triggers"`
 	Releases  []sp2Scenario   `json:"releases"`
+	Backoff   []sp2BackoffRow `json:"backoff"`
 }
 
 type sp2State struct {
-	mu    sync.Mutex
-	free  uint64
-	order []string
+	mu       sync.Mutex
+	free     uint64
+	order    []string
+	measures int
 }
 
 func (s *sp2State) add(delta int64) {
@@ -233,6 +260,18 @@ func (s *sp2State) orderLen() int {
 	return len(s.order)
 }
 
+func (s *sp2State) measureCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.measures
+}
+
+func (s *sp2State) setFree(free uint64) {
+	s.mu.Lock()
+	s.free = free
+	s.mu.Unlock()
+}
+
 func sp2SampleOf(f sp2Fixture, free uint64) spaceSample {
 	sample := spaceSample{
 		MemHeadroom:  f.Sample.MemHeadroom,
@@ -256,6 +295,7 @@ func sp2BuildLedger(fixture sp2Fixture, state *sp2State) *spaceLedger {
 	l := newSpaceLedger()
 	l.measure = func() spaceSample {
 		state.mu.Lock()
+		state.measures++
 		free := state.free
 		state.mu.Unlock()
 		return sp2SampleOf(fixture, free)
@@ -451,6 +491,203 @@ func sp2RunTrigger(t *testing.T, row sp2EpisodeRow, expectEpisode bool) sp2Episo
 	row.Result = sp2EpisodeResultOf(l, state, capture)
 	cancel()
 	<-done
+	return row
+}
+
+func sp2WaitReclaimFinished(t *testing.T, capture *sp2CaptureHandler, want int, timeout time.Duration, name string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		finished := 0
+		for _, record := range capture.snapshot() {
+			if record.Message == "reclaim finished" {
+				finished++
+			}
+		}
+		if finished >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: saw %d reclaim finished records, want %d", name, finished, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func sp2BackoffResultOf(l *spaceLedger, state *sp2State, capture *sp2CaptureHandler, admitted, refused int,
+	refusal string, episodesAfterIdle int) sp2BackoffResult {
+	l.mu.Lock()
+	sample := l.sample
+	result := sp2BackoffResult{
+		Admitted:              admitted,
+		Refused:               refused,
+		Refusal:               refusal,
+		StepsRun:              state.steps(0),
+		Logs:                  capture.snapshot(),
+		Episodes:              l.episodes,
+		EpisodeStarts:         l.episodeStarts,
+		ExhaustedSeq:          l.exhaustedSeq,
+		Throttled:             l.throttled,
+		AdmittedAt:            len(l.admittedAt),
+		Live:                  len(l.live),
+		Queue:                 len(l.queue),
+		Healthy:               l.healthy(sample),
+		SampleFree:            firstFree(sample),
+		EpisodesAfterIdleTick: episodesAfterIdle,
+	}
+	l.mu.Unlock()
+	if result.StepsRun == nil {
+		result.StepsRun = []string{}
+	}
+	if result.Logs == nil {
+		result.Logs = []sp2LogRecord{}
+	}
+	return result
+}
+
+func sp2RunBackoff(t *testing.T, row sp2BackoffRow) sp2BackoffRow {
+	t.Helper()
+	capture := &sp2CaptureHandler{}
+	saved := logger
+	logger = slog.New(capture)
+	defer func() { logger = saved }()
+	state := &sp2State{}
+	if len(row.Fixture.Sample.FS) != 0 {
+		state.free = row.Fixture.Sample.FS[0].Free
+	}
+	l := sp2BuildLedger(row.Fixture, state)
+	switch row.Mode {
+	case "refuse":
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-l.trigger:
+					l.episode(ctx)
+				}
+			}
+		}()
+		_, err := l.admit(ctx, "job", "p", "")
+		sp2WaitReclaimFinished(t, capture, 1, 3*time.Second, row.Name)
+		cancel()
+		<-done
+		admitted, refused, refusal := 0, 0, ""
+		if err == nil {
+			admitted++
+		} else {
+			refused++
+			refusal = err.Error()
+		}
+		row.Result = sp2BackoffResultOf(l, state, capture, admitted, refused, refusal, 0)
+	case "throttle":
+		ctx, cancel := context.WithCancel(context.Background())
+		errs := make([]error, 5)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_, errs[i] = l.admit(ctx, "job", "p", "")
+			}(i)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			l.mu.Lock()
+			queued := len(l.queue)
+			l.mu.Unlock()
+			if queued >= 5 {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				wg.Wait()
+				t.Fatalf("%s: only %d jobs queued within 3 s", row.Name, queued)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-l.trigger:
+					l.episode(ctx)
+				}
+			}
+		}()
+		deadline = time.Now().Add(3 * time.Second)
+		for {
+			l.mu.Lock()
+			live := len(l.live)
+			l.mu.Unlock()
+			if live >= 4 {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				<-done
+				t.Fatalf("%s: only %d jobs admitted within 3 s", row.Name, live)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		state.setFree(row.Fixture.Sample.FS[0].Free)
+		wg.Wait()
+		sp2WaitReclaimFinished(t, capture, 1, 2*time.Second, row.Name)
+		cancel()
+		<-done
+		admitted, refused, refusal := 0, 0, ""
+		for _, err := range errs {
+			if err == nil {
+				admitted++
+			} else {
+				refused++
+				if refusal == "" {
+					refusal = err.Error()
+				}
+			}
+		}
+		row.Result = sp2BackoffResultOf(l, state, capture, admitted, refused, refusal, 0)
+	case "idle":
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			l.loop(ctx)
+		}()
+		l.kick()
+		sp2WaitReclaimFinished(t, capture, 1, 3*time.Second, row.Name)
+		baseline := state.measureCount()
+		deadline := time.Now().Add(12 * time.Second)
+		for {
+			if state.measureCount() > baseline {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				<-done
+				t.Fatalf("%s: no sampler tick was observed within 12 s", row.Name)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		l.mu.Lock()
+		episodesAfterIdle := int(l.episodes)
+		l.mu.Unlock()
+		l.kick()
+		sp2WaitReclaimFinished(t, capture, 2, 3*time.Second, row.Name)
+		cancel()
+		<-done
+		row.Result = sp2BackoffResultOf(l, state, capture, 0, 0, "", episodesAfterIdle)
+	default:
+		t.Fatalf("%s: unknown backoff mode %q", row.Name, row.Mode)
+	}
 	return row
 }
 
@@ -751,6 +988,31 @@ func TestSpaceAdmissionProbe(t *testing.T) {
 			Fixture: triggerFixture(300*mib,
 				sp2Step{Name: "garbage", FreeDelta: int64(400 * mib)}),
 		}, false),
+	}
+	refuseBackoff := lowQuota(14*mib, 64*mib, 50*mib, 0, 0)
+	refuseBackoff.DefaultReserve = 1
+	refuseBackoff.Warm = 10 * mib
+	refuseBackoff.Steps = []sp2Step{{Name: "garbage"}}
+	throttleBackoff := lowQuota(10*mib, 64*mib, 54*mib, 0, 0)
+	throttleBackoff.DefaultReserve = 1
+	throttleBackoff.Warm = 10 * mib
+	throttleBackoff.Steps = []sp2Step{{Name: "garbage", FreeDelta: int64(100 * mib)}}
+	golden.Backoff = []sp2BackoffRow{
+		sp2RunBackoff(t, sp2BackoffRow{
+			Name:    "exhausted-refusal-state",
+			Mode:    "refuse",
+			Fixture: refuseBackoff,
+		}),
+		sp2RunBackoff(t, sp2BackoffRow{
+			Name:    "throttled-after-reclaim-four-of-five",
+			Mode:    "throttle",
+			Fixture: throttleBackoff,
+		}),
+		sp2RunBackoff(t, sp2BackoffRow{
+			Name:    "idle-suppresses-retry-until-kick",
+			Mode:    "idle",
+			Fixture: triggerFixture(40*mib, sp2Step{Name: "garbage"}),
+		}),
 	}
 	data, err := json.MarshalIndent(golden, "", " ")
 	if err != nil {
