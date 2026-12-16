@@ -4122,6 +4122,9 @@ int dispatch_main(int argc, char **argv) {
                                         std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
         }
         g_last_error = *format_error;
+        // Go closes its audit session before returning this gate refusal
+        // (main.go:395-403), so Main's final stderr record is not persisted.
+        g_log_cfg = nullptr;
         log_error(format_code);
         return format_code;
     }
