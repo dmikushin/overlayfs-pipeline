@@ -4094,26 +4094,21 @@ int dispatch_main(int argc, char **argv) {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
-    // flagBefore in Go routes a project invocation before FlagSet.Parse when
-    // neither the environment nor an earlier syntactic -config selects service.
+    // Go's flagBefore trims every leading dash up to "--", before FlagSet
+    // parsing decides whether another spelling is valid.
     bool project_config_before = false;
-    if (command == "project" && early_flags.error.empty()) {
+    if (command == "project") {
         for (const std::string &arg : args) {
             if (arg == "--") break;
-            if (arg == "-config" || arg.starts_with("-config=") || arg == "--config" || arg.starts_with("--config=")) {
+            const std::size_t bare_at = arg.find_first_not_of('-');
+            const std::string_view bare = bare_at == std::string::npos ? std::string_view{} : std::string_view(arg).substr(bare_at);
+            if (bare_at != 0 && (bare == "config" || bare.starts_with("config="))) {
                 project_config_before = true;
                 break;
             }
         }
     }
-    bool project_invalid_flag = false;
-    if (command == "project") {
-        for (const std::string &arg : args) {
-            if (arg.starts_with("---")) project_invalid_flag = true;
-        }
-    }
-    const bool project_client_route = command == "project" && !project_invalid_flag &&
-                                      sysx::get_env(kConfigEnv).empty() && !project_config_before;
+    const bool project_client_route = command == "project" && sysx::get_env(kConfigEnv).empty() && !project_config_before;
     if (project_client_route) {
         const std::string error = "project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
                                   "(workspaced project -config FILE) to run it here as the service user";
