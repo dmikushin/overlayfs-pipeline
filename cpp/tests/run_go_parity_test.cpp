@@ -244,8 +244,8 @@ struct Fixture {
         const std::string path = base + "/pipeline.json";
         const std::vector<std::string> flags{
             "init", "-config", path, "-root", base + "/backend", "-socket", base + "/run/plugin.sock",
-            "-state", base + "/state", "-view", base + "/view", "-log-file", base + "/log/audit.jsonl",
-            "-projects", base + "/projects", "-min-free-bytes", "1048576", "-lock-timeout", "5", "-control", base + "/run-control/control.sock"};
+            "-state", dir("service/" + side + "-state"), "-view", base + "/view", "-log-file", dir("service/" + side + "-audit/audit.jsonl"),
+            "-projects", dir("service/" + side + "-projects"), "-min-free-bytes", "1048576", "-lock-timeout", "5", "-control", dir("service/" + side + "-control/control.sock")};
         Process init;
         if (!init.start(bin, flags, base, environment)) return {};
         if (init.wait() != 0) {
@@ -275,7 +275,7 @@ void equal_refusal(std::vector<std::string> tail, bool plugin_present = true) {
     std::filesystem::create_directories(d("go")); std::filesystem::create_directories(d("cpp"));
     ws::PluginServer plugin;
     if (plugin_present) {
-        ASSERT_TRUE(plugin.start(d("s/p.sock")));
+        ASSERT_TRUE(plugin.start(d("service/socket/p.sock")));
     }
     std::vector<std::string> args{"run", "-config", c}; args.insert(args.end(), tail.begin(), tail.end());
     auto go=invoke(WS_GO_WORKSPACED,args,d("go"),false); auto cpp=invoke(WS_CONTROL,args,d("cpp"),true);
@@ -288,8 +288,8 @@ TEST(RunGoParity, RefusesReservedProtectName) { equal_refusal({"-commit", "name"
 TEST(RunGoParity, RefusesPausedBuild) {
     ws::test::TempDir d; ASSERT_FALSE(d.path().empty()); const std::string c=config(d);
     std::filesystem::create_directories(d("go")); std::filesystem::create_directories(d("cpp"));
-    std::filesystem::create_directories(d("state")); std::ofstream(d("state/paused")) << "maintenance";
-    ws::PluginServer plugin; ASSERT_TRUE(plugin.start(d("s/p.sock")));
+    std::filesystem::create_directories(d("service/state")); std::ofstream(d("service/state/paused")) << "maintenance";
+    ws::PluginServer plugin; ASSERT_TRUE(plugin.start(d("service/socket/p.sock")));
     const std::vector<std::string> a{"run", "-config", c, "-commit", "name", "--", "true"};
     auto go=invoke(WS_GO_WORKSPACED,a,d("go"),false); auto cpp=invoke(WS_CONTROL,a,d("cpp"),true);
     EXPECT_EQ(cpp.code,go.code); EXPECT_EQ(cpp.out,go.out);
