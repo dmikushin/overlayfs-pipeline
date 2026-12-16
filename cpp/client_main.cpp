@@ -227,6 +227,71 @@ int spool_bytes(std::string_view bytes, std::string_view name, std::string &erro
     return fd;
 }
 
+std::string folder_usage(const std::string &op) {
+    return "Usage of folder " + op + ":\n"
+           "  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n"
+           "  -json\n    \tprint one JSON object\n"
+           "  -label string\n    \tholder label (lease)\n"
+           "  -name string\n    \tfolder id (create; default: a generated one)\n"
+           "  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default " + std::to_string(::getppid()) + ")\n"
+           "  -project string\n    \tproject name (create)\n";
+}
+
+std::string up_usage() {
+    return "Usage of up:\n"
+           "  -dir string\n    \tdirectory for the project file's relative paths (default: the working directory)\n"
+           "  -f string\n    \tproject file (default \"overlayfs-pipeline.yml\")\n"
+           "  -source string\n    \trepository whose HEAD becomes the source of a new project, or fast-forwards an existing one\n";
+}
+
+struct ClientFlags {
+    struct Flag { std::string name; char type; std::string *text; int *integer; bool *boolean; };
+    std::string usage;
+    std::vector<Flag> flags;
+    std::vector<std::string> positional;
+    std::string failure;
+
+    ClientFlags(std::string text, std::vector<Flag> declared) : usage(std::move(text)), flags(std::move(declared)) {}
+
+    bool parse(const std::vector<std::string> &args) {
+        positional.clear();
+        for (std::size_t at = 0; at < args.size();) {
+            const std::string &arg = args[at];
+            if (arg.size() < 2 || arg[0] != '-') { positional.assign(args.begin() + at, args.end()); return true; }
+            std::size_t minuses = 1;
+            if (arg[1] == '-') { minuses = 2; if (arg.size() == 2) { positional.assign(args.begin() + at + 1, args.end()); return true; } }
+            std::string name = arg.substr(minuses);
+            if (name.empty() || name[0] == '-' || name[0] == '=') return fail("bad flag syntax: " + arg);
+            ++at;
+            bool has_value = false;
+            std::string value;
+            if (const std::size_t equal = name.find('='); equal != std::string::npos) { value = name.substr(equal + 1); name.resize(equal); has_value = true; }
+            Flag *flag = nullptr;
+            for (Flag &candidate : flags) if (candidate.name == name) { flag = &candidate; break; }
+            if (flag == nullptr) {
+                if (name == "h" || name == "help") { std::fputs(usage.c_str(), stderr); failure = "flag: help requested"; return false; }
+                return fail("flag provided but not defined: -" + name);
+            }
+            if (flag->type == 'b') {
+                if (!has_value) value = "true";
+                if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") *flag->boolean = true;
+                else if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") *flag->boolean = false;
+                else return fail("invalid boolean value " + ws::go_quote(value) + " for -" + name);
+                continue;
+            }
+            if (!has_value) { if (at == args.size()) return fail("flag needs an argument: -" + name); value = args[at++]; }
+            if (flag->type == 'i') {
+                char *end = nullptr; errno = 0; const long parsed = std::strtol(value.c_str(), &end, 0);
+                if (end == value.c_str() || *end != '\0' || errno == ERANGE) return fail("invalid value " + ws::go_quote(value) + " for flag -" + name + ": parse error");
+                *flag->integer = static_cast<int>(parsed);
+            } else *flag->text = value;
+        }
+        return true;
+    }
+private:
+    bool fail(const std::string &text) { failure = text; std::fputs((text + "\n" + usage).c_str(), stderr); return false; }
+};
+
 bool workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
     const std::vector<std::string> args = tail(request.argv);
@@ -245,31 +310,22 @@ bool workspace_frontend(ws::control::Call &request) {
             return false;
         }
         const std::string op = args[0];
-        if (args.size() == 2 && (args[1] == "-h" || args[1] == "--help")) {
-            std::fprintf(stderr, "Usage of folder %s:\n  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -name string\n    \tfolder id (create; default: a generated one)\n  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default %d)\n  -project string\n    \tproject name (create)\n", op.c_str(), static_cast<int>(::getppid()));
-            report_workspace_error("flag: help requested", 2, "folder");
-            return false;
-        }
-        std::string project, name, base, pid = std::to_string(::getppid()), label;
+        std::string project, name, base, label;
+        int pid = static_cast<int>(::getppid());
         bool as_json = false;
+        ClientFlags flags{folder_usage(op), {{"project", 's', &project, nullptr, nullptr}, {"name", 's', &name, nullptr, nullptr}, {"base", 's', &base, nullptr, nullptr}, {"json", 'b', nullptr, nullptr, &as_json}, {"pid", 'i', nullptr, &pid, nullptr}, {"label", 's', &label, nullptr, nullptr}}};
+        std::vector<std::string> rest = tail(args);
         std::vector<std::string> positional;
-        for (std::size_t i = 1; i < args.size();) {
-            const std::string arg = args[i++];
-            if (arg == "-json" || arg == "--json") { as_json = true; continue; }
-            const auto value = [&](std::string_view flag, std::string &into) -> bool {
-                if (arg == flag || arg == "-" + std::string(flag).substr(2)) {
-                    if (i == args.size()) { report_workspace_error("flag needs an argument: " + arg, 2, "folder"); return false; }
-                    into = args[i++]; return true;
-                }
-                const std::string eq = std::string(flag) + "=";
-                const std::string single_eq = "-" + std::string(flag).substr(2) + "=";
-                if (arg.starts_with(eq)) { into = arg.substr(eq.size()); return true; }
-                if (arg.starts_with(single_eq)) { into = arg.substr(single_eq.size()); return true; }
+        while (!rest.empty()) {
+            if (!flags.parse(rest)) {
+                report_workspace_error(flags.failure, 2, "folder");
                 return false;
-            };
-            if (value("--project", project) || value("--name", name) || value("--base", base) || value("--pid", pid) || value("--label", label)) continue;
-            if (arg.starts_with('-')) { report_workspace_error("flag provided but not defined: " + arg, 2, "folder"); return false; }
-            positional.push_back(arg);
+            }
+            rest = flags.positional;
+            if (!rest.empty()) {
+                positional.push_back(rest.front());
+                rest.erase(rest.begin());
+            }
         }
         request.argv = {"folder", "-op", op};
         if (op == "create") {
@@ -282,14 +338,17 @@ bool workspace_frontend(ws::control::Call &request) {
             if (positional.size() != 1) { report_workspace_error("folder " + op + " takes one folder id", 2, "folder"); return false; }
             request.argv.insert(request.argv.end(), {"-id", positional[0]});
             if (op == "lease" || op == "unlease") {
-                request.argv.insert(request.argv.end(), {"-pid", pid});
+                request.argv.insert(request.argv.end(), {"-pid", std::to_string(pid)});
                 if (!label.empty()) request.argv.insert(request.argv.end(), {"-label", label});
             }
         }
         if (!base.empty() && op == "rechain") {
             std::string commit = git_commit(base);
             if (commit.empty() && full_hex_object_id(base)) commit = base;
-            if (commit.empty()) return false;
+            if (commit.empty()) {
+                report_workspace_error("git rev-parse --verify " + base + "^{commit}: exit status 128", 128, "folder");
+                return false;
+            }
             request.argv.insert(request.argv.end(), {"-base", commit});
         }
         if (!base.empty() && op == "create") {
@@ -320,7 +379,10 @@ bool workspace_frontend(ws::control::Call &request) {
                 return false;
             }
             const std::string commit = git_commit(base);
-            if (commit.empty()) return false;
+            if (commit.empty()) {
+                report_workspace_error("git rev-parse --verify " + base + "^{commit}: exit status 128", 128, "folder");
+                return false;
+            }
             const ws::GitCaptured listed = ws::git_capture({"-c", "safe.directory=" + repo, "ls-remote", repo, ref});
             if (listed.code != 0) return false;
             const std::size_t tab = listed.out.find('\t');
@@ -353,33 +415,14 @@ bool workspace_frontend(ws::control::Call &request) {
     } else if (command == "up") {
         if (!flag_before(args, "name")) {
             std::string file = "overlayfs-pipeline.yml";
-            std::string source;
-            std::string dir;
-            for (std::size_t i = 0; i < args.size(); ++i) {
-                const std::string &arg = args[i];
-                if (arg == "-h" || arg == "--help") {
-                    std::fprintf(stderr, "Usage of up:\n  -dir string\n    \tdirectory for the project file's relative paths (default: the working directory)\n  -f string\n    \tproject file (default \"overlayfs-pipeline.yml\")\n  -source string\n    \trepository whose HEAD becomes the source of a new project, or fast-forwards an existing one\n");
-                    report_workspace_error("flag: help requested", 2, "up");
-                    return false;
-                }
-                auto take = [&](std::string_view flag, std::string &value) {
-                    const std::string long_flag = "-" + std::string(flag);
-                    if ((arg == flag || arg == long_flag) && i + 1 < args.size()) { value = args[++i]; return true; }
-                    const std::string equals = std::string(flag) + "=";
-                    const std::string long_equals = long_flag + "=";
-                    if (arg.starts_with(equals)) { value = arg.substr(equals.size()); return true; }
-                    if (arg.starts_with(long_equals)) { value = arg.substr(long_equals.size()); return true; }
-                    return false;
-                };
-                if (take("-f", file) || take("-source", source) || take("-dir", dir)) continue;
-                if (arg.starts_with('-')) {
-                    const std::string message = "flag provided but not defined: " + arg;
-                    std::fprintf(stderr, "%s\nUsage of up:\n  -dir string\n    \tdirectory for the project file's relative paths (default: the working directory)\n  -f string\n    \tproject file (default \"overlayfs-pipeline.yml\")\n  -source string\n    \trepository whose HEAD becomes the source of a new project, or fast-forwards an existing one\n", message.c_str());
-                    report_workspace_error(message, 2, "up"); return false;
-                }
+            std::string source, dir;
+            ClientFlags flags{up_usage(), {{"f", 's', &file, nullptr, nullptr}, {"source", 's', &source, nullptr, nullptr}, {"dir", 's', &dir, nullptr, nullptr}}};
+            if (!flags.parse(args)) {
+                report_workspace_error(flags.failure, 2, "up");
+                return false;
             }
             const auto local = [&](const std::string &path) {
-                return !dir.empty() && !path.starts_with('/') ? dir + "/" + path : path;
+                return !dir.empty() && !path.starts_with('/') ? ws::clean_path(dir + "/" + path) : path;
             };
             const int fd = ::open(local(file).c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0) {
@@ -418,6 +461,19 @@ bool workspace_frontend(ws::control::Call &request) {
                 request.extra_fds.push_back(objects);
                 request.extra_fds.push_back(modules);
             }
+        } else {
+            std::string file, name, bwrap;
+            const std::string usage = "Usage of workspace up:\n"
+                                      "  -bwrap string\n    \tthe bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)\n"
+                                      "  -f string\n    \tthe container file\n"
+                                      "  -name string\n    \tthe container's name\n";
+            ClientFlags flags{usage, {{"f", 's', &file, nullptr, nullptr}, {"name", 's', &name, nullptr, nullptr}, {"bwrap", 's', &bwrap, nullptr, nullptr}}};
+            if (!flags.parse(args)) {
+                report_workspace_error(flags.failure, 2);
+                return false;
+            }
+            report_workspace_error("workspace up container route is excluded from this control-client slice", 2);
+            return false;
         }
     } else if (command != "cache" && command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
         report_workspace_error("unknown workspace command " + ws::go_quote(command), 2);
