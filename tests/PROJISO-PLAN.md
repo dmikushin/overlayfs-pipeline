@@ -298,11 +298,32 @@ Landed:
   propagated as the worker's exit code; `mount_worker_main` returns the
   logged exit code. `Isolation.MountWorkerRefusalsMatchGoGolden` compares all
   21 rows.
+- item 9 part 1 (`projiso6`): `restore-runtime` command body in
+  `cpp/core/commands.cpp` and dispatch (`main.go:307,468-472`):
+  `cmd_restore_runtime` locks the project up lock, loads the record, returns on
+  `down`, prepares the landing path, checks the kind, re-seeds overlay
+  versions through `overlay_reseed`, checks `missing_runtime`, reads the
+  published line, takes the snapshot lease, builds the source command via
+  `prepare_source_snapshot_command` (`cpp/core/project.cpp`, Go's
+  `sourceCheckout` script, `run -config ... -commit ...` argv and
+  `OVERLAY_LAND_*`/git env) and runs it in a session with SIGTERM/SIGINT
+  cancellation; `restore-runtime` prints Go's error line (newlines as spaces)
+  to stdout, the busy line with exit 75, failures with exit 1. Go-recorded
+  `cpp/tests/goldens/restore_runtime_go.json` (`cpp/tests/restore_runtime/record_go.py`)
+  has 10 rows compared by `RestoreRuntime.CommandRowsMatchGoGolden`:
+  success with existing generation, down, symlink path, unknown kind, missing
+  project, missing published ref, busy up lock and dispatch refusals. Note:
+  Go's `restore-runtime` body writes no `state/restore/<name>.json` (the
+  daemon's startRestore owns that series), only the transient
+  `state/runtime/<name>.up.json` marker, landing path and snapshot lease.
 
 Remaining:
 
-- last: remove the R23 `cmd_run` refusal (`commands.cpp:3912-3914`), let
-  `run` pass a project isolation payload through the mount-worker path, replace
-  `RunGoParity.RefusesProjectBuildIsolationUntilProjectPathSlice` with a
-  Go-vs-C++ project build test, and port `restore-runtime` as R23 notes.
-  `cmd_run` still refuses every non-empty `OVERLAY_LAND_PROJECT`.
+- item 9 part 2: remove the R23 `cmd_run` refusal (`commands.cpp:3912-3914`)
+  and let `run` pass a project isolation payload through the mount-worker
+  path; replace `RunGoParity.RefusesProjectBuildIsolationUntilProjectPathSlice`
+  with a Go-vs-C++ project build test; wire `prepare_source_snapshot_command`
+  into the up/restore hooks and port the daemon-side restore series
+  (`startRestore`/`runtimeGate`) where it stays on the RUNTIMEREC branch.
+  `cmd_run` still refuses every non-empty `OVERLAY_LAND_PROJECT`, so the
+  restore-runtime seed of a missing generation remains blocked until part 2.
