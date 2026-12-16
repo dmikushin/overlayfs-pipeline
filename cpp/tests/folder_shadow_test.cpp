@@ -555,35 +555,63 @@ TEST(FolderShadow, JobMatchesGoRecordedFixtures) {
     }
 }
 
-TEST(FolderShadow, CommitBytesHashToItsRecordedOid) {
+
+std::vector<std::string> commit_tree_calls(const std::string &root, const std::string &kind) {
+    std::vector<std::string> calls;
+    const std::filesystem::path dir = std::filesystem::path(root) / kind;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() != ".args") continue;
+        auto input = entry.path();
+        input.replace_extension(".stdin");
+        std::string call = ws::test::read_file(entry.path().string());
+        call += ws::test::read_file(input.string());
+        call = std::regex_replace(call, std::regex("\\\"taken\\\":\\\"[^\\\"]*\\\""), "\"taken\":\"masked\"");
+        calls.push_back(std::move(call));
+    }
+    std::sort(calls.begin(), calls.end());
+    return calls;
+}
+
+TEST(FolderShadow, CommitTreeCallsMatchGoRecorder) {
     require_fuse();
     ws::test::TempDir dir;
-    Fixture fixture;
-    shadow_fixture(dir.path(), fixture);
-    auto job = ws::folder_shadow_job(make_run(fixture));
-    ASSERT_TRUE(job) << job.error().to_string();
-    auto state = ws::read_shadow_commit(fixture.folder);
-    ASSERT_TRUE(state) << state.error().to_string();
-    auto record = ws::json::parse(state->record_json);
-    ASSERT_TRUE(record) << state->record_json;
-    const std::string taken = record->field("taken")->str();
-    const std::string parents = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%P", state->commit});
-    const std::string tree = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%T", state->commit});
-    const std::string epoch = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%at", state->commit});
-    const std::string author_date = git_id(ws::shadow_repo(fixture.folder), {"show", "-s", "--format=%ai", state->commit});
-    const std::string timezone = author_date.substr(author_date.size() - 5);
-    std::istringstream parent_stream(parents);
-    std::string parent;
-    std::string body = "tree " + tree + "\n";
-    while (parent_stream >> parent) {
-        body += "parent " + parent + "\n";
-    }
-    ASSERT_EQ(taken.size(), 20u);
-    body += "author overlayfs-pipeline <overlayfs-pipeline@localhost> " + epoch + " " + timezone + "\n";
-    body += "committer overlayfs-pipeline <overlayfs-pipeline@localhost> " + epoch + " " + timezone + "\n\n";
-    body += "overlayfs-pipeline folder shadow f\n\n" + state->record_json + "\n";
-    const std::string rebuilt = git_stdin(ws::shadow_repo(fixture.folder), body, {"hash-object", "-t", "commit", "--stdin"});
-    EXPECT_EQ(rebuilt, state->commit);
+    const std::string fixture_root = dir("fixture");
+    const std::string saved_root = dir("fixture-before-go");
+    const std::string script = std::string(WS_REPO) + "/tests/gitstate/build_fixtures.py";
+    ASSERT_EQ(::system(("python3 " + script + " " + fixture_root).c_str()), 0);
+    std::filesystem::copy(fixture_root, saved_root, std::filesystem::copy_options::recursive);
+    const std::string logs = dir("git-log");
+    const std::string bin = dir("bin");
+    std::filesystem::create_directories(bin);
+    const std::string wrapper = bin + "/git";
+    write_file(wrapper, "#!/bin/sh\nset -eu\ncase \" $* \" in\n*\" commit-tree \"*) d=\"${GITSTATE_GIT_LOG:?}/$GITSTATE_GIT_KIND\"; mkdir -p \"$d\"; f=$(mktemp \"$d/commit-tree.XXXXXX\"); printf '%s\\0' \"$@\" > \"$f.args\"; tee \"$f.stdin\" | exec /usr/bin/git \"$@\" ;;\n*) exec /usr/bin/git \"$@\" ;;\nesac\n", 0755);
+    const char *old_path = ::getenv("PATH");
+    const std::string saved_path = old_path == nullptr ? std::string() : old_path;
+    ASSERT_EQ(::setenv("PATH", (bin + ":" + saved_path).c_str(), 1), 0);
+    ASSERT_EQ(::setenv("GITSTATE_GIT_LOG", logs.c_str(), 1), 0);
+    ASSERT_EQ(::setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    ASSERT_EQ(::setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    ASSERT_EQ(::setenv("GITSTATE_GIT_KIND", "go", 1), 0);
+    const std::string overlay = dir("overlay.json");
+    write_file(overlay, "{\"Replace\":{\"" + std::string(WS_REPO) + "/internal/engine/folder_shadow_job_recorder_test.go\":\"" + std::string(WS_REPO) + "/tests/gitstate/recorder_test.go\"}}\n", 0600);
+    ASSERT_EQ(::system(("cd " + std::string(WS_REPO) + " && GITSTATE_FIXTURE_ROOT=" + fixture_root + " FOLDER_TEST_FUSE=" + std::string(kFuse) + " GO111MODULE=on go test -overlay " + overlay + " ./internal/engine -run TestFolderShadowJobRecordDifferential/clean -count=1").c_str()), 0);
+    ASSERT_EQ(::setenv("GITSTATE_GIT_KIND", "cpp", 1), 0);
+    std::filesystem::remove_all(fixture_root);
+    std::filesystem::copy(saved_root, fixture_root, std::filesystem::copy_options::recursive);
+    const std::string record_path = fixture_root + "/clean/folderRecord.json";
+    auto folder = ws::parse_folder_record_json(ws::test::read_file(record_path), record_path);
+    ASSERT_TRUE(folder) << folder.error().to_string();
+    ws::ShadowRun run{.folder = *folder, .fuse_bin = kFuse, .store = folder->git->canonical + "/objects", .base = folder->git->base, .published = folder->pending->base};
+    ASSERT_TRUE(ws::folder_shadow_job(run));
+    ASSERT_EQ(::setenv("PATH", saved_path.c_str(), 1), 0);
+    ::unsetenv("GITSTATE_GIT_LOG");
+    ::unsetenv("GITSTATE_GIT_KIND");
+    ::unsetenv("GIT_AUTHOR_DATE");
+    ::unsetenv("GIT_COMMITTER_DATE");
+    const auto go_calls = commit_tree_calls(logs, "go");
+    const auto cpp_calls = commit_tree_calls(logs, "cpp");
+    ASSERT_FALSE(go_calls.empty());
+    EXPECT_EQ(cpp_calls, go_calls);
 }
 
 TEST(FolderShadow, UpperFilesKeepsAFifo) {
