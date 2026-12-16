@@ -4,6 +4,7 @@
 #include "core/folder_tick.hpp"
 
 #include "core/atomic_write.hpp"
+#include "core/child_env.hpp"
 #include "core/control_config.hpp"
 #include "core/sysx.hpp"
 #include "core/folder_repo.hpp"
@@ -16,6 +17,7 @@
 #include "core/project.hpp"
 #include "core/snapclient.hpp"
 
+#include <poll.h>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -23,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -473,6 +476,135 @@ std::string folder_lost_reason(const FolderRecord &record) {
     return {};
 }
 
+namespace {
+
+std::string control_service_name(const Layout &layout) {
+    const std::filesystem::path path(layout.control);
+    const std::string base = path.parent_path().filename().string();
+    return base.empty() ? "." : base;
+}
+
+void set_env_entry(std::vector<std::string> &env, std::string_view key, const std::string &value) {
+    const std::string prefix = std::string(key) + "=";
+    for (std::string &entry : env) {
+        if (entry.rfind(prefix, 0) == 0) {
+            entry = prefix + value;
+            return;
+        }
+    }
+    env.push_back(prefix + value);
+}
+
+std::string trim_go_space(std::string_view text) {
+    std::size_t begin = 0;
+    std::size_t end = text.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(text[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+    return std::string(text.substr(begin, end - begin));
+}
+
+struct CtlRun {
+    int exit_code = -1;
+    std::string out;
+};
+
+// Go's hostCtl: systemd-run --user --wait --pipe --quiet --collect in a
+// transient unit of the service user's manager, capturing combined output.
+std::expected<CtlRun, IoError> run_host_ctl(const Layout &layout, std::string_view id,
+                                            const std::vector<std::string> &argv) {
+    const std::string run = "/run/user/" + std::to_string(::geteuid());
+    const std::string ctl_unit = control_service_name(layout) + "-folder-ctl@" + std::string(id) + "-" +
+                                 new_short_id().substr(0, 6) + ".service";
+    std::vector<std::string> env;
+    if (environ != nullptr) {
+        for (char **entry = environ; *entry != nullptr; ++entry) {
+            env.emplace_back(*entry);
+        }
+    }
+    env = scrub_env(env);
+    set_env_entry(env, "XDG_RUNTIME_DIR", run);
+    set_env_entry(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path=" + run + "/bus");
+    std::vector<std::string> args = {"--user", "--wait", "--pipe", "--quiet", "--collect", "--unit=" + ctl_unit,
+                                     "-E", "XDG_RUNTIME_DIR=" + run,
+                                     "-E", "DBUS_SESSION_BUS_ADDRESS=unix:path=" + run + "/bus"};
+    args.insert(args.end(), argv.begin(), argv.end());
+    auto spawned = sysx::spawn_replaced_env_session("systemd-run", args, env, "/", false, false);
+    if (!spawned) {
+        const int err = spawned.error();
+        return std::unexpected(fail(err, "folder " + std::string(id) + ": systemd-run: " + std::strerror(err)));
+    }
+    spawned->stdin_write.reset();
+    CtlRun result;
+    for (;;) {
+        ovl::sys::UniqueFd *fds[2] = {&spawned->stdout_read, &spawned->stderr_read};
+        pollfd pfds[2] = {};
+        nfds_t count = 0;
+        int which[2] = {-1, -1};
+        for (int i = 0; i < 2; ++i) {
+            if (*fds[i]) {
+                which[count] = i;
+                pfds[count++] = pollfd{.fd = fds[i]->as_raw_fd(), .events = POLLIN, .revents = 0};
+            }
+        }
+        if (count == 0) {
+            break;
+        }
+        const int ready = ::poll(pfds, count, -1);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (nfds_t i = 0; i < count; ++i) {
+            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
+            }
+            char buf[4096];
+            const ssize_t got = ::read(fds[which[i]]->as_raw_fd(), buf, sizeof buf);
+            if (got > 0) {
+                result.out.append(buf, static_cast<std::size_t>(got));
+            } else if (got == 0 || errno != EINTR) {
+                fds[which[i]]->reset();
+            }
+        }
+    }
+    spawned->stdout_read.reset();
+    spawned->stderr_read.reset();
+    int status = 0;
+    while (::waitpid(static_cast<pid_t>(spawned->pid), &status, 0) < 0 && errno == EINTR) {
+    }
+    if (WIFSIGNALED(status)) {
+        result.exit_code = -WTERMSIG(status);
+    } else if (WIFEXITED(status)) {
+        result.exit_code = WEXITSTATUS(status);
+    }
+    return result;
+}
+
+// Go's stopFolderMount: stop the folder's two mount units through hostCtl.
+std::expected<void, IoError> stop_folder_mount_units(const Layout &layout, const FolderRecord &record) {
+    const std::string service = control_service_name(layout);
+    for (const std::string &unit : {service + "-folder@" + record.id + ".service",
+                                    service + "-folder-git@" + record.id + ".service"}) {
+        auto ran = run_host_ctl(layout, record.id, {"/usr/bin/systemctl", "--user", "stop", unit});
+        if (!ran) {
+            return std::unexpected(ran.error());
+        }
+        if (ran->exit_code != 0 && ran->out.find("not loaded") == std::string::npos) {
+            const std::string detail = trim_go_space(ran->out);
+            const std::string status_text = ran->exit_code < 0
+                                                ? "signal " + std::to_string(-ran->exit_code)
+                                                : "exit status " + std::to_string(ran->exit_code);
+            return std::unexpected(fail(EIO, "folder " + record.id + ": stop unit " + unit + ": " + status_text +
+                                                  ": " + detail));
+        }
+    }
+    return {};
+}
+
+} // namespace
+
 std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record) {
     auto stop_one = [](const std::string &lockfile, const std::string &mountpoint) -> std::expected<void, IoError> {
         if (mountpoint.empty()) {
@@ -774,15 +906,31 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
         return std::unexpected(fail(EINVAL, "folder " + std::string(id) + ": the remove journal " + path +
                                               " does not parse: " + record.error()));
     }
-    if (auto stopped = stop_folder_daemon(*record); !stopped) {
+    if (auto stopped = stop_folder_mount_units(world.layout, *record); !stopped) {
         return stopped;
     }
-    auto store = RecoveryStore::open(world);
-    if (!store) {
-        return std::unexpected(store.error());
-    }
-    if (auto removed = finish_remove(world, *record); !removed) {
+    // removeFolder rewrites the journal, runs the folder job and removes the
+    // shadow repository and request views before it dials the snapshotter for
+    // the view's removal. The host dials inside remove_view, Go's order.
+    RemoveHost host;
+    host.folder_job = folder_remove_job;
+    host.remove_view = [&](const FolderRecord &folder) -> std::expected<void, IoError> {
+        if (folder.git && !folder.git->repo.empty()) {
+            if (auto swept = sweep_request_views(folder); !swept) {
+                return swept;
+            }
+        }
+        auto store = RecoveryStore::open(world);
+        if (!store) {
+            return std::unexpected(store.error());
+        }
+        return drop_view(world, folder.view);
+    };
+    if (auto removed = remove_folder(world.layout, *record, host); !removed) {
         return removed;
+    }
+    if (auto forgot = forget_folder(world.layout, record->id); !forgot) {
+        return forgot;
     }
     folder_info_record(world, "folder removal recovered: finished from its journal",
                        {{"folder", std::string(id)}});
