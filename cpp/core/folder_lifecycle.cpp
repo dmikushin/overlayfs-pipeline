@@ -1293,7 +1293,39 @@ std::expected<json::Value, std::string> folder_report_unmarshal(std::string_view
         return std::unexpected(std::string("json: cannot unmarshal ") + what +
                                " into Go value of type map[string]interface {}");
     }
-    return *parsed;
+    // Go's map[string]any after Unmarshal and its encoding/json text again.
+    std::function<json::Value(const json::Value &)> normalise = [&](const json::Value &value) -> json::Value {
+        switch (value.kind()) {
+        case json::Value::Kind::Int:
+            return json::Value::number(json_float_text(std::strtod(value.number_text().c_str(), nullptr)));
+        case json::Value::Kind::Array: {
+            std::vector<json::Value> items;
+            items.reserve(value.array().size());
+            for (const json::Value &item : value.array()) {
+                items.push_back(normalise(item));
+            }
+            return json::Value::array(std::move(items));
+        }
+        case json::Value::Kind::Object: {
+            std::vector<std::pair<std::string, json::Value>> fields;
+            for (const auto &field : value.object()) {
+                auto at = std::find_if(fields.begin(), fields.end(),
+                                       [&](const auto &have) { return have.first == field.first; });
+                if (at != fields.end()) {
+                    at->second = normalise(field.second);
+                } else {
+                    fields.emplace_back(field.first, normalise(field.second));
+                }
+            }
+            std::sort(fields.begin(), fields.end(),
+                      [](const auto &a, const auto &b) { return a.first < b.first; });
+            return json::Value::object(std::move(fields));
+        }
+        default:
+            return value;
+        }
+    };
+    return normalise(*parsed);
 }
 
 std::expected<json::Value, IoError> folder_job_report(LifecycleWorld &world, const FolderRecord &source,

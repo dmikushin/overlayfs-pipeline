@@ -4138,6 +4138,34 @@ std::string folder_io_text(const IoError &error) {
     return error.text.empty() ? error.to_string() : error.text;
 }
 
+// Go's len(jsonStrings(report[key])): the string items of a JSON array only.
+std::size_t report_string_count(const json::Value &report, std::string_view key) {
+    const json::Value *field = report.field(key);
+    if (field == nullptr || !field->is_array()) {
+        return 0;
+    }
+    return static_cast<std::size_t>(std::count_if(
+        field->array().begin(), field->array().end(),
+        [](const json::Value &item) { return item.kind() == json::Value::Kind::String; }));
+}
+
+// Go's uint64(report["deleted_build_bytes"].(float64)): a report number as
+// the float64 Unmarshal gave, and 0 for an absent or non-number entry.
+std::uint64_t report_bytes(const json::Value &report, std::string_view key) {
+    const json::Value *field = report.field(key);
+    if (field == nullptr || field->kind() != json::Value::Kind::Int) {
+        return 0;
+    }
+    const double value = std::strtod(field->number_text().c_str(), nullptr);
+    if (!(value > 0)) {
+        return 0;
+    }
+    if (value >= 18446744073709551616.0) {
+        return UINT64_MAX;
+    }
+    return static_cast<std::uint64_t>(value);
+}
+
 // finishRechain (folder.go:1350-1376), shared by folder -op rechain and
 // recoverOne. Each step is idempotent: a recovery of a journal whose record
 // already names the new view resumes after the record.
@@ -4151,30 +4179,27 @@ std::expected<void, IoError> folder_rechain_finish(LifecycleWorld &world, Folder
         if (!r.git) r.git = FolderGit{};
         r.git->base = journal.base;
         r.git->gen_commit = journal.base;
+        // Go's report["head"].(string): a missing or non-string head is the
+        // empty string, never the record's old head.
+        r.git->head.clear();
+        r.git->conflicts.clear();
+        FolderCleaned cleaned;
+        cleaned.base = journal.base;
         if (report != nullptr) {
             if (const json::Value *head = report->field("head");
                 head != nullptr && head->kind() == json::Value::Kind::String) {
                 r.git->head = head->str();
             }
-            r.git->conflicts.clear();
             if (const json::Value *conflicts = report->field("conflicts");
                 conflicts != nullptr && conflicts->is_array()) {
                 for (const json::Value &item : conflicts->array()) {
                     if (item.kind() == json::Value::Kind::String) r.git->conflicts.push_back(item.str());
                 }
             }
-            FolderCleaned cleaned;
-            cleaned.base = journal.base;
-            if (const json::Value *outputs = report->field("deleted_build_outputs");
-                outputs != nullptr && outputs->is_array()) {
-                cleaned.files = static_cast<int64_t>(outputs->array().size());
-            }
-            if (const json::Value *bytes = report->field("deleted_build_bytes");
-                bytes != nullptr && bytes->kind() == json::Value::Kind::Int) {
-                cleaned.bytes = bytes->integer();
-            }
-            r.git->cleaned = cleaned;
+            cleaned.files = static_cast<int64_t>(report_string_count(*report, "deleted_build_outputs"));
+            cleaned.bytes = report_bytes(*report, "deleted_build_bytes");
         }
+        r.git->cleaned = cleaned;
         r.git->rechains += 1;
         r.pending.reset();
         auto saved = save_folder(world.layout, r);
@@ -6247,22 +6272,17 @@ int dispatch_main(int argc, char **argv) {
                                                                             if (!finished) {
                                                                                 code = fail_with(err_text(finished.error()));
                                                                             } else {
-                                                                                const auto count = [&](const char *key) -> std::size_t {
-                                                                                    const json::Value *field = report->field(key);
-                                                                                    return field != nullptr && field->is_array()
-                                                                                               ? field->array().size()
-                                                                                               : 0;
-                                                                                };
                                                                                 log_info("folder rechained",
                                                                                          {{"folder", r.id},
                                                                                           {"base", base},
                                                                                           {"head", r.git->head},
                                                                                           {"conflicts", std::to_string(r.git->conflicts.size())},
-                                                                                          {"written", std::to_string(count("written"))},
+                                                                                          {"written",
+                                                                                           std::to_string(report_string_count(*report, "written"))},
                                                                                           {"deleted_build_outputs",
-                                                                                           std::to_string(count("deleted_build_outputs"))},
+                                                                                           std::to_string(report_string_count(*report, "deleted_build_outputs"))},
                                                                                           {"dropped_same",
-                                                                                           std::to_string(count("dropped_same_as_new_lower"))}});
+                                                                                           std::to_string(report_string_count(*report, "dropped_same_as_new_lower"))}});
                                                                                 if (as_json) {
                                                                                     write_view_with_report(*report);
                                                                                 } else {
