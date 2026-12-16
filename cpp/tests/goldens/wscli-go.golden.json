@@ -8701,6 +8701,69 @@
     "stdout": "",
     "systemctl": ""
   },
+  "up-name-cancel-create": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "c1.yml",
+      "gate.go",
+      "gate.seen",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"p\",\"-id\",\"w12465d396f1c7b3c4740\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"workspace: `folder create -project p -id w12465d396f1c7b3c4740 -json`: context canceled\" exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n"
+  },
+  "up-name-cancel-ls": {
+    "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
+    "disk": [
+      "bin/",
+      "bin/bwrap",
+      "bin/bwrap.log",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "bin/systemd-run",
+      "c1.yml",
+      "gate.go",
+      "gate.seen",
+      "run/",
+      "run/overlayfs-workspace/",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"workspace: `folder ls -json`: context canceled\" exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n"
+  },
   "up-name-cancel-release-go": {
     "bwrap": "argv=<--check>\nargv=<CASE/run/overlayfs-workspace/check-c1-PID.yml>\ndoc={\"command\":[\"/bin/true\"],\"options\":[{\"ro-bind\":[\"/usr\",\"/usr\"]},{\"chdir\":[\"/work\"]}]}\n",
     "disk": [

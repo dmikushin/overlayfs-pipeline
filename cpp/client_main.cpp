@@ -110,6 +110,13 @@ bool command_cancel_requested() {
     return command_cancel_installed.load(std::memory_order_relaxed) && bridge_cancel_requested != 0;
 }
 
+// Go's ctx is the one signal.NotifyContext installs for the whole program
+// (main.go:113); the bridge and `up -name` each arm a handler for it. Every
+// control call reads it through callRequestReply (daemon.go:1599-1603).
+bool control_call_cancelled() {
+    return bridge_control_cancelled() || command_cancel_requested();
+}
+
 void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
     workspace_error_exit = exit_code;
     const std::string invocation = ws::control::new_request_id();
@@ -363,7 +370,7 @@ WorkspaceCallResult workspace_call(const std::vector<std::string> &argv) {
     ws::control::Call request;
     request.argv = argv;
     request.stdout_fd = fd;
-    request.cancelled = &bridge_control_cancelled;
+    request.cancelled = &control_call_cancelled;
     const ws::control::Outcome outcome = ws::control::call(request);
     if (outcome.usage) {
         ::close(fd);
@@ -3760,9 +3767,16 @@ std::string go_exec_start_error(const std::string &program, int err) {
 
 // workspaceExec (workspace_up.go:295-306): ARGV in its own session with
 // combined stdout/stderr and its exit status; error only when it could not be
-// started at all.
+// started at all. Go's exec.CommandContext refuses to start a child once ctx is
+// done (exec.Cmd.Start returns ctx.Err()) and kills one that is running, which
+// CombinedOutput reports as ctx.Err() (os/exec watchCtx).
 ExecResult workspace_exec(const std::string &program, const std::vector<std::string> &args) {
     ExecResult result;
+    if (command_cancel_requested()) {
+        result.code = -1;
+        result.error = "context canceled";
+        return result;
+    }
     auto spawned = ws::sysx::spawn_piped_session(program, args, {}, "", true);
     if (!spawned) {
         result.error = go_exec_start_error(program, spawned.error());
@@ -3770,9 +3784,44 @@ ExecResult workspace_exec(const std::string &program, const std::vector<std::str
     }
     ovl::sys::Spawned child = std::move(*spawned);
     child.stdin_write.reset();
-    result.out = read_fd_all(child.stdout_read.as_raw_fd());
+    const int out_fd = child.stdout_read.as_raw_fd();
+    std::string out;
+    char buffer[4096];
+    for (;;) {
+        if (command_cancel_requested() && child.pid > 0) {
+            (void)::kill(child.pid, SIGKILL);
+        }
+        pollfd fd{out_fd, POLLIN, 0};
+        const int ready = ::poll(&fd, 1, 20);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        const ssize_t n = ::read(out_fd, buffer, sizeof buffer);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        out.append(buffer, static_cast<std::size_t>(n));
+    }
     child.stdout_read.reset();
     const auto waited = ovl::sys::wait(child.pid);
+    result.out = std::move(out);
+    if (command_cancel_requested()) {
+        result.code = -1;
+        result.error = "context canceled";
+        return result;
+    }
     result.code = waited ? *waited : -1;
     return result;
 }

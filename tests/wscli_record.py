@@ -575,6 +575,11 @@ CASES = [
     ("up-name-release-bwrap", ["up", "-f", "ROOT/c1.yml", "--name", "c1"]),
     ("up-name-cancel-release-go", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-cancel-wait-ready", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # A stop signal while a folder control call waits for its reply: the call
+    # is cancelled (Go's callRequestReply closes the connection) and nothing
+    # after it runs, not systemd-run, not another control call.
+    ("up-name-cancel-create", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    ("up-name-cancel-ls", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-start-failed-log-long", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
 ]
 
@@ -2535,6 +2540,29 @@ CASE_CONFIG = {
             {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
             {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
         ]},
+    # SIGTERM while `folder -op create` waits for its reply (the reviewer's
+    # probe_cancel_call.py): the reply is held until the signal has landed, so
+    # the up is cancelled mid-call and must not run systemd-run or release.
+    "up-name-cancel-create": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}'},
+            {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}',
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    # SIGTERM while `folder -op ls` waits for its reply: the cancelled up must
+    # not go on to create the folder.
+    "up-name-cancel-ls": {
+        "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")]),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["folder", "-op", "ls"], "stdout": '{"folders":[]}',
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+            {"prefix": ["folder", "-op", "create"], "exit": 3, "error": "no", "request": "r1"},
+        ]},
     "up-name-start-failed-log-long": {
         "setup": up_setup(units=[("overlayfs-workspace-c1.service", "inactive")],
                           systemd_run={"state": "active", "exit": 0}),
@@ -2779,6 +2807,24 @@ def handle_request(listener, root, case_root, script, counters=None):
                 if os.path.exists(wait_path):
                     break
                 time.sleep(0.005)
+            # The signal sender touched wait_for right after kill(2), so the
+            # signal may still be on its way to the client's cancel handler.
+            # A cancelled client closes this connection (Go's
+            # context.AfterFunc(ctx, conn.Close), daemon.go:1599-1603); waiting
+            # for that EOF keeps the reply from racing the signal and being
+            # read before the cancellation takes effect.
+            conn.setblocking(False)
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                try:
+                    if conn.recv(1, socket.MSG_PEEK) == b"":
+                        break
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    break
+                time.sleep(0.005)
+            conn.setblocking(True)
         for action in rule.get("write", []):
             # Side effects the stand-in manager sees before the reply lands
             # (the scripted unit state and log the release-go failure must read).
