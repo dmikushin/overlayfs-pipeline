@@ -53,6 +53,18 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-rechain": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"rechain\",\"-id\",\"folder-123\",\"-base\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-rechain-hex": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"rechain\",\"-id\",\"folder-123\",\"-base\",\"0123456789abcdef0123456789abcdef01234567\"]}\n",
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
+    "stdout": ""
+  },
   "folder-release": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"folder-123\"]}\n",

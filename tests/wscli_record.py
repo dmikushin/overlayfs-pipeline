@@ -42,6 +42,8 @@ CASES = [
     ("folder-create-json", ["folder", "create", "-project=alpha", "-name=folder-123", "-json"]),
     ("folder-lease", ["folder", "lease", "folder-123", "-pid", "42", "-label", "worker", "-json"]),
     ("folder-unlease", ["folder", "unlease", "folder-123", "-pid=42"]),
+    ("folder-rechain", ["folder", "rechain", "folder-123", "-base", "HEAD", "-json"]),
+    ("folder-rechain-hex", ["folder", "rechain", "folder-123", "-base", "0123456789abcdef0123456789abcdef01234567"]),
     ("up-file", ["up", "-f", "project.yml"]),
     ("up-file-equals", ["up", "-f=project.yml"]),
 ]
@@ -72,7 +74,18 @@ def receive_request(listener):
         conn.close()
 
 
-def run_case(program, cpp, name, args, root):
+def git_fixture(root):
+    repo = os.path.join(root, "repo")
+    os.mkdir(repo)
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "HOME": root,
+           "GIT_AUTHOR_DATE": "2001-02-03T04:05:06+00:00", "GIT_COMMITTER_DATE": "2001-02-03T04:05:06+00:00"}
+    for args in (["git", "init", "-q"], ["git", "config", "user.name", "wscli"], ["git", "config", "user.email", "wscli@example.invalid"],
+                 ["git", "commit", "--allow-empty", "-qm", "initial"]):
+        subprocess.run(args, cwd=repo, env=env, check=True)
+    return repo
+
+
+def run_case(program, cpp, name, args, root, repo):
     path = os.path.join(root, name + ".sock")
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(path)
@@ -90,7 +103,7 @@ def run_case(program, cpp, name, args, root):
             received.append(receive_request(listener))
         receiver = threading.Thread(target=receive)
         receiver.start()
-        process = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen(command, cwd=repo if name == "folder-rechain" else root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = process.communicate()
         if receiver.is_alive():
             wake = socket.socket(socket.AF_UNIX)
@@ -116,7 +129,8 @@ def record(program, cpp):
         raise RuntimeError("OVERLAYFS_PIPELINE_SCRATCH is required")
     root = tempfile.mkdtemp(prefix="wscli-", dir=scratch)
     try:
-        return {name: run_case(program, cpp, name, args, root) for name, args in CASES}
+        repo = git_fixture(root)
+        return {name: run_case(program, cpp, name, args, root, repo) for name, args in CASES}
     finally:
         shutil.rmtree(root)
 

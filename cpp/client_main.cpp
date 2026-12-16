@@ -10,6 +10,7 @@
 #include "core/workspace_cache.hpp"
 
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -161,6 +162,46 @@ std::vector<std::string> tail(const std::vector<std::string> &argv) {
     return {argv.begin() + 1, argv.end()};
 }
 
+bool full_hex_object_id(const std::string &value) {
+    if (value.size() != 40) {
+        return false;
+    }
+    for (const char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string git_commit(const std::string &revision) {
+    int pipefd[2] = {-1, -1};
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+        return {};
+    }
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        ::execlp("git", "git", "rev-parse", "--verify", (revision + "^{commit}").c_str(), nullptr);
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    std::string output;
+    char buf[128];
+    for (ssize_t n; (n = ::read(pipefd[0], buf, sizeof buf)) > 0;) {
+        output.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    if (child < 0 || ::waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || output.size() != 41 || output.back() != '\n') {
+        return {};
+    }
+    output.pop_back();
+    return output;
+}
+
 bool workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
     const std::vector<std::string> args = tail(request.argv);
@@ -199,6 +240,26 @@ bool workspace_frontend(ws::control::Call &request) {
             }
             if (!project.empty() && !name.empty()) {
                 request.argv = {"folder", "-op", "create", "-project", project, "-id", name};
+                if (as_json) {
+                    request.argv.push_back("-json");
+                }
+            }
+        } else if (args.size() >= 2 && args[0] == "rechain") {
+            std::string base;
+            bool as_json = false;
+            for (std::size_t i = 2; i < args.size(); ++i) {
+                if (args[i] == "-base" && i + 1 < args.size()) {
+                    base = args[++i];
+                } else if (args[i] == "-json") {
+                    as_json = true;
+                }
+            }
+            std::string commit = git_commit(base);
+            if (commit.empty() && full_hex_object_id(base)) {
+                commit = base;
+            }
+            if (!commit.empty()) {
+                request.argv = {"folder", "-op", "rechain", "-id", args[1], "-base", commit};
                 if (as_json) {
                     request.argv.push_back("-json");
                 }
