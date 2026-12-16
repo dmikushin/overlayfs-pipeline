@@ -2691,6 +2691,232 @@
     "stderr": "time=TIME level=ERROR msg=\"workspace: overlay takes create NAME DIRECTORY, ls, or rm NAME\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
     "stdout": ""
   },
+  "ps": {
+    "disk": [
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\n",
+    "systemctl": ""
+  },
+  "ps-extra": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"unexpected argument \\\"x\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-help": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"unexpected argument \\\"-h\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-home-missing": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: the state directory: $HOME is not defined\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-name-field": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/filediff.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nshown\tactive\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-alpha.service>\n"
+  },
+  "ps-no-systemctl": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"exec: \\\"systemctl\\\": executable file not found in $PATH\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-record-dir": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json/",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"read CASE/state/overlayfs-pipeline/workspaces/c1.json: is a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-record-invalid": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: parse its record CASE/state/overlayfs-pipeline/workspaces/c1.json: json: cannot unmarshal string into Go struct field workspaceRecord.uid of type int\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-records": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/alpha.json",
+      "state/overlayfs-pipeline/workspaces/beta.json",
+      "state/overlayfs-pipeline/workspaces/delta.json",
+      "state/overlayfs-pipeline/workspaces/gamma.json",
+      "state/overlayfs-pipeline/workspaces/notes.txt",
+      "state/overlayfs-pipeline/workspaces/zeta.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nalpha\tactive\tvola:/a=folder-1,volb:/b/sub=folder-2\tcache-a:/c,cache-b:/d\nbeta\tfailed\t\t-\ndelta\tactive\tvolc:/c=folder-3\t-\ngamma\tinactive\t\t-\nzeta\tdown\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-alpha.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-beta.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-delta.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-gamma.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-zeta.service>\n"
+  },
+  "ps-state-blocked": {
+    "disk": [
+      "state",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"mkdir CASE/state: not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": ""
+  },
+  "ps-unit-error": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cannot inspect unit overlayfs-workspace-c1.service: systemctl exited 1: unit query failed\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "ps-unit-error-notfound": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tdown\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "ps-unit-noactive": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: cannot inspect unit overlayfs-workspace-c1.service: systemctl returned no ActiveState\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
   "service-logs-flags": {
     "exit": 0,
     "request": "{\"argv\":[\"logs\",\"-full-argv\",\"-project\",\"alpha\"]}\n",

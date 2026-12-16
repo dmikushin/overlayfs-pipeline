@@ -101,8 +101,16 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
 15. **`cache`** — **Done.** The C++ front end performs Go's local cache
     registration and removal; the recorded golden covers no-argument, help,
     create-help, and unknown-subcommand refusals without control traffic.
-16. **`ps`** — **Excluded local front-end command: local container listing.** Go validates no tail and
-    calls `workspacePs`; this slice excludes container commands.
+16. **`ps`** — **Ported and Go-recorded.** Go validates no tail and calls
+    `workspacePs` (`internal/engine/workspace.go`): the sorted `<name>.json`
+    records in the state directory, each one's unit queried with `systemctl
+    --user show -p ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState`
+    and shown as `down` unless `LoadState=loaded` (then `ActiveState`), the
+    attachments joined as `git:target=folder` and caches as `cache:target`
+    (`-` when none). The golden records stdout, stderr, exit, the exact argv of
+    every systemctl call and the on-disk state for 13 cases: argument refusals,
+    empty list, records in active/failed/inactive/partial/not-found states,
+    unit and record errors, a file-named record and missing systemctl.
 17. **`down`** — **Excluded local front-end command: local container stop.** Go requires one container
     name and calls `workspaceDown`; this slice excludes container commands.
     The daemon `client()` positional rewrite remains covered separately below.

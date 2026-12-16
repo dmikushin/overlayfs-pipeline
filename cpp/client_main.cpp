@@ -1464,18 +1464,20 @@ std::vector<std::string> workspace_user_tool_env() {
     return env;
 }
 
-struct UnitShowResult {
-    std::map<std::string, std::string> fields;
+// workspaceSystemctl (workspace_unit.go): systemctl --user ARGS for the caller
+// with its combined output and exit status; error is set only when systemctl
+// could not be started.
+struct SystemctlResult {
+    std::string out;
+    int code = -1;
     std::string error;
 };
 
-// workspaceUnitShow (workspace_unit.go): systemctl --user show, its stdout and
-// stderr combined, fields from "key=value" lines.
-UnitShowResult workspace_unit_show(const std::string &unit) {
-    UnitShowResult result;
-    const std::vector<std::string> args{"--user", "show", "-p",
-                                        "ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState", unit};
-    auto spawned = ws::sysx::spawn_piped_session_env("systemctl", args, workspace_user_tool_env(), "/", true);
+SystemctlResult workspace_systemctl(const std::vector<std::string> &args) {
+    SystemctlResult result;
+    std::vector<std::string> full{"--user"};
+    full.insert(full.end(), args.begin(), args.end());
+    auto spawned = ws::sysx::spawn_piped_session_env("systemctl", full, workspace_user_tool_env(), "/", true);
     if (!spawned) {
         const int err = spawned.error();
         if (err == ENOENT) {
@@ -1487,11 +1489,29 @@ UnitShowResult workspace_unit_show(const std::string &unit) {
     }
     ovl::sys::Spawned child = std::move(*spawned);
     child.stdin_write.reset();
-    std::string out;
-    std::thread out_reader([&] { out = read_fd_all(child.stdout_read.as_raw_fd()); });
+    std::thread out_reader([&] { result.out = read_fd_all(child.stdout_read.as_raw_fd()); });
     out_reader.join();
     const auto waited = ovl::sys::wait(child.pid);
-    const int code = waited ? *waited : -1;
+    result.code = waited ? *waited : -1;
+    return result;
+}
+
+struct UnitShowResult {
+    std::map<std::string, std::string> fields;
+    std::string error;
+};
+
+// workspaceUnitShow (workspace_unit.go): systemctl --user show, its stdout and
+// stderr combined, fields from "key=value" lines.
+UnitShowResult workspace_unit_show(const std::string &unit) {
+    UnitShowResult result;
+    const SystemctlResult call = workspace_systemctl(
+        {"show", "-p", "ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState", unit});
+    if (!call.error.empty()) {
+        result.error = call.error;
+        return result;
+    }
+    const std::string &out = call.out;
     for (std::size_t at = 0; at <= out.size();) {
         const std::size_t nl = out.find('\n', at);
         const std::string_view line(out.data() + at, (nl == std::string::npos ? out.size() : nl) - at);
@@ -1508,8 +1528,8 @@ UnitShowResult workspace_unit_show(const std::string &unit) {
         const auto it = result.fields.find(key);
         return it == result.fields.end() ? std::string() : it->second;
     };
-    if (code != 0 && field("LoadState") != "not-found") {
-        result.error = "workspace: cannot inspect unit " + unit + ": systemctl exited " + std::to_string(code) +
+    if (call.code != 0 && field("LoadState") != "not-found") {
+        result.error = "workspace: cannot inspect unit " + unit + ": systemctl exited " + std::to_string(call.code) +
                        ": " + ws::trim_space(out);
         return result;
     }
@@ -1531,6 +1551,108 @@ int write_stdout_all(std::string_view bytes) {
             return errno;
         }
         bytes.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return 0;
+}
+
+// workspaceStateDir for the local container commands: the record directory
+// $XDG_STATE_HOME/overlayfs-pipeline/workspaces, made 0700, with the PathError
+// text Go's os.MkdirAll returns when a component blocks it.
+struct StateDirResult {
+    std::string dir;
+    std::string error;
+};
+
+StateDirResult workspace_command_state_dir() {
+    StateDirResult result;
+    auto home = ws::workspace_state_home();
+    if (!home) {
+        result.error = home.error().text.empty() ? home.error().to_string() : home.error().text;
+        return result;
+    }
+    result.dir = ws::join_path(ws::join_path(*home, "overlayfs-pipeline"), "workspaces");
+    result.error = go_mkdir_all_0700(result.dir);
+    return result;
+}
+
+// A record read failure as workspace logs/ps/down report it: the load's own
+// sentence, or the os.ReadFile PathError when the errno had none.
+std::string workspace_record_read_error(std::string_view name, const std::string &state_dir,
+                                        const ws::IoError &err) {
+    if (!err.text.empty()) {
+        return err.text;
+    }
+    const std::string record_path = ws::join_path(state_dir, std::string(name) + ".json");
+    return ws::go_path_error(err.errno_value == EISDIR ? "read" : "open", record_path, err.errno_value);
+}
+
+// `workspace ps` (workspace.go): the record files in the state directory,
+// sorted, with the unit's state from systemctl (`down` unless loaded).
+int workspace_ps_command(const std::vector<std::string> &args) {
+    if (!args.empty()) {
+        report_workspace_error("unexpected argument " + ws::go_quote(args[0]), 2);
+        return 2;
+    }
+    const StateDirResult state = workspace_command_state_dir();
+    if (!state.error.empty()) {
+        report_workspace_error(state.error, 1);
+        return 1;
+    }
+    auto entries = ovl::sys::stdfs::read_dir(state.dir);
+    if (!entries) {
+        report_workspace_error(ws::go_path_error("open", state.dir, entries.error()), 1);
+        return 1;
+    }
+    std::vector<std::string> names;
+    for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
+        const std::string &filename = entry.name;
+        if (filename.size() >= 5 && filename.compare(filename.size() - 5, 5, ".json") == 0) {
+            names.push_back(filename.substr(0, filename.size() - 5));
+        }
+    }
+    std::sort(names.begin(), names.end());
+    std::string out = "NAME\tSTATE\tGITS\tCACHES\n";
+    for (const std::string &name : names) {
+        const auto loaded = ws::load_workspace_record(name);
+        if (!loaded) {
+            report_workspace_error(workspace_record_read_error(name, state.dir, loaded.error()), 1);
+            return 1;
+        }
+        if (!loaded->has_value()) {
+            report_workspace_error("runtime error: invalid memory address or nil pointer dereference", 2);
+            return 2;
+        }
+        const ws::WorkspaceRecord &rec = loaded->value();
+        const UnitShowResult show = workspace_unit_show(rec.unit);
+        if (!show.error.empty()) {
+            report_workspace_error(show.error, 1);
+            return 1;
+        }
+        const auto field = [&](const std::string &key) -> std::string {
+            const auto it = show.fields.find(key);
+            return it == show.fields.end() ? std::string() : it->second;
+        };
+        std::string state_value = "down";
+        if (field("LoadState") == "loaded") {
+            state_value = field("ActiveState");
+        }
+        std::vector<std::string> gits;
+        for (const ws::WorkspaceAttachment &a : rec.attachments) {
+            gits.push_back(a.base_name() + ":" + a.target + "=" + a.folder);
+        }
+        std::vector<std::string> caches;
+        for (const ws::WorkspaceCache &c : rec.caches) {
+            caches.push_back(c.cache + ":" + c.target);
+        }
+        if (caches.empty()) {
+            caches.push_back("-");
+        }
+        out += rec.name + "\t" + state_value + "\t" + join_strings(gits, ",") + "\t" + join_strings(caches, ",") + "\n";
+    }
+    const int write_error = write_stdout_all(out);
+    if (write_error != 0) {
+        report_workspace_error(ws::go_path_error("write", "/dev/stdout", write_error), 1);
+        return 1;
     }
     return 0;
 }
@@ -1839,13 +1961,14 @@ int workspace_frontend(ws::control::Call &request) {
         return workspace_overlay_command(request.argv);
     } else if (command == "logs") {
         return workspace_logs_command(args);
+    } else if (command == "ps") {
+        return workspace_ps_command(args);
     } else if (command == "agent") {
         return workspace_agent_command(args);
-    } else if (command == "run-container" ||
-               command == "ps" || command == "down" || command == "rm") {
-        // Local container front-end words (tests/WSCLI-PLAN.md items 14, 16-18)
-        // are excluded from this control-client slice; say so rather than claim
-        // the word does not exist.
+    } else if (command == "run-container" || command == "down" || command == "rm") {
+        // Local container front-end words (tests/WSCLI-PLAN.md items 14, 17-18)
+        // still excluded from this control-client slice; say so rather than
+        // claim the word does not exist.
         report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);
         return workspace_error_exit;
     } else if (command != "cache" && command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
