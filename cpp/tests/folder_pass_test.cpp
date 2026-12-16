@@ -22,7 +22,13 @@ TEST(FolderPass, StartsWithTheGoTickArgvAndCoalescesKicks) {
     {
         std::ofstream(dir("state/folders/f.json")) << "{}\n";
         std::ofstream script(dir("tick"));
-        script << "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'" << dir("argv") << "'\nprintf 'failure line\\n' >&2\nexit 1\n";
+        script << "#!/bin/sh\n"
+               << "printf '%s\\n' \"$*\" >>'" << dir("argv") << "'\n"
+               << "if [ ! -e '" << dir("gate") << "' ]; then\n"
+               << "  : > '" << dir("started") << "'\n"
+               << "  while [ ! -e '" << dir("gate") << "' ]; do sleep 0.01; done\n"
+               << "fi\n"
+               << "printf 'failure line\\n' >&2\nexit 1\n";
     }
     ASSERT_EQ(::chmod(dir("tick").c_str(), 0700), 0);
     std::vector<std::string> logs;
@@ -31,14 +37,19 @@ TEST(FolderPass, StartsWithTheGoTickArgvAndCoalescesKicks) {
                             logs.push_back(message + "|" + error + "|" + output);
                         });
     pass.start();
-    for (int i = 0; i < 100 && logs.empty(); ++i) ::usleep(1000);
-    ASSERT_EQ(logs.size(), 1U);
+    for (int i = 0; i < 1000 && ::access(dir("started").c_str(), F_OK) != 0; ++i) ::usleep(1000);
+    ASSERT_EQ(::access(dir("started").c_str(), F_OK), 0);
+    // Both kicks arrive while the start pass runs, so the buffered single
+    // pending delivery coalesces them into one more pass.
     pass.kick();
     pass.kick();
-    for (int i = 0; i < 100 && logs.size() < 2; ++i) ::usleep(1000);
+    std::ofstream(dir("gate")) << "go\n";
+    for (int i = 0; i < 1000 && logs.size() < 2; ++i) ::usleep(1000);
+    for (int i = 0; i < 50 && logs.size() == 2; ++i) ::usleep(1000);
     pass.stop();
     EXPECT_EQ(logs.size(), 2U);
     EXPECT_EQ(logs[0], "folder pass failed; retried next period|exit status 1|failure line");
+    EXPECT_EQ(logs[1], logs[0]);
     std::ifstream recorded(dir("argv"));
     std::vector<std::string> lines;
     for (std::string line; std::getline(recorded, line);) lines.push_back(line);
