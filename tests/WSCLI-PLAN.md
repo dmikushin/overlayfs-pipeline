@@ -129,10 +129,17 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     failures including malformed lease fields, another uid's record, and
     missing systemctl.
     The daemon `client()` positional rewrite remains covered separately below.
-18. **`rm`** — **Excluded local front-end command: container removal requires workspace record,
-    systemd unit state, and folder release operations.** Go calls
-    `workspaceRmArgs`; this slice does not run or emulate container lifecycle
-    commands.
+18. **`rm`** — **Ported and Go-recorded.** Go calls `workspaceRmArgs`
+    (`internal/engine/workspace_rm.go`): `--discard`/`-discard` anywhere in
+    argv, the one-name usage and unknown-flag refusals, the container name
+    rule, the container lock, the record lookup and another uid's refusal,
+    the unit state through `systemctl --user show` (active, activating,
+    deactivating and reloading refused as running), the `folder -op ls -json`
+    lease and shadow refusals, `--discard`, `systemctl --user reset-failed`,
+    the `folder -op release -id FOLDER` calls in attachment order, the record
+    removal and the line naming gits kept and folders deleted. The golden
+    records stdout, stderr, exit, every control request, the scripted
+    systemctl's exact argv and the disk state for 42 cases.
 19. **`logs`** — **Ported and Go-recorded.** Go calls `workspaceLogsArgs`
     (`internal/engine/workspace_logs.go`): the argv and name rule refusals, the
     record lookup and another uid's refusal before opening its log, the log
