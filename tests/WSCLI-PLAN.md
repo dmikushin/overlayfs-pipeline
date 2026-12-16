@@ -21,12 +21,13 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
 
 ## Go branch inventory and C++ status
 
-1. **Empty argument vector** — Go writes `workspaceUsage` to stderr and returns
-   the `no workspace command given` usage error.  C++ prints the usage but then
-   writes a C++ structured log, so it is **not equal**.  Port and record.
-2. **`-h`, `--help`, or `help`** — Go writes only `workspaceUsage` to stdout and
-   exits zero without a socket.  C++ has this branch; it is **unrecorded** and
-   therefore not yet accepted.
+1. **Empty argument vector** — **Ported and Go-recorded.** Go writes
+   `workspaceUsage` to stderr and returns the `no workspace command given`
+   usage error; the C++ front end matches the recorded stdout, stderr, exit,
+   and absence of a control request.
+2. **`-h`, `--help`, or `help`** — **Ported and Go-recorded.** Go writes only
+   `workspaceUsage` to stdout, exits zero, and opens no control socket; C++
+   matches the oracle.
 3. **First-argument validation (`workspaceArg(args, 0)`)** — this is structurally
    unreachable after the empty branch, but is a Go branch.  C++ has no matching
    explicit branch; retain its status as **unreachable Go guard**, covered by
