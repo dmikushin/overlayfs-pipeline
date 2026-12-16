@@ -3778,6 +3778,94 @@ std::uint64_t folder_upper_bytes(const FolderRecord &record) {
     return total;
 }
 
+// folderStatus's trash entries (folder_agent.go:488-539): newest stamp first,
+// files of each stamp directory in filepath.WalkDir's lexical order, with
+// their sizes. Go's nil slice marshals as null, so no entries is null.
+struct StatusTrashEntry {
+    std::string stamp;
+    std::string path;
+    int64_t bytes = 0;
+};
+
+void walk_trash_status(const std::string &dir, const std::string &prefix, const std::string &stamp,
+                       std::vector<StatusTrashEntry> &out) {
+    auto entries = ovl::sys::stdfs::read_dir(dir);
+    if (!entries) {
+        return; // WalkDir's callback swallows a read error and ends this subtree
+    }
+    std::sort(entries->begin(), entries->end(),
+              [](const ovl::sys::stdfs::DirEntry &a, const ovl::sys::stdfs::DirEntry &b) { return a.name < b.name; });
+    for (const auto &entry : *entries) {
+        if (!entry.ok()) {
+            continue;
+        }
+        const std::string rel = prefix.empty() ? entry.name : prefix + "/" + entry.name;
+        if (S_ISDIR(entry.metadata->st_mode)) {
+            walk_trash_status(entry.path, rel, stamp, out);
+            continue;
+        }
+        out.push_back(StatusTrashEntry{stamp, rel, static_cast<int64_t>(entry.metadata->st_size)});
+    }
+}
+
+bool trash_stamp_after(const std::string &a, const std::string &b) {
+    const auto parse = [](std::string_view text) -> uint64_t {
+        uint64_t value = 0;
+        const auto [at, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        return error == std::errc{} && at == text.data() + text.size() ? value : uint64_t{0};
+    };
+    const auto dash_a = a.find('-');
+    const auto dash_b = b.find('-');
+    const std::string_view an = dash_a == std::string::npos ? std::string_view(a) : std::string_view(a).substr(0, dash_a);
+    const std::string_view bn = dash_b == std::string::npos ? std::string_view(b) : std::string_view(b).substr(0, dash_b);
+    const uint64_t ai = parse(an);
+    const uint64_t bi = parse(bn);
+    if (ai != bi) return ai > bi;
+    const std::string_view as = dash_a == std::string::npos ? std::string_view() : std::string_view(a).substr(dash_a + 1);
+    const std::string_view bs = dash_b == std::string::npos ? std::string_view() : std::string_view(b).substr(dash_b + 1);
+    return parse(as) > parse(bs);
+}
+
+std::expected<std::vector<StatusTrashEntry>, IoError> folder_status_trash_entries(const FolderRecord &record) {
+    const std::string root = join_path(record.store, "trash");
+    auto stamps = ovl::sys::stdfs::read_dir(root);
+    if (!stamps) {
+        if (stamps.error() == ENOENT) {
+            return std::vector<StatusTrashEntry>{};
+        }
+        return std::unexpected(IoError(stamps.error(), go_path_error("open", root, stamps.error())));
+    }
+    std::sort(stamps->begin(), stamps->end(),
+              [](const ovl::sys::stdfs::DirEntry &a, const ovl::sys::stdfs::DirEntry &b) { return a.name < b.name; });
+    std::vector<StatusTrashEntry> out;
+    for (const auto &stamp : *stamps) {
+        if (!stamp.ok() || !S_ISDIR(stamp.metadata->st_mode)) {
+            continue;
+        }
+        walk_trash_status(stamp.path, "", stamp.name, out);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const StatusTrashEntry &a, const StatusTrashEntry &b) {
+        return trash_stamp_after(a.stamp, b.stamp);
+    });
+    return out;
+}
+
+json::Value folder_status_trash_json(const std::vector<StatusTrashEntry> &entries) {
+    if (entries.empty()) {
+        return json::Value::null();
+    }
+    std::vector<json::Value> rows;
+    rows.reserve(entries.size());
+    for (const StatusTrashEntry &entry : entries) {
+        rows.push_back(json::Value::object({
+            {"stamp", json::Value::string(entry.stamp)},
+            {"path", json::Value::string(entry.path)},
+            {"bytes", json::Value::integer(entry.bytes)},
+        }));
+    }
+    return json::Value::array(std::move(rows));
+}
+
 json::Value folder_view_json(const EngineConfig &cfg, const Layout &layout, const FolderRecord &record) {
     const FolderGit empty_git{};
     const FolderGit &git = record.git ? *record.git : empty_git;
@@ -5834,10 +5922,30 @@ int dispatch_main(int argc, char **argv) {
                 }
             } else if (op->second == "status") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-                auto record = load_folder_record(layout, id->second);
+                auto record = ws::load_folder(layout, id->second);
                 if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
-                else if (!record) code = fail_with("folder: " + record.error().text);
-                else code = fail_with("folder status not implemented");
+                else if (!record) code = fail_with(record.error().text.empty() ? record.error().to_string() : record.error().text);
+                else {
+                    const int caller = folder_caller();
+                    if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
+                        code = command_usage_error("folder", "folder " + id->second + " belongs to uid " +
+                                                                std::to_string(record->owner_uid) + ", not to the caller (uid " +
+                                                                std::to_string(caller) + ")");
+                    } else {
+                        auto trash = folder_status_trash_entries(*record);
+                        if (!trash) {
+                            code = fail_with(trash.error().text.empty() ? trash.error().to_string() : trash.error().text);
+                        } else {
+                            std::vector<std::pair<std::string, json::Value>> fields =
+                                folder_view_json(*cfg, layout, *record).object();
+                            fields.emplace_back("trash", folder_status_trash_json(*trash));
+                            std::sort(fields.begin(), fields.end(),
+                                      [](const auto &a, const auto &b) { return a.first < b.first; });
+                            write_fd(STDOUT_FILENO, json::Value::object(std::move(fields)).dump() + "\n");
+                            code = 0;
+                        }
+                    }
+                }
             } else {
                 code = fail_with("folder " + op->second + " not implemented");
             }

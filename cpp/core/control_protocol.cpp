@@ -772,6 +772,9 @@ std::string marshal_reply(const Reply &reply) {
     if (!reply.request.empty()) {
         fields.emplace_back("request", json::Value::string(reply.request));
     }
+    if (!reply.folder_head.empty()) {
+        fields.emplace_back("folder_head", json::Value::strings(reply.folder_head));
+    }
     return json::Value::object(std::move(fields)).dump();
 }
 

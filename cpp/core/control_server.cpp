@@ -14,13 +14,18 @@
 #include "core/child_env.hpp"
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
+#include "core/folder_lifecycle.hpp"
+#include "core/folder_repo.hpp"
 #include "core/folder_restore_state.hpp"
 #include "core/fsread.hpp"
 #include "core/handover.hpp"
 #include "core/identity.hpp"
+#include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
+#include "core/overlay_folder.hpp"
 #include "core/path_util.hpp"
+#include "core/project_claim.hpp"
 #include "core/reaper.hpp"
 #include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
@@ -30,6 +35,7 @@
 #include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
+#include "sys/stdfs.hpp"
 
 #include <cstddef>
 #include <dirent.h>
@@ -200,6 +206,9 @@ struct ReadResult {
     std::vector<int> fds;
     std::string error;
     bool ok = false;
+    /// The line parsed into request (Go readRequest returns the parsed
+    /// request even when its descriptor count refuses it).
+    bool parsed = false;
 };
 
 void close_fds(std::vector<int> &fds) {
@@ -323,12 +332,13 @@ ReadResult read_request(int fd, const std::string &socket_path, int timeout_seco
         out.error = parsed.error();
         return out;
     }
+    out.request = std::move(*parsed);
+    out.parsed = true;
     if (out.fds.size() < 3) {
         out.error = "request carries " + std::to_string(out.fds.size()) +
                     " descriptors; stdin, stdout and stderr are required";
         return out;
     }
-    out.request = std::move(*parsed);
     out.ok = true;
     return out;
 }
@@ -629,6 +639,7 @@ public:
 
     void info(std::string_view msg, std::vector<Attr> attrs) const { write(Level::Info, msg, std::move(attrs)); }
     void warn(std::string_view msg, std::vector<Attr> attrs) const { write(Level::Warn, msg, std::move(attrs)); }
+    void error(std::string_view msg, std::vector<Attr> attrs) const { write(Level::Error, msg, std::move(attrs)); }
 
 private:
     void write(Level level, std::string_view msg, std::vector<Attr> attrs) const {
@@ -1136,7 +1147,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         // A line that could not be read leaves req.Argv a nil slice in Go,
         // whose redaction still fills the argv file; AuditSession (which knows
         // this server's invocation) takes that line, as {"argv":null,...}.
-        if (!read.ok && sink != nullptr) {
+        if (!read.ok && !read.parsed && sink != nullptr) {
             sink->request_command_line("argv", {}, new_short_id(), argv_id, true);
         }
         std::vector<Attr> attrs{Attr::argv("argv", read.request.argv), Attr::integer("exit", code)};
@@ -1473,6 +1484,719 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     }
     replied.store(true);
 }
+
+std::string agent_socket_path(const FolderRecord &record) {
+    return join_path(record.parent, "agent.sock");
+}
+
+std::string agent_refusal_text(const std::string &id, const std::string &why) {
+    return "agent channel of folder " + id + " (proxy in daemon pid " + std::to_string(sysx::get_pid()) + "): " + why;
+}
+
+bool agent_oid(std::string_view text) {
+    if (text.size() != 40 && text.size() != 64) {
+        return false;
+    }
+    for (const char c : text) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool agent_needs_pack(const std::vector<std::string> &argv) {
+    return !argv.empty() && (argv[0] == "explain" || argv[0] == "sync");
+}
+
+bool agent_path_exists(const std::string &path) {
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0;
+}
+
+std::vector<std::string> folder_head_of(const FolderRecord &record) {
+    const std::string repo = ws::shadow_repo(record);
+    if (repo.empty()) {
+        return {};
+    }
+    auto bytes = ovl::sys::stdfs::read(join_path(repo, "overlayfs-pipeline-folder-head"));
+    if (!bytes) {
+        return {};
+    }
+    const std::vector<std::string> words =
+        fields_of_text(std::string_view(reinterpret_cast<const char *>(bytes->data()), bytes->size()));
+    if (words.empty()) {
+        return {};
+    }
+    std::string input;
+    for (const std::string &word : words) {
+        input += word + "\n";
+    }
+    std::vector<std::string> env = ws::folder_git_env(repo);
+    env.push_back("GIT_NO_LAZY_FETCH=1");
+    env.push_back("GIT_NO_REPLACE_OBJECTS=1");
+    const ws::GitRan ran =
+        ws::service_git_run(ws::shadow_git_argv({"cat-file", "--batch-check=%(objectname) %(objecttype)"}), env, input);
+    if (ran.code != 0) {
+        return {};
+    }
+    std::vector<std::string> held;
+    std::size_t begin = 0;
+    while (begin <= ran.out.size()) {
+        const std::size_t end = ran.out.find('\n', begin);
+        const std::string_view line =
+            std::string_view(ran.out).substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+        const std::vector<std::string> fields = fields_of_text(line);
+        if (fields.size() == 2 && fields[1] == "commit" && agent_oid(fields[0])) {
+            held.push_back(fields[0]);
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        begin = end + 1;
+    }
+    return held;
+}
+
+struct AgentListenResult {
+    int fd = -1;
+    std::string error;
+};
+
+AgentListenResult listen_agent_socket(const FolderRecord &record, const std::string &path) {
+    struct stat parent {};
+    if (::stat(record.parent.c_str(), &parent) != 0) {
+        return {-1, go_path_error("stat", record.parent, errno)};
+    }
+    if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+        return {-1, go_path_error("remove", path, errno)};
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return {-1, "listen unix " + path + ": socket: " + go_errno_text(errno)};
+    }
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof addr.sun_path) {
+        ::close(fd);
+        return {-1, "listen unix " + path + ": bind: invalid argument"};
+    }
+    std::memcpy(addr.sun_path, path.data(), path.size());
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        const int err = errno;
+        ::close(fd);
+        return {-1, "listen unix " + path + ": bind: " + go_errno_text(err)};
+    }
+    if (::listen(fd, 128) != 0) {
+        const int err = errno;
+        ::close(fd);
+        return {-1, "listen unix " + path + ": listen: " + go_errno_text(err)};
+    }
+    if (::chmod(path.c_str(), 0600) != 0) {
+        const int err = errno;
+        ::close(fd);
+        return {-1, go_path_error("chmod", path, err)};
+    }
+    const std::string spec = "u:" + std::to_string(record.owner_uid) + ":rw";
+    auto spawned = sysx::spawn_piped_session("setfacl", {"-m", spec, path}, {}, "", true);
+    if (!spawned) {
+        const int err = spawned.error();
+        ::close(fd);
+        const std::string why = err == ENOENT ? "exec: \"setfacl\": executable file not found in $PATH"
+                                              : "fork/exec setfacl: " + go_errno_text(err);
+        return {-1, "setfacl on " + path + ": " + why + ": "};
+    }
+    spawned->stdin_write.reset();
+    std::string out;
+    if (auto bytes = ovl::sys::stdfs::read_to_end(spawned->stdout_read.as_raw_fd()); bytes) {
+        out.assign(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+    }
+    spawned->stdout_read.reset();
+    spawned->stderr_read.reset();
+    int status = 0;
+    while (::waitpid(static_cast<pid_t>(spawned->pid), &status, 0) < 0 && errno == EINTR) {
+    }
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (code != 0) {
+        ::close(fd);
+        return {-1, "setfacl on " + path + ": exit status " + std::to_string(code) + ": " + out};
+    }
+    return {fd, {}};
+}
+
+/// The daemon's folder agent channels (folder_agent.go): a listener per git
+/// folder in <state>/folders/<id>.json, accepting the folder owner's requests
+/// and forwarding them through the request supervisor.
+class AgentChannels {
+    struct AgentListener {
+        std::string id;
+        std::string path;
+        int fd = -1;
+        int stop_read = -1;
+        int stop_write = -1;
+        std::thread thread;
+        std::atomic<bool> closed{false};
+    };
+
+public:
+    AgentChannels(const ServerOptions &options, const commands::EngineConfig &config, Admission &admission,
+                  RequestAudit *sink, SnapshotReaper *reaper)
+        : options_(options), config_(config), layout_{config.root, config.state, config.projects, config.control},
+          admission_(admission), sink_(sink), reaper_(reaper) {}
+
+    AgentChannels(const AgentChannels &) = delete;
+    AgentChannels &operator=(const AgentChannels &) = delete;
+
+    ~AgentChannels() { close_all(); }
+
+    void sync() {
+        std::vector<std::string> ids;
+        if (auto entries = ovl::sys::stdfs::read_dir(folder_state_dir(layout_)); entries) {
+            std::sort(entries->begin(), entries->end(),
+                      [](const ovl::sys::stdfs::DirEntry &a, const ovl::sys::stdfs::DirEntry &b) {
+                          return a.name < b.name;
+                      });
+            for (const auto &entry : *entries) {
+                if (entry.name.size() > 5 && entry.name.ends_with(".json")) {
+                    ids.push_back(entry.name.substr(0, entry.name.size() - 5));
+                }
+            }
+        }
+        std::set<std::string> live;
+        for (const std::string &id : ids) {
+            auto record = ws::load_folder(layout_, id);
+            if (!record || !record->git || record->git->repo.empty()) {
+                continue;
+            }
+            if (agent_path_exists(folder_create_path(layout_, id))) {
+                continue;
+            }
+            live.insert(id);
+            const std::string path = agent_socket_path(*record);
+            std::shared_ptr<AgentListener> existing;
+            {
+                std::lock_guard lock(mu_);
+                const auto it = open_.find(id);
+                if (it != open_.end() && it->second) {
+                    if (agent_path_exists(path)) {
+                        continue;
+                    }
+                    existing = it->second;
+                    open_.erase(it);
+                }
+            }
+            if (existing) {
+                close_listener(existing);
+            }
+            AgentListenResult listened = listen_agent_socket(*record, path);
+            if (listened.fd < 0) {
+                daemon_record(Level::Warn, "agent channel not opened; retried at the next sync",
+                              {Attr::str("folder", id), Attr::str("error", listened.error)});
+                continue;
+            }
+            int stop_pipe[2] = {-1, -1};
+            if (::pipe2(stop_pipe, O_CLOEXEC) != 0) {
+                const int err = errno;
+                daemon_record(Level::Warn, "agent channel not opened; retried at the next sync",
+                              {Attr::str("folder", id), Attr::str("error", "pipe: " + go_errno_text(err))});
+                ::close(listened.fd);
+                continue;
+            }
+            auto listener = std::make_shared<AgentListener>();
+            listener->id = id;
+            listener->path = path;
+            listener->fd = listened.fd;
+            listener->stop_read = stop_pipe[0];
+            listener->stop_write = stop_pipe[1];
+            {
+                std::lock_guard lock(mu_);
+                if (closing_) {
+                    listener->closed.store(true);
+                } else {
+                    open_[id] = listener;
+                    all_listeners_.push_back(listener);
+                }
+            }
+            if (listener->closed.load()) {
+                ::close(listener->fd);
+                ::close(listener->stop_read);
+                ::close(listener->stop_write);
+                continue;
+            }
+            daemon_record(Level::Info, "agent channel open",
+                          {Attr::str("folder", id), Attr::str("socket", path),
+                           Attr::integer("owner_uid", record->owner_uid)});
+            listener->thread = std::thread([this, listener] { serve_listener(listener); });
+        }
+        std::vector<std::shared_ptr<AgentListener>> gone;
+        {
+            std::lock_guard lock(mu_);
+            for (auto it = open_.begin(); it != open_.end();) {
+                if (!live.contains(it->first)) {
+                    gone.push_back(it->second);
+                    it = open_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto &listener : gone) {
+            close_listener(listener);
+            daemon_record(Level::Info, "agent channel closed: the folder is gone",
+                          {Attr::str("folder", listener->id)});
+        }
+    }
+
+    void close_all() {
+        std::vector<std::shared_ptr<AgentListener>> listeners;
+        {
+            std::lock_guard lock(mu_);
+            closing_ = true;
+            listeners = all_listeners_;
+            open_.clear();
+        }
+        for (const auto &listener : listeners) {
+            close_listener(listener);
+        }
+        for (;;) {
+            std::set<int> fds;
+            {
+                std::unique_lock lock(mu_);
+                if (active_workers_ == 0) {
+                    break;
+                }
+                fds = active_fds_;
+            }
+            for (const int fd : fds) {
+                ::shutdown(fd, SHUT_RDWR);
+            }
+            std::unique_lock lock(mu_);
+            workers_cv_.wait_for(lock, std::chrono::milliseconds(20), [&] { return active_workers_ == 0; });
+        }
+    }
+
+private:
+    void daemon_record(Level level, std::string_view msg, const std::vector<Attr> &attrs) {
+        std::vector<std::pair<std::string, std::string>> fields{
+            {"component", std::string(kProgramName)}, {"op", "daemon"},
+            {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())}};
+        for (const Attr &attr : attrs) {
+            switch (attr.kind) {
+            case Attr::Kind::String:
+                fields.emplace_back(attr.key, attr.text);
+                break;
+            case Attr::Kind::Int:
+            case Attr::Kind::Duration:
+                fields.emplace_back(attr.key, std::to_string(attr.i));
+                break;
+            case Attr::Kind::Uint:
+                fields.emplace_back(attr.key, std::to_string(attr.u));
+                break;
+            case Attr::Kind::Bool:
+                fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                break;
+            default:
+                break;
+            }
+        }
+        const std::string line =
+            ws::slog_text_line(msg, fields, level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO");
+        std::fputs(line.c_str(), stderr);
+        std::fflush(stderr);
+        if (sink_ != nullptr) {
+            sink_->request_record(level, msg, attrs);
+        }
+    }
+
+    void close_listener(const std::shared_ptr<AgentListener> &listener) {
+        if (!listener) {
+            return;
+        }
+        if (!listener->closed.exchange(true)) {
+            if (listener->stop_write >= 0) {
+                const char byte = 1;
+                const ssize_t wrote = ::write(listener->stop_write, &byte, 1);
+                (void)wrote;
+            }
+        }
+        if (listener->thread.joinable() && listener->thread.get_id() != std::this_thread::get_id()) {
+            listener->thread.join();
+        }
+        if (listener->fd >= 0) {
+            ::close(listener->fd);
+            listener->fd = -1;
+        }
+        if (listener->stop_read >= 0) {
+            ::close(listener->stop_read);
+            listener->stop_read = -1;
+        }
+        if (listener->stop_write >= 0) {
+            ::close(listener->stop_write);
+            listener->stop_write = -1;
+        }
+    }
+
+    void serve_listener(const std::shared_ptr<AgentListener> &listener) {
+        for (;;) {
+            pollfd waits[2] = {{listener->fd, POLLIN, 0}, {listener->stop_read, POLLIN, 0}};
+            const int ready = ::poll(waits, 2, -1);
+            if (ready < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if ((waits[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                break;
+            }
+            if ((waits[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
+            }
+            const int conn = ::accept4(listener->fd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (conn < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (listener->closed.load()) {
+                    break;
+                }
+                const std::string error =
+                    "accept unix " + listener->path + ": accept4: " + go_errno_text(errno);
+                daemon_record(Level::Warn, "agent channel accept failed; the channel is reopened at the next sync",
+                              {Attr::str("folder", listener->id), Attr::str("error", error)});
+                {
+                    std::lock_guard lock(mu_);
+                    const auto it = open_.find(listener->id);
+                    if (it != open_.end() && it->second == listener) {
+                        open_.erase(it);
+                    }
+                }
+                listener->closed.store(true);
+                if (listener->fd >= 0) {
+                    ::close(listener->fd);
+                    listener->fd = -1;
+                }
+                return;
+            }
+            bool starting = true;
+            try {
+                {
+                    std::lock_guard lock(mu_);
+                    active_fds_.insert(conn);
+                    ++active_workers_;
+                }
+                std::thread([this, id = listener->id, conn] {
+                    try {
+                        agent_handle(id, conn);
+                    } catch (...) {
+                    }
+                    {
+                        std::lock_guard lock(mu_);
+                        active_fds_.erase(conn);
+                        --active_workers_;
+                    }
+                    workers_cv_.notify_all();
+                    ::close(conn);
+                }).detach();
+                starting = false;
+            } catch (...) {
+                if (starting) {
+                    std::lock_guard lock(mu_);
+                    active_fds_.erase(conn);
+                    --active_workers_;
+                    ::close(conn);
+                }
+            }
+        }
+    }
+
+    bool translate(const std::string &id, const FolderRecord &folder, const Request &request, int client_pack_fd,
+                   std::vector<std::string> &translated, std::string &error) {
+        const auto refuse = [&](const std::string &why) {
+            error = agent_refusal_text(id, why);
+            return false;
+        };
+        if (request.argv.empty()) {
+            return refuse("empty request");
+        }
+        const std::string op = request.argv[0];
+        const std::vector<std::string> args(request.argv.begin() + 1, request.argv.end());
+        static const std::vector<std::string> kAllowed{"status", "ls", "explain", "undelete", "sync"};
+        if (std::find(kAllowed.begin(), kAllowed.end(), op) == kAllowed.end()) {
+            return refuse(go_quote(clip_client(op)) +
+                          " is not allowed (allowed: status ls explain undelete sync); the control socket is not "
+                          "reachable from a folder");
+        }
+        auto kind = ws::overlay_agent_git_request(folder, op);
+        if (!kind) {
+            error = kind.error().text.empty() ? kind.error().to_string() : kind.error().text;
+            return false;
+        }
+        const bool agent_git = folder.kind.empty() || folder.kind == "git";
+        if (agent_git && (!folder.git || folder.git->repo.empty())) {
+            return refuse("the folder has no repository of its own");
+        }
+        if (request.tips.size() > 1024) {
+            return refuse(op + ": " + std::to_string(request.tips.size()) + " tips, at most 1024");
+        }
+        for (const std::string &tip : request.tips) {
+            if (!agent_oid(tip)) {
+                return refuse(op + ": tip " + go_quote(clip_client(tip)) + " is not a full commit id");
+            }
+        }
+        if (!agent_needs_pack(request.argv)) {
+            if (client_pack_fd >= 0 || !request.tips.empty()) {
+                return refuse(op + " carries no pack and no tips");
+            }
+            if (op == "status") {
+                if (!args.empty()) {
+                    return refuse("status takes no arguments");
+                }
+                translated = {"folder", "-op", "status", "-id", folder.id};
+                return true;
+            }
+            return refuse(op + " is not ported to the C++ daemon yet");
+        }
+        return refuse(op + " is not ported to the C++ daemon yet");
+    }
+
+    bool record_request(const std::string &id, const std::string &request, std::string &error) {
+        const std::string path = join_path(folder_state_dir(layout_), id + ".requests");
+        const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            error = go_path_error("open", path, errno);
+            return false;
+        }
+        const std::string line = request + "\n";
+        std::size_t off = 0;
+        while (off < line.size()) {
+            const ssize_t n = ::write(fd, line.data() + off, line.size() - off);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                error = go_path_error("write", path, errno);
+                ::close(fd);
+                return false;
+            }
+            off += static_cast<std::size_t>(n);
+        }
+        ::close(fd);
+        return true;
+    }
+
+    void run_forwarded(const std::string &id, const Peer &peer, const std::string &request_id, const RequestLog &log,
+                       const std::vector<std::string> &argv, bool quiet, std::vector<int> files, int conn,
+                       const std::function<void(Reply)> &reply) {
+        Admission::Hold slot = admission_.admit(peer.uid, argv.empty() ? false : read_only_command(argv[0]));
+        if (!slot.why.empty()) {
+            log.warn("client request refused", {Attr::argv("argv", argv), Attr::str("reason", slot.why)});
+            close_fds(files);
+            reply(Reply{kExitTempfail, slot.why, {}, {}});
+            return;
+        }
+        Request forwarded;
+        forwarded.argv = argv;
+        forwarded.quiet = quiet;
+        Spawned child = spawn_request(options_, peer, request_id, forwarded, files, kStubExit);
+        close_fds(files);
+        if (child.pid < 0) {
+            log.error("client request failed to start", {Attr::argv("argv", argv), Attr::str("error", child.error)});
+            slot.release();
+            reply(Reply{kExitFailure, child.error, {}, {}});
+            return;
+        }
+        std::atomic<bool> replied{false};
+        std::atomic<bool> client_hung{false};
+        std::thread watcher([&] {
+            char byte = 0;
+            ssize_t n = 0;
+            do {
+                n = ::read(conn, &byte, 1);
+            } while (n < 0 && errno == EINTR);
+            if (n <= 0 && !replied.load()) {
+                client_hung.store(true);
+                signal_group(child.pid, SIGTERM);
+                if (options_.cleanup_timeout_seconds > 0) {
+                    pollfd unused{};
+                    unused.fd = -1;
+                    ::poll(&unused, 0, options_.cleanup_timeout_seconds * 1000);
+                }
+                signal_group(child.pid, SIGKILL);
+            }
+        });
+        log.info("client request started",
+                 {Attr::argv("argv", argv), Attr::integer("child", child.pid)});
+        char report[16]{};
+        ssize_t report_size = -1;
+        if (child.report_fd >= 0) {
+            do {
+                report_size = ::read(child.report_fd, report, sizeof report);
+            } while (report_size < 0 && errno == EINTR);
+            ::close(child.report_fd);
+        }
+        int code = kExitFailure;
+        if (report_size > 0) {
+            (void)parse_supervisor_report(std::string_view(report, static_cast<size_t>(report_size)), code);
+        }
+        int status = 0;
+        const bool exited = await_supervisor(options_, child.pid, status);
+        std::string supervisor_signal;
+        if (exited) {
+            untrack_child(child.pid);
+            code = wait_status(status);
+            if (WIFSIGNALED(status)) {
+                supervisor_signal = ::strsignal(WTERMSIG(status));
+            }
+        } else {
+            log.warn("request supervisor has not exited; answering the client without it (a leftover stuck in the kernel?)",
+                     {Attr::argv("argv", argv), Attr::integer("child", child.pid), Attr::integer("exit", code),
+                      Attr::integer("bound_s", options_.request_timeout_seconds)});
+            reap_supervisor_later(child.pid);
+        }
+        (void)client_hung.load();
+        log.info("client request finished",
+                 {Attr::argv("argv", argv), Attr::integer("exit", code),
+                  Attr::str("supervisor_signal", supervisor_signal)});
+        replied.store(true);
+        slot.release();
+        reply(Reply{code, {}, {}, {}});
+        if (sink_ != nullptr) {
+            sink_->request_flush();
+        }
+        if (reaper_ != nullptr) {
+            reaper_->trigger();
+        }
+        ::shutdown(conn, SHUT_RDWR);
+        if (watcher.joinable()) {
+            watcher.join();
+        }
+        (void)id;
+    }
+
+    void agent_handle(const std::string &id, int conn) {
+        const std::string request_id = new_request_id();
+        const std::string argv_id = sink_ != nullptr ? sink_->request_argv_id() : std::string();
+        const std::optional<Peer> cred = peer_cred(conn);
+        std::vector<Attr> carrier;
+        carrier.emplace_back(Attr::str("agent_channel", id));
+        carrier.emplace_back(Attr::str("request", request_id));
+        carrier.emplace_back(Attr::integer("daemon_pid", sysx::get_pid()));
+        std::string cmdline;
+        if (cred) {
+            cmdline = peer_cmdline(cred->pid);
+            carrier.emplace_back(Attr::integer("peer_uid", static_cast<int64_t>(cred->uid)));
+            carrier.emplace_back(Attr::integer("peer_pid", cred->pid));
+            carrier.emplace_back(Attr::str("peer_cmdline", cmdline));
+        }
+        RequestLog log(std::move(carrier), sink_, argv_id);
+        Request req;
+        bool request_parsed = false;
+        std::optional<FolderRecord> folder;
+        auto reply = [&](Reply r) {
+            r.request = request_id;
+            if (folder) {
+                r.folder_head = folder_head_of(*folder);
+            }
+            if (!r.error.empty()) {
+                if (!request_parsed && sink_ != nullptr) {
+                    sink_->request_command_line("argv", {}, new_short_id(), argv_id, true);
+                }
+                log.warn("agent request refused",
+                         {Attr::argv("argv", req.argv), Attr::integer("exit", r.exit_code),
+                          Attr::str("error", r.error)});
+            }
+            (void)write_reply(conn, r, options_.request_timeout_seconds);
+        };
+        if (!cred) {
+            reply(Reply{kExitUsage, agent_refusal_text(id, "no peer credentials"), {}, {}});
+            return;
+        }
+        auto record = ws::load_folder(layout_, id);
+        if (!record) {
+            const std::string why = record.error().text.empty() ? record.error().to_string() : record.error().text;
+            reply(Reply{kExitUsage, agent_refusal_text(id, why), {}, {}});
+            return;
+        }
+        if (static_cast<int64_t>(cred->uid) != record->owner_uid) {
+            reply(Reply{kExitUsage,
+                        agent_refusal_text(id, "peer uid " + std::to_string(cred->uid) +
+                                                   " is not the folder's owner (uid " +
+                                                   std::to_string(record->owner_uid) + ")"),
+                        {}, {}});
+            return;
+        }
+        folder = *record;
+        Admission::Hold unread = admission_.connect(cred->uid);
+        if (!unread.why.empty()) {
+            reply(Reply{kExitTempfail, agent_refusal_text(id, unread.why), {}, {}});
+            return;
+        }
+        set_timeout(conn, SO_RCVTIMEO, options_.request_timeout_seconds);
+        ReadResult read = read_request(conn, agent_socket_path(*folder), options_.request_timeout_seconds);
+        set_timeout(conn, SO_RCVTIMEO, 0);
+        unread.release();
+        req = read.request;
+        request_parsed = read.parsed;
+        std::vector<int> files = std::move(read.fds);
+        if (!read.ok) {
+            close_fds(files);
+            reply(Reply{kExitUsage, agent_refusal_text(id, read.error), {}, {}});
+            return;
+        }
+        const int want_files = agent_needs_pack(req.argv) ? 4 : 3;
+        if (static_cast<int>(files.size()) != want_files) {
+            std::string what = "stdin, stdout and stderr";
+            if (want_files == 4) {
+                what += " and the commit's pack";
+            }
+            close_fds(files);
+            reply(Reply{kExitUsage,
+                        agent_refusal_text(id, "this request takes " + std::to_string(want_files) +
+                                                   " descriptors (" + what + "), got " +
+                                                   std::to_string(files.size())),
+                        {}, {}});
+            return;
+        }
+        const int client_pack = want_files == 4 ? files[3] : -1;
+        std::vector<std::string> translated;
+        std::string translate_error;
+        if (!translate(id, *folder, req, client_pack, translated, translate_error)) {
+            close_fds(files);
+            reply(Reply{kExitUsage, translate_error, {}, {}});
+            return;
+        }
+        if (const std::string why = check_request(translated, static_cast<int>(files.size()) - 3); !why.empty()) {
+            close_fds(files);
+            reply(Reply{kExitUsage, agent_refusal_text(id, "the translated request is invalid: " + why), {}, {}});
+            return;
+        }
+        std::string record_error;
+        if (!record_request(id, request_id, record_error)) {
+            close_fds(files);
+            reply(Reply{kExitFailure, agent_refusal_text(id, "record the request: " + record_error), {}, {}});
+            return;
+        }
+        log.info("agent request forwarded",
+                 {Attr::argv("argv", req.argv), Attr::argv("forwarded", translated),
+                  Attr::boolean("pack", client_pack >= 0)});
+        run_forwarded(id, *cred, request_id, log, translated, req.quiet, std::move(files), conn, reply);
+    }
+
+    const ServerOptions &options_;
+    const commands::EngineConfig config_;
+    const Layout layout_;
+    Admission &admission_;
+    RequestAudit *sink_;
+    SnapshotReaper *reaper_;
+    std::mutex mu_;
+    bool closing_ = false;
+    std::map<std::string, std::shared_ptr<AgentListener>> open_;
+    std::vector<std::shared_ptr<AgentListener>> all_listeners_;
+    int active_workers_ = 0;
+    std::set<int> active_fds_;
+    std::condition_variable workers_cv_;
+};
 
 int listen_socket(const std::string &path, std::string &error) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -2009,6 +2733,11 @@ int serve(const ServerOptions &options) {
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
+    // daemon.go agentChannelsPtr: opened once after the first successful
+    // start attempt (startMaintenance), closed before the daemon returns.
+    std::shared_ptr<AgentChannels> agent_channels;
+    std::mutex agent_channels_mu;
+    bool agent_channels_started = false;
     // One PluginRun owns one server thread. Its stop bit is monotonic and the
     // mutex serializes assignment and its sole join between the starter and an
     // attempt's readiness-failure path.
@@ -2322,6 +3051,14 @@ int serve(const ServerOptions &options) {
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
                     space_loop = commands::start_space_loop(*serving_config, cgroups);
+                    if (serving_config && !agent_channels_started) {
+                        agent_channels_started = true;
+                        auto channels = std::make_shared<AgentChannels>(options, *serving_config, admission, sink,
+                                                                        reaper.get());
+                        channels->sync();
+                        std::lock_guard lock(agent_channels_mu);
+                        agent_channels = std::move(channels);
+                    }
                     start_gate.open();
                     const std::string listening_line = ws::slog_text_line(
                         "daemon listening", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
@@ -2778,6 +3515,16 @@ int serve(const ServerOptions &options) {
     start_wait.notify_all();
     if (starter.joinable()) {
         starter.join();
+    }
+    {
+        std::shared_ptr<AgentChannels> channels;
+        {
+            std::lock_guard lock(agent_channels_mu);
+            channels = agent_channels;
+        }
+        if (channels) {
+            channels->close_all();
+        }
     }
     // Go cancels its background context then returns from daemon without
     // joining startReaper's goroutine. Keep the object alive until process exit

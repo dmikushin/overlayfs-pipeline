@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The C++ daemon's folder agent channel against the Go daemon (folder_agent.go
+// listener and the simplest request, `agent status`). Both daemons run on the
+// same fixture and the Go workspace client binary drives each one; stdout,
+// stderr, exit status, audit.jsonl, audit-argv.jsonl and the folder's
+// .requests file are compared after the volatile values are normalized.
+//
+// Host-only cases, named and not emulated here: connecting as a folder owner
+// whose uid differs from the daemon's (ACL); the real systemd user-manager
+// unit state (this fixture puts a fake systemd-run first on PATH); setfacl
+// absent or failing on a filesystem without ACLs; periodic sync, channel
+// reopen after the socket is removed, and close on folder release/create.
+
+#include "core/json_go.hpp"
+#include "support.hpp"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+#include <vector>
+
+#ifndef WS_CONTROL
+#error "WS_CONTROL must name the C++ workspaced binary"
+#endif
+#ifndef WS_REPO
+#error "WS_REPO must name the source checkout"
+#endif
+
+namespace {
+
+using namespace std::chrono_literals;
+using ws::json::Value;
+
+pid_t run_process(const std::vector<std::string> &words, const std::vector<std::string> &env,
+                  const std::vector<std::pair<int, std::string>> &redirect = {}, const std::string &cwd = "") {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (::getppid() == 1) {
+            ::_exit(1);
+        }
+        if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
+            ::_exit(127);
+        }
+        for (const auto &[fd, path] : redirect) {
+            const int flags = fd == 0 ? O_RDONLY : (O_CREAT | O_TRUNC | O_WRONLY);
+            const int file = ::open(path.c_str(), flags | O_CLOEXEC, 0644);
+            if (file < 0) {
+                ::_exit(127);
+            }
+            ::dup2(file, fd);
+            if (file > 2) {
+                ::close(file);
+            }
+        }
+        std::vector<char *> argv;
+        for (const std::string &w : words) {
+            argv.push_back(const_cast<char *>(w.c_str()));
+        }
+        argv.push_back(nullptr);
+        std::vector<char *> envp;
+        for (const std::string &e : env) {
+            envp.push_back(const_cast<char *>(e.c_str()));
+        }
+        envp.push_back(nullptr);
+        ::execve(argv[0], argv.data(), envp.data());
+        ::_exit(127);
+    }
+    return pid;
+}
+
+int wait_code(pid_t pid, std::chrono::milliseconds time) {
+    const auto deadline = std::chrono::steady_clock::now() + time;
+    for (;;) {
+        int status = 0;
+        const pid_t done = ::waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, nullptr, 0);
+            return -1;
+        }
+        ::usleep(10000);
+    }
+}
+
+void stop_process(pid_t pid) {
+    if (pid <= 0) {
+        return;
+    }
+    ::kill(pid, SIGTERM);
+    if (wait_code(pid, 2000ms) < 0) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+    }
+}
+
+bool go_build(const std::string &target, const std::string &bin, const std::string &log) {
+    std::vector<std::string> env = {"GO111MODULE=on"};
+    for (const char *key : {"PATH", "HOME", "GOCACHE", "GOPATH", "GOROOT", "GOPROXY", "GOSUMDB"}) {
+        if (const char *value = std::getenv(key); value != nullptr && value[0] != '\0') {
+            env.push_back(std::string(key) + "=" + value);
+        }
+    }
+    const pid_t pid = run_process({"/usr/bin/go", "build", "-tags", "testhooks", "-o", bin, target}, env,
+                                  {{STDOUT_FILENO, log}, {STDERR_FILENO, log}}, WS_REPO);
+    if (wait_code(pid, 300000ms) != 0) {
+        ADD_FAILURE() << "go build " << target << " failed:\n" << ws::test::read_file(log);
+        return false;
+    }
+    return true;
+}
+
+std::string base_env(const std::string &scripts) {
+    const char *path = std::getenv("PATH");
+    return std::string("PATH=") + scripts + ":" + (path != nullptr ? path : "/usr/bin:/bin");
+}
+
+void write_file(const std::string &path, const std::string &body) {
+    std::ofstream out(path, std::ios::binary);
+    out << body;
+}
+
+std::string make_dir(const std::string &path) {
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    return ec ? std::string() : path;
+}
+
+std::string replace_all(std::string text, const std::string &from, const std::string &to) {
+    if (from.empty()) {
+        return text;
+    }
+    for (std::size_t at = 0; (at = text.find(from, at)) != std::string::npos;) {
+        text.replace(at, from.size(), to);
+        at += to.size();
+    }
+    return text;
+}
+
+std::string tail_from(const std::string &data, std::size_t from) {
+    return from < data.size() ? data.substr(from) : std::string();
+}
+
+// The daemon's records about the agent channel and the requests it forwarded;
+// the daemon's own maintenance and stop records (which the control audit test
+// also leaves out) are not part of this comparison.
+std::vector<std::string> agent_audit_lines(const std::string &data) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    while (at < data.size()) {
+        std::size_t end = data.find('\n', at);
+        if (end == std::string::npos) end = data.size();
+        const std::string line = data.substr(at, end - at);
+        if (line.find("\"msg\":\"agent request") != std::string::npos ||
+            line.find("\"msg\":\"client request") != std::string::npos) {
+            out.push_back(line);
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+bool clock_value(std::string_view value) {
+    if (value.size() < 21 || value.front() != '"' || value.back() != '"') {
+        return false;
+    }
+    const std::string_view body = value.substr(1, value.size() - 2);
+    if (body.find('T') != 10) {
+        return false;
+    }
+    for (std::size_t i = 0; i < body.size(); ++i) {
+        const char c = body[i];
+        if (i == 4 || i == 7) {
+            if (c != '-') return false;
+        } else if (i == 10) {
+            if (c != 'T') return false;
+        } else if (i == 13 || i == 16) {
+            if (c != ':') return false;
+        } else if (c < '0' || c > '9') {
+            if (c != '.' && c != '+' && c != '-' && c != ':' && c != 'Z') return false;
+        }
+    }
+    return true;
+}
+
+bool hex_id(std::string_view value) {
+    if (value.size() != 14 || value.front() != '"' || value.back() != '"') {
+        return false;
+    }
+    for (std::size_t i = 1; i < 13; ++i) {
+        const char c = value[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool json_int(std::string_view value) {
+    if (value.empty()) {
+        return false;
+    }
+    for (std::size_t i = value[0] == '-' ? 1 : 0; i < value.size(); ++i) {
+        if (value[i] < '0' || value[i] > '9') return false;
+    }
+    return value.size() > (value[0] == '-' ? 1u : 0u);
+}
+
+std::string normalize_audit(const std::string &data) {
+    static const std::vector<std::pair<std::string, std::string>> keys = {
+        {"time", "clock"},       {"pid", "pid"},      {"invocation", "short_id"},
+        {"request", "short_id"}, {"ref", "short_id"}, {"child", "pid"},
+        {"peer_pid", "pid"},     {"daemon_pid", "pid"}};
+    std::string out;
+    out.reserve(data.size());
+    for (std::size_t i = 0; i < data.size();) {
+        if (data[i] != '"') {
+            out.push_back(data[i]);
+            ++i;
+            continue;
+        }
+        std::size_t j = i + 1;
+        while (j < data.size() && data[j] != '"') {
+            j += data[j] == '\\' ? 2 : 1;
+        }
+        if (j >= data.size()) {
+            out.append(data, i);
+            break;
+        }
+        const std::string key = data.substr(i + 1, j - i - 1);
+        std::size_t k = j + 1;
+        if (k >= data.size() || data[k] != ':') {
+            out.append(data, i, j - i + 1);
+            i = j + 1;
+            continue;
+        }
+        ++k;
+        std::string kind;
+        for (const auto &[name, how] : keys) {
+            if (name == key) kind = how;
+        }
+        if (kind.empty() || k >= data.size()) {
+            out.append(data, i, j - i + 1);
+            i = j + 1;
+            continue;
+        }
+        std::size_t vend = k;
+        if (data[k] == '"') {
+            vend = k + 1;
+            while (vend < data.size() && data[vend] != '"') {
+                vend += data[vend] == '\\' ? 2 : 1;
+            }
+            vend = std::min(vend + 1, data.size());
+        } else {
+            while (vend < data.size() && data[vend] != ',' && data[vend] != '}') {
+                ++vend;
+            }
+        }
+        const std::string_view value(data.data() + k, vend - k);
+        std::string repl;
+        if (kind == "clock" && clock_value(value)) {
+            repl = "\"<volatile:clock>\"";
+        } else if (kind == "pid" && json_int(value)) {
+            repl = "0";
+        } else if (kind == "short_id" && hex_id(value)) {
+            repl = "\"<volatile:short_id>\"";
+        }
+        if (repl.empty()) {
+            out.append(data, i, j - i + 1);
+            i = j + 1;
+            continue;
+        }
+        out.append(data, i, k - i);
+        out += repl;
+        i = vend;
+    }
+    return out;
+}
+
+bool word_char(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+std::string mask_daemon_pid(std::string text) {
+    static const std::string needle = "daemon pid ";
+    for (std::size_t at = 0; (at = text.find(needle, at)) != std::string::npos;) {
+        const std::size_t begin = at + needle.size();
+        std::size_t end = begin;
+        while (end < text.size() && text[end] >= '0' && text[end] <= '9') {
+            ++end;
+        }
+        if (end > begin) {
+            text.replace(begin, end - begin, "<pid>");
+            at = begin + 5;
+        } else {
+            at = begin;
+        }
+    }
+    return text;
+}
+
+std::string mask_request_ids(std::string text) {
+    const auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); };
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        const bool start_boundary = i == 0 || !word_char(text[i - 1]);
+        if (start_boundary && i + 12 <= text.size()) {
+            bool is_id = true;
+            for (std::size_t k = 0; k < 12; ++k) {
+                if (!hex(text[i + k])) {
+                    is_id = false;
+                    break;
+                }
+            }
+            const bool end_boundary = i + 12 == text.size() || !word_char(text[i + 12]);
+            if (is_id && end_boundary) {
+                out += "<request>";
+                i += 12;
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
+std::string normalize_output(std::string text, const std::string &root) {
+    text = replace_all(std::move(text), root, "<root>");
+    text = mask_daemon_pid(std::move(text));
+    return mask_request_ids(std::move(text));
+}
+
+std::string normalize_audit_for(std::string text, const std::string &root) {
+    text = replace_all(std::move(text), root, "<root>");
+    text = mask_daemon_pid(std::move(text));
+    return normalize_audit(text);
+}
+
+struct RunResult {
+    int code = -1;
+    std::string out;
+    std::string err;
+};
+
+RunResult run_client(const std::string &client, const std::vector<std::string> &args, const std::string &cwd,
+                     const std::string &scripts, const std::string &socket, const std::string &out_dir,
+                     const std::string &tag) {
+    const std::string out_path = out_dir + "/" + tag + ".out";
+    const std::string err_path = out_dir + "/" + tag + ".err";
+    ::unlink(out_path.c_str());
+    ::unlink(err_path.c_str());
+    std::vector<std::string> env = {base_env(scripts), std::string("HOME=") + (std::getenv("HOME") ? std::getenv("HOME") : ""),
+                                    "BUILD_SNAPSHOTTER_CONTROL=/never-used", "BUILD_SNAPSHOTTER_AGENT=" + socket};
+    std::vector<std::string> words{client};
+    words.insert(words.end(), args.begin(), args.end());
+    const pid_t pid = run_process(words, env,
+                                  {{0, "/dev/null"}, {STDOUT_FILENO, out_path}, {STDERR_FILENO, err_path}}, cwd);
+    RunResult result;
+    result.code = wait_code(pid, 30000ms);
+    result.out = ws::test::read_file(out_path);
+    result.err = ws::test::read_file(err_path);
+    return result;
+}
+
+std::size_t file_size_of(const std::string &path) {
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 ? static_cast<std::size_t>(st.st_size) : 0;
+}
+
+void write_record(const std::string &root, const std::string &id, int64_t owner_uid, bool with_trash) {
+    const std::string parent = root + "/folders/" + id;
+    make_dir(parent);
+    const std::string store = root + "/store/" + id;
+    make_dir(store);
+    if (with_trash) {
+        make_dir(store + "/trash/1-1");
+        write_file(store + "/trash/1-1/old.txt", "old\n");
+        make_dir(store + "/trash/2-1/dir");
+        write_file(store + "/trash/2-1/a.txt", "z");
+        write_file(store + "/trash/2-1/dir/file.txt", "abc");
+    }
+    const std::string repo_parent = root + "/projects/p/folders";
+    const std::string repo = repo_parent + "/" + id + ".git";
+    const std::string canonical = root + "/projects/p";
+    const Value git = Value::object({
+        {"base", Value::string("")},
+        {"gen_commit", Value::string("")},
+        {"head", Value::string("")},
+        {"sent_objects", Value::string("")},
+        {"repo", Value::string(repo)},
+        {"repo_parent", Value::string(repo_parent)},
+        {"repo_mount", Value::string(repo)},
+        {"empty_hooks", Value::string(canonical + "/hooks")},
+        {"canonical", Value::string(canonical)},
+        {"rechains", Value::integer(0)},
+    });
+    const Value record = Value::object({
+        {"id", Value::string(id)},
+        {"project", Value::string("p")},
+        {"owner_uid", Value::integer(owner_uid)},
+        {"owner_gid", Value::integer(static_cast<int64_t>(::getegid()))},
+        {"kind", Value::string("git")},
+        {"generation", Value::string("")},
+        {"lowers", Value::array({})},
+        {"view", Value::string("")},
+        {"views", Value::integer(0)},
+        {"mount", Value::string(parent + "/tree")},
+        {"parent", Value::string(parent)},
+        {"path_in_container", Value::string("/work/" + id)},
+        {"store", Value::string(store)},
+        {"max_upper_bytes", Value::integer(4096)},
+        {"trash_max_bytes", Value::integer(1024)},
+        {"created", Value::string("2026-12-16T00:00:00Z")},
+        {"pending", Value::object({{"op", Value::string("prepare")}})},
+        {"git", git},
+    });
+    write_file(root + "/state/folders/" + id + ".json", record.dump() + "\n");
+}
+
+bool prepare_side(const std::string &root, const std::string &workspaced, const std::string &scripts) {
+    make_dir(root);
+    const std::vector<std::string> init{
+        workspaced, "init", "-config", root + "/config.json", "-root", root + "/root", "-socket",
+        root + "/s/plugin.sock", "-state", root + "/state", "-view", root + "/view", "-projects",
+        root + "/projects", "-project-path", "/source", "-control", root + "/s/control.sock", "-log-file",
+        root + "/audit.jsonl", "-user-quota", "off", "-min-free-bytes", "0", "-request-timeout", "5", "-cleanup-timeout",
+        "1", "-readonly-plugin-timeout", "5", "-reap-interval", "3600", "-maintenance-interval", "3600",
+        "-maintenance-min-interval", "3600", "-max-clients", "4", "-max-clients-per-uid", "4", "-read-only-clients", "4"};
+    const std::vector<std::string> env = {base_env(scripts),
+                                          std::string("HOME=") + (std::getenv("HOME") ? std::getenv("HOME") : "")};
+    if (wait_code(run_process(init, env, {{STDOUT_FILENO, root + "/init.log"}, {STDERR_FILENO, root + "/init.log"}}),
+                  60000ms) != 0) {
+        ADD_FAILURE() << "workspaced init:\n" << ws::test::read_file(root + "/init.log");
+        return false;
+    }
+    make_dir(root + "/state/folders");
+    make_dir(root + "/folders");
+    write_file(root + "/projects/p.json",
+               "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n");
+    write_record(root, "f1", static_cast<int64_t>(::geteuid()), true);
+    write_record(root, "foreign", static_cast<int64_t>(::geteuid()) + 1, false);
+    return true;
+}
+
+struct Daemon {
+    std::string root;
+    std::string binary;
+    std::string scripts;
+    pid_t pid = -1;
+
+    std::string control_sock() const { return root + "/s/control.sock"; }
+    std::string agent_sock(const std::string &id) const { return root + "/folders/" + id + "/agent.sock"; }
+    std::string audit() const { return root + "/audit.jsonl"; }
+    std::string argv_audit() const { return root + "/audit-argv.jsonl"; }
+
+    bool start() {
+        std::vector<std::string> env = {base_env(scripts),
+                                        std::string("HOME=") + (std::getenv("HOME") ? std::getenv("HOME") : ""), "TZ=UTC"};
+        pid = run_process({binary, "daemon", "-config", root + "/config.json"}, env,
+                          {{STDOUT_FILENO, root + "/daemon.log"}, {STDERR_FILENO, root + "/daemon.log"}}, root);
+        return pid > 0;
+    }
+
+    void stop() {
+        stop_process(pid);
+        pid = -1;
+    }
+};
+
+bool probe_ready(const Daemon &daemon, const std::string &workspace, const std::string &scripts) {
+    for (int i = 0; i < 240; ++i) {
+        if (::waitpid(daemon.pid, nullptr, WNOHANG) == daemon.pid) {
+            ADD_FAILURE() << daemon.root << ": the daemon exited:\n" << ws::test::read_file(daemon.root + "/daemon.log");
+            return false;
+        }
+        if (::access(daemon.control_sock().c_str(), R_OK) == 0) {
+            std::vector<std::string> env = {
+                base_env(scripts),
+                std::string("HOME=") + (std::getenv("HOME") ? std::getenv("HOME") : ""),
+                "BUILD_SNAPSHOTTER_CONTROL=" + daemon.control_sock()};
+            const pid_t probe = run_process({workspace, "status"}, env,
+                                            {{0, "/dev/null"},
+                                             {STDOUT_FILENO, daemon.root + "/probe.out"},
+                                             {STDERR_FILENO, daemon.root + "/probe.out"}},
+                                            daemon.root);
+            if (wait_code(probe, 30000ms) == 0) {
+                return true;
+            }
+        }
+        ::usleep(250000);
+    }
+    ADD_FAILURE() << daemon.root << ": the daemon did not serve:\n" << ws::test::read_file(daemon.root + "/daemon.log");
+    return false;
+}
+
+void settle(const std::vector<const Daemon *> &daemons) {
+    auto sizes = [&]() {
+        std::vector<std::size_t> out;
+        for (const Daemon *daemon : daemons) {
+            out.push_back(file_size_of(daemon->audit()));
+            out.push_back(file_size_of(daemon->argv_audit()));
+        }
+        return out;
+    };
+    std::vector<std::size_t> quiet = sizes();
+    int steady = 0;
+    for (int k = 0; k < 500 && steady < 50; ++k) {
+        ::usleep(10000);
+        const std::vector<std::size_t> now = sizes();
+        steady = now == quiet ? steady + 1 : 0;
+        quiet = now;
+    }
+    ::usleep(200000);
+}
+
+TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+
+    const std::string scripts = make_dir(dir("scripts"));
+    ASSERT_FALSE(scripts.empty());
+    write_file(scripts + "/systemd-run", "#!/bin/sh\nprintf 'active\\n'\nexit 0\n");
+    ASSERT_EQ(::chmod((scripts + "/systemd-run").c_str(), 0755), 0);
+
+    Daemon go{dir("go"), workspaced, scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
+    ASSERT_TRUE(prepare_side(go.root, workspaced, scripts));
+    ASSERT_TRUE(prepare_side(cpp.root, workspaced, scripts));
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+
+    // Both listeners exist with Go's mode: chmod 0600 then setfacl -m
+    // u:<owner>:rw, whose ACL mask shows as the group bits (0660, recorded by
+    // the Go daemon here). The ACL effect on a different uid is host-only.
+    for (const Daemon *daemon : {&go, &cpp}) {
+        for (const char *id : {"f1", "foreign"}) {
+            struct stat st {};
+            ASSERT_EQ(::lstat(daemon->agent_sock(id).c_str(), &st), 0) << daemon->root << " " << id;
+            EXPECT_TRUE(S_ISSOCK(st.st_mode)) << daemon->root << " " << id;
+            EXPECT_EQ(st.st_mode & 0777, 0660u) << daemon->root << " " << id;
+        }
+    }
+
+    const std::size_t go_audit_mark = file_size_of(go.audit());
+    const std::size_t go_argv_mark = file_size_of(go.argv_audit());
+    const std::size_t cpp_audit_mark = file_size_of(cpp.audit());
+    const std::size_t cpp_argv_mark = file_size_of(cpp.argv_audit());
+    const std::string out_dir = make_dir(dir("out"));
+    ASSERT_FALSE(out_dir.empty());
+
+    struct Case {
+        const char *name;
+        const char *folder;
+        std::vector<std::string> args;
+        int exit_code;
+    };
+    const std::vector<Case> cases{
+        {"status", "f1", {"agent", "status"}, 0},
+        {"status-extra", "f1", {"agent", "status", "extra"}, 2},
+        {"status-unknown-op", "f1", {"agent", "frobnicate"}, 2},
+        {"status-foreign-owner", "foreign", {"agent", "status"}, 2},
+    };
+    for (const Case &test_case : cases) {
+        const RunResult go_result =
+            run_client(workspace, test_case.args, go.root, scripts, go.agent_sock(test_case.folder), out_dir,
+                       std::string("go-") + test_case.name);
+        const RunResult cpp_result =
+            run_client(workspace, test_case.args, cpp.root, scripts, cpp.agent_sock(test_case.folder), out_dir,
+                       std::string("cpp-") + test_case.name);
+        EXPECT_EQ(go_result.code, test_case.exit_code) << test_case.name << " Go exit";
+        EXPECT_EQ(cpp_result.code, go_result.code) << test_case.name << " exit";
+        const std::string go_out = normalize_output(go_result.out, go.root);
+        const std::string cpp_out = normalize_output(cpp_result.out, cpp.root);
+        EXPECT_EQ(cpp_out, go_out) << test_case.name << " stdout";
+        const std::string go_err = normalize_output(go_result.err, go.root);
+        const std::string cpp_err = normalize_output(cpp_result.err, cpp.root);
+        EXPECT_EQ(cpp_err, go_err) << test_case.name << " stderr";
+        if (test_case.exit_code == 0) {
+            EXPECT_FALSE(go_out.empty()) << test_case.name << " stdout";
+        } else {
+            EXPECT_TRUE(go_out.empty()) << test_case.name << " stdout";
+        }
+    }
+
+    go.stop();
+    cpp.stop();
+
+    const std::string go_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(go.audit()), go_audit_mark), go.root);
+    const std::string cpp_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.audit()), cpp_audit_mark), cpp.root);
+    const std::vector<std::string> go_lines = agent_audit_lines(go_audit_tail);
+    const std::vector<std::string> cpp_lines = agent_audit_lines(cpp_audit_tail);
+    EXPECT_EQ(cpp_lines, go_lines) << "audit.jsonl";
+    EXPECT_EQ(go_lines.size(), 6u) << go_audit_tail;
+
+    const std::string go_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(go.argv_audit()), go_argv_mark), go.root);
+    const std::string cpp_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.argv_audit()), cpp_argv_mark), cpp.root);
+    EXPECT_EQ(cpp_argv_tail, go_argv_tail) << "audit-argv.jsonl";
+    EXPECT_FALSE(go_argv_tail.empty());
+
+    const std::string go_requests = normalize_output(ws::test::read_file(go.root + "/state/folders/f1.requests"), go.root);
+    const std::string cpp_requests = normalize_output(ws::test::read_file(cpp.root + "/state/folders/f1.requests"), cpp.root);
+    EXPECT_EQ(cpp_requests, go_requests) << "state/folders/f1.requests";
+    EXPECT_FALSE(go_requests.empty());
+}
+
+} // namespace
