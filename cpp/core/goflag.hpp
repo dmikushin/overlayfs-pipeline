@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,6 +43,8 @@ public:
     bool help() const { return help_; }
     const std::vector<std::string> &args() const { return args_; }
     std::string StringValue(std::string_view name) const;
+    /// Go flag.FlagSet.Visit's membership: NAME appeared in the parsed argv.
+    bool IsSet(std::string_view name) const;
     int64_t Int64Value(std::string_view name, int64_t fallback = 0) const;
     uint64_t UintValue(std::string_view name, uint64_t fallback = 0) const;
     int64_t DurationValue(std::string_view name, int64_t fallback = 0) const;
@@ -57,6 +60,7 @@ private:
     std::vector<Flag> flags_;
     std::map<std::string, std::string> values_;
     std::map<std::string, std::vector<std::string>> list_values_;
+    std::set<std::string> set_names_;
     std::vector<std::string> args_;
     std::string error_;
     bool help_ = false;

@@ -341,7 +341,7 @@ const Flag *FlagSet::find(std::string_view n) const { for (const auto &f : flags
 Flag *FlagSet::find(std::string_view n) { for (auto &f : flags_) if (f.name == n) return &f; return nullptr; }
 
 bool FlagSet::Parse(const std::vector<std::string> &argv) {
-    args_.clear(); error_.clear(); help_ = false;
+    args_.clear(); error_.clear(); help_ = false; set_names_.clear();
     const auto fail = [&](std::string message, std::size_t suffix) {
         error_ = std::move(message);
         args_.assign(argv.begin() + static_cast<ptrdiff_t>(suffix), argv.end());
@@ -355,6 +355,7 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
         if (word.empty() || word[0] == '-' || word[0] == '=') return fail("bad flag syntax: " + arg, i);
         const auto equal = word.find('='); std::string name = word.substr(0, equal); bool supplied = equal != std::string::npos; std::string value = supplied ? word.substr(equal + 1) : "";
         Flag *flag = find(name);
+        if (flag != nullptr) { set_names_.insert(name); }
         if (!flag) { if (name == "h" || name == "help") { help_ = true; return fail("flag: help requested", i + 1); } return fail("flag provided but not defined: -" + name, i + 1); }
         if (flag->type == Type::Bool) {
             if (!supplied) value = "true";
@@ -401,6 +402,7 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
     return true;
 }
 std::string FlagSet::StringValue(std::string_view n) const { auto it=values_.find(std::string(n)); return it==values_.end()?"":it->second; }
+bool FlagSet::IsSet(std::string_view n) const { return set_names_.count(std::string(n)) != 0; }
 int64_t FlagSet::Int64Value(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end()) return fallback; int64_t v; std::string why; return parse_signed(it->second,v,why)?v:fallback; }
 uint64_t FlagSet::UintValue(std::string_view n, uint64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; auto v=parse_uint(it->second,10);return v.ok?v.value:fallback; }
 int64_t FlagSet::DurationValue(std::string_view n, int64_t fallback) const { auto it=values_.find(std::string(n)); if(it==values_.end())return fallback; int64_t v; return parse_duration(it->second,v)?v:fallback; }

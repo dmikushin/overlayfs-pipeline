@@ -3917,6 +3917,9 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
     out.help = set.help();
     out.positional = set.args();
     for (const std::string &name : defined) {
+        if (!set.IsSet(name)) {
+            continue; // Go's FlagSet.Visit reports only the flags the argv named
+        }
         if (std::find(bools.begin(), bools.end(), name) != bools.end()) out.bools[name] = set.BoolValue(name);
         else out.values[name] = set.StringValue(name);
     }
@@ -5206,6 +5209,10 @@ int dispatch_main(int argc, char **argv) {
             return kExitFailure;
         }
     }
+    std::unique_ptr<FolderCancelContext> folder_cancel;
+    if (command == "folder") {
+        folder_cancel = std::make_unique<FolderCancelContext>();
+    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
@@ -5387,6 +5394,7 @@ int dispatch_main(int argc, char **argv) {
                     world.layout = layout;
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.config_path = cfg->path;
+                    world.cancel = folder_cancel.get();
                     {
                         std::error_code self_ec;
                         world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
@@ -5398,7 +5406,7 @@ int dispatch_main(int argc, char **argv) {
                     world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
                     world.info_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
-                        log_info_stderr(message, attrs);
+                        log_info(message, attrs);
                     };
                     world.warn_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
@@ -5451,6 +5459,7 @@ int dispatch_main(int argc, char **argv) {
                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                 world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
                 world.config_path = cfg->path;
+                world.cancel = folder_cancel.get();
                 {
                     std::error_code self_ec;
                     world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
@@ -5598,11 +5607,25 @@ int dispatch_main(int argc, char **argv) {
         // is open. Main logs the returned error after that defer closed it, so
         // Go writes a second stderr record but no second audit record.
         if (command == "folder") {
-            write_fd(STDERR_FILENO, slog_text_line(g_last_error,
-                                                   {{"component", std::string(kProgramName)}, {"op", g_op},
-                                                    {"request", g_request_id}, {"invocation", g_invocation},
-                                                    {"pid", std::to_string(sysx::get_pid())},
-                                                    {"exit", std::to_string(code)}}));
+            if (folder_cancel && folder_cancel->signal() != 0) {
+                // Main's ctx.Err() != nil arm: the error record above already
+                // went to stderr and the audit log while folderCommand's
+                // deferred logger held the sink; this cancelled record reaches
+                // stderr only, after the sink closed.
+                write_fd(STDERR_FILENO, slog_text_line("cancelled",
+                                                       {{"component", std::string(kProgramName)}, {"op", g_op},
+                                                        {"request", g_request_id}, {"invocation", g_invocation},
+                                                        {"pid", std::to_string(sysx::get_pid())},
+                                                        {"after", g_last_error},
+                                                        {"exit", std::to_string(code)}},
+                                                       "INFO"));
+            } else {
+                write_fd(STDERR_FILENO, slog_text_line(g_last_error,
+                                                       {{"component", std::string(kProgramName)}, {"op", g_op},
+                                                        {"request", g_request_id}, {"invocation", g_invocation},
+                                                        {"pid", std::to_string(sysx::get_pid())},
+                                                        {"exit", std::to_string(code)}}));
+            }
         }
     }
     return code;

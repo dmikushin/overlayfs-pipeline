@@ -8,7 +8,7 @@ call folderUnitState, which runs systemd-run (folder.go hostCtl). The
 recover-sock cases bind a listening socket that never answers the readiness
 probe.
 """
-import argparse, fcntl, json, os, pathlib, re, shutil, socket, subprocess, time
+import argparse, fcntl, json, os, pathlib, re, shutil, signal, socket, subprocess, time
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 PID = os.getpid()
@@ -18,9 +18,11 @@ START = int(open(f"/proc/{PID}/stat").read().rsplit(")", 1)[1].split()[19])
 def clean(text, fx, binary=None):
     text = text.replace(str(fx), "<fx>")
     if binary is not None:
+        text = text.replace(str(binary), "<self>")
         text = text.replace(str(binary.parent), "<bin>")
     text = re.sub(r"time=[^ ]+", "time=<t>", text)
     text = re.sub(r"(-folder-job@[^.]+)\.[0-9a-f]{6}\.service", r"\1.<attempt>.service", text)
+    text = re.sub(r"(-folder-ctl@[^.]+)-[0-9a-f]{6}\.service", r"\1-<attempt>.service", text)
     text = re.sub(r'"time":"[^"]+"', '"time":"<t>"', text)
     text = re.sub(r"\b(request|invocation)=[0-9a-f]+", r"\1=<id>", text)
     text = re.sub(r'"(request|invocation)":"[0-9a-f]+"', r'"\1":"<id>"', text)
@@ -85,6 +87,26 @@ def run(binary, fx, cmd, env, hold=None, silent_socket=False):
         held.close()
     audit = (fx / "audit.jsonl").read_text() if (fx / "audit.jsonl").exists() else ""
     return f"exit={r.returncode}\nstdout={clean(r.stdout, fx, binary)!r}\nstderr={clean(r.stderr, fx, binary)!r}\naudit={clean(audit, fx, binary)!r}\ndisk:\n{clean(snapshot(fx), fx, binary)}\n"
+
+
+def run_term(binary, fx, cmd, env, fake):
+    log = fx / "fake.log"
+    started = fx / "job.started"
+    full = os.environ | {"GO111MODULE": "on"} | env
+    full["PATH"] = str(fake) + ":" + full.get("PATH", "")
+    full["FAKE_LOG"] = str(log)
+    full["FAKE_JOB_STARTED"] = str(started)
+    full["FAKE_SLEEP"] = "1"
+    pr = subprocess.Popen([str(binary), "folder", "-config", str(fx / "config.json"), *cmd], cwd=REPO, env=full, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.time() + 60
+    while not started.exists() and pr.poll() is None and time.time() < deadline:
+        time.sleep(0.01)
+    if pr.poll() is None:
+        pr.send_signal(signal.SIGTERM)
+    out, err = pr.communicate(timeout=60)
+    audit = (fx / "audit.jsonl").read_text() if (fx / "audit.jsonl").exists() else ""
+    calls = log.read_text() if log.exists() else ""
+    return f"exit={pr.returncode}\nstdout={clean(out, fx, binary)!r}\nstderr={clean(err, fx, binary)!r}\naudit={clean(audit, fx, binary)!r}\ncalls={clean(calls, fx, binary)!r}\ndisk:\n{clean(snapshot(fx), fx, binary)}\n"
 
 
 live = {"pid": PID, "start": START, "uid": os.geteuid(), "label": "h", "at": "2026-12-16T00:00:00Z", "renewed": time.time_ns()}
@@ -157,6 +179,27 @@ def main() -> int:
         fx.mkdir()
         fixture(fx, **opts)
         lines.append(f"[{name}]\n" + run(binary, fx, cmd, env, hold, silent))
+    # probe7's term-while-waiting: a fake systemd-run keeps the job unit
+    # running until the folder command receives SIGTERM and stops it through
+    # hostCtl's folder-ctl unit. The marker removes any timing dependence.
+    fake = out / "fakebin"
+    fake.mkdir()
+    (fake / "systemd-run").write_text("""#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+*"/usr/bin/systemctl"*)
+  if [ -e "$FAKE_JOB_STARTED" ]; then echo "fake job stopped" >&2; exit 143; fi
+  exit 0 ;;
+*-folder-job@*)
+  touch "$FAKE_JOB_STARTED"; sleep "$FAKE_SLEEP"; echo "fake job stopped" >&2; exit 143 ;;
+esac
+exit 0
+""")
+    os.chmod(fake / "systemd-run", 0o755)
+    fx = out / "term-while-waiting"
+    fx.mkdir()
+    fixture(fx, extra=remove_valid_extra)
+    lines.append("[term-while-waiting]\n" + run_term(binary, fx, ["-op", "recover"], {}, fake))
     recorded = "\n".join(lines)
     args.golden.write_text(recorded)
     if args.expected is not None:

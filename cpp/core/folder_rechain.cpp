@@ -1640,8 +1640,7 @@ std::expected<void, IoError> recover_rechain(RechainWorld &world, std::string_vi
             {"folder", std::string(id)}, {"base", journal->base}};
         if (world.info_log) {
             world.info_log(message, attrs);
-        }
-        if (world.audit) {
+        } else if (world.audit) {
             std::vector<Attr> record_attrs;
             record_attrs.reserve(attrs.size());
             for (const auto &[key, value] : attrs) {
