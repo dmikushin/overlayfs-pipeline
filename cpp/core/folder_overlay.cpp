@@ -600,26 +600,55 @@ std::expected<std::string, IoError> lower_shown(const std::string &upper, const 
         return std::unexpected(IoError(EINVAL, "folder path \"" + std::string(rel) + "\": empty"));
     }
     Fd fd(::open(upper.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    const std::string parent = parts->size() == 1 ? "." : join_slash(std::vector<std::string>(parts->begin(), parts->end() - 1));
-    const std::string whiteout = parent + "/.wh." + parts->back();
-    for (const std::string &layer : std::vector<std::string>{upper}) {
-        auto entry = lstat_nofollow(layer, rel);
-        if (entry) {
-            return is_whiteout_stat(*entry) ? std::string() : layer;
+    if (fd.fd >= 0) {
+        bool complete = true;
+        for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
+            const std::string &name = (*parts)[i];
+            if (whiteout_at(fd.fd, name)) {
+                return std::string();
+            }
+            struct stat st {};
+            if (fstatat_nofollow(fd.fd, name.c_str(), &st) != 0) {
+                if (errno == ENOENT) {
+                    complete = false;
+                    break;
+                }
+                return std::unexpected(io_errno(errno));
+            }
+            if (is_kind(st, S_IFLNK)) {
+                std::vector<std::string> done(parts->begin(), parts->begin() + static_cast<std::ptrdiff_t>(i) + 1);
+                return std::unexpected(refused(join_root(upper, done), "a symlink"));
+            }
+            if (!is_kind(st, S_IFDIR)) {
+                return std::string();
+            }
+            const int nfd = ::openat(fd.fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (nfd < 0) {
+                std::vector<std::string> done(parts->begin(), parts->begin() + static_cast<std::ptrdiff_t>(i) + 1);
+                return std::unexpected(refuse_at(fd.fd, name, upper, done, errno));
+            }
+            fd = Fd(nfd);
+            if (opaque_fd(fd.fd)) {
+                return std::string();
+            }
         }
-        if (entry.error().errno_value != ENOENT) {
-            return std::unexpected(entry.error());
+        if (complete && whiteout_at(fd.fd, parts->back())) {
+            return std::string();
         }
-        auto hidden = lstat_nofollow(layer, whiteout);
-        if (hidden) return std::string();
-        if (hidden.error().errno_value != ENOENT) return std::unexpected(hidden.error());
+    } else if (errno != ENOENT) {
+        return std::unexpected(io_errno(errno));
     }
     for (const std::string &lower : lowers) {
-        auto entry = lstat_nofollow(lower, rel);
-        if (entry) return is_whiteout_stat(*entry) ? std::string() : lower;
-        if (entry.error().errno_value != ENOENT) continue;
-        auto hidden = lstat_nofollow(lower, whiteout);
-        if (hidden) return std::string();
+        auto what = layer_lookup(lower, *parts);
+        if (!what) {
+            return std::unexpected(what.error());
+        }
+        if (*what == "file") {
+            return lower;
+        }
+        if (*what == "hidden" || *what == "stop") {
+            return std::string();
+        }
     }
     return std::string();
 }
