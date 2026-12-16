@@ -172,13 +172,20 @@ void FolderPass::run() {
         one_pass();
         std::unique_lock lock(state_impl_->mu);
         if (state_impl_->stopped) return;
+        // time.NewTicker keeps one delivery while the Go pass is running.  A
+        // pass that overran its fixed-phase deadline consumes that delivery
+        // now, rather than moving the next pass a full period later.
+        if (next_tick <= std::chrono::steady_clock::now()) {
+            do { next_tick += std::chrono::seconds(60); } while (next_tick <= std::chrono::steady_clock::now());
+            continue;
+        }
         state_impl_->wake.wait_until(lock, next_tick, [this] { return state_impl_->stopped || state_impl_->kicked; });
         if (state_impl_->stopped) return;
-        const bool was_kicked = state_impl_->kicked;
-        state_impl_->kicked = false;
-        if (!was_kicked) {
-            do { next_tick += std::chrono::seconds(60); } while (next_tick <= std::chrono::steady_clock::now());
+        if (state_impl_->kicked) {
+            state_impl_->kicked = false;
+            continue;
         }
+        next_tick += std::chrono::seconds(60);
     }
 }
 
