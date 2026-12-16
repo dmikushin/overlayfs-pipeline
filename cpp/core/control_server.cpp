@@ -1611,6 +1611,7 @@ int serve(const ServerOptions &options) {
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
     std::thread starter;
+    std::thread attempt_thread;
     if (serving_config) {
         start_gate.arm(std::string(kProgramName) + " daemon: starting since " +
                        ws::utc_rfc3339(ws::sysx::realtime_clock().sec) + "; retry when it is done");
@@ -1639,8 +1640,8 @@ int serve(const ServerOptions &options) {
                     }
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
-                    std::thread([config, attempt, &plugin_server, &plugin_stop, &plugin_stopped, &plugin_failure_mu,
-                                 &plugin_failure, &start_wait, &daemon_invocation] {
+                    attempt_thread = std::thread([config, attempt, &plugin_server, &plugin_stop, &plugin_stopped, &plugin_failure_mu,
+                                                  &plugin_failure, &start_wait, &daemon_invocation] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1685,7 +1686,7 @@ int serve(const ServerOptions &options) {
                                                                           [&plugin_stop] { return plugin_stop.load(); }, maintenance, log, false);
                                         if (!plugin_stop.load()) {
                                             std::lock_guard lock(plugin_failure_mu);
-                                            plugin_failure = "plugin server stopped: " + (served ? std::string("<nil>") : served.error());
+                                            plugin_failure = served ? std::string("<nil>") : served.error();
                                             plugin_stopped.store(true);
                                             start_wait.notify_all();
                                         }
@@ -1694,7 +1695,10 @@ int serve(const ServerOptions &options) {
                                     if (!ready) {
                                         plugin_stop.store(true);
                                         plugin_server.join();
-                                        if (ready.error().starts_with("plugin unresponsive: Stat timed out after ")) {
+                                        if (plugin_stopped.load()) {
+                                            std::lock_guard lock(plugin_failure_mu);
+                                            failure = "plugin server: daemon: plugin server did not start: " + plugin_failure;
+                                        } else if (ready.error().starts_with("plugin unresponsive: Stat timed out after ")) {
                                             failure = "plugin server: daemon: plugin server " + config.socket +
                                                       " did not answer a Stat within request_timeout_seconds=" +
                                                       std::to_string(config.request_timeout_seconds) +
@@ -1714,13 +1718,16 @@ int serve(const ServerOptions &options) {
                         const char done = 1;
                         const ssize_t wrote = ::write(attempt->done_write, &done, 1);
                         (void)wrote;
-                    }).detach();
+                    });
                     attempt_inflight = true;
                 }
                 std::string failure;
                 pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {starter_stop[0], POLLIN, 0}};
                 const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
                 if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
+                    if (attempt_thread.joinable()) {
+                        attempt_thread.join();
+                    }
                     return;
                 }
                 if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
@@ -1729,6 +1736,9 @@ int serve(const ServerOptions &options) {
                     std::lock_guard lock(attempt->mu);
                     failure = attempt->failure;
                     attempt_inflight = false;
+                    if (attempt_thread.joinable()) {
+                        attempt_thread.join();
+                    }
                     attempt.reset();
                 } else if (waited == 0) {
                     failure = "the start attempt timed out after 30s and still runs (a hung filesystem or probe); the next attempt waits for it";
