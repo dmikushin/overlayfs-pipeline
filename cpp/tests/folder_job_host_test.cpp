@@ -44,8 +44,10 @@ TEST(FolderMountExecArgvEnv, MatchesGoWithRecordingShim) {
     build.insert(build.end(), {"-o", go, "./cmd/workspaced"});
     const int built = run_program("/usr/bin/go", build, build_log);
     ASSERT_EQ(built, 0) << ws::test::read_file(build_log);
+    ::setenv("FOLDERMOUNT_TEST_ENV", "present", 1);
     const int status = run_recorder(std::string(WS_REPO) + "/tests/folderjob/record_mount_exec.py",
                                     {"--go", go, "--cpp", WS_CONTROL, "--output", output}, log);
+    ::unsetenv("FOLDERMOUNT_TEST_ENV");
     ASSERT_EQ(status, 0) << ws::test::read_file(log);
     EXPECT_FALSE(ws::test::read_file(output).empty());
 }
