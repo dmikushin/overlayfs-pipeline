@@ -88,7 +88,7 @@ json::Value entry_json(const TickEntry &entry) {
     return json::Value::object(std::move(fields));
 }
 
-std::expected<void, IoError> recover_restore(LifecycleWorld &world, std::string_view id) {
+std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::string_view id) {
     auto journal = read_folder_restore_journal(world.layout, id);
     if (!journal) {
         return std::unexpected(journal.error());
@@ -98,6 +98,8 @@ std::expected<void, IoError> recover_restore(LifecycleWorld &world, std::string_
         return std::unexpected(record.error());
     }
     if (journal->restored && !record->pending) {
+        folder_info_record(world, "folder restore recovered: finished from its journal",
+                           {{"folder", std::string(id)}});
         std::error_code ec;
         std::filesystem::remove_all(join_path(record->store, "rechain-plan"), ec);
         if (ec) {
@@ -128,9 +130,15 @@ std::expected<void, IoError> recover_restore(LifecycleWorld &world, std::string_
         return remove_folder_restore_journal(world.layout, id);
     }
     const std::string why = journal->why;
+    folder_info_record(world, "folder restore recovered: run again",
+                       {{"folder", std::string(id)}, {"store", why}});
     if (overlay_kind(*record)) {
         (void)overlay_restore_lost(*record, why);
         return {};
+    }
+    auto store = RecoveryStore::open(world);
+    if (!store) {
+        return std::unexpected(store.error());
     }
     RestoreHost host;
     host.start_mount = [&](const FolderRecord &folder) -> std::expected<void, IoError> {
@@ -227,6 +235,10 @@ std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord
 
 } // namespace
 
+std::expected<void, IoError> recover_folder_restore(LifecycleWorld &world, std::string_view id) {
+    return recover_restore_impl(world, id);
+}
+
 std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::string_view id, double hours,
                                                   std::int64_t now_ns) {
     const std::int64_t now = clock_ns(now_ns);
@@ -243,7 +255,7 @@ std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::st
         return std::unexpected(record.error());
     }
     if (file_exists(folder_restore_path(world.layout, id))) {
-        if (auto recovered = recover_restore(world, id); !recovered) {
+        if (auto recovered = recover_folder_restore(world, id); !recovered) {
             return std::unexpected(recovered.error());
         }
         auto again = load_folder(world.layout, id);

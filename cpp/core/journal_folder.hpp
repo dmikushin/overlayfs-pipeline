@@ -130,6 +130,9 @@ struct FolderRecord {
     std::string kind;
     std::string generation;
     std::vector<std::string> lowers;
+    /// Go's nil slice: lowers is JSON null (a journal that omitted it or held
+    /// null), not []. encoding/json writes nil as null and an empty slice as [].
+    bool lowers_null = false;
     std::string view;
     int64_t views = 0;
     std::string mount;

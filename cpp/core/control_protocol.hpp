@@ -21,6 +21,8 @@ inline constexpr int kExitUsage = 2;
 inline constexpr int kExitTempfail = 75;
 inline constexpr int kExitConfig = 78;
 
+std::string folder_paths(const std::vector<std::string> &args);
+
 /// The live service socket. This process must not bind, connect, or unlink it
 /// (tests/protocol/README.md: the recordings are a temporary socket).
 inline constexpr std::string_view kLiveSocket = "/run/overlayfs-pipeline/control.sock";

@@ -65,6 +65,7 @@
 #include "core/overlay_base.hpp"
 #include "core/runtime_state.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/journal_folder.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
 #include "server.hpp"
@@ -1073,8 +1074,27 @@ TEST(DaemonRecovery, RecoveryPassReexecsFolderRecoverThroughControlBinary) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     const Fixture f = make_fixture(dir, true);
+    {
+        // The remove job unit checks fuseBinary before its operation, as
+        // Go's folder-job command does; the corpus config leaves it unset and
+        // this test's binary has no bin/fuse-overlayfs sibling.
+        std::string doc = ws::test::read_file(f.config);
+        const std::size_t close = doc.rfind('}');
+        if (close != std::string::npos) {
+            doc.insert(close, ",\n \"fuse_overlayfs\": \"" + std::string(WS_FUSE_BIN) + "\"\n");
+            std::ofstream(f.config, std::ios::binary | std::ios::trunc) << doc;
+        }
+    }
     mkdirs(f.state() + "/folders");
-    put(f.state() + "/folders/interrupted.create", "incomplete\n");
+    // Go's folderRecover reads an actual create journal, so use the same valid
+    // record shape rather than a parser refusal from a synthetic byte string.
+    ws::FolderRecord interrupted;
+    interrupted.id = "interrupted";
+    interrupted.project = "gone";
+    interrupted.kind = "overlay";
+    interrupted.owner_uid = ::geteuid();
+    interrupted.owner_gid = ::getegid();
+    ASSERT_TRUE(ws::write_folder_create_journal(ws::Layout{f.root, f.state(), f.projects(), f.s("s/control.sock")}, interrupted));
     const std::string sock = f.s("s/control.sock");
     mkdirs(f.s("s"));
     Log log(f.s("server.err"));
@@ -1088,11 +1108,11 @@ TEST(DaemonRecovery, RecoveryPassReexecsFolderRecoverThroughControlBinary) {
         << log.take();
     ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
     const std::string records = log.take();
-    EXPECT_NE(records.find("folder recovery failed; retried next pass"), std::string::npos) << records;
-    // STAGEPASS owns the folder dispatcher. Until it lands the current child
-    // is the main binary's refusal, proving this pass re-executes rather than
-    // resolving journals in-process.
-    EXPECT_NE(records.find("no config: pass -config"), std::string::npos) << records;
+    EXPECT_EQ(records.find("folder recovery failed; retried next pass"), std::string::npos) << records;
+    EXPECT_FALSE(exists(f.state() + "/folders/interrupted.create"));
+    // The Go-recorded recovery pass re-execs `folder -op recover`; its valid
+    // create journal is removed by recoverCreate instead of leaving a retry.
+    EXPECT_EQ(records.find("folder interrupted:"), std::string::npos) << records;
 }
 
 // The start through the socket: wscore_control --config over the fixture

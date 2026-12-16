@@ -12,6 +12,7 @@
 #include "core/folder_repo.hpp"
 
 #include "core/json_go.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -126,19 +127,38 @@ struct Fixture {
     ws::test::TempDir dir;
     ws::Layout layout;
     ws::SnapshotStore store;
+    ws::PluginServer plugin;
     std::string folders;
     std::string generation = "ov.1.dir-1";
 
+    std::string config_path;
+
     explicit Fixture(const std::string &name) : dir() {
-        layout.root = dir(name + "/root");
+        layout.root = dir(name + "/snaps");
         layout.state = dir(name + "/state");
         layout.projects = dir(name + "/projects");
+        layout.control = dir("control.sock");
         folders = dir(name + "/folders");
+        config_path = dir("config.json");
         std::filesystem::create_directories(layout.root);
         std::filesystem::create_directories(layout.state);
         std::filesystem::create_directories(layout.projects);
         std::filesystem::create_directories(folders);
-        auto opened = ws::SnapshotStore::open_meta(dir(name + "/snaps"));
+        {
+            std::ofstream file(config_path);
+            file << "{\"root\":\"" << layout.root << "\",\"state\":\"" << layout.state << "\",\"view\":\""
+                 << dir(name + "/view") << "\",\"projects\":\"" << layout.projects << "\",\"socket\":\""
+                 << dir("plugin.sock") << "\",\"control\":\"" << layout.control << "\",\"log_file\":\""
+                 << dir("audit.jsonl")
+                 << "\",\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,"
+                    "\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,"
+                    "\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,"
+                    "\"readonly_plugin_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\","
+                    "\"project_paths\":[\"/source\"],\"fuse_overlayfs\":\""
+                 << WS_FUSE_BIN << "\"}\n";
+        }
+        EXPECT_TRUE(plugin.start(dir("plugin.sock"))) << "the recovery plugin endpoint";
+        auto opened = ws::SnapshotStore::open_meta(layout.root);
         EXPECT_TRUE(opened) << (opened ? "" : opened.error().text);
         if (opened) {
             store = std::move(*opened);
@@ -176,6 +196,7 @@ struct Fixture {
     }
 
     ~Fixture() {
+        plugin.stop();
         store.close();
         (void)ws::unmount_quiet(folders + "/f1/tree");
         (void)ws::unmount_quiet(folders + "/f1.repo/f1.git");
@@ -187,7 +208,11 @@ struct Fixture {
         out.folders_dir = folders;
         out.fuse_bin = WS_FUSE_BIN;
         out.snaps = &store;
+        out.plugin_socket = dir("plugin.sock");
+        out.plugin_timeout_seconds = 1;
         out.check_linger = true;
+        out.config_path = config_path;
+        out.self_path = WS_CONTROL;
         // Above zero, so an up lock this create does not release shows up as a
         // wait here, not as a silent one-try success (lock_timeout 0 is Go's
         // upLock, not upLockWithin).
@@ -201,6 +226,8 @@ struct Fixture {
         out << "state=" << layout.state << "\n";
         out << "folders=" << folders << "\n";
         out << "fuse=" << WS_FUSE_BIN << "\n";
+        out << "config=" << config_path << "\n";
+        out << "self=" << WS_CONTROL << "\n";
         out << "id=f1\n";
         out << "project=ov\n";
         out << "path=/src/tree\n";
@@ -656,6 +683,157 @@ TEST(Reaper, ShutdownDuringPassOmitsFinishedRecord) {
     reopened->close();
 }
 
+TEST(FolderLifecycle, RecoverOneIdWithoutJournalLocksAndDefers) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/folders");
+    ws::LifecycleWorld world;
+    world.layout = layout;
+    auto locked = ws::recover_folder_journals(world, "leased");
+    ASSERT_TRUE(locked) << locked.error().to_string();
+    EXPECT_TRUE(std::filesystem::exists(layout.state + "/locks/folder-leased"));
+
+    auto held = ws::lock_folder(layout, "leased", std::chrono::milliseconds{0});
+    ASSERT_TRUE(held) << held.error().to_string();
+    std::string message;
+    std::vector<std::pair<std::string, std::string>> fields;
+    world.info_log = [&](std::string_view text,
+                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+        message = std::string(text);
+        fields = attrs;
+    };
+    auto deferred = ws::recover_folder_journals(world, "leased");
+    ASSERT_TRUE(deferred) << deferred.error().to_string();
+    EXPECT_EQ(message, "folder recovery deferred: the folder is busy");
+    ASSERT_EQ(fields.size(), 2u);
+    EXPECT_EQ(fields[0].first, "folder");
+    EXPECT_EQ(fields[0].second, "leased");
+    EXPECT_EQ(fields[1].first, "error");
+    EXPECT_NE(fields[1].second.find("not acquired within 0s"), std::string::npos) << fields[1].second;
+}
+
+TEST(FolderLifecycle, RecoveryDialsThePluginSocketEvenWhenEmpty) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/folders");
+    ws::FolderRecord record;
+    record.id = "x";
+    record.kind = "overlay";
+    record.store = dir("store");
+    std::filesystem::create_directories(record.store + "/upper");
+    std::ofstream(record.store + "/upper/keep") << "keep\n";
+    ASSERT_TRUE(ws::write_folder_create_journal(layout, record));
+    ws::LifecycleWorld world;
+    world.layout = layout;
+    auto recovered = ws::recover_folder_journals(world, "x");
+    ASSERT_FALSE(recovered);
+    EXPECT_NE(recovered.error().to_string().find("plugin socket  is missing or not a socket"), std::string::npos)
+        << recovered.error().to_string();
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_create_path(layout, "x")));
+    EXPECT_TRUE(std::filesystem::exists(record.store + "/upper/keep"));
+}
+
+TEST(FolderLifecycle, RecoverRemoveDialsAfterTheFolderJobAndShadowRemoval) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    layout.projects = dir("projects");
+    layout.control = dir("control.sock");
+    std::filesystem::create_directories(layout.state + "/folders");
+    std::filesystem::create_directories(layout.projects);
+    const std::string config = dir("config.json");
+    {
+        std::ofstream file(config);
+        file << "{\"root\":\"" << dir("snaps") << "\",\"state\":\"" << layout.state << "\",\"view\":\""
+             << dir("view") << "\",\"projects\":\"" << layout.projects << "\",\"socket\":\"" << dir("plugin.sock")
+             << "\",\"control\":\"" << layout.control << "\",\"log_file\":\"" << dir("audit.jsonl")
+             << "\",\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"maintenance_every\":1,"
+                "\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,\"sweep_timeout_seconds\":1,"
+                "\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,\"cleanup_timeout_seconds\":1,"
+                "\"readonly_plugin_timeout_seconds\":1,\"max_clients\":1,\"user_quota\":\"off\","
+                "\"project_paths\":[\"/source\"],\"fuse_overlayfs\":\""
+             << WS_FUSE_BIN << "\"}\n";
+    }
+    ws::FolderRecord record;
+    record.id = "x";
+    record.project = "p";
+    record.kind = "git";
+    record.store = dir("store");
+    std::filesystem::create_directories(record.store + "/upper");
+    std::ofstream(record.store + "/upper/keep") << "keep\n";
+    ws::FolderGit git;
+    git.repo = dir("p/folders/x.git");
+    record.git = git;
+    std::filesystem::create_directories(ws::shadow_repo(record));
+    std::ofstream(ws::shadow_repo(record) + "/HEAD") << "ref: refs/heads/main\n";
+    std::filesystem::create_directories(ws::git_view_path(record));
+    const std::string request_view =
+        std::filesystem::path(ws::git_view_path(record)).parent_path().string() + "/x.request-dead.git";
+    std::filesystem::create_directories(request_view);
+    ASSERT_TRUE(ws::save_folder(layout, record));
+    ASSERT_TRUE(ws::write_folder_remove_journal(layout, record));
+    ws::LifecycleWorld world;
+    world.layout = layout;
+    world.config_path = config;
+    world.self_path = WS_CONTROL;
+    auto recovered = ws::recover_folder_journals(world, "x");
+    ASSERT_FALSE(recovered);
+    EXPECT_NE(recovered.error().to_string().find("plugin socket  is missing or not a socket"), std::string::npos)
+        << recovered.error().to_string();
+    // The modified record carries the pending remove the job unit ran, and the
+    // job lock the parent probed before the unit.
+    EXPECT_NE(ws::test::read_file(ws::folder_record_file(layout, "x")).find("\"pending\": {\n  \"op\": \"remove\""),
+              std::string::npos);
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_job_lock_path(layout, "x")));
+    EXPECT_FALSE(std::filesystem::exists(record.store));
+    EXPECT_FALSE(std::filesystem::exists(ws::shadow_repo(record)));
+    EXPECT_FALSE(std::filesystem::exists(ws::git_view_path(record)));
+    EXPECT_FALSE(std::filesystem::exists(request_view));
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_record_file(layout, "x")));
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_remove_path(layout, "x")));
+}
+
+// folder_shadow.go removeFolder: a view sn.Remove refuses (here it has a
+// child, snapshot: failed precondition) is a logger.Warn "folder view not
+// removed" with folder, view and error; the record and journal still go.
+TEST(FolderLifecycle, RecoverRemoveViewFailureWarnsAndContinues) {
+    Fixture fixture("warnview");
+    ASSERT_TRUE(fixture.store.prepare("vfilter", ""));
+    ASSERT_TRUE(fixture.store.commit("folder-f1-1", "vfilter"));
+    ASSERT_TRUE(fixture.store.prepare("childtmp", "folder-f1-1"));
+    ASSERT_TRUE(fixture.store.commit("child-1", "childtmp"));
+    ws::FolderRecord record;
+    record.id = "f1";
+    record.project = "ov";
+    record.kind = "overlay";
+    record.view = "folder-f1-1";
+    std::filesystem::create_directories(ws::folder_state_dir(fixture.layout));
+    ASSERT_TRUE(ws::save_folder(fixture.layout, record));
+    ASSERT_TRUE(ws::write_folder_remove_journal(fixture.layout, record));
+    auto world = fixture.world();
+    std::string warned;
+    std::vector<std::pair<std::string, std::string>> attrs;
+    world.warn_log = [&](std::string_view message,
+                         const std::vector<std::pair<std::string, std::string>> &fields) {
+        warned = std::string(message);
+        attrs = fields;
+    };
+    auto recovered = ws::recover_folder_journals(world, "f1");
+    ASSERT_TRUE(recovered) << recovered.error().to_string();
+    EXPECT_EQ(warned, "folder view not removed");
+    ASSERT_EQ(attrs.size(), 3u);
+    EXPECT_EQ(attrs[0], (std::pair<std::string, std::string>{"folder", "f1"}));
+    EXPECT_EQ(attrs[1], (std::pair<std::string, std::string>{"view", "folder-f1-1"}));
+    EXPECT_EQ(attrs[2].first, "error");
+    EXPECT_NE(attrs[2].second.find("has child \"child-1\""), std::string::npos) << attrs[2].second;
+    EXPECT_NE(attrs[2].second.find("snapshot: failed precondition"), std::string::npos) << attrs[2].second;
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(fixture.layout, "f1")));
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+    EXPECT_TRUE(fixture.store.stat("folder-f1-1").has_value());
+}
+
 TEST(FolderLifecycle, KillPointsConverge) {
     const auto create_points = family_points("folder-create");
     const auto remove_points = family_points("folder-remove");
@@ -680,8 +858,18 @@ TEST(FolderLifecycle, KillPointsConverge) {
         const int status = exec_child("create", fixture.dir.path(), point);
         EXPECT_EQ(status, -SIGKILL) << point;
         auto world = fixture.world();
+        std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
+        world.info_log = [&](std::string_view message,
+                             const std::vector<std::pair<std::string, std::string>> &attrs) {
+            logs.emplace_back(std::string(message), attrs);
+        };
         auto recovered = ws::recover_folder_journals(world, "f1");
         EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
+        ASSERT_FALSE(logs.empty()) << point;
+        EXPECT_EQ(logs.back().first, "folder create recovered: undone") << point;
+        EXPECT_EQ(logs.back().second,
+                  (std::vector<std::pair<std::string, std::string>>{{"folder", "f1"}}))
+            << point;
         EXPECT_FALSE(std::filesystem::exists(ws::folder_create_path(fixture.layout, "f1")));
         EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
         EXPECT_FALSE(std::filesystem::exists(fixture.layout.root + "/folders/f1"));
@@ -698,9 +886,25 @@ TEST(FolderLifecycle, KillPointsConverge) {
         (void)ws::stop_folder_daemon(created->record);
         fixture.write_world("kind=overlay\n");
         const int status = exec_child("remove", fixture.dir.path(), point);
-        EXPECT_EQ(status, -SIGKILL) << point;
+        if (point == "folder-remove-job-store") {
+            // Go runs this point in the folder-job unit; the request fails and
+            // the next recovery pass finishes the removal.
+            EXPECT_EQ(status, 1) << point;
+        } else {
+            EXPECT_EQ(status, -SIGKILL) << point;
+        }
+        std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
+        world.info_log = [&](std::string_view message,
+                             const std::vector<std::pair<std::string, std::string>> &attrs) {
+            logs.emplace_back(std::string(message), attrs);
+        };
         auto recovered = ws::recover_folder_journals(world, "f1");
         EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
+        ASSERT_FALSE(logs.empty()) << point;
+        EXPECT_EQ(logs.back().first, "folder removal recovered: finished from its journal") << point;
+        EXPECT_EQ(logs.back().second,
+                  (std::vector<std::pair<std::string, std::string>>{{"folder", "f1"}}))
+            << point;
         EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(fixture.layout, "f1")));
         EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
         EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));

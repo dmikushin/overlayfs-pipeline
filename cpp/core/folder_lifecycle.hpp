@@ -26,9 +26,11 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/audit.hpp"
@@ -115,12 +117,22 @@ struct FolderCreateSpec {
 /// and reap; the upper stays.
 using ShadowTake = std::function<std::expected<void, IoError>(FolderRecord &)>;
 
+class FolderCancelContext;
+
 struct LifecycleWorld {
     Layout layout;
     std::string folders_dir;
     std::string fuse_bin;
     SnapshotStore *snaps = nullptr;
     std::chrono::milliseconds lock_timeout{0};
+    /// Go's cfg.path and engineBin(): the config the folder-job unit loads and
+    /// the binary systemd-run starts with `folder-job`. Empty self_path reads
+    /// /proc/self/exe, Go's os.Executable.
+    std::string config_path;
+    std::string self_path;
+    /// Go's cfg.folderJobWait: a request waits lockTimeout for a running job's
+    /// lock; a round (recover, tick) passes 0 and defers.
+    std::chrono::milliseconds folder_job_wait{0};
     /// config project_paths: where a project file's path may be for
     /// load_project (project.go pathProblems). Empty accepts any path.
     std::vector<std::string> project_paths;
@@ -135,6 +147,81 @@ struct LifecycleWorld {
     /// The folder pass's audit sink (folderTickAfter, folderReap). Null writes
     /// nothing: the daemon passes its session, a test a recorder.
     AuditRecordSink *audit = nullptr;
+    /// The plugin endpoint recovery dials per journal, as Go's recoverCreate,
+    /// recoverRemove and folderRestoreLost call dial(cfg) themselves.
+    std::string plugin_socket;
+    int64_t plugin_timeout_seconds = 0;
+    /// Recovery's INFO records (a busy folder's deferral): the command writes
+    /// them to stderr and the audit session with its slog identity (Go's
+    /// logger); when unset, the audit sink receives them alone.
+    std::function<void(std::string_view message,
+                       const std::vector<std::pair<std::string, std::string>> &attrs)>
+        info_log;
+    /// A folder command's WARN record, like info_log with level WARN (Go's
+    /// logger.Warn): its stderr line and its audit record; when unset, the
+    /// audit sink receives it alone.
+    std::function<void(std::string_view message,
+                       const std::vector<std::pair<std::string, std::string>> &attrs)>
+        warn_log;
+    /// folderRecover's rechain arm needs the folder-job world (project object
+    /// store, views root and mount host), which the command supplies.
+    std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
+    /// The folder command's Go context (Main's signal.NotifyContext): SIGTERM
+    /// or SIGINT while a folder job waits cancels it. Null: never cancelled.
+    FolderCancelContext *cancel = nullptr;
+};
+
+/// Go's Main signal.NotifyContext for a folder command: SIGTERM and SIGINT
+/// cancel the command's context with signalError's cause ("terminated signal
+/// received") instead of the default termination. The process's signal
+/// dispositions are restored when the guard goes.
+class FolderCancelContext {
+  public:
+    FolderCancelContext();
+    ~FolderCancelContext();
+    FolderCancelContext(const FolderCancelContext &) = delete;
+    FolderCancelContext &operator=(const FolderCancelContext &) = delete;
+
+    /// The signal that cancelled the context; 0 while not cancelled.
+    int signal() const;
+    /// context.Cause(ctx): signalError's text; empty while not cancelled.
+    std::string cause() const;
+    /// Readable once cancelled: a poll that waits on it wakes at a signal.
+    int fd() const;
+    void drain() const;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/// Go's logger.Info record of a folder command: stderr through info_log and
+/// the audit sink when the world has them.
+void folder_info_record(LifecycleWorld &world, std::string_view message,
+                        const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// Go's logger.Warn record of a folder command: stderr through warn_log and
+/// the audit sink when the world has them.
+void folder_warn_record(LifecycleWorld &world, std::string_view message,
+                        const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// A snapshot store recovery dialed for one journal (Go's dial(cfg)). The
+/// world's snaps points at the dialed store until the guard goes; an empty
+/// plugin_socket is dialed and refused as Go refuses it ("plugin socket  is
+/// missing or not a socket").
+class RecoveryStore {
+public:
+    static std::expected<std::unique_ptr<RecoveryStore>, IoError> open(LifecycleWorld &world);
+    ~RecoveryStore();
+    RecoveryStore(const RecoveryStore &) = delete;
+    RecoveryStore &operator=(const RecoveryStore &) = delete;
+
+private:
+    explicit RecoveryStore(LifecycleWorld &world) : world_(&world), previous_(world.snaps) {}
+
+    LifecycleWorld *world_;
+    SnapshotStore *previous_;
+    std::unique_ptr<SnapshotStore> owned_;
 };
 
 struct FolderCreateResult {

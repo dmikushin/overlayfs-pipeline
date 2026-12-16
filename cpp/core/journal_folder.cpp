@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/control_config.hpp"
 #include "core/json_go.hpp"
 
 namespace ws {
@@ -254,7 +255,11 @@ json::Value record_json(const FolderRecord &r) {
     put_int(f, "owner_gid", r.owner_gid, false);
     put_string(f, "kind", r.kind, true);
     put_string(f, "generation", r.generation, false);
-    put_strings(f, "lowers", r.lowers, false);
+    if (r.lowers_null) {
+        f.emplace_back("lowers", json::Value::null());
+    } else {
+        put_strings(f, "lowers", r.lowers, false);
+    }
     put_string(f, "view", r.view, false);
     put_int(f, "views", r.views, false);
     put_string(f, "mount", r.mount, false);
@@ -512,6 +517,8 @@ std::expected<FolderRecord, IoError> record_from(const json::Value &obj, std::st
     auto owner_gid = take_int(obj, "owner_gid", path);
     auto kind = take_string(obj, "kind", path);
     auto generation = take_string(obj, "generation", path);
+    const json::Value *lowers_field = field(obj, "lowers");
+    const bool lowers_null = lowers_field == nullptr || lowers_field->is_null();
     auto lowers = take_strings(obj, "lowers", path);
     auto view = take_string(obj, "view", path);
     auto views = take_int(obj, "views", path);
@@ -554,6 +561,7 @@ std::expected<FolderRecord, IoError> record_from(const json::Value &obj, std::st
     r.kind = std::move(*kind);
     r.generation = std::move(*generation);
     r.lowers = std::move(*lowers);
+    r.lowers_null = lowers_null;
     r.view = std::move(*view);
     r.views = *views;
     r.mount = std::move(*mount);
@@ -649,18 +657,71 @@ std::expected<FolderRechainJournal, IoError> read_folder_rechain_journal(const L
     if (!bytes) {
         return std::unexpected(bytes.error());
     }
-    auto obj = parse_object(*bytes, path);
-    if (!obj) {
-        return std::unexpected(obj.error());
+    // json.Unmarshal into folderJournal (folder.go loadJournal): the decoder's
+    // own sentences, as the remove and restore journals report them.
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(*bytes, "engine.folderJournal", members, decode_error)) {
+        return std::unexpected(IoError{EINVAL, decode_error});
+    }
+    auto parsed = json::parse(*bytes);
+    if (!parsed) {
+        return std::unexpected(IoError{EINVAL, parsed.error()});
+    }
+    if (parsed->is_null()) {
+        return FolderRechainJournal{};
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(IoError{EINVAL,
+                                       "json: cannot unmarshal value into Go value of type engine.folderJournal"});
+    }
+    const auto type_refusal = [](const std::string &kind, const std::string &text, const char *field,
+                                 const char *go_type) -> std::expected<void, IoError> {
+        const std::string what = kind == "number" && text.empty() ? kind : (kind == "number" ? "number " + text : kind);
+        return std::unexpected(
+            IoError{EINVAL, go_json_field_type_error(what, "folderJournal", field, go_type)});
+    };
+    // encoding/json walks the object in input order and stops at the first
+    // field it cannot take.
+    for (const auto &[key, member] : members) {
+        const bool is_string_field = key == "base" || key == "old_base" || key == "generation" || key == "view" ||
+                                     key == "old_view" || key == "started";
+        if (is_string_field) {
+            if (member.kind != "string" && member.kind != "null") {
+                auto refused = type_refusal(member.kind, member.text, key.c_str(), "string");
+                if (!refused) {
+                    return std::unexpected(refused.error());
+                }
+            }
+            continue;
+        }
+        if (key != "lowers" || member.kind == "null") {
+            continue;
+        }
+        if (member.kind != "array") {
+            auto refused = type_refusal(member.kind, member.text, key.c_str(), "[]string");
+            if (!refused) {
+                return std::unexpected(refused.error());
+            }
+            continue;
+        }
+        for (const JsonMember &item : member.items) {
+            if (item.kind != "string" && item.kind != "null") {
+                auto refused = type_refusal(item.kind, item.text, key.c_str(), "string");
+                if (!refused) {
+                    return std::unexpected(refused.error());
+                }
+            }
+        }
     }
     FolderRechainJournal j;
-    auto base = take_string(*obj, "base", path);
-    auto old_base = take_string(*obj, "old_base", path);
-    auto generation = take_string(*obj, "generation", path);
-    auto view = take_string(*obj, "view", path);
-    auto old_view = take_string(*obj, "old_view", path);
-    auto lowers = take_strings(*obj, "lowers", path);
-    auto started = take_string(*obj, "started", path);
+    auto base = take_string(*parsed, "base", path);
+    auto old_base = take_string(*parsed, "old_base", path);
+    auto generation = take_string(*parsed, "generation", path);
+    auto view = take_string(*parsed, "view", path);
+    auto old_view = take_string(*parsed, "old_view", path);
+    auto lowers = take_strings(*parsed, "lowers", path);
+    auto started = take_string(*parsed, "started", path);
     if (!base || !old_base || !generation || !view || !old_view || !lowers || !started) {
         return bad(path, "rechain journal");
     }
@@ -691,20 +752,59 @@ std::expected<void, IoError> write_folder_restore_journal(const Layout &layout, 
 std::expected<FolderRestoreJournal, IoError> read_folder_restore_journal(const Layout &layout,
                                                                          std::string_view id) {
     const std::string path = folder_restore_path(layout, id);
+    const std::string prefix = "folder " + std::string(id) + ": the restore journal " + path + " does not parse: ";
     auto bytes = read_exact(path);
     if (!bytes) {
         return std::unexpected(bytes.error());
     }
-    auto obj = parse_object(*bytes, path);
-    if (!obj) {
-        return std::unexpected(obj.error());
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(*bytes, "engine.restoreJournal", members, decode_error)) {
+        return std::unexpected(IoError{EINVAL, prefix + decode_error});
+    }
+    auto parsed = json::parse(*bytes);
+    if (!parsed) {
+        return std::unexpected(IoError{EINVAL, prefix + parsed.error()});
+    }
+    if (parsed->is_null()) {
+        return FolderRestoreJournal{};
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(IoError{EINVAL, prefix + "json: cannot unmarshal null into Go value of type engine.restoreJournal"});
+    }
+    const auto kind_name = [](const json::Value &v) -> std::string {
+        switch (v.kind()) {
+        case json::Value::Kind::Null:
+            return "null";
+        case json::Value::Kind::Bool:
+            return "bool";
+        case json::Value::Kind::Int:
+            return "number";
+        case json::Value::Kind::String:
+            return "string";
+        case json::Value::Kind::Array:
+            return "array";
+        case json::Value::Kind::Object:
+            return "object";
+        }
+        return "value";
+    };
+    if (const json::Value *why = parsed->field("why");
+        why != nullptr && !why->is_null() && why->kind() != json::Value::Kind::String) {
+        return std::unexpected(IoError{EINVAL, prefix + "json: cannot unmarshal " + kind_name(*why) +
+                                                  " into Go struct field restoreJournal.why of type string"});
+    }
+    if (const json::Value *restored = parsed->field("restored");
+        restored != nullptr && !restored->is_null() && !restored->is_object()) {
+        return std::unexpected(IoError{EINVAL, prefix + "json: cannot unmarshal " + kind_name(*restored) +
+                                                  " into Go struct field restoreJournal.restored of type engine.folderRestored"});
     }
     FolderRestoreJournal j;
-    auto why = take_string(*obj, "why", path);
+    auto why = take_string(*parsed, "why", path);
     if (!why) {
         return bad(path, "restore journal");
     }
-    auto restored = optional_object<FolderRestored>(*obj, "restored", path, restored_from);
+    auto restored = optional_object<FolderRestored>(*parsed, "restored", path, restored_from);
     if (!restored) {
         return std::unexpected(restored.error());
     }

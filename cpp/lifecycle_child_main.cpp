@@ -40,6 +40,12 @@ ws::LifecycleWorld world_from(const std::map<std::string, std::string> &fields, 
     world.fuse_bin = fields.at("fuse");
     world.snaps = &snaps;
     world.check_linger = fields.count("linger") == 0 || fields.at("linger") != "0";
+    if (fields.count("config") != 0) {
+        world.config_path = fields.at("config");
+    }
+    if (fields.count("self") != 0) {
+        world.self_path = fields.at("self");
+    }
     return world;
 }
 

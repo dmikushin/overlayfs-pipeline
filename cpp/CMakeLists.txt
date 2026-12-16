@@ -397,6 +397,23 @@ target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELE
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+add_test(NAME FolderOps.Golden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_folderops_go.py"
+        --binary "$<TARGET_FILE:wscore_control>"
+        --out "${WS_TEST_TMPDIR}/folderops"
+        --golden "${WS_TEST_TMPDIR}/folderops.golden"
+        --expected "${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol/folderops.golden")
+set_tests_properties(FolderOps.Golden PROPERTIES
+    ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+add_test(NAME FolderOps.ProbeGolden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_folderops_probe_go.py"
+        --binary "$<TARGET_FILE:wscore_control>"
+        --out "${WS_TEST_TMPDIR}/folderops-probe"
+        --golden "${WS_TEST_TMPDIR}/folderops-probe.golden"
+        --fuse "${WS_FUSE_BIN}"
+        --expected "${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol/folderops-probe.golden")
+set_tests_properties(FolderOps.ProbeGolden PROPERTIES
+    ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 add_test(NAME StateFormat.GoCppMatrix
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/statefmt_matrix.py"
         --control "$<TARGET_FILE:wscore_control>" --repo "${CMAKE_CURRENT_SOURCE_DIR}/.."
