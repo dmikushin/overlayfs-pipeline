@@ -3342,8 +3342,11 @@ int command_usage_error(std::string_view command, std::string_view message) {
 std::optional<std::pair<std::uint64_t, uid_t>> folder_proc_identity(pid_t pid) {
     // folderHostProcs gives a request child the host namespace's observed
     // identity. A direct operator invocation has no table and reads /proc.
-    const std::string host_procs = sysx::get_env("BUILD_SNAPSHOTTER_HOST_PROCS");
-    if (!host_procs.empty()) {
+    // os.LookupEnv: an explicitly empty table means no pid exists; only an
+    // absent variable permits the request namespace's /proc fallback.
+    const char *host_procs_env = ::getenv("BUILD_SNAPSHOTTER_HOST_PROCS");
+    const std::string host_procs = host_procs_env == nullptr ? "" : host_procs_env;
+    if (host_procs_env != nullptr) {
         std::size_t begin = 0;
         while (begin <= host_procs.size()) {
             const std::size_t end = host_procs.find(',', begin);
@@ -3410,16 +3413,24 @@ std::string folder_lease_holder(const FolderLease &lease) {
            "\", leased " + lease.at + ")";
 }
 
-std::string folder_now_rfc3339() {
-    const auto now = std::chrono::system_clock::now();
-    const auto seconds = std::chrono::floor<std::chrono::seconds>(now);
-    std::time_t value = std::chrono::system_clock::to_time_t(seconds);
+std::string folder_rfc3339(std::chrono::system_clock::time_point value, bool nanos) {
+    const auto seconds = std::chrono::floor<std::chrono::seconds>(value);
+    std::time_t epoch = std::chrono::system_clock::to_time_t(seconds);
     std::tm utc {};
-    gmtime_r(&value, &utc);
+    gmtime_r(&epoch, &utc);
     char text[32];
     std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%S", &utc);
-    return std::string(text) + "Z";
+    if (!nanos) return std::string(text) + "Z";
+    auto fraction = std::chrono::duration_cast<std::chrono::nanoseconds>(value - seconds).count();
+    if (fraction == 0) return std::string(text) + "Z";
+    char decimal[16];
+    std::snprintf(decimal, sizeof(decimal), ".%09lld", static_cast<long long>(fraction));
+    std::string suffix(decimal);
+    while (suffix.back() == '0') suffix.pop_back();
+    return std::string(text) + suffix + "Z";
 }
+
+std::string folder_now_rfc3339() { return folder_rfc3339(std::chrono::system_clock::now(), false); }
 
 /// parse_flags implements flag.RequestFlagSet.Parse with ContinueOnError for the
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
@@ -4377,7 +4388,9 @@ int dispatch_main(int argc, char **argv) {
                                 const int64_t renewed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
                                 LifecycleWorld lease_world;
                                 lease_world.layout = layout;
-                                lease_world.lease_idle_seconds = 300;
+                                if (auto project = ws::load_project(project_config_of(*cfg), record->project); project && project->file.folder.lease_idle_seconds) {
+                                    lease_world.lease_idle_seconds = *project->file.folder.lease_idle_seconds;
+                                }
                                 const std::string live = record->lease ? live_lease_holder(lease_world, *record) : "";
                                 if (!live.empty() && (record->lease->pid != holder || record->lease->start != static_cast<int64_t>(identity->first))) {
                                     code = command_usage_error("folder", "folder lease " + id->second + " refused: it is leased by " + folder_lease_holder(*record->lease));
@@ -4390,7 +4403,7 @@ int dispatch_main(int argc, char **argv) {
                                         if (record->lease) {
                                             log_info("folder lease: previous lease is free", {{"folder", id->second},
                                                                                                {"holder_pid", std::to_string(record->lease->pid)},
-                                                                                               {"reason", "previous holder is no longer live"}});
+                                                                                               {"reason", "holder pid " + std::to_string(record->lease->pid) + " no longer exists"}});
                                         }
                                         record->lease = FolderLease{holder, static_cast<int64_t>(identity->first), static_cast<int64_t>(identity->second), folder.values.contains("label") ? folder.values.at("label") : "", folder_now_rfc3339(), renewed};
                                         log_info("folder leased", {{"folder", id->second}, {"holder_pid", std::to_string(holder)},
@@ -4403,11 +4416,11 @@ int dispatch_main(int argc, char **argv) {
                                         if (folder.bools.contains("json") && folder.bools.at("json")) {
                                             std::vector<std::pair<std::string, json::Value>> lease_fields;
                                             lease_fields.emplace_back("at", json::Value::string(record->lease->at));
-                                            lease_fields.emplace_back("idle_seconds", json::Value::integer(300));
+                                            lease_fields.emplace_back("idle_seconds", json::Value::number(json_float_text(lease_world.lease_idle_seconds)));
                                             lease_fields.emplace_back("label", json::Value::string(record->lease->label));
                                             lease_fields.emplace_back("live", json::Value::boolean(true));
                                             lease_fields.emplace_back("pid", json::Value::integer(record->lease->pid));
-                                            lease_fields.emplace_back("renewed", json::Value::string(std::to_string(record->lease->renewed)));
+                                            lease_fields.emplace_back("renewed", json::Value::string(folder_rfc3339(std::chrono::system_clock::time_point{std::chrono::nanoseconds{record->lease->renewed}}, true)));
                                             lease_fields.emplace_back("start", json::Value::integer(record->lease->start));
                                             lease_fields.emplace_back("uid", json::Value::integer(record->lease->uid));
                                             std::vector<std::pair<std::string, json::Value>> fields;
@@ -4465,24 +4478,29 @@ int dispatch_main(int argc, char **argv) {
                 } else if (op->second != "recover") {
                     code = fail_with("folder " + op->second + " not implemented");
                 } else {
-                    // recoverOne dials before it can remove its view. Keep the
-                    // same prerequisite here: a journal must survive a failed
-                    // plugin dial for the next recovery pass.
-                    auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
-                    if (!plugin) {
-                        code = fail_with(plugin.error());
-                        return code;
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    const std::string journal_dir = folder_state_dir(layout);
+                    bool has_journal = false;
+                    std::error_code journal_ec;
+                    for (const auto &entry : std::filesystem::directory_iterator(journal_dir, journal_ec)) {
+                        const std::string name = entry.path().filename().string();
+                        if (name.ends_with(".create") || name.ends_with(".remove")) { has_journal = true; break; }
                     }
-                    auto snapshots = SnapshotStore::open_shared(cfg->root);
-                    if (!snapshots) {
-                        code = fail_with(snapshots.error().text);
-                        return code;
+                    std::optional<SnapshotStore> snapshots;
+                    if (has_journal) {
+                        // recoverOne dials before it can remove its view. Keep
+                        // the journal when that prerequisite cannot be met.
+                        auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
+                        if (!plugin) { code = fail_with(plugin.error()); return code; }
+                        auto opened = SnapshotStore::open_shared(cfg->root);
+                        if (!opened) { code = fail_with(opened.error().text); return code; }
+                        snapshots = std::move(*opened);
                     }
                     LifecycleWorld world;
-                    world.layout = Layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    world.layout = layout;
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.project_paths = cfg->project_paths;
-                    world.snaps = &*snapshots;
+                    world.snaps = snapshots ? &*snapshots : nullptr;
                     auto recovered = recover_folder_journals(world, id->second);
                     if (!recovered) {
                         code = fail_with(recovered.error().to_string());
@@ -4527,11 +4545,11 @@ int dispatch_main(int argc, char **argv) {
                                 code = command_usage_error("folder", "folder unlease " + id->second + " refused: it is leased by " + live + ", not by pid " + std::to_string(holder));
                             } else {
                                 const int64_t leased_pid = record->lease->pid;
+                                log_info("folder unleased", {{"folder", id->second}, {"holder_pid", std::to_string(leased_pid)}, {"by_pid", std::to_string(holder)}});
                                 record->lease.reset();
                                 auto saved = save_folder(layout, *record);
                                 if (!saved) code = fail_with("folder: " + saved.error().text);
                                 else {
-                                    log_info("folder unleased", {{"folder", id->second}, {"holder_pid", std::to_string(leased_pid)}, {"by_pid", std::to_string(holder)}});
                                     write_fd(STDOUT_FILENO, "unleased " + id->second + "\n");
                                     code = 0;
                                 }
