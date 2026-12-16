@@ -184,8 +184,13 @@ def run_daemon(program, kind, root, case):
             disk[leaf] = read_file(path)
         elif os.path.exists(path):
             disk[leaf] = "<nonregular>"
-    stderr = read_file(log)
-    audit = audit_lines(read_file(root + "/audit.jsonl"))
+    # The stop records follow this test's SIGTERM, not the format step; the
+    # Go daemon itself wrote "daemon stopping" in one hung-case run and not in
+    # the next (2026-12-16, cause not established), so they are not compared.
+    def stop_line(text):
+        return "\"daemon stopping\"" in text or "\"daemon stopped\"" in text or "msg=\"daemon stopped\"" in text
+    stderr = "".join(line for line in read_file(log).splitlines(True) if not stop_line(line))
+    audit = [line for line in audit_lines(read_file(root + "/audit.jsonl")) if line.get("msg") not in ("daemon stopping", "daemon stopped")]
     argv = audit_lines(read_file(root + "/audit-argv.jsonl"))
     if case in ("absent", "current"):
         # A served daemon's start (recovery, plugin probe, request children)
@@ -242,6 +247,11 @@ def main():
             with open(args.golden) as f:
                 expected = json.load(f)
             if go_result != expected:
+                for case in CASES:
+                    if go_result.get(case) != expected.get(case):
+                        raise RuntimeError("Go matrix differs from committed golden in " + case +
+                                           "\nGOLDEN=" + json.dumps(expected.get(case), indent=2, sort_keys=True) +
+                                           "\nGO=" + json.dumps(go_result.get(case), indent=2, sort_keys=True))
                 raise RuntimeError("Go matrix differs from committed golden")
         cpp_result = run_all(go, args.control, work, "cpp")
         if cpp_result != go_result:
