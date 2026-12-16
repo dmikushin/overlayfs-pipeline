@@ -4343,18 +4343,22 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "lease" && !folder_pid(folder).has_value()) {
                 code = command_usage_error("folder", "folder lease " + (id == folder.values.end() ? "" : id->second) + " needs -pid");
             } else if (op->second == "create") {
-                const auto project = folder.values.find("project");
-                if (project == folder.values.end() || project->second.empty() || id == folder.values.end() || id->second.empty()) {
-                    code = command_usage_error("folder", "folder -op create needs -project and -id");
-                } else {
+                const std::string project = folder.values.contains("project") ? folder.values.at("project") : "";
+                {
                     // folderCreate loads the project before it chooses or validates
                     // the folder id, so a broken project wins over a bad id.
-                    auto loaded = ws::load_project(project_config_of(*cfg), project->second);
-                    if (!loaded) {
+                    auto loaded = ws::load_project(project_config_of(*cfg), project);
+                    if (!loaded && !ws::project_name_ok(project)) {
+                        // loadProject returns its name-rule refusal as usageError.
+                        code = command_usage_error("folder", loaded.error().text);
+                    } else if (!loaded) {
                         code = fail_with(loaded.error().text);
                     } else if (loaded->file.path.empty()) {
-                        code = command_usage_error("folder", "project " + project->second +
+                        code = command_usage_error("folder", "project " + project +
                                                              " declares no path: a folder stands on its source snapshots");
+                    } else if (id->second.empty()) {
+                        // Go generates <project>-<8 hex> here; the create body is a later slice.
+                        code = fail_with("folder create not implemented");
                     } else if (!folder_id_ok(id->second)) {
                         code = command_usage_error("folder", "folder id \"" + id->second + "\" must match ^[a-z0-9][a-z0-9-]{0,47}$");
                     } else {
