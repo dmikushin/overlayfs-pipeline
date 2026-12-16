@@ -16,7 +16,10 @@ TEST(GoFlag, CorpusMatchesRecordedGoFlagSet) {
   for(const auto &row:parsed->array()) {
     ws::goflag::FlagSet f("goflag"); f.Bool("b",false,"boolean flag"); f.String("s","","string flag"); f.Int("i",-7,"integer flag"); f.Int64("i64",-9,"int64 flag"); f.Uint("u",11,"unsigned flag"); f.Duration("d",1500000000,"duration flag");
     std::vector<std::string> argv; for(const auto &a:row.field("argv")->array()) argv.push_back(a.str()); const bool ok=f.Parse(argv); const auto &want=*row.field("result");
-    EXPECT_EQ(ok,want.field("ok")->boolean()) << argv[0]; EXPECT_EQ(f.error(),field(want,"error")) << argv[0]; EXPECT_EQ(f.BoolValue("b"),want.field("b")->boolean()) << argv[0]; EXPECT_EQ(f.StringValue("s"),field(want,"s")) << argv[0]; EXPECT_EQ(f.Int64Value("i"),want.field("i")->integer()) << argv[0]; EXPECT_EQ(f.Int64Value("i64"),want.field("i64")->integer()) << argv[0]; EXPECT_EQ(f.UintValue("u"),static_cast<uint64_t>(want.field("u")->integer())) << argv[0]; EXPECT_EQ(f.StringValue("d"),field(want,"d")) << argv[0]; EXPECT_EQ(f.PrintDefaults(),"Usage of goflag:\n  -b\n    \tboolean flag\n  -d\n    \tduration flag (default 1.5s)\n  -i\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s\n    \tstring flag\n  -u\n    \tunsigned flag (default 11)\n") << argv[0]; ++equal;
+    const std::string case_name=argv.empty()?"<empty>":argv[0];
+    const bool matches=ok==want.field("ok")->boolean() && f.error()==field(want,"error") && f.BoolValue("b")==want.field("b")->boolean() && f.StringValue("s")==field(want,"s") && f.StringValue("i")==field(want,"i") && f.StringValue("i64")==field(want,"i64") && f.StringValue("u")==field(want,"u") && f.StringValue("d")==field(want,"d") && f.PrintDefaults()=="Usage of goflag:\n  -b\n    \tboolean flag\n  -d\n    \tduration flag (default 1.5s)\n  -i\n    \tinteger flag (default -7)\n  -i64 int\n    \tint64 flag (default -9)\n  -s\n    \tstring flag\n  -u\n    \tunsigned flag (default 11)\n";
+    if (!matches) { ADD_FAILURE() << "first differing corpus case " << equal << ": " << case_name << " got error=" << f.error() << " d=" << f.StringValue("d"); break; }
+    ++equal;
   }
   EXPECT_EQ(equal,220);
 }

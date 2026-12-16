@@ -63,10 +63,14 @@ bool parse_signed(std::string_view text, int bits, int64_t &out, std::string &wh
     if (text.front() == '+' || neg) text.remove_prefix(1);
     bool range = false;
     const auto number = parse_uint(text, 0, range);
-    if (!number) { why = range ? "value out of range" : "parse error"; return false; }
+    if (!number) {
+        why = range ? "value out of range" : "parse error";
+        if (range) out = neg ? (bits == 64 ? INT64_MIN : -(int64_t{1} << (bits - 1))) : (bits == 64 ? INT64_MAX : (int64_t{1} << (bits - 1)) - 1);
+        return false;
+    }
     const uint64_t max = bits == 64 ? uint64_t(INT64_MAX) : uint64_t((uint64_t{1} << (bits - 1)) - 1);
     const uint64_t min_abs = max + 1;
-    if ((!neg && *number > max) || (neg && *number > min_abs)) { why = "value out of range"; return false; }
+    if ((!neg && *number > max) || (neg && *number > min_abs)) { out = neg ? (bits == 64 ? INT64_MIN : -(int64_t{1} << (bits - 1))) : (bits == 64 ? INT64_MAX : (int64_t{1} << (bits - 1)) - 1); why = "value out of range"; return false; }
     out = neg ? (*number == min_abs ? (bits == 64 ? INT64_MIN : -static_cast<int64_t>(min_abs)) : -static_cast<int64_t>(*number)) : static_cast<int64_t>(*number);
     return true;
 }
@@ -105,14 +109,25 @@ std::string duration_text(int64_t ns) {
     if (ns == 0) return "0s";
     const bool neg = ns < 0;
     uint64_t n = neg ? uint64_t(-(ns + 1)) + 1 : uint64_t(ns);
-    const auto unit = [&](uint64_t scale, std::string_view suffix) {
-        const uint64_t whole = n / scale, remainder = n % scale;
+    const auto decimal = [](uint64_t value, uint64_t scale, std::string_view suffix) {
+        const uint64_t whole = value / scale, remainder = value % scale;
         if (remainder == 0) return std::to_string(whole) + std::string(suffix);
         std::string fractional = std::to_string(remainder + scale).substr(1);
-        while (!fractional.empty() && fractional.back() == '0') fractional.pop_back();
+        while (fractional.back() == '0') fractional.pop_back();
         return std::to_string(whole) + "." + fractional + std::string(suffix);
     };
-    std::string out = n >= 3600000000000ULL ? unit(3600000000000ULL, "h") : n >= 60000000000ULL ? unit(60000000000ULL, "m") : n >= 1000000000ULL ? unit(1000000000ULL, "s") : n >= 1000000ULL ? unit(1000000ULL, "ms") : n >= 1000ULL ? unit(1000ULL, "us") : std::to_string(n) + "ns";
+    std::string out;
+    if (n >= 3600000000000ULL) {
+        out = std::to_string(n / 3600000000000ULL) + "h";
+        n %= 3600000000000ULL;
+        out += std::to_string(n / 60000000000ULL) + "m";
+        out += decimal(n % 60000000000ULL, 1000000000ULL, "s");
+    } else if (n >= 60000000000ULL) {
+        out = std::to_string(n / 60000000000ULL) + "m" + decimal(n % 60000000000ULL, 1000000000ULL, "s");
+    } else if (n >= 1000000000ULL) out = decimal(n, 1000000000ULL, "s");
+    else if (n >= 1000000ULL) out = decimal(n, 1000000ULL, "ms");
+    else if (n >= 1000ULL) out = decimal(n, 1000ULL, "us");
+    else out = std::to_string(n) + "ns";
     return neg ? "-" + out : out;
 }
 
@@ -131,33 +146,50 @@ Flag *FlagSet::find(std::string_view n) { for (auto &f : flags_) if (f.name == n
 
 bool FlagSet::Parse(const std::vector<std::string> &argv) {
     args_.clear(); error_.clear(); help_ = false;
+    const auto fail = [&](std::string message, std::size_t suffix) {
+        error_ = std::move(message);
+        args_.assign(argv.begin() + static_cast<ptrdiff_t>(suffix), argv.end());
+        return false;
+    };
     for (std::size_t i = 0; i < argv.size(); ++i) {
         const std::string &arg = argv[i];
         if (arg == "--") { args_.assign(argv.begin() + static_cast<ptrdiff_t>(i + 1), argv.end()); return true; }
         if (arg.size() < 2 || arg[0] != '-' || arg == "-") { args_.assign(argv.begin() + static_cast<ptrdiff_t>(i), argv.end()); return true; }
         std::string word = arg.substr(1); if (!word.empty() && word[0] == '-') word.erase(0, 1);
-        if (word.empty() || word[0] == '-' || word[0] == '=') { error_ = "bad flag syntax: " + arg; return false; }
+        if (word.empty() || word[0] == '-' || word[0] == '=') return fail("bad flag syntax: " + arg, i);
         const auto equal = word.find('='); std::string name = word.substr(0, equal); bool supplied = equal != std::string::npos; std::string value = supplied ? word.substr(equal + 1) : "";
         Flag *flag = find(name);
-        if (!flag) { if (name == "h" || name == "help") { help_ = true; return false; } error_ = "flag provided but not defined: -" + name; return false; }
+        if (!flag) { if (name == "h" || name == "help") { help_ = true; return fail("flag: help requested", i + 1); } return fail("flag provided but not defined: -" + name, i + 1); }
         if (flag->type == Type::Bool) {
             if (!supplied) value = "true";
             const auto parsed = parse_bool(value);
-            if (!parsed) { error_ = "invalid boolean value " + go_quote(value) + " for -" + name + ": parse error"; return false; }
+            if (!parsed) return fail("invalid boolean value " + go_quote(value) + " for -" + name + ": parse error", i + 1);
             values_[name] = *parsed ? "true" : "false"; continue;
         }
-        if (!supplied) { if (++i == argv.size()) { error_ = "flag needs an argument: -" + name; return false; } value = argv[i]; }
+        if (!supplied) { if (++i == argv.size()) return fail("flag needs an argument: -" + name, i); value = argv[i]; }
         std::string why; int64_t signed_value = 0;
         if (flag->type == Type::Int || flag->type == Type::Int64) {
-            if (!parse_signed(value, flag->type == Type::Int ? int(sizeof(int) * CHAR_BIT) : 64, signed_value, why)) { error_ = "invalid value " + go_quote(value) + " for flag -" + name + ": " + why; return false; }
+            if (!parse_signed(value, 64, signed_value, why)) {
+                values_[name] = std::to_string(signed_value);
+                return fail("invalid value " + go_quote(value) + " for flag -" + name + ": " + why, i + 1);
+            }
             values_[name] = std::to_string(signed_value);
         } else if (flag->type == Type::Uint) {
             bool range = false; const auto number = parse_uint(value, 0, range);
-            if (!number) { error_ = "invalid value " + go_quote(value) + " for flag -" + name + ": " + (range ? "value out of range" : "parse error"); return false; }
+            if (!number) {
+                values_[name] = range ? std::to_string(UINT64_MAX) : "0";
+                return fail("invalid value " + go_quote(value) + " for flag -" + name + ": " + (range ? "value out of range" : "parse error"), i + 1);
+            }
             values_[name] = std::to_string(*number);
         } else if (flag->type == Type::Duration) {
             int64_t duration = 0;
-            if (!parse_duration(value, duration, why)) { error_ = "invalid value " + go_quote(value) + " for flag -" + name + ": " + why; return false; }
+            if (!parse_duration(value, duration, why)) {
+                // time.Duration.Set writes the parsed zero value before
+                // flag.Value.Set returns its error; flag.go maps that error.
+                values_[name] = duration_text(duration);
+                return fail("invalid value " + go_quote(value) + " for flag -" + name + ": " +
+                    (why == "value out of range" ? "value out of range" : "parse error"), i + 1);
+            }
             values_[name] = duration_text(duration);
         } else { values_[name] = value; }
     }
