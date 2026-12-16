@@ -606,6 +606,7 @@ std::string trim_go_space(std::string_view text) {
 struct CtlRun {
     int exit_code = -1;
     std::string out;
+    std::string stdout_text;
 };
 
 // Go's hostCtl: systemd-run --user --wait --pipe --quiet --collect in a
@@ -664,6 +665,9 @@ std::expected<CtlRun, IoError> run_host_ctl(const Layout &layout, std::string_vi
             const ssize_t got = ::read(fds[which[i]]->as_raw_fd(), buf, sizeof buf);
             if (got > 0) {
                 result.out.append(buf, static_cast<std::size_t>(got));
+                if (which[i] == 0) {
+                    result.stdout_text.append(buf, static_cast<std::size_t>(got));
+                }
             } else if (got == 0 || errno != EINTR) {
                 fds[which[i]]->reset();
             }
@@ -977,7 +981,7 @@ std::vector<std::string> user_manager_env() {
 // pending operation before the unit starts (folder-job reads it), the job lock
 // is probed with the caller's wait and then held by the job process.
 std::expected<void, IoError> run_folder_job(LifecycleWorld &world, const FolderRecord &source,
-                                            const FolderPending &pending) {
+                                            const FolderPending &pending, std::string *report_out = nullptr) {
     if (world.cancel != nullptr && world.cancel->signal() != 0) {
         // Stopped before the job started (a rollback or recovery step after
         // a cancelled job): no new job; the journal stays for the next round.
@@ -1083,6 +1087,75 @@ std::expected<void, IoError> run_folder_job(LifecycleWorld &world, const FolderR
                                             ") failed: " + go_wait_status_text(ran.status) + ": " +
                                             trim_go_space(ran.err)));
     }
+    if (report_out != nullptr) {
+        if (auto parsed = json::parse(ran.out); !parsed) {
+            return std::unexpected(fail(EINVAL, "folder " + source.id + ": the " + pending.op +
+                                                   " job printed no report: " + parsed.error() + ": " +
+                                                   json::Value::string(ran.out).dump()));
+        }
+        *report_out = ran.out;
+    }
+    return {};
+}
+
+// Go's folderUnitStateOf: hostCtl(... is-active UNIT).Output(), trimmed.
+std::string folder_unit_state_of(const Layout &layout, std::string_view id, const std::string &unit) {
+    auto ran = run_host_ctl(layout, id, {"/usr/bin/systemctl", "--user", "is-active", unit});
+    if (!ran) {
+        return {};
+    }
+    return trim_go_space(ran->stdout_text);
+}
+
+// Go's startFolderMount: start the folder's tree and repository units through
+// hostCtl when the unit is not active.
+std::expected<void, IoError> start_folder_mount_units(LifecycleWorld &world, const FolderRecord &record) {
+    std::string self = world.self_path;
+    if (self.empty()) {
+        std::error_code ec;
+        self = std::filesystem::canonical("/proc/self/exe", ec).string();
+        if (ec) {
+            return std::unexpected(fail(ec.value(), "folder " + record.id + ": start mount units: executable path: " +
+                                                         ec.message()));
+        }
+    }
+    struct MountUnit {
+        std::string unit;
+        std::string mountpoint;
+        std::string what;
+    };
+    const std::string service = control_service_name(world.layout);
+    std::vector<MountUnit> units;
+    if (record.git && !record.git->repo.empty()) {
+        units.push_back(MountUnit{service + "-folder-git@" + record.id + ".service", record.git->repo_mount,
+                                  "repository"});
+    }
+    units.push_back(MountUnit{service + "-folder@" + record.id + ".service", record.mount, "tree"});
+    for (const MountUnit &u : units) {
+        if (folder_unit_state_of(world.layout, record.id, u.unit) == "active") {
+            continue;
+        }
+        std::vector<std::string> args = {
+            "/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + u.unit,
+            "-p", "Description=overlayfs-pipeline folder " + record.id + " (" + record.project + ") " + u.what,
+            "-p", "Type=forking", "-p", "Restart=on-failure", "-p", "RestartSec=1",
+            "-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z " + u.mountpoint,
+            self, "folder-mount", "-config", world.config_path, "-id", record.id};
+        if (u.what == "repository") {
+            args.push_back("-git");
+        }
+        auto ran = run_host_ctl(world.layout, record.id, args);
+        if (!ran) {
+            return std::unexpected(ran.error());
+        }
+        if (ran->exit_code != 0) {
+            const std::string status_text = ran->exit_code < 0
+                                                ? "signal: " + std::string(::strsignal(-ran->exit_code))
+                                                : "exit status " + std::to_string(ran->exit_code);
+            return std::unexpected(fail(EIO, "folder " + record.id + ": start unit " + u.unit + ": " + status_text +
+                                                  ": " + trim_go_space(ran->out)));
+        }
+    }
     return {};
 }
 
@@ -1104,6 +1177,60 @@ std::expected<void, IoError> forget_folder(const Layout &layout, std::string_vie
 }
 
 } // namespace
+
+// folderUndeleteCommand (folder_agent.go:545-580): stop the folder's tree
+// unit, run the undelete job, clear pending, save, start the mount units
+// again, and return the job's JSON report.
+std::expected<std::string, IoError> folder_undelete_command(LifecycleWorld &world, int uid, const std::string &id,
+                                                             const std::vector<std::string> &paths) {
+    auto held = lock_folder(world.layout, id, world.lock_timeout);
+    if (!held) {
+        return std::unexpected(held.error());
+    }
+    auto record = load_folder(world.layout, id);
+    if (!record) {
+        return std::unexpected(record.error());
+    }
+    if (uid != static_cast<int>(::geteuid()) && uid != static_cast<int>(record->owner_uid)) {
+        IoError refused = fail(EPERM, "folder " + id + " belongs to uid " + std::to_string(record->owner_uid) +
+                                          ", not to the caller (uid " + std::to_string(uid) + ")");
+        refused.classification = IoError::Classification::Usage;
+        return std::unexpected(refused);
+    }
+    const std::string unit = control_service_name(world.layout) + "-folder@" + id + ".service";
+    auto stopped = run_host_ctl(world.layout, id, {"/usr/bin/systemctl", "--user", "stop", unit});
+    if (!stopped) {
+        return std::unexpected(stopped.error());
+    }
+    if (stopped->exit_code != 0 && stopped->out.find("not loaded") == std::string::npos) {
+        return std::unexpected(fail(EIO, "folder " + id + ": stop unit " + unit + ": " +
+                                             go_exit_code_text(stopped->exit_code) + ": " +
+                                             trim_go_space(stopped->out)));
+    }
+    FolderPending pending;
+    pending.op = "undelete";
+    pending.paths = paths;
+    std::string report_text;
+    auto job = run_folder_job(world, *record, pending, &report_text);
+    record->pending.reset();
+    if (auto saved = save_folder(world.layout, *record); !saved) {
+        return std::unexpected(saved.error());
+    }
+    auto mounted = start_folder_mount_units(world, *record);
+    if (!mounted) {
+        if (!job) {
+            IoError joined = fail(job.error().errno_value,
+                                  job.error().to_string() + "\n" + mounted.error().to_string());
+            joined.classification = job.error().classification;
+            return std::unexpected(joined);
+        }
+        return std::unexpected(mounted.error());
+    }
+    if (!job) {
+        return std::unexpected(job.error());
+    }
+    return report_text;
+}
 
 std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
                                                         const std::string &object_store) {

@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -37,6 +38,9 @@
 #endif
 #ifndef WS_REPO
 #error "WS_REPO must name the source checkout"
+#endif
+#ifndef WS_FUSE_BIN
+#error "WS_FUSE_BIN must name the fork binary"
 #endif
 
 namespace {
@@ -342,9 +346,32 @@ std::string mask_request_ids(std::string text) {
     return out;
 }
 
+std::string mask_plain_field(std::string text, std::string_view prefix, std::string_view placeholder) {
+    for (std::size_t at = 0; (at = text.find(prefix, at)) != std::string::npos;) {
+        if (at > 0 && !std::isspace(static_cast<unsigned char>(text[at - 1]))) {
+            at += prefix.size();
+            continue;
+        }
+        const std::size_t begin = at + prefix.size();
+        std::size_t end = begin;
+        while (end < text.size() && !std::isspace(static_cast<unsigned char>(text[end]))) {
+            ++end;
+        }
+        if (end > begin) {
+            text.replace(begin, end - begin, placeholder);
+            at = begin + placeholder.size();
+        } else {
+            at = begin;
+        }
+    }
+    return text;
+}
+
 std::string normalize_output(std::string text, const std::string &root) {
     text = replace_all(std::move(text), root, "<root>");
     text = mask_daemon_pid(std::move(text));
+    text = mask_plain_field(std::move(text), "time=", "<time>");
+    text = mask_plain_field(std::move(text), "pid=", "<pid>");
     return mask_request_ids(std::move(text));
 }
 
@@ -390,6 +417,7 @@ void write_record(const std::string &root, const std::string &id, int64_t owner_
     make_dir(parent);
     const std::string store = root + "/store/" + id;
     make_dir(store);
+    make_dir(store + "/upper");
     if (with_trash) {
         make_dir(store + "/trash/1-1");
         write_file(store + "/trash/1-1/old.txt", "old\n");
@@ -453,6 +481,17 @@ bool prepare_side(const std::string &root, const std::string &workspaced, const 
     }
     make_dir(root + "/state/folders");
     make_dir(root + "/folders");
+    {
+        const std::string config_path = root + "/config.json";
+        auto parsed = ws::json::parse(ws::test::read_file(config_path));
+        if (!parsed || !parsed->is_object()) {
+            ADD_FAILURE() << "config.json does not parse: " << config_path;
+            return false;
+        }
+        auto fields = parsed->object();
+        fields.emplace_back("fuse_overlayfs", Value::string(WS_FUSE_BIN));
+        write_file(config_path, Value::object(std::move(fields)).dump() + "\n");
+    }
     write_file(root + "/projects/p.json",
                "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n");
     write_record(root, "f1", static_cast<int64_t>(::geteuid()), true);
@@ -541,7 +580,16 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
 
     const std::string scripts = make_dir(dir("scripts"));
     ASSERT_FALSE(scripts.empty());
-    write_file(scripts + "/systemd-run", "#!/bin/sh\nprintf 'active\\n'\nexit 0\n");
+    write_file(scripts + "/systemd-run",
+               "#!/bin/bash\n"
+               "args=(\"$@\")\n"
+               "for ((i=0; i<${#args[@]}; i++)); do\n"
+               "  if [ \"${args[$i]}\" = \"folder-job\" ]; then\n"
+               "    exec \"${args[@]:$((i-1))}\"\n"
+               "  fi\n"
+               "done\n"
+               "printf 'active\\n'\n"
+               "exit 0\n");
     ASSERT_EQ(::chmod((scripts + "/systemd-run").c_str(), 0755), 0);
 
     Daemon go{dir("go"), workspaced, scripts};
@@ -595,6 +643,11 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
         {"ls", "f1", {"agent", "ls"}, 0},
         {"ls-json", "f1", {"agent", "ls", "-json"}, 0},
         {"ls-bad-arg", "f1", {"agent", "ls", "extra"}, 2},
+        {"undelete-bad-path", "f1", {"agent", "undelete", "/absolute"}, 2},
+        {"undelete-dotdot", "f1", {"agent", "undelete", "a/../b"}, 2},
+        {"undelete-one", "f1", {"agent", "undelete", "a.txt"}, 0},
+        {"undelete-rest", "f1", {"agent", "undelete"}, 0},
+        {"undelete-missing", "f1", {"agent", "undelete", "missing"}, 0},
     };
     for (const Case &test_case : cases) {
         const RunResult go_result =

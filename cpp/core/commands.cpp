@@ -2050,6 +2050,57 @@ void log_info_compacted(std::string_view parent, int layers, std::string_view ch
     }
 }
 
+void log_folder_undelete_report(const std::string &id, const json::Value &report) {
+    const auto text_of = [&report](const char *key) {
+        const json::Value *value = report.field(key);
+        if (value == nullptr || value->is_null()) {
+            return std::string("<nil>");
+        }
+        if (value->is_array()) {
+            std::string out = "[";
+            for (std::size_t i = 0; i < value->array().size(); ++i) {
+                if (i != 0) out.push_back(' ');
+                const json::Value &item = value->array()[i];
+                out += item.kind() == json::Value::Kind::String ? item.str() : item.dump();
+            }
+            out.push_back(']');
+            return out;
+        }
+        if (value->kind() == json::Value::Kind::String) {
+            return value->str();
+        }
+        return value->dump();
+    };
+    const std::string restored = text_of("restored");
+    const std::string not_in_trash = text_of("not_in_trash");
+    const std::string exists = text_of("exists");
+    const int pid = sysx::get_pid();
+    write_fd(STDERR_FILENO,
+             slog_text_line("folder undelete",
+                            {{"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+                             {"invocation", g_invocation}, {"pid", std::to_string(pid)}, {"folder", id},
+                             {"restored", restored}, {"not_in_trash", not_in_trash}, {"exists", exists}},
+                            "INFO"));
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty() || !g_audit_session) return;
+    std::vector<Attr> attrs;
+    attrs.push_back(Attr::str("folder", id));
+    for (const auto &[key, text] : std::vector<std::pair<const char *, const std::string *>>{
+             {"restored", &restored}, {"not_in_trash", &not_in_trash}, {"exists", &exists}}) {
+        const json::Value *value = report.field(key);
+        if (value != nullptr && value->is_array()) {
+            std::vector<std::string> words;
+            for (const json::Value &item : value->array()) {
+                words.push_back(item.kind() == json::Value::Kind::String ? item.str() : item.dump());
+            }
+            attrs.push_back(Attr::argv(key, words));
+        } else {
+            attrs.push_back(Attr::str(key, *text));
+        }
+    }
+    g_audit_session->record(Level::Info, "folder undelete", attrs);
+    g_audit_session->flush();
+}
+
 void log_cancelled(int exit_code) {
     const int pid = sysx::get_pid();
     write_fd(STDERR_FILENO, slog_text_line("cancelled",
@@ -5756,17 +5807,46 @@ int dispatch_main(int argc, char **argv) {
                     code = command_usage_error("folder", "folder undelete: " + path_error);
                 } else {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
-                    auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
-                    if (!held) code = folder_lock_failure(held.error());
-                    else {
-                        auto record = load_folder_record(layout, id->second);
-                        if (!record && record.error().errno_value == ENOENT) code = command_usage_error("folder", "folder " + id->second + " does not exist");
-                        else if (!record) code = fail_with("folder: " + record.error().text);
-                        else {
-                            const int caller = folder_caller();
-                            if (caller != static_cast<int>(::geteuid()) && caller != record->owner_uid) {
-                                code = command_usage_error("folder", "folder " + id->second + " belongs to uid " + std::to_string(record->owner_uid) + ", not to the caller (uid " + std::to_string(caller) + ")");
-                            } else code = fail_with("folder undelete not implemented");
+                    LifecycleWorld world;
+                    world.layout = layout;
+                    world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    world.config_path = cfg->path;
+                    world.cancel = folder_cancel.get();
+                    {
+                        std::error_code self_ec;
+                        world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                    }
+                    world.project_paths = cfg->project_paths;
+                    world.fuse_bin = WS_FUSE_BIN;
+                    world.audit = g_audit_session.get();
+                    world.info_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs);
+                    };
+                    world.warn_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "WARN");
+                    };
+                    auto done = folder_undelete_command(world, folder_caller(), id->second, folder.positional);
+                    if (!done) {
+                        const IoError &error = done.error();
+                        if (error.classification == IoError::Classification::Usage) {
+                            code = command_usage_error("folder", error.text.empty() ? error.to_string() : error.text);
+                        } else if (error.errno_value == ETIMEDOUT) {
+                            code = folder_lock_failure(error);
+                        } else {
+                            code = fail_with(error.text.empty() ? error.to_string() : error.text);
+                        }
+                    } else {
+                        auto parsed = json::parse(*done);
+                        if (!parsed || !parsed->is_object()) {
+                            code = fail_with("folder undelete: parse the job report: " +
+                                             (parsed ? std::string("not an object") : parsed.error()));
+                        } else {
+                            log_folder_undelete_report(id->second, *parsed);
+                            write_fd(STDOUT_FILENO, parsed->dump() + "\n");
+                            code = 0;
                         }
                     }
                 }

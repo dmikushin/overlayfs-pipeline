@@ -1963,6 +1963,15 @@ private:
                 translated.insert(translated.end(), args.begin(), args.end());
                 return true;
             }
+            if (op == "undelete") {
+                const std::string why = folder_paths(args);
+                if (!why.empty()) {
+                    return refuse("undelete: " + why);
+                }
+                translated = {"folder", "-op", "undelete", "-id", folder.id};
+                translated.insert(translated.end(), args.begin(), args.end());
+                return true;
+            }
             return refuse(op + " is not ported to the C++ daemon yet");
         }
         return refuse(op + " is not ported to the C++ daemon yet");

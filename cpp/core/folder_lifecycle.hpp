@@ -246,6 +246,12 @@ std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_v
 /// shadow (7ea5363).
 std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int uid, std::string_view id);
 
+/// folderUndeleteCommand: stop the tree unit, run the undelete job with
+/// PATHS, clear pending, save, start the mount units, and return the job's
+/// JSON report line. Order and error texts are folder_agent.go:545-580.
+std::expected<std::string, IoError> folder_undelete_command(LifecycleWorld &world, int uid, const std::string &id,
+                                                             const std::vector<std::string> &paths);
+
 /// folderPrepare's job step. Git folders build their repository and materialize
 /// from OBJECT_STORE when their generation differs from pending.base.
 std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
