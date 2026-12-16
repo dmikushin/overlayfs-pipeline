@@ -644,17 +644,20 @@ std::expected<std::optional<WorkspaceRecord>, IoError> load_workspace_record(std
     if (!path) {
         return std::unexpected(path.error());
     }
-    // os.ReadFile: a missing record is no record, and every other failure is
-    // the call's errno, as Go returns it unwrapped.
-    auto data = ovl::sys::stdfs::read_to_string(*path);
-    if (!data) {
-        if (data.error() == ENOENT) {
+    // os.ReadFile: raw bytes, without read_to_string's UTF-8 validation (Go's
+    // decoder accepts invalid UTF-8 and replaces each bad byte with U+FFFD);
+    // a missing record is no record, and every other failure is the call's
+    // errno, as Go returns it unwrapped.
+    auto bytes = ovl::sys::stdfs::read(*path);
+    if (!bytes) {
+        if (bytes.error() == ENOENT) {
             return std::optional<WorkspaceRecord>{};
         }
-        return fail(data.error());
+        return fail(bytes.error());
     }
+    const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
     WorkspaceRecord rec;
-    auto type_error = decode_record(*data, rec);
+    auto type_error = decode_record(data, rec);
     if (!type_error) {
         return fail(0, parse_record_error(name, *path, type_error.error()));
     }

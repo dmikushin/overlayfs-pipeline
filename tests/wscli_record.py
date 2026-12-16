@@ -1224,6 +1224,72 @@ for _name in ("git-create-ok", "git-create-ok-equals", "git-create-ok-flag-last"
     CASE_CONFIG.setdefault(_name, {}).setdefault("script", [{"prefix": ["up"], "exit": 0}])
 
 
+# Raw record files handed to `workspace logs NAME` and `workspace ps`: Go's
+# decoding of invalid UTF-8 and lone surrogates (U+FFFD replacement), of
+# duplicate and case-folded keys (every occurrence decodes, the last wins, any
+# wrong-typed one is an error), and the review's probe.py/probe2.py documents.
+# Every expected value is recorded from the Go binary.
+_RV_U = "overlayfs-workspace-c1.service"
+_RV_UID = str(os.getuid()).encode()
+_RV_REST = b'"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]'
+
+
+def _rv(body):
+    return b"{" + body + b"}"
+
+
+_RV_DOCS = {
+    'esc': b'{"name":"c\\u0031","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'esc-unit': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c\\u0031.service","attachments":[],"caches":[]}',
+    'badesc': b'{"name":"c\\x1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'ctrl': b'{"name":"c\x011","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'badutf8-unit': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1\xff.service","attachments":[],"caches":[]}',
+    'badutf8-name': b'{"name":"c\xff1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'nested-git-array': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"kind":"git","git":["x"]}],"caches":[]}',
+    'nested-target-obj': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"kind":"git","target":{"a":1}}],"caches":[]}',
+    'caches-object': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":{"cache":"k"}}',
+    'attach-array-of-array': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[[1]],"caches":[]}',
+    'toplevel-array': b'[{"name":"c1"}]',
+    'toplevel-null': b'null',
+    'toplevel-string': b'"c1"',
+    'uid-1e400': b'{"name":"c1","uid":1e400,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'name-1e400': b'{"name":1e400,"uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'uid-minus0': b'{"name":"c1","uid":-0,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'uid-1.0': b'{"name":"c1","uid":1.0,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'uid-hugeexp': b'{"name":"c1","uid":1e99999999999999999999,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'uid-int64max1': b'{"name":"c1","uid":9223372036854775808,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'uid-int64min': b'{"name":"c1","uid":-9223372036854775808,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'trailing-garbage': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]} x',
+    'unknown-field': b'{"name":"c1","uid":1000,"zzz":[1,{"a":null}],"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    't-1e2': b'{"uid":1e2}',
+    't-neg': b'{"uid":-99999999999999999999}',
+    't-caches1': b'{"caches":[1]}',
+    't-git7': b'{"attachments":[{"git":7}]}',
+    't-attstr': b'{"attachments":"x"}',
+    't-name-true': b'{"name":true}',
+    'x-native-invalid': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","native":{"a":"x\xffy"},"attachments":[],"caches":[]}',
+    'x-invalid-utf8-key': b'{"name":"c1","uid":1000,"nam\xffe":"z","unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+}
+
+
+def _rv_record_setup(doc):
+    def setup(case_root):
+        directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "c1.json"), "wb") as stream:
+            stream.write(doc)
+    return setup
+
+
+for _key, _doc in _RV_DOCS.items():
+    for _cmd in ("logs", "ps"):
+        _name = _cmd + "-rv-" + _key
+        CASES.append((_name, ["logs", "c1"] if _cmd == "logs" else ["ps"]))
+        CASE_CONFIG[_name] = {"setup": logs_setup(
+            units=[(_RV_U, "active"), ("overlayfs-workspace-zz.service", "failed")],
+            records=[], log=b"line\n", extra=_rv_record_setup(_doc))}
+
+
 def normalize(text, root=None, case_root=None):
     if case_root:
         text = text.replace(case_root, "CASE")

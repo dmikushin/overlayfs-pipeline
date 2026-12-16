@@ -16,6 +16,38 @@ void append_hex4(std::string &out, unsigned code) {
     out.append(buf);
 }
 
+void append_replacement(std::string &out) { out.append("\xef\xbf\xbd"); }
+
+// utf8.DecodeRune: the width of a well-formed UTF-8 sequence at AT (shortest
+// encoding, scalar value, at most U+10FFFF), else 1 for a malformed byte.
+std::size_t utf8_rune_width(std::string_view in, std::size_t at) {
+    const auto lead = static_cast<unsigned char>(in[at]);
+    std::size_t need = 0;
+    if ((lead & 0xe0) == 0xc0) {
+        need = 2;
+    } else if ((lead & 0xf0) == 0xe0) {
+        need = 3;
+    } else if ((lead & 0xf8) == 0xf0) {
+        need = 4;
+    }
+    if (need == 0 || at + need > in.size()) {
+        return 1;
+    }
+    char32_t cp = lead & (need == 2 ? 0x1f : need == 3 ? 0x0f : 0x07);
+    for (std::size_t k = 1; k < need; ++k) {
+        const auto next = static_cast<unsigned char>(in[at + k]);
+        if ((next & 0xc0) != 0x80) {
+            return 1;
+        }
+        cp = (cp << 6) | (next & 0x3f);
+    }
+    if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) || (need == 4 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) {
+        return 1;
+    }
+    return need;
+}
+
 // encoding/json appendString, HTML escaping on (the default). U+2028 and
 // U+2029 are escaped too: Go does that so a document is safe in a <script>.
 void append_string(std::string &out, std::string_view s) {
@@ -198,11 +230,24 @@ struct Parser {
                 }
                 continue;
             }
-            if (static_cast<unsigned char>(c) < 0x20) {
+            const auto u = static_cast<unsigned char>(c);
+            if (u < 0x20) {
                 return fail("raw control character in a string");
             }
-            out.push_back(c);
-            ++i;
+            if (u < 0x80) {
+                out.push_back(c);
+                ++i;
+                continue;
+            }
+            // Raw bytes: Go's unquoteBytes coerces each malformed byte to one
+            // U+FFFD (utf8.DecodeRune width 1) and keeps well-formed sequences.
+            const std::size_t width = utf8_rune_width(in, i);
+            if (width == 1) {
+                append_replacement(out);
+            } else {
+                out.append(in.substr(i, width));
+            }
+            i += width;
         }
         return fail("unterminated string");
     }
