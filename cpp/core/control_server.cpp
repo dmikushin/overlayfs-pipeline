@@ -544,6 +544,50 @@ std::vector<std::string> fields_of_text(std::string_view text) {
     return words;
 }
 
+// Go's slog TextHandler writes a group value as dotted keys, one leaf per
+// attribute (slog text_handler.go appendAttr): the peer_cmdline and argv
+// groups the request logger carries reach stderr as peer_cmdline.command=...
+// peer_cmdline.args=1 peer_cmdline.ref=.... The group is already the encoded
+// JSON object RequestLog and AuditSession hold; this flattens it into the
+// pairs slog_text_line writes, in the object's order.
+void append_group_fields(const std::string &prefix, const json::Value &value,
+                         std::vector<std::pair<std::string, std::string>> &fields) {
+    switch (value.kind()) {
+    case json::Value::Kind::Object:
+        for (const auto &[key, child] : value.object()) {
+            append_group_fields(prefix + "." + key, child, fields);
+        }
+        break;
+    case json::Value::Kind::String:
+        fields.emplace_back(prefix, value.str());
+        break;
+    case json::Value::Kind::Int:
+        fields.emplace_back(prefix, std::to_string(value.integer()));
+        break;
+    case json::Value::Kind::Bool:
+        fields.emplace_back(prefix, value.boolean() ? "true" : "false");
+        break;
+    case json::Value::Kind::Array: {
+        // Go's TextHandler appends a []string through fmt.Sprintf("%+v"):
+        // [word word].
+        std::string text = "[";
+        for (std::size_t i = 0; i < value.array().size(); ++i) {
+            if (i != 0) {
+                text.push_back(' ');
+            }
+            const json::Value &item = value.array()[i];
+            text += item.kind() == json::Value::Kind::String ? item.str() : item.dump();
+        }
+        text.push_back(']');
+        fields.emplace_back(prefix, std::move(text));
+        break;
+    }
+    case json::Value::Kind::Null:
+        fields.emplace_back(prefix, "<nil>");
+        break;
+    }
+}
+
 // handle's log := logger.With(carrier): the attributes every record about
 // this request carries, in this order (daemon.go:1073). One of them,
 // peer_cmdline, is a command line: the audit log holds its redacted group
@@ -593,12 +637,54 @@ private:
             {"component", std::string(kProgramName)}, {"op", "daemon"},
             {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())}};
         for (const Attr &attr : all) {
-            if (attr.kind == Attr::Kind::String) {
+            switch (attr.kind) {
+            case Attr::Kind::String:
                 fields.emplace_back(attr.key, attr.text);
-            } else if (attr.kind == Attr::Kind::Int) {
+                break;
+            case Attr::Kind::Int:
+            case Attr::Kind::Duration:
                 fields.emplace_back(attr.key, std::to_string(attr.i));
-            } else if (attr.kind == Attr::Kind::Uint) {
+                break;
+            case Attr::Kind::Uint:
                 fields.emplace_back(attr.key, std::to_string(attr.u));
+                break;
+            case Attr::Kind::Float:
+                fields.emplace_back(attr.key, json_float_text(attr.f));
+                break;
+            case Attr::Kind::Bool:
+                fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                break;
+            case Attr::Kind::List: {
+                if (attr.key == "argv" || attr.key == "args") {
+                    // redactingHandler.rewrite replaces a command line with
+                    // its redacted group before either handler sees it.
+                    const std::string group = redacted_argv_json(attr.list, new_short_id(), attr.key != "args");
+                    const auto parsed = json::parse(group);
+                    if (parsed && parsed->is_object()) {
+                        append_group_fields(attr.key, *parsed, fields);
+                        break;
+                    }
+                }
+                std::string text = "[";
+                for (std::size_t i = 0; i < attr.list.size(); ++i) {
+                    if (i != 0) {
+                        text.push_back(' ');
+                    }
+                    text += attr.list[i];
+                }
+                text.push_back(']');
+                fields.emplace_back(attr.key, std::move(text));
+                break;
+            }
+            case Attr::Kind::Json: {
+                const auto parsed = json::parse(attr.text);
+                if (parsed && parsed->is_object()) {
+                    append_group_fields(attr.key, *parsed, fields);
+                } else {
+                    fields.emplace_back(attr.key, attr.text);
+                }
+                break;
+            }
             }
         }
         std::fputs(ws::slog_text_line(msg, fields,
