@@ -381,9 +381,9 @@ TEST(FolderRechain, MergeTreeUnnamedFallbackMatchesGoRecording) {
     (void)ws::unmount_quiet(fixture.root + "/scratch/mnt");
     ASSERT_TRUE(marker) << (marker ? "" : marker.error().to_string());
     EXPECT_EQ(expected[0], "tree|marked|<nil>");
-    // The Go recorder's `marked` field is its exact tree path. Check the C++
-    // report's written path rather than merely searching arbitrary JSON text.
-    EXPECT_NE(marker->json.find("\"written\":[\"marked\"]"), std::string::npos) << marker->json;
+    // The Go recorder's `marked` field is its exact conflict path. Check that
+    // C++ path list rather than merely searching arbitrary JSON text.
+    EXPECT_NE(marker->json.find("\"conflicts\":[\"marked\"]"), std::string::npos) << marker->json;
     ASSERT_EQ(::setenv("PATH", old_path.c_str(), 1), 0);
     ASSERT_EQ(::unsetenv("FSREAD_TREE"), 0);
     ASSERT_EQ(::unsetenv("FSREAD_CASE"), 0);
