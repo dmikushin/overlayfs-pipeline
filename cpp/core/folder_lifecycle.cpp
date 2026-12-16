@@ -831,9 +831,6 @@ std::expected<FolderRecord, std::string> parse_journal_record(std::string_view b
 
 std::expected<std::unique_ptr<RecoveryStore>, IoError> RecoveryStore::open(LifecycleWorld &world) {
     auto guard = std::unique_ptr<RecoveryStore>(new RecoveryStore(world));
-    if (world.plugin_socket.empty()) {
-        return guard;
-    }
     auto plugin = dial_snapshot_plugin(world.plugin_socket, world.plugin_timeout_seconds);
     if (!plugin) {
         return std::unexpected(fail(EIO, plugin.error()));

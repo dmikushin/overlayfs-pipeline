@@ -138,8 +138,7 @@ struct LifecycleWorld {
     /// nothing: the daemon passes its session, a test a recorder.
     AuditRecordSink *audit = nullptr;
     /// The plugin endpoint recovery dials per journal, as Go's recoverCreate,
-    /// recoverRemove and folderRestoreLost call dial(cfg) themselves. Empty
-    /// leaves snaps as the caller supplied it (a test's open store).
+    /// recoverRemove and folderRestoreLost call dial(cfg) themselves.
     std::string plugin_socket;
     int64_t plugin_timeout_seconds = 0;
     /// Recovery's INFO records (a busy folder's deferral): the command writes
@@ -158,8 +157,9 @@ void folder_info_record(LifecycleWorld &world, std::string_view message,
                         const std::vector<std::pair<std::string, std::string>> &attrs);
 
 /// A snapshot store recovery dialed for one journal (Go's dial(cfg)). The
-/// world's snaps points at the dialed store until the guard goes; a world
-/// with no plugin_socket keeps the caller's store.
+/// world's snaps points at the dialed store until the guard goes; an empty
+/// plugin_socket is dialed and refused as Go refuses it ("plugin socket  is
+/// missing or not a socket").
 class RecoveryStore {
 public:
     static std::expected<std::unique_ptr<RecoveryStore>, IoError> open(LifecycleWorld &world);

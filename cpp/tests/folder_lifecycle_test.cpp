@@ -12,6 +12,7 @@
 #include "core/folder_repo.hpp"
 
 #include "core/json_go.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -126,11 +127,12 @@ struct Fixture {
     ws::test::TempDir dir;
     ws::Layout layout;
     ws::SnapshotStore store;
+    ws::PluginServer plugin;
     std::string folders;
     std::string generation = "ov.1.dir-1";
 
     explicit Fixture(const std::string &name) : dir() {
-        layout.root = dir(name + "/root");
+        layout.root = dir(name + "/snaps");
         layout.state = dir(name + "/state");
         layout.projects = dir(name + "/projects");
         folders = dir(name + "/folders");
@@ -138,7 +140,8 @@ struct Fixture {
         std::filesystem::create_directories(layout.state);
         std::filesystem::create_directories(layout.projects);
         std::filesystem::create_directories(folders);
-        auto opened = ws::SnapshotStore::open_meta(dir(name + "/snaps"));
+        EXPECT_TRUE(plugin.start(dir("plugin.sock"))) << "the recovery plugin endpoint";
+        auto opened = ws::SnapshotStore::open_meta(layout.root);
         EXPECT_TRUE(opened) << (opened ? "" : opened.error().text);
         if (opened) {
             store = std::move(*opened);
@@ -176,6 +179,7 @@ struct Fixture {
     }
 
     ~Fixture() {
+        plugin.stop();
         store.close();
         (void)ws::unmount_quiet(folders + "/f1/tree");
         (void)ws::unmount_quiet(folders + "/f1.repo/f1.git");
@@ -187,6 +191,8 @@ struct Fixture {
         out.folders_dir = folders;
         out.fuse_bin = WS_FUSE_BIN;
         out.snaps = &store;
+        out.plugin_socket = dir("plugin.sock");
+        out.plugin_timeout_seconds = 1;
         out.check_linger = true;
         // Above zero, so an up lock this create does not release shows up as a
         // wait here, not as a silent one-try success (lock_timeout 0 is Go's
@@ -684,6 +690,65 @@ TEST(FolderLifecycle, RecoverOneIdWithoutJournalLocksAndDefers) {
     EXPECT_EQ(fields[0].second, "leased");
     EXPECT_EQ(fields[1].first, "error");
     EXPECT_NE(fields[1].second.find("not acquired within 0s"), std::string::npos) << fields[1].second;
+}
+
+TEST(FolderLifecycle, RecoveryDialsThePluginSocketEvenWhenEmpty) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/folders");
+    ws::FolderRecord record;
+    record.id = "x";
+    record.kind = "overlay";
+    record.store = dir("store");
+    std::filesystem::create_directories(record.store + "/upper");
+    std::ofstream(record.store + "/upper/keep") << "keep\n";
+    ASSERT_TRUE(ws::write_folder_create_journal(layout, record));
+    ws::LifecycleWorld world;
+    world.layout = layout;
+    auto recovered = ws::recover_folder_journals(world, "x");
+    ASSERT_FALSE(recovered);
+    EXPECT_NE(recovered.error().to_string().find("plugin socket  is missing or not a socket"), std::string::npos)
+        << recovered.error().to_string();
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_create_path(layout, "x")));
+    EXPECT_TRUE(std::filesystem::exists(record.store + "/upper/keep"));
+}
+
+TEST(FolderLifecycle, RecoverRemoveDialsAfterTheFolderJobAndShadowRemoval) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/folders");
+    ws::FolderRecord record;
+    record.id = "x";
+    record.project = "p";
+    record.kind = "git";
+    record.store = dir("store");
+    std::filesystem::create_directories(record.store + "/upper");
+    std::ofstream(record.store + "/upper/keep") << "keep\n";
+    ws::FolderGit git;
+    git.repo = dir("p/folders/x.git");
+    record.git = git;
+    std::filesystem::create_directories(ws::shadow_repo(record));
+    std::ofstream(ws::shadow_repo(record) + "/HEAD") << "ref: refs/heads/main\n";
+    std::filesystem::create_directories(ws::git_view_path(record));
+    const std::string request_view =
+        std::filesystem::path(ws::git_view_path(record)).parent_path().string() + "/x.request-dead.git";
+    std::filesystem::create_directories(request_view);
+    ASSERT_TRUE(ws::save_folder(layout, record));
+    ASSERT_TRUE(ws::write_folder_remove_journal(layout, record));
+    ws::LifecycleWorld world;
+    world.layout = layout;
+    auto recovered = ws::recover_folder_journals(world, "x");
+    ASSERT_FALSE(recovered);
+    EXPECT_NE(recovered.error().to_string().find("plugin socket  is missing or not a socket"), std::string::npos)
+        << recovered.error().to_string();
+    EXPECT_FALSE(std::filesystem::exists(record.store));
+    EXPECT_FALSE(std::filesystem::exists(ws::shadow_repo(record)));
+    EXPECT_FALSE(std::filesystem::exists(ws::git_view_path(record)));
+    EXPECT_FALSE(std::filesystem::exists(request_view));
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_record_file(layout, "x")));
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_remove_path(layout, "x")));
 }
 
 TEST(FolderLifecycle, KillPointsConverge) {
