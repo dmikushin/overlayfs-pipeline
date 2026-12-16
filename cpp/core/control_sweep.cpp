@@ -192,74 +192,6 @@ bool atoi_go_impl(std::string_view text, int64_t &out) {
     return true;
 }
 
-// strconv.Quote's printable decision is shared with the slog text writer,
-// which is also defined by Go's Unicode print tables.
-bool strconv_printable(char32_t rune) { return go_printable(rune); }
-
-// strconv.Quote of the trimmed text, which identity.go's unsupportedFormat
-// takes as its %s: a code point strconv.IsPrint does not print is written
-// as \x, \u or \U, and \a \b \f \n \r \t \v have their short forms
-// (quote.go appendEscapedRune, measured with probe S7). Public: the commands
-// of commands_ops.cpp quote their %q with it (control_sweep.hpp).
-std::string go_rune_quote_impl(std::string_view text) {
-    std::string out = "\"";
-    for (std::size_t at = 0; at < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[at]);
-        auto escape = [&](const char *form, unsigned value) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, form, value);
-            out += buf;
-        };
-        if (lead < 0x80) {
-            if (lead == '"' || lead == '\\') {
-                out.push_back('\\');
-                out.push_back(static_cast<char>(lead));
-            } else if (lead == '\a') {
-                out += "\\a";
-            } else if (lead == '\b') {
-                out += "\\b";
-            } else if (lead == '\f') {
-                out += "\\f";
-            } else if (lead == '\n') {
-                out += "\\n";
-            } else if (lead == '\r') {
-                out += "\\r";
-            } else if (lead == '\t') {
-                out += "\\t";
-            } else if (lead == '\v') {
-                out += "\\v";
-            } else if (lead >= 0x20 && strconv_printable(lead)) {
-                out.push_back(static_cast<char>(lead));
-            } else {
-                escape("\\x%02x", lead);
-            }
-            ++at;
-            continue;
-        }
-        // An invalid UTF-8 sequence is strconv.Quote's width == 1 case
-        // (quote.go: `\x%02x` per byte: Go's own audit record for a
-        // format_version of "\xff2" reads \"\\xff2\", w8ar probe
-        // s10/ff-2/requests/0123456789ab.log), not the replacement
-        // character: only DecodeRune's callers, which replace, see U+FFFD.
-        const auto [rune, width] = decode_go_rune(text, at);
-        if (width == 1 && rune == 0xfffd) {
-            escape("\\x%02x", static_cast<unsigned char>(text[at]));
-            at += 1;
-            continue;
-        }
-        if (strconv_printable(rune)) {
-            out.append(text.substr(at, width));
-        } else if (rune < 0x10000) {
-            escape("\\u%04x", static_cast<unsigned>(rune));
-        } else {
-            escape("\\U%08x", static_cast<unsigned>(rune));
-        }
-        at += width;
-    }
-    out.push_back('"');
-    return out;
-}
-
 // checkStateFormat (identity.go:83-113): <state>/format_version, a missing
 // file being format 1 (no record, identity.go:84-87), a record that is not a
 // positive number or a format this release does not read an unsupported
@@ -295,7 +227,7 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
                          shown};
     };
     if (!numeric || found < 1) {
-        return std::unexpected(unsupported(go_rune_quote(text)));
+        return std::unexpected(unsupported(go_quote(text)));
     }
     // identity.go:105-113: a format this release reads (1) migrates the
     // older ones; the port reads 1, so only the record is not kept, as is.
@@ -306,10 +238,6 @@ std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
 }
 
 } // namespace
-
-// The two helpers commands_ops.cpp shares (control_sweep.hpp): at namespace ws,
-// outside the anonymous namespace above, because the ported commands call them.
-std::string go_rune_quote(std::string_view text) { return ::ws::go_rune_quote_impl(text); }
 
 bool atoi_go(std::string_view text, int64_t &out) { return ::ws::atoi_go_impl(text, out); }
 

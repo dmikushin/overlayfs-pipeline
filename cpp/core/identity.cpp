@@ -27,6 +27,7 @@
 #include "sys/stdfs.hpp"
 
 namespace ws {
+std::string go_quote(std::string_view text);
 namespace {
 
 struct Fail {
@@ -101,7 +102,7 @@ std::expected<int, IoError> read_state_format_for_check(const Layout &layout) {
     const bool number = !text.empty() && ((errno = 0), value = std::strtol(text.c_str(), &end, 10),
                                           end != text.c_str() && *end == '\0' && errno != ERANGE && value <= INT_MAX);
     if (!number || value < 1) {
-        return std::unexpected(unsupported_format(control::go_quote(text)));
+        return std::unexpected(unsupported_format(::ws::go_quote(text)));
     }
     return static_cast<int>(value);
 }

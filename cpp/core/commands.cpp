@@ -542,12 +542,6 @@ std::string project_repo(const EngineConfig &cfg, std::string_view name);
 std::string project_load_error_text(const IoError &err);
 
 
-/// fmt's %q of the string V: quoted, Go's escapes, a byte that is not valid
-/// UTF-8 written as \xNN. breakdown.go prints reclaim=%q, whose argument is a
-/// string held in an interface, so Go quotes its bytes.
-std::string go_quote(std::string_view v);
-
-
 /// oneLine (project.go): a multi-line error folded into one line. A first
 /// line that ends in a colon is followed by a space, the others by "; ".
 std::string one_line(std::string_view text);
@@ -905,126 +899,6 @@ std::string parent_dir_of(std::string_view path) {
         return "/";
     }
     return trimmed.substr(0, slash);
-}
-
-bool unicode_print(uint32_t rune) {
-    if (rune == 0x00A0) {
-        return true;
-    }
-    if (rune == 0x1680 || (rune >= 0x2000 && rune <= 0x200A) || rune == 0x2028 || rune == 0x2029 ||
-        rune == 0x202F || rune == 0x205F || rune == 0x3000) {
-        return false;
-    }
-    return rune >= 0xA0 && rune <= 0x10FFFF && !(rune >= 0xD800 && rune <= 0xDFFF);
-}
-
-/// quote_dir_path is Go's `%q` of a path in an unreadable_dirs entry
-/// (breakdown.go measures the path with fmt.Sprintf("%q", path)). The
-/// visible width of a non-ASCII rune is not modelled: those runes print as
-/// themselves.
-std::string go_quote(std::string_view v) {
-    std::string out = "\"";
-    std::size_t i = 0;
-    while (i < v.size()) {
-        const unsigned char c = static_cast<unsigned char>(v[i]);
-        if (c < 0x80) {
-            switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\a':
-                out += "\\a";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            case '\v':
-                out += "\\v";
-                break;
-            default:
-                if (c < 0x20 || c == 0x7f) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof buf, "\\x%02x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-            }
-            ++i;
-            continue;
-        }
-        // utf8.DecodeRuneInString: one sequence, or RuneError of width 1 for a
-        // byte it cannot use; IsPrint(rune) then keeps or escapes it.
-        uint32_t rune = 0;
-        int width = 1;
-        if (c >= 0xC2 && c <= 0xDF) {
-            if (i + 1 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80) {
-                rune = (static_cast<uint32_t>(c) & 0x1F) << 6 | (static_cast<unsigned char>(v[i + 1]) & 0x3F);
-                width = 2;
-            }
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            if (i + 2 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x0F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F);
-                if (candidate >= 0x800 && !(candidate >= 0xD800 && candidate <= 0xDFFF)) {
-                    rune = candidate;
-                    width = 3;
-                }
-            }
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            if (i + 3 < v.size() && (static_cast<unsigned char>(v[i + 1]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 2]) & 0xC0) == 0x80 &&
-                (static_cast<unsigned char>(v[i + 3]) & 0xC0) == 0x80) {
-                const uint32_t candidate = (static_cast<uint32_t>(c) & 0x07) << 18 |
-                                           (static_cast<unsigned char>(v[i + 1]) & 0x3F) << 12 |
-                                           (static_cast<unsigned char>(v[i + 2]) & 0x3F) << 6 |
-                                           (static_cast<unsigned char>(v[i + 3]) & 0x3F);
-                if (candidate >= 0x10000 && candidate <= 0x10FFFF) {
-                    rune = candidate;
-                    width = 4;
-                }
-            }
-        }
-        if (width == 1) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out += buf;
-            ++i;
-            continue;
-        }
-        if (unicode_print(rune)) {
-            out.append(v.substr(i, static_cast<std::size_t>(width)));
-        } else if (rune < 0x10000) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(rune));
-            out += buf;
-        } else {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "\\U%08x", static_cast<unsigned>(rune));
-            out += buf;
-        }
-        i += static_cast<std::size_t>(width);
-    }
-    out.push_back('"');
-    return out;
 }
 
 std::string reserve_text(const ReserveState &st) {
@@ -3418,7 +3292,7 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
         if (is_bool(name)) {
             const std::optional<bool> parsed = has_value ? parse_bool(value) : std::optional<bool>{true};
             if (!parsed) {
-                out.error = "invalid boolean value " + control::go_quote(value) + " for -" + name + ": parse error";
+                out.error = "invalid boolean value " + go_quote(value) + " for -" + name + ": parse error";
                 return out;
             }
             out.bools[name] = *parsed;

@@ -284,6 +284,57 @@ std::string slog_text_value(std::string_view value) { return slog_value(value); 
 
 bool go_printable(char32_t rune) { return printable_impl(rune); }
 
+std::string go_quote(std::string_view text) {
+    std::string out = "\"";
+    for (std::size_t at = 0; at < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[at]);
+        auto escape = [&](const char *form, unsigned value) {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, form, value);
+            out += buf;
+        };
+        if (lead < 0x80) {
+            if (lead == '"' || lead == '\\') {
+                out.push_back('\\');
+                out.push_back(static_cast<char>(lead));
+            } else if (lead == '\a') {
+                out += "\\a";
+            } else if (lead == '\b') {
+                out += "\\b";
+            } else if (lead == '\f') {
+                out += "\\f";
+            } else if (lead == '\n') {
+                out += "\\n";
+            } else if (lead == '\r') {
+                out += "\\r";
+            } else if (lead == '\t') {
+                out += "\\t";
+            } else if (lead == '\v') {
+                out += "\\v";
+            } else if (lead >= 0x20 && go_printable(lead)) {
+                out.push_back(static_cast<char>(lead));
+            } else {
+                escape("\\x%02x", lead);
+            }
+            ++at;
+            continue;
+        }
+        const auto [rune, width] = decode_go_rune(text, at);
+        if (width == 1 && rune == 0xfffd) {
+            escape("\\x%02x", static_cast<unsigned char>(text[at]));
+        } else if (go_printable(rune)) {
+            out.append(text.substr(at, width));
+        } else if (rune < 0x10000) {
+            escape("\\u%04x", static_cast<unsigned>(rune));
+        } else {
+            escape("\\U%08x", static_cast<unsigned>(rune));
+        }
+        at += width;
+    }
+    out.push_back('"');
+    return out;
+}
+
 std::string slog_text_time() { return slog_time(); }
 
 std::string slog_text_line(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,

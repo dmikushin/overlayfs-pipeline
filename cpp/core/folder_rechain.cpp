@@ -442,7 +442,7 @@ merge_trees(const Runner &runner, const std::string &obj, const std::string &bas
     conflicts.erase(std::unique(conflicts.begin(), conflicts.end()), conflicts.end());
     if (ran->code != 0 && conflicts.empty()) {
         return std::unexpected(fail(EIO, "folder " + runner.record.id + ": merge-tree conflict output has no paths: stdout=" +
-                                            go_rune_quote(ran->out) + " stderr=" + go_rune_quote(ran->err)));
+                                            go_quote(ran->out) + " stderr=" + go_quote(ran->err)));
     }
     return std::pair<std::string, std::vector<std::string>>{tree, conflicts};
 }

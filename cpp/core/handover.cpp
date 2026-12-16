@@ -11,6 +11,7 @@
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
 
@@ -268,13 +269,13 @@ std::expected<std::vector<std::string>, std::string> verify_manifest(const std::
         }
         const std::size_t cut = line.find("  ");
         if (cut == std::string::npos || line.find('/', cut + 2) != std::string::npos) {
-            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::control::go_quote(line) +
+            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::go_quote(line) +
                                    " is not `HASH  NAME`; refusing to start it");
         }
         const std::string want = line.substr(0, cut);
         const std::string name = line.substr(cut + 2);
         if (name.find('/') != std::string::npos) {
-            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::control::go_quote(line) +
+            return std::unexpected("release " + dir + ": SHA256SUMS line " + ws::go_quote(line) +
                                    " is not `HASH  NAME`; refusing to start it");
         }
         const std::string file = dir + "/" + name;
@@ -725,7 +726,7 @@ std::expected<Successor, StartFailure> start_successor(const StartRequest &reque
         return std::unexpected(StartFailure {std::move(error), pid, std::move(exe)});
     };
     if (request.path.empty() || request.path.front() != '/') {
-        return fail("the daemon was started as " + ws::control::go_quote(request.path) +
+        return fail("the daemon was started as " + ws::go_quote(request.path) +
                     ", not by an absolute path (PREFIX/current/workspaced), so the new release cannot be found");
     }
     if (auto checked = check_release(request.path); !checked) {

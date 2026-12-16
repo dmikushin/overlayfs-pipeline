@@ -382,7 +382,7 @@ std::expected<Request, std::string> decode_request(std::string_view input) {
     }
     if (!member_error.empty()) return std::unexpected("read the request on stdin: " + member_error);
     if (request.group != "config" && request.group != "format") {
-        return std::unexpected("unknown group " + go_rune_quote(request.group));
+        return std::unexpected("unknown group " + go_quote(request.group));
     }
     return request;
 }

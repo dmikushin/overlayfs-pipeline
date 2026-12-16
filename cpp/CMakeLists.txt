@@ -210,6 +210,9 @@ target_link_libraries(wscore_snap_helper PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 add_executable(wscore_jsondiff "${CMAKE_CURRENT_SOURCE_DIR}/jsondiff_main.cpp")
 target_link_libraries(wscore_jsondiff PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
+add_executable(wscore_quote "${CMAKE_CURRENT_SOURCE_DIR}/quote_main.cpp")
+target_link_libraries(wscore_quote PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
 add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
 # The same link group the fork's own daemon uses for its two static libraries
 # (CMakeLists.txt of the fork, fuse-overlayfs target): libc holds weak
@@ -384,6 +387,10 @@ add_test(NAME JsonDiff.MatchesGo
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/verify.py"
         "$<TARGET_FILE:wscore_jsondiff>" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/corpus.jsonl"
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/jsondiff/go.golden.jsonl")
+add_test(NAME Quote.MatchesGo
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote_verify.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote_reference.go" "$<TARGET_FILE:wscore_quote>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/quote.corpus.hex")
 # The refusal: a test binary started with no TMPDIR must fail the test that asks
 # for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
 # is replaced here, which is also how a caller's TMPDIR stops mattering.
