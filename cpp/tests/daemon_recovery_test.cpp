@@ -1207,12 +1207,6 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
     EXPECT_FALSE(exists(f.state() + "/daemon.json"));
 }
 
-// Go oracle: tests/protocol/record_startgate.py makes root a file, records the
-// initial 75 "starting since" reply, replaces it with a directory, then records
-// an exit-0 request. The C++ server must keep its listener while retrying.
-// Go's refuseAll starts one capped goroutine per accepted peer. The first
-// connection receives its reply but stays idle; a second must still receive its
-// own refusal rather than waiting for the first one's request timeout.
 // A FIFO makes fopen in fs-read block before a descriptor exists. The helper
 // owns that blocked call, so serve must bind its listener and refuse requests
 // instead of directly rereading format_version at daemon start.
@@ -1246,6 +1240,12 @@ TEST(StateFormat, HungFormatReadIsBoundedThenRefusesEverySocketRequest) {
     EXPECT_TRUE(S_ISFIFO(info.st_mode));
 }
 
+// Go oracle: tests/protocol/record_startgate.py makes root a file, records the
+// initial 75 "starting since" reply, replaces it with a directory, then records
+// an exit-0 request. The C++ server must keep its listener while retrying.
+// Go's refuseAll starts one capped goroutine per accepted peer. The first
+// connection receives its reply but stays idle; a second must still receive its
+// own refusal rather than waiting for the first one's request timeout.
 TEST(StateFormat, IdleRefusedClientDoesNotBlockAnotherRefusal) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
