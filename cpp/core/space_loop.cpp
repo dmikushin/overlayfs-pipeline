@@ -222,8 +222,12 @@ void SpaceLoopRunner::sync_folders() {
     }
     if (!state_path_.empty()) {
         if (auto wrote = atomic_write(state_path_, view_bytes); !wrote) {
-            // Go's publish logs its write failure and the loop goes on.
-            std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+            // Go's publish logs its write failure and the loop goes on
+            // (spaceloop.go:626: logger.Warn with path and error).
+            if (inputs_.log) {
+                inputs_.log("WARN", "space ledger: write status view",
+                            {{"path", state_path_}, {"error", wrote.error().to_string()}});
+            }
         }
     }
 }
@@ -297,8 +301,12 @@ void SpaceLoopRunner::run() {
         lock.unlock();
         if (!state_path_.empty()) {
             if (auto wrote = atomic_write(state_path_, view); !wrote) {
-                // publish logs its write failure and the daemon goes on (Go).
-                std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+                // publish logs its write failure and the daemon goes on
+                // (spaceloop.go:626: logger.Warn with path and error).
+                if (inputs_.log) {
+                    inputs_.log("WARN", "space ledger: write status view",
+                                {{"path", state_path_}, {"error", wrote.error().to_string()}});
+                }
             }
         }
         if (short_now && !stop_requested_.load() && !runtime_->idle_retry_suppressed(kicked)) {

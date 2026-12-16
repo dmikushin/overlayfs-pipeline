@@ -208,33 +208,6 @@ std::vector<std::string> pipeline_dirs(const ProjectConfig &cfg) {
     return dirs;
 }
 
-std::expected<uint64_t, std::string> parse_size(std::string text) {
-    uint64_t multiplier = 1;
-    if (!text.empty()) {
-        const char unit = text.back();
-        uint64_t factor = 0;
-        if (unit == 'K') {
-            factor = 1ULL << 10;
-        } else if (unit == 'M') {
-            factor = 1ULL << 20;
-        } else if (unit == 'G') {
-            factor = 1ULL << 30;
-        } else if (unit == 'T') {
-            factor = 1ULL << 40;
-        }
-        if (factor != 0) {
-            multiplier = factor;
-            text.pop_back();
-        }
-    }
-    int64_t value = 0;
-    if (!parse_i64(text, value) || value <= 0) {
-        return std::unexpected("size \"" + clip_client(text) +
-                               "\" must be a positive number with an optional K, M, G or T");
-    }
-    return static_cast<uint64_t>(value) * multiplier;
-}
-
 std::string double_text(double value) {
     if (value == std::trunc(value) && std::abs(value) < 1e15) {
         return std::to_string(static_cast<long long>(value));
@@ -637,6 +610,54 @@ struct JournalGuard {
 };
 
 } // namespace
+
+// parseSize (project.go:386): a positive decimal with optional K, M, G, T.
+// The digits follow strconv.ParseUint(text, 10, 64): an optional leading '+'
+// and the full uint64 range, an overflow or any other character refused.
+std::expected<uint64_t, std::string> parse_size(std::string text) {
+    uint64_t multiplier = 1;
+    if (!text.empty()) {
+        const char unit = text.back();
+        uint64_t factor = 0;
+        if (unit == 'K') {
+            factor = 1ULL << 10;
+        } else if (unit == 'M') {
+            factor = 1ULL << 20;
+        } else if (unit == 'G') {
+            factor = 1ULL << 30;
+        } else if (unit == 'T') {
+            factor = 1ULL << 40;
+        }
+        if (factor != 0) {
+            multiplier = factor;
+            text.pop_back();
+        }
+    }
+    std::size_t at = 0;
+    if (at < text.size() && text[at] == '+') {
+        ++at;
+    }
+    bool ok = at < text.size();
+    uint64_t value = 0;
+    for (; ok && at < text.size(); ++at) {
+        const char c = text[at];
+        if (c < '0' || c > '9') {
+            ok = false;
+            break;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            ok = false;
+            break;
+        }
+        value = value * 10 + digit;
+    }
+    if (!ok || value == 0) {
+        return std::unexpected("size \"" + clip_client(text) +
+                               "\" must be a positive number with an optional K, M, G or T");
+    }
+    return value * multiplier;
+}
 
 void set_project_recovery_config(std::optional<ProjectConfig> cfg) { recovery_config_slot() = std::move(cfg); }
 

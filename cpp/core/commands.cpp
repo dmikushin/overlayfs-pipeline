@@ -7339,47 +7339,6 @@ bool has_fields_word(const std::string &text, std::string_view want) {
     return false;
 }
 
-/// parseSize (project.go:386): a positive decimal with optional K, M, G, T;
-/// 0 on the error Go discards in folderCaps.
-uint64_t parse_size_or_zero(std::string text) {
-    uint64_t multiplier = 1;
-    if (!text.empty()) {
-        const char unit = text.back();
-        uint64_t factor = 0;
-        if (unit == 'K') {
-            factor = uint64_t{1} << 10;
-        } else if (unit == 'M') {
-            factor = uint64_t{1} << 20;
-        } else if (unit == 'G') {
-            factor = uint64_t{1} << 30;
-        } else if (unit == 'T') {
-            factor = uint64_t{1} << 40;
-        }
-        if (factor != 0) {
-            multiplier = factor;
-            text.pop_back();
-        }
-    }
-    if (text.empty()) {
-        return 0;
-    }
-    uint64_t value = 0;
-    for (const char c : text) {
-        if (c < '0' || c > '9') {
-            return 0;
-        }
-        const unsigned digit = static_cast<unsigned>(c - '0');
-        if (value > (UINT64_MAX - digit) / 10) {
-            return 0;
-        }
-        value = value * 10 + digit;
-    }
-    if (value == 0) {
-        return 0;
-    }
-    return value * multiplier;
-}
-
 } // namespace
 
 /// startSpaceLoop's inputs (spaceloop.go:1039-1092): what it reads from the
@@ -7405,7 +7364,9 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgr
         }
         uint64_t max_upper = 2 * worktree_floor; // reservationFactor Q = 2
         if (!loaded->file.folder.max_upper_bytes.empty()) {
-            max_upper = parse_size_or_zero(loaded->file.folder.max_upper_bytes);
+            // Go's folderCaps discards parseSize's error, leaving 0 (folder.go:625).
+            auto parsed = parse_size(loaded->file.folder.max_upper_bytes);
+            max_upper = parsed ? *parsed : 0;
         }
         return max_upper;
     };
@@ -7550,12 +7511,15 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const
     SpaceLoopInputs inputs = space_loop_inputs(cfg, cgroups);
     const Sampler sampler = Sampler::on_this_host();
     SpaceLoopState state = space_loop_start(inputs, sampler);
-    auto once = space_loop_once(state, inputs, sampler, join_path(cfg.state, "space.json"));
-    if (!once) {
-        std::fprintf(stderr, "space ledger: write status view: %s\n", once.error().to_string().c_str());
+    const std::string state_path = join_path(cfg.state, "space.json");
+    auto once = space_loop_once(state, inputs, sampler, state_path);
+    if (!once && inputs.log) {
+        // Go's startSpaceLoop l.publish() logs its write failure here
+        // (spaceloop.go:626: logger.Warn with path and error).
+        inputs.log("WARN", "space ledger: write status view",
+                   {{"path", state_path}, {"error", once.error().to_string()}});
     }
-    auto runner = std::make_unique<SpaceLoopRunner>(std::move(state), std::move(inputs), sampler,
-                                                     join_path(cfg.state, "space.json"));
+    auto runner = std::make_unique<SpaceLoopRunner>(std::move(state), std::move(inputs), sampler, state_path);
     runner->start();
     return runner;
 }

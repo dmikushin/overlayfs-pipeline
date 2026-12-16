@@ -1059,7 +1059,12 @@ void SpaceLedger::publish() {
         view = space_view_bytes(state(), state().sample.at, hooks_.delegation, running_, episodes_);
     }
     if (auto wrote = atomic_write(hooks_.state_path, view); !wrote) {
-        std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
+        // publish logs its write failure and the daemon goes on
+        // (spaceloop.go:626: logger.Warn with path and error).
+        if (hooks_.log) {
+            hooks_.log("WARN", "space ledger: write status view",
+                       {{"path", hooks_.state_path}, {"error", wrote.error().to_string()}});
+        }
     }
 }
 
