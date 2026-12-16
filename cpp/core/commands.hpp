@@ -11,6 +11,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,7 @@
 
 namespace ws {
 class AuditRecordSink;
+struct ControlConfig;
 class SnapshotStore;
 }
 
@@ -114,6 +116,8 @@ std::optional<std::string> state_format_error(const EngineConfig &cfg);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+/// Convert the validated config decoder's document into request-command fields.
+EngineConfig engine_config(const ControlConfig &source);
 
 /// daemon.go writes daemon.json and fills the initial reserve after a usable
 /// state-format migration and before it binds the control listener.
@@ -180,11 +184,9 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const
 // recoverFolders.
 //
 // Registered here: finish_purges, finish_archives, finish_ups,
-// finish_releases, sweep_atomic_temps, sweep_incoming, sweep_quarantines --
-// this port has those (project.cpp, overlay_base.cpp, journal.cpp,
-// git_source.cpp) and they run in Go's positions. NOT registered, so they
-// stay no-ops: sweepMountPoints, sweepGitLocks and recoverFolders have no
-// C++ counterpart yet.
+// finish_releases, sweep_mount_points, sweep_atomic_temps, sweep_git_locks,
+// sweep_incoming, sweep_quarantines and recoverFolders. They run in Go's
+// positions; recoverFolders re-execs the engine's `folder -op recover` child.
 
 /// One pass over the config's layout. AUDIT is Go's auditLogger's sink (the
 /// daemon's AuditSession); NEEDS_AUDIT is whether the start set this pass's
@@ -195,7 +197,8 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const
 /// (project.cpp) would refuse and every pass would re-warn and leave the
 /// journal. Go's step order keeps finish_ups before finishArchives; skipping
 /// one step moves nothing else. Every other step runs exactly as Go's does.
-void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit);
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit,
+                       const std::atomic_bool *cancelled = nullptr);
 
 /// checkRuntimes' first operation, dropStaleLeases (storeloss.go): remove an
 /// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
@@ -228,6 +231,7 @@ private:
     std::mutex mu_;
     std::condition_variable wake_;
     bool stop_ = false;
+    std::atomic_bool cancelled_{false};
     std::thread thread_;
 };
 

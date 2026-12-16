@@ -322,6 +322,16 @@ TEST(Publication, CounterDefaultsToZeroWhenTheFileIsMissingOrInvalid) {
     ASSERT_TRUE(eighth);
     EXPECT_FALSE(*eighth);
     EXPECT_EQ(counter_of(state), 8);
+
+    // strconv.Atoi accepts both signs; atoiFile then rejects only the negative
+    // result, while an explicitly positive counter remains valid.
+    out.open(ws::admissions_path(state), std::ios::binary | std::ios::trunc);
+    out << "+5\n";
+    out.close();
+    auto sixth = ws::count_admission(state, 10, kLockWait);
+    ASSERT_TRUE(sixth);
+    EXPECT_FALSE(*sixth);
+    EXPECT_EQ(counter_of(state), 6);
 }
 
 // Go's counter is an int64 and (count + 1) wraps at MaxInt64; the C++ port

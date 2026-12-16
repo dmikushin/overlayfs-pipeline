@@ -9,6 +9,7 @@
 #include "core/folder_overlay.hpp"
 #include "core/folder_rechain.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 
 #include <algorithm>
 #include <array>
@@ -61,18 +62,6 @@ bool json_equal(const json::Value &a, const json::Value &b) {
     return false;
 }
 
-std::string trim_space(std::string text) {
-    const auto space = [](unsigned char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
-    while (!text.empty() && space(static_cast<unsigned char>(text.front()))) {
-        text.erase(text.begin());
-    }
-    while (!text.empty() && space(static_cast<unsigned char>(text.back()))) {
-        text.pop_back();
-    }
-    return text;
-}
 
 std::string join_args(const std::vector<std::string> &args) {
     std::string joined;
