@@ -759,6 +759,10 @@ std::string json_string_array(const json::Value &value, const char *field, std::
 
 } // namespace
 
+std::string json_syntax_error(std::string_view text) {
+    return syntax_error(text);
+}
+
 std::string folder_paths(const std::vector<std::string> &args) {
     return folder_paths_impl(args);
 }

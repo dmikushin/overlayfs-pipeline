@@ -731,6 +731,143 @@ void write_fake_systemd(const std::string &scripts) {
     (void)::chmod((scripts + "/systemd-run").c_str(), 0755);
 }
 
+// Same fake systemd-run, recording each invocation's argv in the scripts
+// directory: the folder pass's shadow jobs are what the delivery kick starts.
+void write_recording_systemd(const std::string &scripts) {
+    write_file(scripts + "/systemd-run",
+               "#!/bin/bash\n"
+               "printf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/systemd-run.log\"\n"
+               "args=(\"$@\")\n"
+               "for ((i=0; i<${#args[@]}; i++)); do\n"
+               "  if [ \"${args[i]}\" = \"folder-job\" ]; then\n"
+               "    exec \"${args[@]:$((i-1))}\"\n"
+               "  fi\n"
+               "done\n"
+               "printf 'active\\n'\n"
+               "exit 0\n");
+    (void)::chmod((scripts + "/systemd-run").c_str(), 0755);
+}
+
+std::vector<std::string> split_lines(const std::string &data) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    while (at < data.size()) {
+        std::size_t end = data.find('\n', at);
+        if (end == std::string::npos) end = data.size();
+        out.push_back(data.substr(at, end - at));
+        at = end + 1;
+    }
+    return out;
+}
+
+std::string mask_unit_suffix(std::string text) {
+    const std::string prefix = "--unit=s-folder-job@fpack.";
+    for (std::size_t at = text.find(prefix); at != std::string::npos; at = text.find(prefix, at + 1)) {
+        const std::size_t begin = at + prefix.size();
+        const std::size_t end = text.find(".service", begin);
+        if (end != std::string::npos && end > begin) {
+            text.replace(begin, end - begin, "<attempt>");
+            at = begin + 9;
+        }
+    }
+    return text;
+}
+
+std::string canonical_json(const Value &value) {
+    if (value.is_object()) {
+        std::vector<std::pair<std::string, Value>> fields = value.object();
+        std::sort(fields.begin(), fields.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        std::string out = "{";
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            if (i > 0) out += ",";
+            out += Value::string(fields[i].first).dump();
+            out += ":";
+            out += canonical_json(fields[i].second);
+        }
+        return out + "}";
+    }
+    if (value.is_array()) {
+        std::string out = "[";
+        for (std::size_t i = 0; i < value.array().size(); ++i) {
+            if (i > 0) out += ",";
+            out += canonical_json(value.array()[i]);
+        }
+        return out + "]";
+    }
+    return value.dump();
+}
+
+Value normalize_record_value(const Value &value, const std::string &root) {
+    if (value.is_object()) {
+        std::vector<std::pair<std::string, Value>> fields;
+        for (const auto &[key, field] : value.object()) {
+            const bool string_field = field.kind() == Value::Kind::String;
+            if (string_field && key == "commit") {
+                fields.emplace_back(key, Value::string("<commit>"));
+            } else if (string_field && key == "gitstate") {
+                fields.emplace_back(key, Value::string("<gitstate>"));
+            } else if (string_field && (key == "taken" || key == "checked")) {
+                fields.emplace_back(key, Value::string("<time>"));
+            } else if (key == "stamp" && field.kind() == Value::Kind::Int) {
+                fields.emplace_back(key, Value::integer(0));
+            } else {
+                fields.emplace_back(key, normalize_record_value(field, root));
+            }
+        }
+        return Value::object(std::move(fields));
+    }
+    if (value.is_array()) {
+        std::vector<Value> out;
+        for (const Value &item : value.array()) out.push_back(normalize_record_value(item, root));
+        return Value::array(std::move(out));
+    }
+    if (value.kind() == Value::Kind::String) {
+        return Value::string(replace_all(value.str(), root, "<root>"));
+    }
+    return value;
+}
+
+std::string normalized_folder_record(const std::string &path, const std::string &root) {
+    auto parsed = ws::json::parse(ws::test::read_file(path));
+    if (!parsed || !parsed->is_object()) {
+        return "<unparseable:" + path + ">";
+    }
+    return canonical_json(normalize_record_value(*parsed, root));
+}
+
+std::vector<std::string> folder_shadow_audit(const Daemon &daemon) {
+    std::vector<std::string> out;
+    for (const std::string &line : split_lines(ws::test::read_file(daemon.audit()))) {
+        auto parsed = ws::json::parse(line);
+        if (!parsed || !parsed->is_object()) continue;
+        const Value *msg = parsed->field("msg");
+        if (msg == nullptr || msg->kind() != Value::Kind::String) continue;
+        if (msg->str() != "folder shadow waits for the folder's next request: objects the client has not delivered" &&
+            msg->str() != "folder shadow taken") {
+            continue;
+        }
+        std::vector<std::pair<std::string, Value>> fields;
+        for (const auto &[key, value] : parsed->object()) {
+            if (key == "time" || key == "request" || key == "invocation") {
+                fields.emplace_back(key, Value::string("<volatile>"));
+            } else if (key == "pid") {
+                fields.emplace_back(key, Value::string("0"));
+            } else if (key == "commit") {
+                fields.emplace_back(key, Value::string("<commit>"));
+            } else if (value.kind() == Value::Kind::String) {
+                fields.emplace_back(key, Value::string(replace_all(value.str(), daemon.root, "<root>")));
+            } else {
+                // C++ slog writes numeric and boolean fields as strings; Go
+                // writes them typed. Compare the values, not the JSON type.
+                fields.emplace_back(key, Value::string(value.dump()));
+            }
+        }
+        out.push_back(canonical_json(Value::object(std::move(fields))));
+    }
+    return out;
+}
+
 void settle(const std::vector<const Daemon *> &daemons) {
     auto sizes = [&]() {
         std::vector<std::size_t> out;
@@ -1619,6 +1756,142 @@ TEST(AgentServer, HangupTerminatesForwardedChildMatchesGo) {
     const std::string cpp_argv_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.argv_audit()), cpp_argv_mark), cpp.root);
     EXPECT_EQ(cpp_argv_tail, go_argv_tail) << "audit-argv.jsonl";
     EXPECT_FALSE(go_argv_tail.empty());
+}
+
+// A folder whose startup shadow finds its HEAD's objects missing from the
+// service's repositories waits in git.waiting. The client's `agent sync`
+// delivers a pack; deliveredToWaiting (folder_agent.go:1135-1153) kicks the
+// folder pass, whose tick retries the shadow at once (the delivered marker
+// moved the folder's stamp). Both daemons must run the same shadow job, log
+// the same pass records and leave the same folder record.
+TEST(AgentServer, DeliveryToWaitingFolderKicksTheFolderPassMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+    const std::string go_scripts = make_dir(dir("scripts-go"));
+    const std::string cpp_scripts = make_dir(dir("scripts-cpp"));
+    ASSERT_FALSE(go_scripts.empty());
+    ASSERT_FALSE(cpp_scripts.empty());
+    write_recording_systemd(go_scripts);
+    write_recording_systemd(cpp_scripts);
+
+    Daemon go{dir("go"), workspaced, go_scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, cpp_scripts};
+    const std::string go_commit = prepare_side(go.root, workspaced, go_scripts);
+    ASSERT_FALSE(go_commit.empty());
+    ASSERT_EQ(prepare_side(cpp.root, workspaced, cpp_scripts), go_commit);
+    // The startup fixture's pending prepare would make tick answer "busy";
+    // fpack is a live folder whose HEAD is shadowed at the first pass.
+    for (const Daemon *daemon : {&go, &cpp}) {
+        const std::string path = daemon->root + "/state/folders/fpack.json";
+        auto parsed = ws::json::parse(ws::test::read_file(path));
+        ASSERT_TRUE(parsed && parsed->is_object());
+        std::vector<std::pair<std::string, Value>> fields;
+        for (const auto &field : parsed->object()) {
+            if (field.first != "pending") fields.push_back(field);
+        }
+        write_file(path, Value::object(std::move(fields)).dump() + "\n");
+    }
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, go_scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, cpp_scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+
+    const auto waiting_in = [](const Daemon &daemon) {
+        auto parsed = ws::json::parse(ws::test::read_file(daemon.root + "/state/folders/fpack.json"));
+        if (!parsed || !parsed->is_object()) return false;
+        const Value *git = parsed->field("git");
+        if (git == nullptr || !git->is_object()) return false;
+        const Value *waiting = git->field("waiting");
+        return waiting != nullptr && !waiting->is_null();
+    };
+    const auto shadow_in = [](const Daemon &daemon) {
+        auto parsed = ws::json::parse(ws::test::read_file(daemon.root + "/state/folders/fpack.json"));
+        if (!parsed || !parsed->is_object()) return false;
+        const Value *git = parsed->field("git");
+        if (git == nullptr || !git->is_object()) return false;
+        const Value *waiting = git->field("waiting");
+        const Value *shadow = git->field("shadow");
+        return (waiting == nullptr || waiting->is_null()) && shadow != nullptr && shadow->is_object();
+    };
+    ASSERT_TRUE(wait_until([&] { return waiting_in(go) && waiting_in(cpp); }, 15000ms))
+        << "startup folder pass did not leave fpack waiting:\n"
+        << ws::test::read_file(go.root + "/daemon.log") << "\n" << ws::test::read_file(cpp.root + "/daemon.log");
+    ASSERT_TRUE(wait_until(
+                    [&] {
+                        return file_size_of(go_scripts + "/systemd-run.log") > 0 &&
+                               file_size_of(cpp_scripts + "/systemd-run.log") > 0;
+                    },
+                    5000ms));
+    const std::size_t go_mark = split_lines(ws::test::read_file(go_scripts + "/systemd-run.log")).size();
+    const std::size_t cpp_mark = split_lines(ws::test::read_file(cpp_scripts + "/systemd-run.log")).size();
+
+    const std::string out_dir = make_dir(dir("out"));
+    ASSERT_FALSE(out_dir.empty());
+    const RunResult go_sync =
+        run_client(workspace, {"agent", "sync"}, go.root + "/work/fpack", go_scripts, go.agent_sock("fpack"),
+                   out_dir, "go-sync");
+    const RunResult cpp_sync =
+        run_client(workspace, {"agent", "sync"}, cpp.root + "/work/fpack", cpp_scripts, cpp.agent_sock("fpack"),
+                   out_dir, "cpp-sync");
+    EXPECT_EQ(go_sync.code, 0) << go_sync.err;
+    EXPECT_EQ(cpp_sync.code, go_sync.code) << cpp_sync.err;
+    EXPECT_EQ(normalize_output(cpp_sync.out, cpp.root), normalize_output(go_sync.out, go.root));
+    EXPECT_EQ(normalize_output(cpp_sync.err, cpp.root), normalize_output(go_sync.err, go.root));
+
+    ASSERT_TRUE(wait_until(
+                    [&] {
+                        const std::size_t go_now = split_lines(ws::test::read_file(go_scripts + "/systemd-run.log")).size();
+                        const std::size_t cpp_now = split_lines(ws::test::read_file(cpp_scripts + "/systemd-run.log")).size();
+                        return go_now > go_mark && cpp_now > cpp_mark && shadow_in(go) && shadow_in(cpp) &&
+                               folder_shadow_audit(go).size() >= 2 && folder_shadow_audit(cpp).size() >= 2;
+                    },
+                    15000ms))
+        << "the delivery did not kick the folder pass:\n"
+        << ws::test::read_file(go.root + "/daemon.log") << "\n" << ws::test::read_file(cpp.root + "/daemon.log")
+        << "\n" << ws::test::read_file(go.root + "/audit.jsonl") << "\n"
+        << ws::test::read_file(cpp.root + "/audit.jsonl");
+
+    go.stop();
+    cpp.stop();
+
+    const auto trigger = [](const std::string &path, std::size_t mark, const std::string &root,
+                            const std::string &binary) {
+        const std::vector<std::string> lines = split_lines(ws::test::read_file(path));
+        std::vector<std::string> out;
+        for (std::size_t i = mark; i < lines.size(); ++i) {
+            std::string line = replace_all(lines[i], root, "<root>");
+            line = replace_all(std::move(line), binary, "<bin>");
+            out.push_back(mask_unit_suffix(std::move(line)));
+        }
+        return out;
+    };
+    const std::vector<std::string> go_triggers =
+        trigger(go_scripts + "/systemd-run.log", go_mark, go.root, workspaced);
+    const std::vector<std::string> cpp_triggers =
+        trigger(cpp_scripts + "/systemd-run.log", cpp_mark, cpp.root, WS_CONTROL);
+    EXPECT_EQ(cpp_triggers, go_triggers) << "systemd-run argv after the delivery";
+    ASSERT_EQ(go_triggers.size(), 1u) << "one shadow job per delivery";
+
+    const std::vector<std::string> go_pass = folder_shadow_audit(go);
+    const std::vector<std::string> cpp_pass = folder_shadow_audit(cpp);
+    EXPECT_EQ(cpp_pass, go_pass) << "folder pass records";
+    ASSERT_EQ(go_pass.size(), 2u) << "startup waiting record then the retried shadow";
+
+    const std::string go_record = normalized_folder_record(go.root + "/state/folders/fpack.json", go.root);
+    const std::string cpp_record = normalized_folder_record(cpp.root + "/state/folders/fpack.json", cpp.root);
+    EXPECT_EQ(cpp_record, go_record) << "fpack folder record";
 }
 
 } // namespace

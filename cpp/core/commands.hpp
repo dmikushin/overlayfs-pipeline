@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/snapstore.hpp"
 #include "core/space_loop.hpp"
 
 namespace ws {
@@ -149,6 +150,13 @@ int run_pause_resume(bool pause, const EngineConfig &cfg, const std::vector<std:
 int run_check_state(const EngineConfig &cfg, const std::vector<std::string> &positional);
 int run_project(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
 int run_generation(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+
+/// gitBase.Generation (git_base.go:66-94): the snapshot of the nearest
+/// first-parent ancestor of the published line that the store holds as
+/// committed, in EPOCH; "" when nothing is published.
+std::expected<std::string, std::string>
+generation_of(const std::string &repo, const std::string &name, int64_t epoch,
+              const std::vector<std::pair<std::string, SnapKind>> &records);
 
 /// dispatch_main's one logging pipeline, used by operator bodies.
 void command_failure(std::string_view message, int code);

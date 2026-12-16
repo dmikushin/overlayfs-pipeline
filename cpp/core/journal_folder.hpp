@@ -66,7 +66,7 @@ struct FolderLease {
 struct FolderCleaned {
     std::string base;
     int64_t files = 0;
-    int64_t bytes = 0;
+    uint64_t bytes = 0;
     bool operator==(const FolderCleaned &) const = default;
 };
 

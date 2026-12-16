@@ -546,7 +546,7 @@ void indent_into(std::string &out, const Value &v, std::string_view prefix, std:
         out.append(v.boolean() ? "true" : "false");
         return;
     case Value::Kind::Int:
-        out.append(std::to_string(v.integer()));
+        out.append(v.number_text());
         return;
     case Value::Kind::String:
         append_string(out, v.str());
