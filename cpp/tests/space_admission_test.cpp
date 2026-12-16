@@ -12,6 +12,7 @@
 // only the free value, exactly as the Go probe's fake measure does.
 
 #include <atomic>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -53,6 +54,7 @@ struct SampleSpec {
 struct StepSpec {
     std::string name;
     int64_t free_delta = 0;
+    std::string error;
 };
 
 struct FixtureSpec {
@@ -156,7 +158,8 @@ FixtureSpec parse_fixture(const ws::json::Value &fixture) {
     spec.consumers = json_str(fixture, "consumers");
     if (const ws::json::Value *steps = fixture.field("steps"); steps != nullptr && steps->is_array()) {
         for (const ws::json::Value &step : steps->array()) {
-            spec.steps.push_back(StepSpec{json_str(step, "name"), json_field_i64(step, "free_delta")});
+            spec.steps.push_back(StepSpec{json_str(step, "name"), json_field_i64(step, "free_delta"),
+                                          json_str(step, "error")});
         }
     }
     return spec;
@@ -230,7 +233,7 @@ std::vector<ws::json::Value> run_scenario(const ws::json::Value &scenario) {
             std::scoped_lock lock(state->mu);
             state->free = static_cast<uint64_t>(static_cast<int64_t>(state->free) + step.free_delta);
             state->order.push_back(step.name);
-            return {};
+            return step.error;
         }});
     }
     SpaceLedger ledger(std::move(hooks));
@@ -310,6 +313,94 @@ bool result_equal(const ws::json::Value &got, const ws::json::Value &want) {
     return true;
 }
 
+std::string float_g_text(double value) {
+    char buf[64];
+    const auto [end, error] = std::to_chars(buf, buf + sizeof buf, value, std::chars_format::general);
+    return error == std::errc{} ? std::string(buf, end) : std::to_string(value);
+}
+
+ws::json::Value run_episode(const ws::json::Value &row) {
+    const FixtureSpec spec = parse_fixture(*row.field("fixture"));
+    auto state = std::make_shared<MutableState>();
+    if (!spec.sample.filesystems.empty()) {
+        state->free = spec.sample.filesystems[0].free;
+    }
+    struct LogCapture {
+        std::mutex mu;
+        std::vector<ws::json::Value> records;
+    };
+    auto capture = std::make_shared<LogCapture>();
+    SpaceLedgerHooks hooks;
+    auto sample_spec = std::make_shared<SampleSpec>(spec.sample);
+    hooks.measure = [state, sample_spec] {
+        std::scoped_lock lock(state->mu);
+        return sample_of(*sample_spec, state->free);
+    };
+    hooks.dev_of = [](std::string_view, const std::string &) -> uint64_t { return 1; };
+    hooks.warm = [warm = spec.warm](std::string_view, const std::string &) -> uint64_t { return warm; };
+    hooks.default_reserve = spec.default_reserve;
+    hooks.log = [capture](std::string_view level, std::string_view message,
+                          const std::vector<std::pair<std::string, std::string>> &attrs) {
+        std::vector<ws::json::Value> attr_values;
+        for (const auto &[key, value] : attrs) {
+            attr_values.push_back(ws::json::Value::object({
+                {"key", ws::json::Value::string(key)},
+                {"value", ws::json::Value::string(value)},
+            }));
+        }
+        ws::json::Value record = ws::json::Value::object({
+            {"level", ws::json::Value::string(std::string(level))},
+            {"message", ws::json::Value::string(std::string(message))},
+            {"attrs", ws::json::Value::array(std::move(attr_values))},
+        });
+        std::scoped_lock lock(capture->mu);
+        capture->records.push_back(std::move(record));
+    };
+    for (const StepSpec &step : spec.steps) {
+        hooks.steps.push_back(ReclaimStep{step.name, [state, step](const ws::CancelContext *) -> std::string {
+            std::scoped_lock lock(state->mu);
+            state->free = static_cast<uint64_t>(static_cast<int64_t>(state->free) + step.free_delta);
+            state->order.push_back(step.name);
+            return step.error;
+        }});
+    }
+    SpaceLedger ledger(std::move(hooks));
+    std::atomic<bool> cancelled{false};
+    ws::CancelContext cancel_ctx;
+    const ws::CancelContext *ctx = nullptr;
+    if (json_field_bool(row, "cancel")) {
+        cancelled.store(true);
+        cancel_ctx.cancelled = &cancelled;
+        ctx = &cancel_ctx;
+    }
+    ledger.episode(ctx);
+    const ws::SpaceLedgerSnapshot snap = ledger.snapshot();
+    std::vector<std::string> order;
+    {
+        std::scoped_lock lock(state->mu);
+        order = state->order;
+    }
+    std::vector<ws::json::Value> logs;
+    {
+        std::scoped_lock lock(capture->mu);
+        logs = capture->records;
+    }
+    const std::uint64_t sample_free =
+        snap.state.sample.filesystems.empty() ? 0 : snap.state.sample.filesystems.front().free;
+    return ws::json::Value::object({
+        {"steps_run", ws::json::Value::strings(order)},
+        {"logs", ws::json::Value::array(std::move(logs))},
+        {"episodes", ws::json::Value::number(std::to_string(snap.episodes))},
+        {"episode_starts", ws::json::Value::number(std::to_string(snap.episode_starts))},
+        {"exhausted_seq", ws::json::Value::number(std::to_string(snap.exhausted_seq))},
+        {"running", ws::json::Value::boolean(snap.running)},
+        {"healthy", ws::json::Value::boolean(snap.state.healthy(snap.state.sample))},
+        {"sample_free", ws::json::Value::number(std::to_string(sample_free))},
+        {"sample_mem_headroom", ws::json::Value::number(std::to_string(snap.state.sample.mem_headroom))},
+        {"sample_psi_mem", ws::json::Value::string(float_g_text(snap.state.sample.psi_mem))},
+    });
+}
+
 } // namespace
 
 TEST(SpaceAdmission, GoRecordedKindAndAdmitRows) {
@@ -363,5 +454,80 @@ TEST(SpaceAdmission, GoRecordedKindAndAdmitRows) {
         }
     }
     std::cout << "space-admission rows=" << rows_equal << "/" << rows_total << std::endl;
+    EXPECT_EQ(rows_equal, rows_total);
+}
+
+TEST(SpaceReclaim, GoRecordedEpisodeAndGarbageRows) {
+    const ws::json::Value golden =
+        [&] {
+            const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_CPP_GOLDENS) +
+                                                                    "/space_admission_go.json"));
+            EXPECT_TRUE(parsed.has_value()) << (parsed ? "" : parsed.error());
+            return parsed ? *parsed : ws::json::Value::object({});
+        }();
+    ASSERT_TRUE(golden.is_object());
+    int rows_equal = 0;
+    int rows_total = 0;
+
+    const ws::json::Value *episodes = golden.field("episodes");
+    ASSERT_NE(episodes, nullptr);
+    ASSERT_TRUE(episodes->is_array());
+    for (const ws::json::Value &row : episodes->array()) {
+        SCOPED_TRACE(json_str(row, "name"));
+        const ws::json::Value got = run_episode(row);
+        const ws::json::Value *want = row.field("result");
+        ASSERT_NE(want, nullptr);
+        ++rows_total;
+        if (got.dump() == want->dump()) {
+            ++rows_equal;
+        } else {
+            ADD_FAILURE() << "episode differs\n got: " << got.dump() << "\nwant: " << want->dump();
+        }
+    }
+
+    const ws::json::Value *garbage_rows = golden.field("garbage");
+    ASSERT_NE(garbage_rows, nullptr);
+    ASSERT_TRUE(garbage_rows->is_array());
+    for (const ws::json::Value &row : garbage_rows->array()) {
+        SCOPED_TRACE(json_str(row, "name"));
+        const ws::json::Value &config = *row.field("config");
+        ws::SpaceReclaimConfig cfg;
+        cfg.socket = json_str(config, "socket");
+        cfg.root = json_str(config, "root");
+        cfg.state = json_str(config, "state");
+        cfg.projects = json_str(config, "projects");
+        if (const ws::json::Value *protect = config.field("protect");
+            protect != nullptr && protect->is_array()) {
+            for (const ws::json::Value &item : protect->array()) {
+                cfg.protect.push_back(item.str());
+            }
+        }
+        cfg.readonly_plugin_timeout_seconds = json_field_i64(config, "readonly_plugin_timeout_seconds");
+        cfg.sweep_timeout_seconds = static_cast<int>(json_field_i64(config, "sweep_timeout_seconds"));
+        cfg.lock_timeout_seconds = static_cast<int>(json_field_i64(config, "lock_timeout_seconds"));
+        const std::vector<ws::ReclaimStep> steps = ws::space_steps(cfg);
+        std::vector<std::string> names;
+        for (const ws::ReclaimStep &step : steps) {
+            names.push_back(step.name);
+        }
+        std::vector<std::string> want_names;
+        if (const ws::json::Value *want_steps = row.field("steps");
+            want_steps != nullptr && want_steps->is_array()) {
+            for (const ws::json::Value &name : want_steps->array()) {
+                want_names.push_back(name.str());
+            }
+        }
+        const std::string got_error = steps.empty() ? std::string() : steps[0].run(nullptr);
+        const std::string want_error = json_str(row, "error");
+        ++rows_total;
+        if (names == want_names && got_error == want_error) {
+            ++rows_equal;
+        } else {
+            ADD_FAILURE() << "garbage step differs\n names: " << ws::json::Value::strings(names).dump()
+                          << " want " << ws::json::Value::strings(want_names).dump() << "\n error: " << got_error
+                          << "\nwant  " << want_error;
+        }
+    }
+    std::cout << "space-reclaim rows=" << rows_equal << "/" << rows_total << std::endl;
     EXPECT_EQ(rows_equal, rows_total);
 }

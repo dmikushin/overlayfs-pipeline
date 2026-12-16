@@ -483,6 +483,93 @@ TEST(SpaceLoop, TheTickerRunsOneIterationPerInterval) {
     EXPECT_GE(ticks[1], 9800) << log;
 }
 
+// spaceloop.go:725-727: when the sampler's sample is short it starts the
+// reclaim episode: the steps run in order, stop as soon as HIGH holds, and
+// log Go's "reclaim step" and "reclaim finished" records.
+TEST(SpaceLoop, ShortSampleRunsReclaimStepsInOrder) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    write_text(f.root + "/proc-meminfo",
+               "MemTotal:       209715200 kB\nMemAvailable:   157286400 kB\n"
+               "SwapTotal:              0 kB\nSwapFree:               0 kB\n");
+    f.sampler.paths.proc_meminfo = f.root + "/proc-meminfo";
+    f.sampler.paths.proc_pressure_dir = f.root + "/no-pressure";
+    f.sampler.paths.proc_self_cgroup = f.root + "/no-cgroup";
+    f.sampler.paths.proc_self_mountinfo = f.root + "/no-mountinfo";
+    std::atomic<uint64_t> free_bytes{40 * ws::kMib};
+    f.sampler.statfs = [&free_bytes](std::string_view) {
+        ws::FsView v;
+        v.size = uint64_t{1000} << 20;
+        v.free = free_bytes.load();
+        v.inodes = 100000;
+        v.free_inodes = 90000;
+        return v;
+    };
+    const uint64_t after_first = 40 * ws::kMib + uint64_t{2} * 1024 * ws::kMib;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool finished = false;
+    std::vector<std::string> order;
+    struct LogRecord {
+        std::string message;
+        std::vector<std::pair<std::string, std::string>> attrs;
+    };
+    std::vector<LogRecord> logs;
+    f.inputs.steps.push_back({"garbage", [&](const ws::CancelContext *) -> std::string {
+        {
+            std::lock_guard lock(mu);
+            order.push_back("garbage");
+        }
+        free_bytes.fetch_add(uint64_t{2} * 1024 * ws::kMib);
+        return {};
+    }});
+    f.inputs.steps.push_back({"folders", [&](const ws::CancelContext *) -> std::string {
+        {
+            std::lock_guard lock(mu);
+            order.push_back("folders");
+        }
+        free_bytes.fetch_add(uint64_t{2} * 1024 * ws::kMib);
+        return {};
+    }});
+    f.inputs.log = [&](std::string_view, std::string_view message,
+                       const std::vector<std::pair<std::string, std::string>> &attrs) {
+        {
+            std::lock_guard lock(mu);
+            logs.push_back(LogRecord{std::string(message), attrs});
+            if (message == "reclaim finished") {
+                finished = true;
+            }
+        }
+        cv.notify_all();
+    };
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    ws::SpaceLoopRunner runner(std::move(state), f.inputs, f.sampler, f.root + "/state/space.json");
+    runner.start();
+    {
+        std::unique_lock lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(8), [&] { return finished; }))
+            << "the loop did not run the reclaim episode on a short sample";
+    }
+    runner.stop();
+    ASSERT_EQ(order.size(), 1u);
+    EXPECT_EQ(order[0], "garbage") << "the second step must not run once HIGH holds";
+    ASSERT_EQ(logs.size(), 2u);
+    EXPECT_EQ(logs[0].message, "reclaim step");
+    EXPECT_EQ(logs[0].attrs,
+              (std::vector<std::pair<std::string, std::string>>{
+                  {"step", "garbage"},
+                  {"free_before", std::to_string(40 * ws::kMib)},
+                  {"free_after", std::to_string(after_first)},
+                  {"error", ""}}));
+    EXPECT_EQ(logs[1].message, "reclaim finished");
+    ASSERT_EQ(logs[1].attrs.size(), 5u);
+    EXPECT_EQ(logs[1].attrs[0], (std::pair<std::string, std::string>{"reached_high", "true"}));
+    EXPECT_EQ(logs[1].attrs[1], (std::pair<std::string, std::string>{"steps_run", "1"}));
+    EXPECT_EQ(logs[1].attrs[2], (std::pair<std::string, std::string>{"free", std::to_string(after_first)}));
+    EXPECT_EQ(logs[1].attrs[3].first, "mem_headroom");
+    EXPECT_EQ(logs[1].attrs[4].first, "psi_mem_avg10");
+}
+
 // The W9G probe's C++ side: space_loop_inputs, space_loop_start and
 // space_loop_once on the fixture host w9g_probe.py lays out (the repo's compact
 // space-view fixture), writing OUT/cpp.json for the comparison with Go's own

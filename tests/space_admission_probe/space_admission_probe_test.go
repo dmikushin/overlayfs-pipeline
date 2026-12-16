@@ -14,7 +14,10 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 )
@@ -45,6 +48,7 @@ type sp2Sample struct {
 type sp2Step struct {
 	Name      string `json:"name"`
 	FreeDelta int64  `json:"free_delta"`
+	Error     string `json:"error,omitempty"`
 }
 
 type sp2Fixture struct {
@@ -90,9 +94,107 @@ type sp2KindRow struct {
 	Kind string   `json:"kind"`
 }
 
+type sp2LogAttr struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type sp2LogRecord struct {
+	Level   string       `json:"level"`
+	Message string       `json:"message"`
+	Attrs   []sp2LogAttr `json:"attrs"`
+}
+
+type sp2EpisodeResult struct {
+	StepsRun          []string       `json:"steps_run"`
+	Logs              []sp2LogRecord `json:"logs"`
+	Episodes          uint64         `json:"episodes"`
+	EpisodeStarts     uint64         `json:"episode_starts"`
+	ExhaustedSeq      uint64         `json:"exhausted_seq"`
+	Running           bool           `json:"running"`
+	Healthy           bool           `json:"healthy"`
+	SampleFree        uint64         `json:"sample_free"`
+	SampleMemHeadroom uint64         `json:"sample_mem_headroom"`
+	SamplePsiMem      string         `json:"sample_psi_mem"`
+}
+
+type sp2EpisodeRow struct {
+	Name    string           `json:"name"`
+	Fixture sp2Fixture       `json:"fixture"`
+	Cancel  bool             `json:"cancel"`
+	Result  sp2EpisodeResult `json:"result"`
+}
+
+type sp2GarbageConfig struct {
+	Socket                       string   `json:"socket"`
+	Root                         string   `json:"root"`
+	State                        string   `json:"state"`
+	Projects                     string   `json:"projects"`
+	Protect                      []string `json:"protect"`
+	ReadonlyPluginTimeoutSeconds int      `json:"readonly_plugin_timeout_seconds"`
+	SweepTimeoutSeconds          int      `json:"sweep_timeout_seconds"`
+	LockTimeoutSeconds           int      `json:"lock_timeout_seconds"`
+}
+
+type sp2GarbageRow struct {
+	Name   string            `json:"name"`
+	Config sp2GarbageConfig  `json:"config"`
+	Steps  []string          `json:"steps"`
+	Error  string            `json:"error"`
+}
+
+type sp2CaptureHandler struct {
+	mu      sync.Mutex
+	records []sp2LogRecord
+}
+
+func (h *sp2CaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *sp2CaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	record := sp2LogRecord{Level: r.Level.String(), Message: r.Message, Attrs: []sp2LogAttr{}}
+	r.Attrs(func(a slog.Attr) bool {
+		record.Attrs = append(record.Attrs, sp2LogAttr{Key: a.Key, Value: sp2SlogValue(a.Value)})
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, record)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *sp2CaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *sp2CaptureHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *sp2CaptureHandler) snapshot() []sp2LogRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]sp2LogRecord, len(h.records))
+	copy(out, h.records)
+	return out
+}
+
+func sp2SlogValue(value slog.Value) string {
+	switch value.Kind() {
+	case slog.KindString:
+		return value.String()
+	case slog.KindInt64:
+		return strconv.FormatInt(value.Int64(), 10)
+	case slog.KindUint64:
+		return strconv.FormatUint(value.Uint64(), 10)
+	case slog.KindBool:
+		return strconv.FormatBool(value.Bool())
+	case slog.KindFloat64:
+		return strconv.FormatFloat(value.Float64(), 'g', -1, 64)
+	default:
+		return value.String()
+	}
+}
+
 type sp2Golden struct {
-	Kind      []sp2KindRow  `json:"kind"`
-	Scenarios []sp2Scenario `json:"scenarios"`
+	Kind      []sp2KindRow    `json:"kind"`
+	Scenarios []sp2Scenario   `json:"scenarios"`
+	Episodes  []sp2EpisodeRow `json:"episodes"`
+	Garbage   []sp2GarbageRow `json:"garbage"`
 }
 
 type sp2State struct {
@@ -147,13 +249,7 @@ func sp2SampleOf(f sp2Fixture, free uint64) spaceSample {
 	return sample
 }
 
-func sp2Run(t *testing.T, scenario sp2Scenario) sp2Scenario {
-	t.Helper()
-	fixture := scenario.Fixture
-	state := &sp2State{}
-	if len(fixture.Sample.FS) != 0 {
-		state.free = fixture.Sample.FS[0].Free
-	}
+func sp2BuildLedger(fixture sp2Fixture, state *sp2State) *spaceLedger {
 	l := newSpaceLedger()
 	l.measure = func() spaceSample {
 		state.mu.Lock()
@@ -180,9 +276,23 @@ func sp2Run(t *testing.T, scenario sp2Scenario) sp2Scenario {
 		step := spec
 		l.steps = append(l.steps, reclaimStep{step.Name, func(context.Context) error {
 			state.record(step.Name, step.FreeDelta)
+			if step.Error != "" {
+				return errors.New(step.Error)
+			}
 			return nil
 		}})
 	}
+	return l
+}
+
+func sp2Run(t *testing.T, scenario sp2Scenario) sp2Scenario {
+	t.Helper()
+	fixture := scenario.Fixture
+	state := &sp2State{}
+	if len(fixture.Sample.FS) != 0 {
+		state.free = fixture.Sample.FS[0].Free
+	}
+	l := sp2BuildLedger(fixture, state)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
@@ -231,6 +341,48 @@ func sp2Run(t *testing.T, scenario sp2Scenario) sp2Scenario {
 	}
 	scenario.Results = results
 	return scenario
+}
+
+func sp2RunEpisode(row sp2EpisodeRow) sp2EpisodeRow {
+	capture := &sp2CaptureHandler{}
+	saved := logger
+	logger = slog.New(capture)
+	defer func() { logger = saved }()
+	state := &sp2State{}
+	if len(row.Fixture.Sample.FS) != 0 {
+		state.free = row.Fixture.Sample.FS[0].Free
+	}
+	l := sp2BuildLedger(row.Fixture, state)
+	ctx := context.Background()
+	if row.Cancel {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		cancel()
+	}
+	l.episode(ctx)
+	l.mu.Lock()
+	sample := l.sample
+	result := sp2EpisodeResult{
+		StepsRun:          state.steps(0),
+		Logs:              capture.snapshot(),
+		Episodes:          l.episodes,
+		EpisodeStarts:     l.episodeStarts,
+		ExhaustedSeq:      l.exhaustedSeq,
+		Running:           l.running,
+		Healthy:           l.healthy(sample),
+		SampleFree:        firstFree(sample),
+		SampleMemHeadroom: sample.MemHeadroom,
+		SamplePsiMem:      strconv.FormatFloat(sample.PSIMem, 'g', -1, 64),
+	}
+	l.mu.Unlock()
+	if result.StepsRun == nil {
+		result.StepsRun = []string{}
+	}
+	if result.Logs == nil {
+		result.Logs = []sp2LogRecord{}
+	}
+	row.Result = result
+	return row
 }
 
 func TestSpaceAdmissionProbe(t *testing.T) {
@@ -389,6 +541,88 @@ func TestSpaceAdmissionProbe(t *testing.T) {
 
 	golden.Scenarios = []sp2Scenario{refusedCapScenario, cappedWarmScenario, defaultFloorScenario,
 		fitsScenario, failedCreateScenario, reclaimScenario, fuseScenario, memoryScenario}
+
+	episodeFixture := func(free, freeInodes uint64, steps ...sp2Step) sp2Fixture {
+		return sp2Fixture{
+			Sample: sp2Sample{
+				FS: []sp2FS{{
+					Dev: 1, Paths: []string{"/fake/store"}, Size: 1000 * mib, Free: free,
+					Inodes: 100000, FreeInodes: freeInodes,
+				}},
+				MemHeadroom: 600 * mib, MemSource: "MemAvailable", MemSize: 1000 * mib, PsiMem: 1.25,
+			},
+			DefaultReserve: 64 * mib,
+			Steps:          steps,
+		}
+	}
+	golden.Episodes = []sp2EpisodeRow{
+		sp2RunEpisode(sp2EpisodeRow{
+			Name: "stops-at-high-after-first-step",
+			Fixture: episodeFixture(40*mib, 90000,
+				sp2Step{Name: "garbage", FreeDelta: int64(400 * mib)},
+				sp2Step{Name: "folders", FreeDelta: int64(500 * mib)}),
+		}),
+		sp2RunEpisode(sp2EpisodeRow{
+			Name: "runs-both-steps-to-high",
+			Fixture: episodeFixture(40*mib, 90000,
+				sp2Step{Name: "garbage", FreeDelta: int64(100 * mib)},
+				sp2Step{Name: "folders", FreeDelta: int64(300 * mib)}),
+		}),
+		sp2RunEpisode(sp2EpisodeRow{
+			Name: "exhausted-after-both-steps",
+			Fixture: episodeFixture(40*mib, 90000,
+				sp2Step{Name: "garbage"},
+				sp2Step{Name: "folders"}),
+		}),
+		sp2RunEpisode(sp2EpisodeRow{
+			Name: "step-error-is-logged",
+			Fixture: episodeFixture(40*mib, 90000,
+				sp2Step{Name: "garbage", Error: "garbage boom"}),
+		}),
+		sp2RunEpisode(sp2EpisodeRow{
+			Name: "cancelled-before-first-step",
+			Fixture: episodeFixture(40*mib, 90000,
+				sp2Step{Name: "garbage", FreeDelta: int64(400 * mib)}),
+			Cancel: true,
+		}),
+		sp2RunEpisode(sp2EpisodeRow{
+			Name: "healthy-at-start-runs-no-step",
+			Fixture: episodeFixture(300*mib, 90000,
+				sp2Step{Name: "garbage", FreeDelta: int64(400 * mib)}),
+		}),
+		sp2RunEpisode(sp2EpisodeRow{
+			Name:    "no-steps-exhausted",
+			Fixture: episodeFixture(40*mib, 90000),
+		}),
+	}
+
+	garbageConfigs := []sp2GarbageRow{
+		{Name: "missing-plugin-socket", Config: sp2GarbageConfig{
+			Socket: "/sp2-fixture/s/plugin.sock", Root: "/sp2-fixture/store", State: "/sp2-fixture/state",
+			Projects: "/sp2-fixture/projects", Protect: []string{}, SweepTimeoutSeconds: 5, LockTimeoutSeconds: 1,
+		}},
+		{Name: "plugin-socket-not-a-socket", Config: sp2GarbageConfig{
+			Socket: "/dev/null", Root: "/sp2-fixture/store", State: "/sp2-fixture/state",
+			Projects: "/sp2-fixture/projects", Protect: []string{}, SweepTimeoutSeconds: 5, LockTimeoutSeconds: 1,
+		}},
+	}
+	for i := range garbageConfigs {
+		row := garbageConfigs[i]
+		cfg := &Config{
+			Root: row.Config.Root, Socket: row.Config.Socket, State: row.Config.State, Projects: row.Config.Projects,
+			Protect: row.Config.Protect, ReadonlyPluginTimeoutSeconds: row.Config.ReadonlyPluginTimeoutSeconds,
+			SweepTimeoutSeconds: row.Config.SweepTimeoutSeconds, LockTimeoutSeconds: row.Config.LockTimeoutSeconds,
+		}
+		steps := spaceSteps(cfg, "sp2-probe", nil)
+		row.Steps = make([]string, 0, len(steps))
+		for _, step := range steps {
+			row.Steps = append(row.Steps, step.name)
+		}
+		if len(steps) != 0 {
+			row.Error = errString(steps[0].run(context.Background()))
+		}
+		golden.Garbage = append(golden.Garbage, row)
+	}
 	data, err := json.MarshalIndent(golden, "", " ")
 	if err != nil {
 		t.Fatalf("marshal golden: %v", err)

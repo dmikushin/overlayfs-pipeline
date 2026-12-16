@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -15,6 +16,9 @@
 #include <mutex>
 
 #include "core/audit.hpp"
+#include "core/gc_sweep.hpp"
+#include "core/snapclient.hpp"
+#include "core/snapstore.hpp"
 
 namespace ws {
 namespace {
@@ -31,6 +35,27 @@ std::string join_paths(const std::vector<std::string> &paths) {
 }
 
 std::string u64(uint64_t v) { return std::to_string(v); }
+
+/// firstFree (spaceloop.go:686): the first filesystem's free bytes, or 0 when
+/// the sample has no filesystem.
+uint64_t sample_first_free(const SpaceSample &sample) {
+    return sample.filesystems.empty() ? 0 : sample.filesystems.front().free;
+}
+
+/// Go's slog TextHandler float64 attribute: strconv.FormatFloat(v, 'g', -1, 64).
+std::string slog_float_text(double value) {
+    char buf[64];
+    const auto [end, error] = std::to_chars(buf, buf + sizeof buf, value, std::chars_format::general);
+    if (error == std::errc{}) {
+        return std::string(buf, end);
+    }
+    return json_float_text(value);
+}
+
+/// Go's error text for a SnapError (err.text, else the errno's strerror).
+std::string snap_error_text(const SnapError &error) {
+    return error.text.empty() ? IoError(error.errno_value).to_string() : error.text;
+}
 
 /// requestSchemas[COMMAND].bools of daemon.go: the schema flags that take no
 /// value in a checked request (flagPairs reads them as "true").
@@ -564,6 +589,93 @@ std::string admission_kind(const std::vector<std::string> &argv) {
     return {};
 }
 
+std::vector<ReclaimStep> space_steps(const SpaceReclaimConfig &cfg) {
+    // spaceSteps of spaceloop.go:1006. The step is Go's closure verbatim: dial
+    // the snapshotter and sweep the store keeping every root and held lease
+    // (apply=true, everything=false, no extra roots, no show callback).
+    return {ReclaimStep{"garbage", [cfg](const CancelContext *ctx) -> std::string {
+        (void)ctx; // gc_sweep has its own sweep_timeout deadline; see gc_sweep.hpp.
+        std::vector<std::string> errs;
+        const int64_t plugin_timeout = cfg.readonly_plugin_timeout_seconds == 0
+                                           ? 10
+                                           : cfg.readonly_plugin_timeout_seconds;
+        auto dialed = dial_snapshot_plugin(cfg.socket, plugin_timeout);
+        if (!dialed) {
+            errs.push_back(dialed.error());
+        } else {
+            // dial's second half: openStoreShared keeps the shared boot lock
+            // through the sweep and closes it after.
+            auto shared = SnapshotStore::open_shared(cfg.root);
+            if (!shared) {
+                errs.push_back("open snapshot store " + cfg.root + ": " + snap_error_text(shared.error()));
+            } else {
+                GcSweepConfig sweep_cfg;
+                sweep_cfg.root = cfg.root;
+                sweep_cfg.state = cfg.state;
+                sweep_cfg.projects = cfg.projects;
+                sweep_cfg.protect = cfg.protect;
+                const auto stop_at =
+                    std::chrono::system_clock::now() + std::chrono::seconds(cfg.sweep_timeout_seconds);
+                auto swept = gc_sweep(sweep_cfg, {}, true, false, stop_at, cfg.sweep_timeout_seconds,
+                                      std::chrono::milliseconds(
+                                          static_cast<long long>(cfg.lock_timeout_seconds) * 1000));
+                if (!swept) {
+                    errs.push_back("sweep: " + swept.error().to_string());
+                }
+                shared->close();
+            }
+        }
+        std::string joined;
+        for (const std::string &error : errs) {
+            if (!joined.empty()) {
+                joined += "; ";
+            }
+            joined += error;
+        }
+        return joined;
+    }}};
+}
+
+ReclaimRun run_reclaim_steps(const std::vector<ReclaimStep> &steps,
+                             const std::function<SpaceSample()> &measure,
+                             const std::function<bool(const SpaceSample &)> &healthy,
+                             const SpaceLogSink &log, const CancelContext *ctx) {
+    ReclaimRun run;
+    for (const ReclaimStep &step : steps) {
+        const SpaceSample sample = measure();
+        run.reached = healthy(sample);
+        if (run.reached || (ctx != nullptr && ctx->done())) {
+            break;
+        }
+        const uint64_t before = sample_first_free(sample);
+        const std::string error = step.run ? step.run(ctx) : std::string();
+        const SpaceSample after = measure();
+        ++run.steps_run;
+        if (log) {
+            log("INFO", "reclaim step",
+                {{"step", step.name},
+                 {"free_before", u64(before)},
+                 {"free_after", u64(sample_first_free(after))},
+                 {"error", error}});
+        }
+    }
+    run.sample = measure();
+    run.reached = run.reached || healthy(run.sample);
+    return run;
+}
+
+void log_reclaim_finished(const SpaceLogSink &log, const ReclaimRun &run) {
+    if (!log) {
+        return;
+    }
+    log("INFO", "reclaim finished",
+        {{"reached_high", run.reached ? "true" : "false"},
+         {"steps_run", std::to_string(run.steps_run)},
+         {"free", u64(sample_first_free(run.sample))},
+         {"mem_headroom", u64(run.sample.mem_headroom)},
+         {"psi_mem_avg10", slog_float_text(run.sample.psi_mem)}});
+}
+
 SpaceLedger::SpaceLedger(SpaceLedgerHooks hooks) : hooks_(std::move(hooks)) {
     state_.default_reserve = hooks_.default_reserve;
 }
@@ -719,31 +831,18 @@ void SpaceLedger::episode(const CancelContext *ctx) {
         running_ = true;
         ++episode_starts_;
     }
-    bool reached = false;
-    for (const ReclaimStep &step : hooks_.steps) {
-        const SpaceSample sample = hooks_.measure ? hooks_.measure() : SpaceSample{};
-        {
-            std::lock_guard lock(mu_);
-            state_.sample = sample;
-            reached = state_.healthy(sample);
-        }
-        if (reached || (ctx != nullptr && ctx->done())) {
-            break;
-        }
-        if (step.run) {
-            (void)step.run(ctx);
-        }
-        if (hooks_.measure) {
-            (void)hooks_.measure();
-        }
-    }
-    const SpaceSample sample = hooks_.measure ? hooks_.measure() : SpaceSample{};
+    const auto measure = [this] { return hooks_.measure ? hooks_.measure() : SpaceSample{}; };
+    const auto healthy = [this](const SpaceSample &sample) {
+        std::lock_guard lock(mu_);
+        state_.sample = sample;
+        return state_.healthy(sample);
+    };
+    const ReclaimRun run = run_reclaim_steps(hooks_.steps, measure, healthy, hooks_.log, ctx);
     std::unique_lock lock(mu_);
-    state_.sample = sample;
-    reached = reached || state_.healthy(sample);
+    state_.sample = run.sample;
     running_ = false;
     ++episodes_;
-    if (!reached) {
+    if (!run.reached) {
         exhausted_seq_ = episode_starts_;
         exhausted_at_ = std::chrono::steady_clock::now();
     } else if (!state_.queue.empty()) {
@@ -751,6 +850,8 @@ void SpaceLedger::episode(const CancelContext *ctx) {
         admitted_at_.clear();
     }
     cond_.notify_all();
+    lock.unlock();
+    log_reclaim_finished(hooks_.log, run);
 }
 
 void SpaceLedger::publish() {

@@ -237,6 +237,54 @@ struct ReclaimStep {
     std::function<std::string(const CancelContext *)> run;
 };
 
+/// One logger record of the reclaim episode: level ("INFO"), message and the
+/// attributes in Go's order, values rendered as Go's slog Value.String (ints
+/// decimal, bool "true"/"false", float strconv.FormatFloat('g', -1, 64)).
+using SpaceLogSink = std::function<void(std::string_view level, std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs)>;
+
+/// The Config fields Go's spaceSteps' garbage step reads (spaceloop.go:1006):
+/// dial(cfg) and sweep(ctx, cfg, sn, nil, true, false, nil).
+struct SpaceReclaimConfig {
+    std::string socket;   // cfg.Socket
+    std::string root;     // cfg.Root
+    std::string state;    // cfg.State
+    std::string projects; // cfg.Projects
+    std::vector<std::string> protect; // cfg.Protect
+    int64_t readonly_plugin_timeout_seconds = 0; // 0: Go's 10 s default
+    int sweep_timeout_seconds = 0;
+    int lock_timeout_seconds = 0;
+};
+
+/// spaceSteps (spaceloop.go:1006): the reclaim steps in order. One step,
+/// "garbage": dial the snapshotter (socket probe then shared store), run
+/// sweep(apply=true, everything=false, no extra roots, no show callback),
+/// close the store. A dial error is appended as is, a sweep error prefixed
+/// "sweep: "; several errors join with "; ".
+std::vector<ReclaimStep> space_steps(const SpaceReclaimConfig &cfg);
+
+/// The result of run_reclaim_steps (episode's body before its state update):
+/// the final sample, whether HIGH held and how many steps ran.
+struct ReclaimRun {
+    bool reached = false;
+    int steps_run = 0;
+    SpaceSample sample;
+};
+
+/// run_reclaim_steps: the ordered step loop of Go's episode
+/// (spaceloop.go:650-673): for each step measure, check HEALTHY, stop on HIGH
+/// or CTX done, run the step, measure again and log "reclaim step"; finally
+/// measure and OR HEALTHY into REACHED. HEALTHY's callback is where the
+/// caller records the sample, as Go sets l.sample at the same points.
+ReclaimRun run_reclaim_steps(const std::vector<ReclaimStep> &steps,
+                             const std::function<SpaceSample()> &measure,
+                             const std::function<bool(const SpaceSample &)> &healthy,
+                             const SpaceLogSink &log, const CancelContext *ctx);
+
+/// log_reclaim_finished emits Go's "reclaim finished" record
+/// (spaceloop.go:682) for RUN when LOG is set.
+void log_reclaim_finished(const SpaceLogSink &log, const ReclaimRun &run);
+
 /// Hooks startSpaceLoop installs on Go's spaceLedger (spaceloop.go:181-218).
 /// An unset std::function is Go's nil hook.
 struct SpaceLedgerHooks {
@@ -249,6 +297,8 @@ struct SpaceLedgerHooks {
     std::function<std::pair<uint64_t, std::string>(std::string_view kind, const std::string &project)> ceiling;
     /// l.consumers: largest consumers of a filesystem, for refusals.
     std::function<std::string(const FsView &view, bool by_inodes)> consumers;
+    /// l.logger: the package logger's records from episode() (nil: no log).
+    SpaceLogSink log;
     std::vector<ReclaimStep> steps; // l.steps
     uint64_t default_reserve = 0;   // l.defaultReserve
     std::string state_path;         // l.statePath (space.json)

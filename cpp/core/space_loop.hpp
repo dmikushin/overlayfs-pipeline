@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -62,6 +63,11 @@ struct SpaceLoopInputs {
     std::string delegation_error;
     /// <state>/folders: startSpaceLoop books every record there that loads.
     std::string folder_state_dir;
+    /// l.steps (startSpaceLoop spaceloop.go:1057): space_steps(cfg), the
+    /// reclaim steps the loop runs in order when a sample is short.
+    std::vector<ReclaimStep> steps;
+    /// l.logger's record sink for the reclaim records (nil: silence).
+    SpaceLogSink log;
 };
 
 /// What one iteration did with the ledger.
@@ -75,12 +81,14 @@ struct SpaceLoopOnce {
 
 /// The ledger's memory between iterations (Go's spaceLedger): the live jobs
 /// (every folder record booked at start), the queue (always empty here), and
-/// the two flags of the view that no sample sets (an episode never runs).
+/// the reclaim episode's counters and result.
 struct SpaceLoopState {
     SpaceLedgerState ledger;
     std::string delegation = "ok";
     bool running = false;  // Go's l.running
     uint64_t episodes = 0; // Go's l.episodes
+    uint64_t episode_starts = 0; // Go's l.episodeStarts
+    uint64_t exhausted_seq = 0;  // Go's l.exhaustedSeq
 };
 
 /// startSpaceLoop's ledger before its first sample: the delegation sentence,
@@ -131,6 +139,7 @@ class SpaceLoopRunner {
 
   private:
     void run();
+    void run_episode(const CancelContext *ctx);
 
     SpaceLoopState state_;
     SpaceLoopInputs inputs_;
@@ -140,6 +149,7 @@ class SpaceLoopRunner {
     std::condition_variable wake_;
     bool stopping_ = false;
     bool started_ = false;
+    std::atomic<bool> stop_requested_{false};
     std::thread thread_;
 };
 

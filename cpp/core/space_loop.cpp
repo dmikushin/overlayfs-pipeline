@@ -104,6 +104,7 @@ void SpaceLoopRunner::start() {
     if (started_) {
         return;
     }
+    stop_requested_.store(false);
     started_ = true;
     thread_ = std::thread([this] { run(); });
 }
@@ -112,6 +113,7 @@ void SpaceLoopRunner::stop() {
     if (!started_) {
         return;
     }
+    stop_requested_.store(true);
     {
         std::lock_guard lock(mu_);
         stopping_ = true;
@@ -201,6 +203,37 @@ std::size_t SpaceLoopRunner::live_jobs() const {
     return state_.ledger.live.size();
 }
 
+void SpaceLoopRunner::run_episode(const CancelContext *ctx) {
+    {
+        std::lock_guard lock(mu_);
+        if (state_.running) {
+            return;
+        }
+        state_.running = true;
+        ++state_.episode_starts;
+    }
+    const auto measure = [this] {
+        return take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
+    };
+    const auto healthy = [this](const SpaceSample &sample) {
+        std::lock_guard lock(mu_);
+        state_.ledger.sample = sample;
+        return state_.ledger.healthy(sample);
+    };
+    const ReclaimRun run = run_reclaim_steps(inputs_.steps, measure, healthy, inputs_.log, ctx);
+    {
+        std::lock_guard lock(mu_);
+        state_.ledger.sample = run.sample;
+        state_.running = false;
+        ++state_.episodes;
+        if (!run.reached) {
+            state_.exhausted_seq = state_.episode_starts;
+        }
+        wake_.notify_all();
+    }
+    log_reclaim_finished(inputs_.log, run);
+}
+
 void SpaceLoopRunner::run() {
     // time.Ticker maintains its cadence independently of the iteration.
     std::unique_lock lock(mu_);
@@ -225,7 +258,7 @@ void SpaceLoopRunner::run() {
         lock.lock();
         SpaceLedgerState &ledger = state_.ledger;
         ledger.sample = sample;
-        (void)ledger.short_now(sample);
+        const bool short_now = ledger.short_now(sample);
         wake_.notify_all();
         const std::string view = space_view_bytes(ledger, ledger.sample.at, state_.delegation, state_.running,
                                                   state_.episodes);
@@ -235,6 +268,14 @@ void SpaceLoopRunner::run() {
                 // publish logs its write failure and the daemon goes on (Go).
                 std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
             }
+        }
+        if (short_now && !stop_requested_.load()) {
+            // spaceloop.go:725-727: a short sample starts the ordered reclaim
+            // episode. The triggered/kicked arm and its idle backoff are the
+            // next slice; this is the sampler's own short-sample arm.
+            CancelContext episode_ctx;
+            episode_ctx.cancelled = &stop_requested_;
+            run_episode(&episode_ctx);
         }
         lock.lock();
         const auto now = std::chrono::steady_clock::now();

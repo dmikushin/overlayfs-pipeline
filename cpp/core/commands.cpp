@@ -6905,6 +6905,21 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgr
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = cgroups.service;
     inputs.delegation_error = cgroups.error;
+    SpaceReclaimConfig reclaim;
+    reclaim.socket = cfg.socket;
+    reclaim.root = cfg.root;
+    reclaim.state = cfg.state;
+    reclaim.projects = cfg.projects;
+    reclaim.protect = cfg.protect;
+    reclaim.readonly_plugin_timeout_seconds = cfg.readonly_plugin_timeout_seconds;
+    reclaim.sweep_timeout_seconds = cfg.sweep_timeout_seconds;
+    reclaim.lock_timeout_seconds = cfg.lock_timeout_seconds;
+    inputs.steps = space_steps(reclaim);
+    inputs.log = [](std::string_view level, std::string_view message,
+                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+        const char *text = level == "WARN" ? "WARN" : level == "ERROR" ? "ERROR" : "INFO";
+        note_from(kProgramName, text, message, attrs);
+    };
     return inputs;
 }
 

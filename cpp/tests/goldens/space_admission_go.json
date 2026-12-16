@@ -716,5 +716,760 @@
     }
    ]
   }
+ ],
+ "episodes": [
+  {
+   "name": "stops-at-high-after-first-step",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 41943040,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 1.25,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 419430400
+     },
+     {
+      "name": "folders",
+      "free_delta": 524288000
+     }
+    ]
+   },
+   "cancel": false,
+   "result": {
+    "steps_run": [
+     "garbage"
+    ],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "41943040"
+       },
+       {
+        "key": "free_after",
+        "value": "461373440"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "true"
+       },
+       {
+        "key": "steps_run",
+        "value": "1"
+       },
+       {
+        "key": "free",
+        "value": "461373440"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "1.25"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 0,
+    "running": false,
+    "healthy": true,
+    "sample_free": 461373440,
+    "sample_mem_headroom": 629145600,
+    "sample_psi_mem": "1.25"
+   }
+  },
+  {
+   "name": "runs-both-steps-to-high",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 41943040,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 1.25,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 104857600
+     },
+     {
+      "name": "folders",
+      "free_delta": 314572800
+     }
+    ]
+   },
+   "cancel": false,
+   "result": {
+    "steps_run": [
+     "garbage",
+     "folders"
+    ],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "41943040"
+       },
+       {
+        "key": "free_after",
+        "value": "146800640"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "folders"
+       },
+       {
+        "key": "free_before",
+        "value": "146800640"
+       },
+       {
+        "key": "free_after",
+        "value": "461373440"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "true"
+       },
+       {
+        "key": "steps_run",
+        "value": "2"
+       },
+       {
+        "key": "free",
+        "value": "461373440"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "1.25"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 0,
+    "running": false,
+    "healthy": true,
+    "sample_free": 461373440,
+    "sample_mem_headroom": 629145600,
+    "sample_psi_mem": "1.25"
+   }
+  },
+  {
+   "name": "exhausted-after-both-steps",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 41943040,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 1.25,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     },
+     {
+      "name": "folders",
+      "free_delta": 0
+     }
+    ]
+   },
+   "cancel": false,
+   "result": {
+    "steps_run": [
+     "garbage",
+     "folders"
+    ],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "41943040"
+       },
+       {
+        "key": "free_after",
+        "value": "41943040"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "folders"
+       },
+       {
+        "key": "free_before",
+        "value": "41943040"
+       },
+       {
+        "key": "free_after",
+        "value": "41943040"
+       },
+       {
+        "key": "error",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "false"
+       },
+       {
+        "key": "steps_run",
+        "value": "2"
+       },
+       {
+        "key": "free",
+        "value": "41943040"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "1.25"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 1,
+    "running": false,
+    "healthy": false,
+    "sample_free": 41943040,
+    "sample_mem_headroom": 629145600,
+    "sample_psi_mem": "1.25"
+   }
+  },
+  {
+   "name": "step-error-is-logged",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 41943040,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 1.25,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0,
+      "error": "garbage boom"
+     }
+    ]
+   },
+   "cancel": false,
+   "result": {
+    "steps_run": [
+     "garbage"
+    ],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim step",
+      "attrs": [
+       {
+        "key": "step",
+        "value": "garbage"
+       },
+       {
+        "key": "free_before",
+        "value": "41943040"
+       },
+       {
+        "key": "free_after",
+        "value": "41943040"
+       },
+       {
+        "key": "error",
+        "value": "garbage boom"
+       }
+      ]
+     },
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "false"
+       },
+       {
+        "key": "steps_run",
+        "value": "1"
+       },
+       {
+        "key": "free",
+        "value": "41943040"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "1.25"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 1,
+    "running": false,
+    "healthy": false,
+    "sample_free": 41943040,
+    "sample_mem_headroom": 629145600,
+    "sample_psi_mem": "1.25"
+   }
+  },
+  {
+   "name": "cancelled-before-first-step",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 41943040,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 1.25,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 419430400
+     }
+    ]
+   },
+   "cancel": true,
+   "result": {
+    "steps_run": [],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "false"
+       },
+       {
+        "key": "steps_run",
+        "value": "0"
+       },
+       {
+        "key": "free",
+        "value": "41943040"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "1.25"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 1,
+    "running": false,
+    "healthy": false,
+    "sample_free": 41943040,
+    "sample_mem_headroom": 629145600,
+    "sample_psi_mem": "1.25"
+   }
+  },
+  {
+   "name": "healthy-at-start-runs-no-step",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 314572800,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 1.25,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 419430400
+     }
+    ]
+   },
+   "cancel": false,
+   "result": {
+    "steps_run": [],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "true"
+       },
+       {
+        "key": "steps_run",
+        "value": "0"
+       },
+       {
+        "key": "free",
+        "value": "314572800"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "1.25"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 0,
+    "running": false,
+    "healthy": true,
+    "sample_free": 314572800,
+    "sample_mem_headroom": 629145600,
+    "sample_psi_mem": "1.25"
+   }
+  },
+  {
+   "name": "no-steps-exhausted",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 41943040,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": false,
+       "quota_limit": 0,
+       "quota_used": 0,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 1.25,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": null,
+    "warm": 0,
+    "ceiling": null,
+    "ceiling_reason": "",
+    "consumers": "",
+    "steps": null
+   },
+   "cancel": false,
+   "result": {
+    "steps_run": [],
+    "logs": [
+     {
+      "level": "INFO",
+      "message": "reclaim finished",
+      "attrs": [
+       {
+        "key": "reached_high",
+        "value": "false"
+       },
+       {
+        "key": "steps_run",
+        "value": "0"
+       },
+       {
+        "key": "free",
+        "value": "41943040"
+       },
+       {
+        "key": "mem_headroom",
+        "value": "629145600"
+       },
+       {
+        "key": "psi_mem_avg10",
+        "value": "1.25"
+       }
+      ]
+     }
+    ],
+    "episodes": 1,
+    "episode_starts": 1,
+    "exhausted_seq": 1,
+    "running": false,
+    "healthy": false,
+    "sample_free": 41943040,
+    "sample_mem_headroom": 629145600,
+    "sample_psi_mem": "1.25"
+   }
+  }
+ ],
+ "garbage": [
+  {
+   "name": "missing-plugin-socket",
+   "config": {
+    "socket": "/sp2-fixture/s/plugin.sock",
+    "root": "/sp2-fixture/store",
+    "state": "/sp2-fixture/state",
+    "projects": "/sp2-fixture/projects",
+    "protect": [],
+    "readonly_plugin_timeout_seconds": 0,
+    "sweep_timeout_seconds": 5,
+    "lock_timeout_seconds": 1
+   },
+   "steps": [
+    "garbage"
+   ],
+   "error": "plugin socket /sp2-fixture/s/plugin.sock is missing or not a socket (is `serve` running?): stat /sp2-fixture/s/plugin.sock: no such file or directory"
+  },
+  {
+   "name": "plugin-socket-not-a-socket",
+   "config": {
+    "socket": "/dev/null",
+    "root": "/sp2-fixture/store",
+    "state": "/sp2-fixture/state",
+    "projects": "/sp2-fixture/projects",
+    "protect": [],
+    "readonly_plugin_timeout_seconds": 0,
+    "sweep_timeout_seconds": 5,
+    "lock_timeout_seconds": 1
+   },
+   "steps": [
+    "garbage"
+   ],
+   "error": "plugin socket /dev/null is missing or not a socket (is `serve` running?): \u003cnil\u003e"
+  }
  ]
 }
