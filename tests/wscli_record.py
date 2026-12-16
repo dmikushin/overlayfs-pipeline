@@ -230,6 +230,10 @@ CASES = [
     ("ps-state-blocked", ["ps"]),
     ("ps-no-systemctl", ["ps"]),
     ("ps-home-missing", ["ps"]),
+    ("ps-record-empty", ["ps"]),
+    ("ps-record-truncated", ["ps"]),
+    ("ps-record-garbage", ["ps"]),
+    ("ps-record-wrong-type", ["ps"]),
     # `workspace down` (workspace.go:workspaceDown): argument refusals, the
     # record lock, the stop+show unit confirmation, reset-failed, the folder
     # lease drop through `folder -op ls -json` and `folder -op unlease`, the
@@ -260,6 +264,12 @@ CASES = [
     ("down-lock-busy", ["down", "c1"]),
     ("down-uid-other", ["down", "c1"]),
     ("down-no-systemctl", ["down", "c1"]),
+    # A record encoding/json refuses: empty, truncated, garbage and a
+    # wrong-typed field, through down, ps and logs.
+    ("down-record-empty", ["down", "c1"]),
+    ("down-record-truncated", ["down", "c1"]),
+    ("down-record-garbage", ["down", "c1"]),
+    ("down-record-wrong-type", ["down", "c1"]),
     # `workspace logs` (internal/engine/workspace_logs.go): argv and name
     # refusals, the record lookup and uid refusal, the log file (content,
     # empty, missing, directory), and the unit's systemd result lines.
@@ -289,6 +299,10 @@ CASES = [
     ("logs-state-blocked", ["logs", "c1"]),
     ("logs-runtime-blocked", ["logs", "c1"]),
     ("logs-no-systemctl", ["logs", "c1"]),
+    ("logs-record-empty", ["logs", "c1"]),
+    ("logs-record-truncated", ["logs", "c1"]),
+    ("logs-record-garbage", ["logs", "c1"]),
+    ("logs-record-wrong-type", ["logs", "c1"]),
     # `workspace agent` (workspace_command.go:79-83, folder_agent.go:agentClient):
     # the folder's agent channel socket, its request frames and pack payload,
     # the subcommands, replies, refusal and error texts, and explain's
@@ -329,6 +343,16 @@ def write_workspace_record(case_root, name, attachments, uid=None, unit=None, ca
     with open(os.path.join(directory, name + ".json"), "w", encoding="utf-8") as stream:
         json.dump(record, stream, indent=1)
         stream.write("\n")
+
+
+def raw_record(text):
+    """Write TEXT verbatim as the c1 record (encoding/json decode cases)."""
+    def setup(case_root, root=None, repo=None):
+        directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "c1.json"), "w", encoding="utf-8") as stream:
+            stream.write(text)
+    return setup
 
 
 # The scripted user manager for `workspace logs` cases, matching the Go tests'
@@ -695,6 +719,10 @@ CASE_CONFIG = {
     "down-record-dir": {"setup": logs_setup(
         records=[],
         extra=lambda case_root: make_dir(case_root, "state/overlayfs-pipeline/workspaces/c1.json"))},
+    "down-record-empty": {"setup": logs_setup(records=[], extra=raw_record(""))},
+    "down-record-truncated": {"setup": logs_setup(records=[], extra=raw_record('{"name": "c1"'))},
+    "down-record-garbage": {"setup": logs_setup(records=[], extra=raw_record("{not-json"))},
+    "down-record-wrong-type": {"setup": logs_setup(records=[], extra=raw_record('{"uid":1.5}'))},
     "down-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
     "down-home-missing": {"env": {"XDG_STATE_HOME": None, "HOME": None}},
     "down-active": {
@@ -822,6 +850,11 @@ CASE_CONFIG = {
     "ps-record-dir": {"setup": logs_setup(
         units=[], records=[],
         extra=lambda case_root: make_dir(case_root, "state/overlayfs-pipeline/workspaces/c1.json"))},
+    "ps-record-empty": {"setup": logs_setup(units=[], records=[], extra=raw_record(""))},
+    "ps-record-truncated": {"setup": logs_setup(units=[], records=[], extra=raw_record('{"name": "c1"'))},
+    "ps-record-garbage": {"setup": logs_setup(units=[], records=[], extra=raw_record("{not-json"))},
+    "ps-record-wrong-type": {"setup": logs_setup(units=[], records=[],
+                                                 extra=raw_record('{"attachments":[1]}'))},
     "ps-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
     "ps-no-systemctl": {
         "env": {"PATH": "ROOT/tmp"},
@@ -888,6 +921,14 @@ CASE_CONFIG = {
         extra=lambda case_root: open(
             os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "c1.json"), "w").write(
                 "{\"uid\":\"x\"}"))},
+    "logs-record-empty": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record(""))},
+    "logs-record-truncated": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record('{"name": "c1"'))},
+    "logs-record-garbage": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record("{not-json"))},
+    "logs-record-wrong-type": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record('{"name":true}'))},
     "logs-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
     "logs-runtime-blocked": {"setup": logs_setup(
         records=[("c1", None, "overlayfs-workspace-c1.service")],

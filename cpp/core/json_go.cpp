@@ -249,12 +249,20 @@ struct Parser {
             out = Value::number(digits);
             return true;
         }
-        // JSON config documents can contain uint64 values greater than int64
-        // in fields an individual helper does not consume. Keep those exact
-        // numeric tokens instead of rejecting the entire document.
-        const bool positive_out_of_int64 = digits.front() != '-' &&
-            (digits.size() > 19 || (digits.size() == 19 && digits > "9223372036854775807"));
-        if (positive_out_of_int64) {
+        // JSON documents can contain numbers outside int64 (a uint64 past
+        // int64, or a negative magnitude past int64 min) in fields an
+        // individual helper does not consume. Keep those exact numeric tokens
+        // instead of rejecting the entire document; a typed consumer judges
+        // the text, as encoding/json does for an int field.
+        bool out_of_int64 = false;
+        if (digits.front() == '-') {
+            const std::string_view magnitude = std::string_view(digits).substr(1);
+            out_of_int64 = magnitude.size() > 19 ||
+                           (magnitude.size() == 19 && magnitude > "9223372036854775808");
+        } else {
+            out_of_int64 = digits.size() > 19 || (digits.size() == 19 && digits > "9223372036854775807");
+        }
+        if (out_of_int64) {
             out = Value::number(digits);
             return true;
         }

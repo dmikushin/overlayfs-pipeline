@@ -10,6 +10,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/control_config.hpp"
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"
@@ -294,34 +296,62 @@ void dump_pretty(std::string &out, const json::Value &v, int depth) {
     }
 }
 
-// encoding/json's UnmarshalTypeError.Error: "<type> into Go struct field
-// <object>.<field> of type <go type>" (the middle part dropped when OBJECT is
-// empty), or "<type> into <go type>" when the field is empty too. VALUE is the
-// raw JSON text of the value that did not fit; literalStore names its type:
-// a string, a bool, a number, or value for an object, an array or null.
-std::string unmarshal_error(const FieldType &f, std::string_view value) {
-    std::string_view json_type;
-    if (value == "null" || value == "true" || value == "false") {
-        json_type = "value";
-    } else if (!value.empty() && value.front() == '"') {
-        json_type = "string";
-    } else if (!value.empty() && (value.front() == '{' || value.front() == '[')) {
-        json_type = "value";
-    } else {
+// Go 1.27 encoding/json's UnmarshalTypeError.Error (v2_decode.go): "<kind>
+// into Go struct field <object>.<field> of type <go type>", or "<kind> into
+// Go value of type <go type>" when there is no field. The phrase "Go struct
+// field " is dropped when the last path segment is all digits (a slice
+// element, e.g. workspaceRecord.caches.0), while the root object name stays.
+// The type word is "string", "bool", "number", "array", "object" or "null"; a
+// number into an int field also carries its text ("number 1.5").
+std::string unmarshal_error(const FieldType &f, const json::Value &value) {
+    std::string json_type;
+    switch (value.kind()) {
+    case json::Value::Kind::Null:
+        json_type = "null";
+        break;
+    case json::Value::Kind::Bool:
+        json_type = "bool";
+        break;
+    case json::Value::Kind::Int:
         json_type = "number";
+        if (f.go_type == "int") {
+            json_type += " " + value.number_text();
+        }
+        break;
+    case json::Value::Kind::String:
+        json_type = "string";
+        break;
+    case json::Value::Kind::Array:
+        json_type = "array";
+        break;
+    case json::Value::Kind::Object:
+        json_type = "object";
+        break;
     }
     std::string out = "json: cannot unmarshal ";
     out.append(json_type);
     out.append(" into ");
-    if (!f.field.empty()) {
-        if (!f.object.empty()) {
-            out.append("Go struct field ");
-            out.append(f.object);
-            out.push_back('.');
-        }
-        out.append(f.field);
-        out.append(" of type ");
+    if (f.field.empty() && f.object.empty()) {
+        out.append("Go value of type ");
+        out.append(f.go_type);
+        return out;
     }
+    std::string_view last = f.field;
+    const std::size_t dot = last.rfind('.');
+    if (dot != std::string_view::npos) {
+        last = last.substr(dot + 1);
+    }
+    const bool numeric_segment =
+        !last.empty() && std::all_of(last.begin(), last.end(), [](char c) { return c >= '0' && c <= '9'; });
+    if (!numeric_segment) {
+        out.append("Go struct field ");
+    }
+    if (!f.object.empty()) {
+        out.append(f.object);
+        out.push_back('.');
+    }
+    out.append(f.field);
+    out.append(" of type ");
     out.append(f.go_type);
     return out;
 }
@@ -350,7 +380,7 @@ void decode_string(const json::Value &obj, const FieldType &f, std::string &dst,
     }
     if (value->kind() != json::Value::Kind::String) {
         if (type_error.empty()) {
-            type_error = unmarshal_error(f, value->dump());
+            type_error = unmarshal_error(f, *value);
         }
         return;
     }
@@ -378,7 +408,7 @@ void decode_attachments(const json::Value &obj, WorkspaceRecord &rec, std::strin
         if (type_error.empty()) {
             type_error = unmarshal_error({"workspaceRecord", "attachments", "[]engine.workspaceAttachment",
                                           "attachments"},
-                                         list->dump());
+                                         *list);
         }
         return;
     }
@@ -397,9 +427,9 @@ void decode_attachments(const json::Value &obj, WorkspaceRecord &rec, std::strin
         // slice, d.value leaves the struct as it is): no error.
         if (!item.is_object() && !item.is_null()) {
             if (type_error.empty()) {
-                type_error = unmarshal_error({"", element_field("attachments", i, ""),
+                type_error = unmarshal_error({"workspaceRecord", element_field("attachments", i, ""),
                                               "engine.workspaceAttachment", ""},
-                                             item.dump());
+                                             item);
             }
         } else {
             decode_element_string(item, kAttachmentFields[0], "attachments", i, a.kind, type_error);
@@ -421,7 +451,7 @@ void decode_caches(const json::Value &obj, WorkspaceRecord &rec, std::string &ty
     if (!list->is_array()) {
         if (type_error.empty()) {
             type_error = unmarshal_error({"workspaceRecord", "caches", "[]engine.workspaceCache", "caches"},
-                                         list->dump());
+                                         *list);
         }
         return;
     }
@@ -434,8 +464,9 @@ void decode_caches(const json::Value &obj, WorkspaceRecord &rec, std::string &ty
         // grows the slice, d.value leaves the struct as it is): no error.
         if (!item.is_object() && !item.is_null()) {
             if (type_error.empty()) {
-                type_error = unmarshal_error({"", element_field("caches", i, ""), "engine.workspaceCache", ""},
-                                             item.dump());
+                type_error = unmarshal_error({"workspaceRecord", element_field("caches", i, ""),
+                                              "engine.workspaceCache", ""},
+                                             item);
             }
         } else {
             decode_element_string(item, kCacheFields[0], "caches", i, c.cache, type_error);
@@ -451,28 +482,36 @@ void decode_caches(const json::Value &obj, WorkspaceRecord &rec, std::string &ty
 // second result is the stored type error ("" when none), which Go returns
 // after the document is loaded.
 std::expected<std::string, std::string> decode_record(std::string_view text, WorkspaceRecord &rec) {
+    // json.Unmarshal's syntax and top-level type refusals are encoding/json's
+    // own sentences (go_json_members). The value tree below comes from json_go
+    // only after that decoder accepted the document.
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(text, "engine.workspaceRecord", members, decode_error)) {
+        return std::unexpected(decode_error);
+    }
     auto parsed = json::parse(text);
     if (!parsed) {
-        // json_go names the byte offset; encoding/json indents a SyntaxError
-        // by the nesting depth. The document and the failure are named; the
-        // trailing note is the parser's own.
-        return std::unexpected("syntax error at " + parsed.error());
+        return std::unexpected(parsed.error());
     }
-    if (!parsed->is_object()) {
-        return std::unexpected("json: cannot unmarshal value into Go value of type engine.workspaceRecord");
+    if (parsed->is_null()) {
+        return std::string(); // encoding/json: null into a struct leaves it zero
     }
+    // go_json_members refused every non-object document above, so the tree is
+    // the object of fields to load.
     std::string type_error;
     decode_string(*parsed, {"workspaceRecord", "name", "string", "name"}, rec.name, type_error);
-    // uid is an int: only a JSON number of integral value fits it; a null
-    // leaves it as it was.
+    // uid is an int: encoding/json takes only a JSON number strconv.ParseInt
+    // reads in 64 bits (a fraction, an exponent or an out-of-range number is
+    // refused with its text); a null leaves it as it was.
     const json::Value *uid = parsed->field("uid");
     if (uid != nullptr && !uid->is_null()) {
-        if (uid->kind() != json::Value::Kind::Int) {
+        if (uid->kind() != json::Value::Kind::Int || !go_json_int64_takes(uid->number_text())) {
             if (type_error.empty()) {
-                type_error = unmarshal_error({"workspaceRecord", "uid", "int", "uid"}, uid->dump());
+                type_error = unmarshal_error({"workspaceRecord", "uid", "int", "uid"}, *uid);
             }
         } else {
-            rec.uid = uid->integer();
+            rec.uid = go_json_int64(uid->number_text());
         }
     }
     decode_string(*parsed, {"workspaceRecord", "unit", "string", "unit"}, rec.unit, type_error);
