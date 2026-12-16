@@ -5,6 +5,8 @@
 #include "core/path_util.hpp"
 #include "tests/support.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <fstream>
 
@@ -178,4 +180,78 @@ TEST(MountWorker, ControlBinaryReturnsGoMountFailureBeforeCommand) {
     const std::string target = dir.walk("target");
     EXPECT_EQ(mount_worker(target, bind_json(source), {"/bin/sh", "-c", "exit 23"}), 1);
     EXPECT_TRUE(std::filesystem::is_empty(target));
+}
+
+namespace {
+
+std::string layout_payload(const std::string &view, const std::string &source, const std::string &repo, bool network) {
+    const auto quote = [](const std::string &text) { return ws::json::Value::string(text).dump(); };
+    std::string exposes = "{\"dir\":" + quote(view) + ",\"writable\":true}";
+    if (!source.empty()) exposes += ",{\"dir\":" + quote(source) + ",\"writable\":true,\"single\":true}";
+    if (!repo.empty()) exposes += ",{\"dir\":" + quote(repo) + ",\"writable\":false}";
+    return "{\"covers\":[],\"exposes\":[" + exposes + "],\"network\":" + (network ? "true" : "false") +
+           ",\"forbidden\":[],\"minimal_root\":true}";
+}
+
+struct WorkerLayout {
+    int code;
+    std::string text;
+};
+
+WorkerLayout run_minimal_layout(const char *bin, const std::string &script, const std::string &payload,
+                                const std::string &target, const std::vector<std::string> &probe_args,
+                                const std::string &log) {
+    std::vector<std::string> args{"-w", "/usr/bin/unshare", "-Ur", "-m", "-p", "--fork", bin,
+                                  "mount-worker", target, "[]", payload, "/bin/sh", "-c", script, "sh"};
+    args.insert(args.end(), probe_args.begin(), probe_args.end());
+    ws::test::Exec child("/usr/bin/setsid", args, {}, ws::test::ExecEnv::Inherit, log);
+    const int code = child.wait();
+    return {code, ws::test::read_file(log)};
+}
+
+} // namespace
+
+// isolation.go pivot(): the Go mount-worker and the C++ mount-worker build the
+// same minimal root for the same payload under a user/mount/PID namespace.
+TEST(MountWorker, ProjectMinimalRootLayoutMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    {
+        ws::test::Exec probe("/usr/bin/unshare", {"-Ur", "-m", "-p", "--fork", "/bin/true"}, {},
+                             ws::test::ExecEnv::Inherit, dir("unshare-probe.log"));
+        if (probe.wait() != 0) GTEST_SKIP() << "user/mount/PID namespaces unavailable";
+    }
+    const std::string script = ws::test::read_file(std::string(WS_GOLDENS) + "/root_layout_probe.sh");
+    ASSERT_FALSE(script.empty());
+    for (const bool network : {false, true}) {
+        SCOPED_TRACE(network ? "network" : "project");
+        const std::string view = dir.walk("layout-view");
+        std::string source, repo;
+        if (!network) {
+            source = dir.walk("layout-source");
+            repo = dir.walk("layout-repo");
+        }
+        ASSERT_EQ(::chmod(view.c_str(), 0755), 0);
+        if (!source.empty()) {
+            ASSERT_EQ(::chmod(source.c_str(), 0755), 0);
+        }
+        if (!repo.empty()) {
+            ASSERT_EQ(::chmod(repo.c_str(), 0755), 0);
+        }
+        const std::string payload = layout_payload(view, source, repo, network);
+        std::vector<std::string> probe_args{view};
+        if (network) {
+            probe_args.push_back("/run/systemd/resolve");
+        } else {
+            probe_args.push_back(source);
+            probe_args.push_back(repo);
+        }
+        const WorkerLayout go = run_minimal_layout(WS_GO_WORKSPACED, script, payload, view, probe_args,
+                                                   dir(network ? "go-net.log" : "go.log"));
+        const WorkerLayout cpp = run_minimal_layout(WS_CONTROL, script, payload, view, probe_args,
+                                                    dir(network ? "cpp-net.log" : "cpp.log"));
+        ASSERT_EQ(go.code, 0) << go.text;
+        EXPECT_EQ(cpp.code, go.code) << cpp.text;
+        EXPECT_EQ(cpp.text, go.text);
+    }
 }

@@ -62,6 +62,9 @@ TEST(Isolation, ConfigCasesMatchGoGolden) {
     int checked = 0;
     for (const ws::json::Value &row : golden->array()) {
         ASSERT_TRUE(row.is_object());
+        // Root-layout rows carry a worker payload recorded by the mount-worker
+        // test, not a Config case for run_isolation_json.
+        if (row.field("payload") != nullptr) continue;
         const auto *name = row.field("name");
         const auto *config = row.field("config");
         const auto *validation = row.field("validation");

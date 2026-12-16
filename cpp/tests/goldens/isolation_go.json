@@ -798,5 +798,114 @@
     "claims": {
       "other.claim": "[\"worktree:old\"]"
     }
+  },
+  {
+    "name": "layout-minimal-root",
+    "validation": "",
+    "payload": {
+      "covers": [],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/layout/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/layout/source",
+          "writable": true,
+          "single": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/layout/repo",
+          "writable": false
+        }
+      ],
+      "network": false,
+      "forbidden": [],
+      "minimal_root": true
+    },
+    "probe_args": [
+      "/dev/shm/isolation-golden/layout/view",
+      "/dev/shm/isolation-golden/layout/source",
+      "/dev/shm/isolation-golden/layout/repo"
+    ],
+    "root_layout": [
+      "/\tdir\t755\ttmpfs",
+      "/tmp\tdir\t1777\ttmpfs",
+      "/run\tdir\t755\ttmpfs",
+      "/dev\tdir\t700\ttmpfs",
+      "/dev/shm\tdir\t1777\ttmpfs",
+      "/dev/pts\tdir\t755\tdevpts",
+      "/dev/ptmx\tlink\tpts/ptmx",
+      "/dev/fd\tlink\t/proc/self/fd",
+      "/dev/stdin\tlink\t/proc/self/fd/0",
+      "/dev/stdout\tlink\t/proc/self/fd/1",
+      "/dev/stderr\tlink\t/proc/self/fd/2",
+      "/dev/null\tfile\t666\tcharacter special file",
+      "/dev/zero\tfile\t666\tcharacter special file",
+      "/dev/full\tfile\t666\tcharacter special file",
+      "/dev/random\tfile\t666\tcharacter special file",
+      "/dev/urandom\tfile\t666\tcharacter special file",
+      "/dev/tty\tfile\t666\tcharacter special file",
+      "/proc\tdir\t555\tproc",
+      "/.overlayfs-pipeline\tdir\t700\ttmpfs",
+      "/.overlayfs-pipeline/workspaced\tfile\t700\tregular file",
+      "/bin\tlink\tusr/bin",
+      "/sbin\tlink\tusr/bin",
+      "/lib\tlink\tusr/lib",
+      "/lib64\tlink\tusr/lib",
+      "/lib32\tmissing",
+      "/dev/shm/isolation-golden/layout/view\tdir\t755\ttmpfs",
+      "/dev/shm/isolation-golden/layout/source\tdir\t755\ttmpfs",
+      "/dev/shm/isolation-golden/layout/repo\tdir\t755\ttmpfs"
+    ]
+  },
+  {
+    "name": "layout-network-resolver",
+    "validation": "",
+    "payload": {
+      "covers": [],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/layout/view",
+          "writable": true
+        }
+      ],
+      "network": true,
+      "forbidden": [],
+      "minimal_root": true
+    },
+    "probe_args": [
+      "/dev/shm/isolation-golden/layout/view",
+      "/run/systemd/resolve"
+    ],
+    "root_layout": [
+      "/\tdir\t755\ttmpfs",
+      "/tmp\tdir\t1777\ttmpfs",
+      "/run\tdir\t755\ttmpfs",
+      "/dev\tdir\t700\ttmpfs",
+      "/dev/shm\tdir\t1777\ttmpfs",
+      "/dev/pts\tdir\t755\tdevpts",
+      "/dev/ptmx\tlink\tpts/ptmx",
+      "/dev/fd\tlink\t/proc/self/fd",
+      "/dev/stdin\tlink\t/proc/self/fd/0",
+      "/dev/stdout\tlink\t/proc/self/fd/1",
+      "/dev/stderr\tlink\t/proc/self/fd/2",
+      "/dev/null\tfile\t666\tcharacter special file",
+      "/dev/zero\tfile\t666\tcharacter special file",
+      "/dev/full\tfile\t666\tcharacter special file",
+      "/dev/random\tfile\t666\tcharacter special file",
+      "/dev/urandom\tfile\t666\tcharacter special file",
+      "/dev/tty\tfile\t666\tcharacter special file",
+      "/proc\tdir\t555\tproc",
+      "/.overlayfs-pipeline\tdir\t700\ttmpfs",
+      "/.overlayfs-pipeline/workspaced\tfile\t700\tregular file",
+      "/bin\tlink\tusr/bin",
+      "/sbin\tlink\tusr/bin",
+      "/lib\tlink\tusr/lib",
+      "/lib64\tlink\tusr/lib",
+      "/lib32\tmissing",
+      "/dev/shm/isolation-golden/layout/view\tdir\t755\ttmpfs",
+      "/run/systemd/resolve\tdir\t755\ttmpfs"
+    ]
   }
 ]

@@ -3,20 +3,78 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 type isolationGoldenCase struct {
 	Name       string            `json:"name"`
-	Config     json.RawMessage   `json:"config"`
+	Config     json.RawMessage   `json:"config,omitempty"`
 	Validation string            `json:"validation"`
 	Isolation  json.RawMessage   `json:"isolation,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	Claims     map[string]string `json:"claims,omitempty"`
+	Payload    json.RawMessage   `json:"payload,omitempty"`
+	ProbeArgs  []string          `json:"probe_args,omitempty"`
+	RootLayout []string          `json:"root_layout,omitempty"`
+}
+
+// recordRootLayout runs Go's mount-worker on PAYLOAD under a user, mount and
+// PID namespace and records the minimal root layout its command sees.
+func recordRootLayout(t *testing.T, item *isolationGoldenCase, goldenDir string) {
+	t.Helper()
+	worker := os.Getenv("ISOLATION_GO_WORKER")
+	if worker == "" {
+		t.Fatalf("%s: ISOLATION_GO_WORKER is required to record the minimal root layout", item.Name)
+	}
+	probe, err := os.ReadFile(filepath.Join(goldenDir, "root_layout_probe.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var iso isolation
+	if err := json.Unmarshal(item.Payload, &iso); err != nil {
+		t.Fatalf("%s: %v", item.Name, err)
+	}
+	if len(iso.Exposes) == 0 {
+		t.Fatalf("%s: a layout payload needs an exposed view", item.Name)
+	}
+	target := iso.Exposes[0].Dir
+	for _, ex := range iso.Exposes {
+		if !strings.HasPrefix(ex.Dir, "/dev/shm/isolation-golden/") {
+			t.Fatalf("%s: expose %s is not under the fixture root", item.Name, ex.Dir)
+		}
+		if err := os.RemoveAll(ex.Dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(ex.Dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(ex.Dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"-w", "/usr/bin/unshare", "-Ur", "-m", "-p", "--fork", worker, "mount-worker",
+		target, "[]", string(item.Payload), "/bin/sh", "-c", string(probe), "sh"}
+	args = append(args, item.ProbeArgs...)
+	cmd := exec.Command("/usr/bin/setsid", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s: Go mount-worker layout: %v: %s", item.Name, err, stderr.String())
+	}
+	trimmed := strings.TrimRight(string(out), "\n")
+	if trimmed == "" {
+		item.RootLayout = []string{}
+	} else {
+		item.RootLayout = strings.Split(trimmed, "\n")
+	}
 }
 
 var isolationEnvVars = []string{"OVERLAY_LAND_PROJECT", "OVERLAY_LAND_PATH", "OVERLAY_LAND_REPO", "OVERLAY_LAND_MODULES", "OVERLAY_LAND_TAR"}
@@ -66,6 +124,10 @@ func TestIsolationGoRecorder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range cases {
+		if len(cases[i].Payload) != 0 {
+			recordRootLayout(t, &cases[i], filepath.Dir(path))
+			continue
+		}
 		for _, key := range isolationEnvVars {
 			t.Setenv(key, cases[i].Env[key])
 		}
