@@ -2895,9 +2895,15 @@ private:
         std::thread watcher([&] {
             char byte = 0;
             ssize_t n = 0;
+            // daemon.go:1180-1189 (conn.Read in a loop until error): the
+            // client sends nothing after its request, so any byte is discarded
+            // and the loop goes on until the read fails. Stopping at the first
+            // byte would miss a hang-up that follows a trailing byte.
             do {
-                n = ::read(conn, &byte, 1);
-            } while (n < 0 && errno == EINTR);
+                do {
+                    n = ::read(conn, &byte, 1);
+                } while (n < 0 && errno == EINTR);
+            } while (n > 0);
             if (n <= 0 && !replied.load()) {
                 log.warn("client hung up; terminating its command",
                          {Attr::str("event", "client_gone"), Attr::argv("argv", argv),
