@@ -1036,6 +1036,8 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
     // Consequently a gated daemon returns 75 even for garbage or no descriptors.
     if (const std::string reason = start_gate.reason(); !reason.empty()) {
+        log.warn("client request refused: the daemon is not serving",
+                 {Attr::argv("argv", read.request.argv), Attr::str("reason", reason)});
         reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
         return;
     }
@@ -1615,7 +1617,7 @@ int serve(const ServerOptions &options) {
         starter = std::thread([&] {
             const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
             const auto deadline = std::chrono::seconds{30};
-            const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
+            std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
             struct AttemptState {
                 AttemptState(int done_read, int done_write) : done_read(done_read), done_write(done_write) {}
                 ~AttemptState() {
@@ -1822,10 +1824,17 @@ int serve(const ServerOptions &options) {
                         std::lock_guard failure_lock(plugin_failure_mu);
                         failure = plugin_failure;
                     }
+                    since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
                 }
-                start_gate.arm(std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
-                               "; every request is refused until a start attempt succeeds (retried every " +
-                               go_duration(period) + ")");
+                const std::string refusal = std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
+                                            "; every request is refused until a start attempt succeeds (retried every " +
+                                            go_duration(period) + ")";
+                start_gate.arm(refusal);
+                std::fputs(ws::slog_text_line(
+                    "daemon listening (refusing: start failed; retried every reap interval)",
+                    {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                     {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path}, {"error", failure}}, "ERROR").c_str(), stderr);
+                std::fflush(stderr);
                 std::unique_lock lock(start_wait_mu);
                 start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
             }
