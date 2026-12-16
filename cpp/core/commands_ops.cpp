@@ -775,8 +775,25 @@ int run_pause_resume(bool pause, const EngineConfig &cfg, Session &session, cons
 
 } // namespace
 
-std::optional<std::string> state_format_error(const EngineConfig &cfg) {
-    return commands_detail::check_state_format(cfg);
+std::optional<std::string> state_format_error(const EngineConfig &cfg, int *found) {
+    const commands_detail::FormatRecord format = commands_detail::read_state_format(cfg.state);
+    if (found != nullptr) {
+        *found = format.error.empty() ? format.version : 0;
+    }
+    if (!format.error.empty()) {
+        return format.error;
+    }
+    if (format.unsupported) {
+        return commands_detail::unsupported_format(go_rune_quote(format.shown));
+    }
+    if (format.version > kStateFormatVersion) {
+        return commands_detail::unsupported_format(std::to_string(format.version));
+    }
+    if (format.version < kStateFormatVersion) {
+        return "state format " + std::to_string(format.version) + " predates this release's format " +
+               std::to_string(kStateFormatVersion) + ": the daemon migrates it at its start";
+    }
+    return std::nullopt;
 }
 
 int run_check_state(const std::vector<std::string> &args) {

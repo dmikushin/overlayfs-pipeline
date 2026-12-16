@@ -97,6 +97,12 @@ std::string normalize(std::string text, std::string_view root) {
             at = begin + sizeof("<value>") - 1;
         }
     };
+    for (std::size_t at = 0; (at = text.find("release=", at)) != std::string::npos;) {
+        const std::size_t begin = at + sizeof("release=") - 1;
+        const std::size_t end = text.find('\n', begin);
+        text.replace(begin, (end == std::string::npos ? text.size() : end) - begin, "<release>");
+        at = begin + sizeof("<release>") - 1;
+    }
     for (std::size_t at = 0; (at = text.find("time=", at)) != std::string::npos;) {
         const std::size_t begin = at + sizeof("time=") - 1;
         const std::size_t end = text.find(' ', begin);
@@ -169,11 +175,11 @@ TEST(Dispatch, GoMatrix) {
         const bool has_config = row.field("config")->boolean();
         const Result actual = invoke(argv, dir("matrix-" + std::to_string(equal)), has_config ? config : "");
         const int expected_code = static_cast<int>(row.field("exit")->integer());
-        const std::string expected_out = string_field(row, "stdout");
-        const std::string expected_err = string_field(row, "stderr");
         const std::string label = argv[1] + "/" + string_field(row, "case");
         const std::string actual_out = normalize(actual.out, root);
         const std::string actual_err = normalize(actual.err, root);
+        const std::string expected_out = normalize(string_field(row, "stdout"), root);
+        const std::string expected_err = normalize(string_field(row, "stderr"), root);
         bool row_equal = true;
         if (actual.code != expected_code) {
             ADD_FAILURE() << "command=" << argv[1] << " case=" << string_field(row, "case")

@@ -1497,6 +1497,20 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
+int fail_with(const std::string &message);
+
+std::optional<std::string> plugin_socket_error(const EngineConfig &cfg) {
+    struct stat st {};
+    if (::stat(cfg.socket.c_str(), &st) != 0) {
+        return "plugin socket " + cfg.socket + " is missing or not a socket (is `serve` running?): stat " +
+               cfg.socket + ": " + go_errno_text(errno);
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        return "plugin socket " + cfg.socket + " is missing or not a socket (is `serve` running?)";
+    }
+    return std::nullopt;
+}
+
 int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config", "json"}, {"json"});
     if (flags.help) {
@@ -1507,6 +1521,9 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("status", flags.error.empty() ? "status takes no positional arguments" : flags.error);
     }
     const bool as_json = flags.bools.count("json") != 0 && flags.bools.at("json");
+    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
+        return fail_with("status: walk snapshots: " + *socket_error);
+    }
     std::vector<std::pair<std::string, json::Value>> fields;
     std::vector<std::pair<std::string, json::Value>> errs;
 
@@ -4120,8 +4137,14 @@ int dispatch_main(int argc, char **argv) {
     // Main runs checkStateFormat after setupLogging and before every command
     // body except daemon and check-state. All request commands arrive here
     // after their FlagSet and config were accepted, so this is the sole gate.
-    if (const auto format_error = state_format_error(*cfg); format_error) {
+    int state_format_version = 0;
+    if (const auto format_error = state_format_error(*cfg, &state_format_version); format_error) {
         const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
+        if (command == "status") {
+            write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
+                                        std::to_string(state_format_version) + "\nstate_format_supported=" +
+                                        std::to_string(kStateFormatVersion) + "\nstate_format_error=" + *format_error + "\n");
+        }
         g_last_error = *format_error;
         log_error(format_code);
         return format_code;
