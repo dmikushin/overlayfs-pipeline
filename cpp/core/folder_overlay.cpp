@@ -451,6 +451,7 @@ std::expected<std::vector<TrashEntry>, IoError> trash_entries(const FolderRecord
     for (;;) {
         auto entry = stream->next_entry();
         if (!entry) break;
+        if (entry->name == "." || entry->name == "..") continue;
         struct stat st {};
         if (fstatat_nofollow(root.fd, entry->name.c_str(), &st) != 0) return std::unexpected(io_errno(errno));
         if (!is_kind(st, S_IFDIR)) continue;
