@@ -1652,6 +1652,10 @@ int serve(const ServerOptions &options) {
     std::mutex plugin_failure_mu;
     std::string plugin_failure;
     std::atomic<bool> start_stop{false};
+    // A start attempt may be uninterruptibly asleep in a filesystem syscall.
+    // Go returns from daemon in that case; serve() records this handoff and
+    // takes the process-exit path after the starter has detached it.
+    std::atomic<bool> start_abandoned{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
     std::thread starter;
@@ -1689,15 +1693,26 @@ int serve(const ServerOptions &options) {
                 }
             };
             const auto cancel_and_join_attempt = [&] {
-                // This starter owns both sides of a start attempt. Stop a
-                // published plugin before waiting for the attempt that made it;
-                // shutdown joins only this starter, never either child thread.
+                // A completed attempt is owned and joined by this starter.
                 stop_and_join_plugin();
                 if (attempt_thread.joinable()) {
                     attempt_thread.join();
                 }
                 attempt_inflight = false;
                 attempt.reset();
+            };
+            const auto abandon_attempt = [&] {
+                // Go's daemon returns after cancellation even if its attempt
+                // goroutine is blocked in the kernel. The state is shared-owned
+                // by the thread; process exit below therefore cannot race its
+                // destruction or a joinable std::thread destructor.
+                stop_and_join_plugin();
+                if (attempt_thread.joinable()) {
+                    attempt_thread.detach();
+                }
+                attempt_inflight = false;
+                attempt.reset();
+                start_abandoned.store(true);
             };
             while (!start_stop.load()) {
                 if (!attempt_inflight) {
@@ -1812,7 +1827,7 @@ int serve(const ServerOptions &options) {
                 pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {starter_stop[0], POLLIN, 0}};
                 const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
                 if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
-                    cancel_and_join_attempt();
+                    abandon_attempt();
                     return;
                 }
                 if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
@@ -1939,9 +1954,13 @@ int serve(const ServerOptions &options) {
                 std::unique_lock lock(start_wait_mu);
                 start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
             }
-            // A stop observed between an attempt completion and the next loop
-            // condition still owns a joinable attempt thread.
-            cancel_and_join_attempt();
+            // The loop condition only sees a stop after poll returned; its
+            // outstanding attempt can still be blocked in a filesystem.
+            if (start_stop.load() && attempt_inflight) {
+                abandon_attempt();
+            } else {
+                cancel_and_join_attempt();
+            }
         });
     }
     std::mutex threads_mu;
@@ -2179,6 +2198,17 @@ int serve(const ServerOptions &options) {
         const std::string line = slog_daemon_text_line(Level::Error, "daemon stopped by an error", daemon_invocation,
                                                        sysx::get_pid(), " error=\"control server failed\"");
         std::fputs(line.c_str(), stderr);
+    }
+    if (start_abandoned.load()) {
+        // AuditSession::flush is bounded as Go's flushAudit is. Do not return:
+        // destructing serve() locals while the abandoned filesystem attempt
+        // still executes would race those references and std::thread cannot be
+        // left joinable. Go's main returning ends every goroutine here.
+        if (session != nullptr) {
+            session->flush();
+        }
+        std::fflush(stderr);
+        ::_exit(rc);
     }
     g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
     ::close(pipes[0]);
