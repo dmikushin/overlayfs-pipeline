@@ -399,6 +399,14 @@ target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELE
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+add_test(NAME FolderOps.Golden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_folderops_go.py"
+        --binary "$<TARGET_FILE:wscore_control>"
+        --out "${WS_TEST_TMPDIR}/folderops"
+        --golden "${WS_TEST_TMPDIR}/folderops.golden"
+        --expected "${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol/folderops.golden")
+set_tests_properties(FolderOps.Golden PROPERTIES
+    ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 add_test(NAME WorkspaceCache.Golden
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/record.py"
         --verify "$<TARGET_FILE:wscore_client>"

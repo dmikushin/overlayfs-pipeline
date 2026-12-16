@@ -31,6 +31,7 @@ def main() -> int:
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--golden", type=pathlib.Path, required=True)
     parser.add_argument("--binary", type=pathlib.Path)
+    parser.add_argument("--expected", type=pathlib.Path)
     args = parser.parse_args()
     repo = pathlib.Path(__file__).resolve().parents[1]
     out = args.out.resolve()
@@ -92,7 +93,15 @@ def main() -> int:
         result = subprocess.run([str(binary), "folder", "-config", str(config), *command], cwd=repo, env=env | extra_env, text=True, capture_output=True)
         audit = (case / "audit.jsonl").read_text() if (case / "audit.jsonl").exists() else ""
         lines.append(f"[{name}]\nexit={result.returncode}\nstdout={clean(result.stdout, case)!r}\nstderr={clean(result.stderr, case)!r}\naudit={clean(audit, case)!r}\n")
-    args.golden.write_text("\n".join(lines))
+    recorded = "\n".join(lines)
+    args.golden.write_text(recorded)
+    if args.expected is not None:
+        expected = args.expected.read_text()
+        if recorded != expected:
+            for number, (got, want) in enumerate(zip(recorded.splitlines(), expected.splitlines()), 1):
+                if got != want:
+                    raise SystemExit(f"folderops differs at line {number}: got {got!r}; want {want!r}")
+            raise SystemExit(f"folderops line count differs: got {len(recorded.splitlines())}; want {len(expected.splitlines())}")
     return 0
 
 

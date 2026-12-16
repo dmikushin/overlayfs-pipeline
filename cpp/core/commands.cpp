@@ -1769,7 +1769,7 @@ int fail_with(const std::string &message) {
 }
 
 int folder_lock_failure(const IoError &error) {
-    g_last_error = error.text;
+    g_last_error = error.to_string();
     return error.errno_value == ETIMEDOUT ? kExitTemporary : kExitFailure;
 }
 
