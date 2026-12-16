@@ -183,12 +183,18 @@ void FolderPass::one_pass() {
     for (;;) {
         if (!reaped) {
             int checked = 0;
+            // Reap and clear child under the lock: stop() must not signal a
+            // pid that waitpid already returned to the kernel (a grandchild
+            // can keep the loop here for WaitDelay after the child exits).
+            std::lock_guard lock(state_impl_->mu);
             const pid_t done = ::waitpid(pid, &checked, WNOHANG);
             if (done == pid) {
                 reaped = true;
                 status = checked;
+                if (state_impl_->child == pid) state_impl_->child = -1;
             } else if (done < 0 && errno == ECHILD) {
                 reaped = true;
+                if (state_impl_->child == pid) state_impl_->child = -1;
             }
         }
         {
