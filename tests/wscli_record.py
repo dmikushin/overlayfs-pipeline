@@ -2,7 +2,7 @@
 """Record the Go workspace front-end and verify wscore_client against it.
 
 The recorder owns a Unix socket under its temporary directory, reads the exact
-JSON request line the client sends, and returns one successful control reply.
+JSON request line the client sends, and returns scripted control replies.
 It never uses a socket below /run.  `--record` runs only the Go oracle;
 `--verify` runs only the C++ client and compares all observable results.
 """
@@ -105,10 +105,189 @@ CASES = [
     ("up-unicode-f", ["up", "-f", "проект.yml"]),
     ("up-name-empty-help", ["up", "--name=", "-h"]),
     ("folder-pid-octal", ["folder", "lease", "folder-123", "-pid", "010"]),
+    # `workspace git` (internal/engine/workspace_git.go): refusal forms,
+    # `git ls` and `git rm` against scripted daemon replies, and
+    # `git create` sending the project file and source streams.
+    ("git-bare", ["git"]),
+    ("git-unknown-sub", ["git", "status"]),
+    ("git-ls-extra", ["git", "ls", "extra"]),
+    ("git-rm-noargs", ["git", "rm"]),
+    ("git-rm-two", ["git", "rm", "a", "b"]),
+    ("git-create-noargs", ["git", "create"]),
+    ("git-create-onearg", ["git", "create", "v"]),
+    ("git-create-three", ["git", "create", "v", "ROOT/repo", "extra"]),
+    ("git-create-bad-name", ["git", "create", "Bad", "ROOT/repo"]),
+    ("git-create-name-49", ["git", "create", "a" * 49, "ROOT/repo"]),
+    ("git-create-name-48", ["git", "create", "a" * 48, "ROOT/nope", "--git-root", "ROOT/gits"]),
+    ("git-create-missing-root", ["git", "create", "v", "ROOT/repo"]),
+    ("git-create-empty-root", ["git", "create", "--git-root=", "v", "ROOT/repo"]),
+    ("git-create-flag-novalue", ["git", "create", "v", "ROOT/repo", "--git-root"]),
+    ("git-create-dir-absent", ["git", "create", "--git-root", "ROOT/gits", "v", "ROOT/absent"]),
+    ("git-create-dir-file", ["git", "create", "--git-root", "ROOT/gits", "v", "ROOT/plainfile"]),
+    ("git-rm-bad-name", ["git", "rm", "Bad"]),
+    ("git-rm-name-49", ["git", "rm", "a" * 49]),
+    ("git-rm-name-65", ["git", "rm", "a" * 65]),
+    ("git-ls-basic", ["git", "ls"]),
+    ("git-ls-trim", ["git", "ls"]),
+    ("git-ls-empty", ["git", "ls"]),
+    ("git-ls-project-fails", ["git", "ls"]),
+    ("git-ls-project-refused", ["git", "ls"]),
+    ("git-ls-folder-no-json", ["git", "ls"]),
+    ("git-ls-folder-bad-json", ["git", "ls"]),
+    ("git-ls-folder-fails", ["git", "ls"]),
+    ("git-ls-root-flag", ["git", "--git-root", "ROOT/gits", "ls"]),
+    ("git-rm-absent", ["git", "rm", "vola"]),
+    ("git-rm-referenced-container", ["git", "rm", "vola"]),
+    ("git-rm-referenced-nocontainer", ["git", "rm", "vola"]),
+    ("git-rm-referenced-two", ["git", "rm", "vola"]),
+    ("git-rm-state-invalid", ["git", "rm", "vola"]),
+    ("git-rm-other-project", ["git", "rm", "vola"]),
+    ("git-rm-remove", ["git", "rm", "vola"]),
+    ("git-rm-down-fails", ["git", "rm", "vola"]),
+    ("git-rm-down-refused", ["git", "rm", "vola"]),
+    ("git-create-ok", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
+    ("git-create-ok-equals", ["git", "create", "--git-root=ROOT/gits", "v", "gitrepo"]),
+    ("git-create-ok-flag-last", ["git", "create", "v", "gitrepo", "--git-root", "ROOT/gits"]),
+    ("git-create-ok-env", ["git", "create", "v", "gitrepo"]),
+    ("git-create-trailing-slash", ["git", "create", "--git-root", "ROOT/gits///", "v", "gitrepo"]),
+    ("git-create-dot-dir", ["git", "create", "--git-root", "ROOT/gits", "v", "."]),
+    ("git-create-up-fails", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
+    ("git-create-up-refused", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
+    ("git-create-not-repo", ["git", "create", "--git-root", "ROOT/gits", "v", "ROOT/plain"]),
+    ("git-create-runtime-blocked", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
 ]
 
 
-def normalize(text):
+def write_workspace_record(case_root, name, attachments):
+    directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+    os.makedirs(directory, exist_ok=True)
+    record = {"name": name, "uid": os.getuid(), "unit": "overlayfs-workspace-" + name + ".service",
+              "attachments": attachments, "caches": []}
+    with open(os.path.join(directory, name + ".json"), "w", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=1)
+        stream.write("\n")
+
+
+def make_dir(case_root, name):
+    os.makedirs(os.path.join(case_root, name), exist_ok=True)
+
+
+def make_file(case_root, name):
+    with open(os.path.join(case_root, name), "w", encoding="utf-8") as stream:
+        stream.write("x")
+
+
+def setup_records(*records):
+    def setup(case_root, root, repo):
+        for name, git, folder in records:
+            write_workspace_record(case_root, name, [{"git": git, "target": "/a", "folder": folder}])
+    return setup
+
+
+def folders_json(*folders):
+    return json.dumps({"folders": [{"id": fid, "project": project} for fid, project in folders]})
+
+
+CASE_CONFIG = {
+    "git-create-dir-file": {"setup": lambda c, r, p: make_file(c, "plainfile")},
+    "git-create-missing-root": {"env": {"WORKSPACE_GIT_ROOT": None}},
+    "git-create-empty-root": {"env": {"WORKSPACE_GIT_ROOT": "ROOT/gits"}},
+    "git-rm-name-49": {"script": [{"argv": ["project"], "stdout": ""}]},
+    "git-ls-basic": {"script": [
+        {"argv": ["project"], "stdout": "volb\nvola\nvolc\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": folders_json(("folder-1", "vola"), ("folder-2", "vola"))},
+    ]},
+    "git-ls-trim": {"script": [
+        {"argv": ["project"], "stdout": "  vola  \n\n\tvolb\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": '{"folders":[]}'},
+    ]},
+    "git-ls-empty": {"script": [
+        {"argv": ["project"], "stdout": ""},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": '{"folders":[]}'},
+    ]},
+    "git-ls-project-fails": {"script": [{"argv": ["project"], "exit": 1, "stdout": "boom\n"}]},
+    "git-ls-project-refused": {"script": [{"argv": ["project"], "exit": 3, "error": "nope", "request": "r1"}]},
+    "git-ls-folder-no-json": {"script": [
+        {"argv": ["project"], "stdout": "a\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": ""},
+    ]},
+    "git-ls-folder-bad-json": {"script": [
+        {"argv": ["project"], "stdout": "a\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": "{"},
+    ]},
+    "git-ls-folder-fails": {"script": [
+        {"argv": ["project"], "stdout": "a\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "exit": 2, "stdout": "bad\n"},
+    ]},
+    "git-ls-root-flag": {"script": [
+        {"argv": ["project"], "stdout": "vola\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": '{"folders":[]}'},
+    ]},
+    "git-rm-absent": {"script": [{"argv": ["project"], "stdout": "volb\n"}]},
+    "git-rm-referenced-container": {
+        "setup": setup_records(("c1", "vola", "folder-123")),
+        "script": [
+            {"argv": ["project"], "stdout": "vola\nvolb\n"},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": folders_json(("folder-123", "vola"))},
+        ]},
+    "git-rm-referenced-nocontainer": {"script": [
+        {"argv": ["project"], "stdout": "vola\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": folders_json(("folder-123", "vola"))},
+    ]},
+    "git-rm-referenced-two": {
+        "setup": setup_records(("c2", "vola", "folder-2"), ("c1", "vola", "folder-1")),
+        "script": [
+            {"argv": ["project"], "stdout": "vola\n"},
+            {"argv": ["folder", "-op", "ls", "-json"],
+             "stdout": folders_json(("folder-2", "vola"), ("folder-1", "vola"))},
+        ]},
+    "git-rm-state-invalid": {
+        "setup": lambda c, r, p: (write_workspace_record(c, "c9", []),
+                                  open(os.path.join(c, "state", "overlayfs-pipeline", "workspaces", "c9.json"), "w").write("{bad")),
+        "script": [
+            {"argv": ["project"], "stdout": "vola\n"},
+            {"argv": ["folder", "-op", "ls", "-json"], "stdout": folders_json(("folder-1", "vola"))},
+        ]},
+    "git-rm-other-project": {"script": [
+        {"argv": ["project"], "stdout": "vola\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": folders_json(("folder-1", "other"))},
+        {"argv": ["down", "-project", "vola", "-purge"], "stdout": "project vola is purged\n"},
+    ]},
+    "git-rm-remove": {"script": [
+        {"argv": ["project"], "stdout": "vola\nvolb\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": '{"folders":[]}'},
+        {"argv": ["down", "-project", "vola", "-purge"],
+         "stdout": "project vola is purged: 2 snapshots released, canonical repository deleted\n"},
+    ]},
+    "git-rm-down-fails": {"script": [
+        {"argv": ["project"], "stdout": "vola\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": '{"folders":[]}'},
+        {"argv": ["down", "-project", "vola", "-purge"], "exit": 1, "stdout": "cannot purge\n"},
+    ]},
+    "git-rm-down-refused": {"script": [
+        {"argv": ["project"], "stdout": "vola\n"},
+        {"argv": ["folder", "-op", "ls", "-json"], "stdout": '{"folders":[]}'},
+        {"argv": ["down", "-project", "vola", "-purge"], "exit": 2, "error": "busy", "request": "r2"},
+    ]},
+    "git-create-ok-env": {"env": {"WORKSPACE_GIT_ROOT": "ROOT/gits"}, "script": [{"prefix": ["up"], "exit": 0}]},
+    "git-create-dot-dir": {"cwd": "gitrepo", "script": [{"prefix": ["up"], "exit": 0}]},
+    "git-create-up-fails": {"script": [{"prefix": ["up"], "exit": 7, "stdout": "up says no\n"}]},
+    "git-create-up-refused": {"script": [{"prefix": ["up"], "exit": 3, "error": "bad project", "request": "r3"}]},
+    "git-create-not-repo": {"setup": lambda c, r, p: make_dir(c, "plain"), "script": []},
+    "git-create-runtime-blocked": {"setup": lambda c, r, p: make_file(c, "run"), "script": []},
+}
+for _name in ("git-create-ok", "git-create-ok-equals", "git-create-ok-flag-last", "git-create-trailing-slash",
+              "git-create-ok-env", "git-create-dot-dir", "git-create-up-fails", "git-create-up-refused",
+              "git-create-runtime-blocked"):
+    CASE_CONFIG.setdefault(_name, {}).setdefault("script", [{"prefix": ["up"], "exit": 0}])
+
+
+def normalize(text, root=None, case_root=None):
+    if case_root:
+        text = text.replace(case_root, "CASE")
+    if root:
+        text = text.replace(root, "ROOT")
+    text = re.sub(r"(/git-[^/\s]+-)[0-9]+(\.yml)", r"\1PID\2", text)
     text = re.sub(r"time=[^ ]+", "time=TIME", text)
     text = re.sub(r"(?:request|invocation)=[0-9a-f]+", lambda m: m.group(0).split("=")[0] + "=ID", text)
     text = re.sub(r"pid=[0-9]+", "pid=PID", text)
@@ -127,7 +306,13 @@ def normalize_request(text):
     return json.dumps(request, separators=(",", ":")) + "\n"
 
 
-def receive_request(listener, project_reply=None):
+def write_all(fd, data):
+    while data:
+        written = os.write(fd, data)
+        data = data[written:]
+
+
+def handle_request(listener, root, case_root, script):
     conn, _ = listener.accept()
     try:
         line, ancillary, _, _ = conn.recvmsg(1 << 20, socket.CMSG_SPACE(16 * 4))
@@ -142,17 +327,43 @@ def receive_request(listener, project_reply=None):
                 for offset in range(0, len(data), 4):
                     fds.append(int.from_bytes(data[offset:offset + 4], byteorder="little", signed=True))
         if not line:
+            for fd in fds:
+                os.close(fd)
             return None
         request = json.loads(line)
-        if project_reply is not None and request.get("argv", [None])[0] == "project":
-            os.write(fds[1], project_reply.encode())
+        argv = request.get("argv", [])
         payloads = []
         for fd in fds[3:]:
-            payloads.append(base64.b64encode(os.read(fd, 1 << 24)).decode())
+            data = b""
+            while True:
+                chunk = os.read(fd, 1 << 24)
+                if not chunk:
+                    break
+                data += chunk
+            if case_root:
+                data = data.replace(case_root.encode(), b"CASE")
+            data = data.replace(root.encode(), b"ROOT")
+            payloads.append(base64.b64encode(data).decode())
+        rule = {}
+        for candidate in script:
+            if "argv" in candidate and candidate["argv"] == argv:
+                rule = candidate
+                break
+            if "prefix" in candidate and argv[:len(candidate["prefix"])] == candidate["prefix"]:
+                rule = candidate
+                break
+        output = rule.get("stdout", "")
+        if output:
+            write_all(fds[1], output.encode())
+        reply = {"exit": rule.get("exit", 0)}
+        if rule.get("error"):
+            reply["error"] = rule["error"]
+        if rule.get("request"):
+            reply["request"] = rule["request"]
         for fd in fds:
             os.close(fd)
         try:
-            conn.sendall(b'{"exit":0}\n')
+            conn.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode())
         except BrokenPipeError:
             pass
         return {"line": line, "payloads": payloads}
@@ -162,14 +373,15 @@ def receive_request(listener, project_reply=None):
 
 def git_fixture(root):
     repo = os.path.join(root, "repo")
-    os.mkdir(repo)
     env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "HOME": root, "LC_ALL": "C", "TZ": "UTC",
            "GIT_AUTHOR_NAME": "wscli", "GIT_AUTHOR_EMAIL": "wscli@example.invalid",
            "GIT_COMMITTER_NAME": "wscli", "GIT_COMMITTER_EMAIL": "wscli@example.invalid",
            "GIT_AUTHOR_DATE": "2001-02-03T04:05:06+00:00", "GIT_COMMITTER_DATE": "2001-02-03T04:05:06+00:00"}
-    for args in (["git", "init", "-q"], ["git", "config", "user.name", "wscli"], ["git", "config", "user.email", "wscli@example.invalid"],
-                 ["git", "commit", "--allow-empty", "-qm", "initial"]):
-        subprocess.run(args, cwd=repo, env=env, check=True)
+    for directory in (repo, os.path.join(root, "gitrepo")):
+        os.mkdir(directory)
+        for args in (["git", "init", "-q"], ["git", "config", "user.name", "wscli"], ["git", "config", "user.email", "wscli@example.invalid"],
+                     ["git", "commit", "--allow-empty", "-qm", "initial"]):
+            subprocess.run(args, cwd=directory, env=env, check=True)
     return repo, env
 
 
@@ -200,30 +412,75 @@ def fixture_project(root, repo, env, name):
     return canonical
 
 
+def disk_snapshot(case_root):
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(case_root):
+        dirnames.sort()
+        filenames.sort()
+        rel = os.path.relpath(dirpath, case_root)
+        if rel != ".":
+            entries.append(rel + "/")
+        for name in filenames:
+            entries.append(os.path.relpath(os.path.join(dirpath, name), case_root))
+    return sorted(entries)
+
+
 def run_case(program, cpp, name, args, root, repo, env):
     path = os.path.join(root, name + ".sock")
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(path)
-    listener.listen(1)
+    listener.listen(8)
+    git_case = name.startswith("git-")
+    config = CASE_CONFIG.get(name, {})
+    case_root = os.path.join(root, "cases", name)
+    os.makedirs(case_root, exist_ok=True)
+    os.makedirs(os.path.join(case_root, "tmp"), exist_ok=True)
     execution_env = {**env, "BUILD_SNAPSHOTTER_CONTROL": path}
+    if git_case:
+        execution_env.update({"TMPDIR": os.path.join(case_root, "tmp"),
+                              "XDG_STATE_HOME": os.path.join(case_root, "state"),
+                              "XDG_RUNTIME_DIR": os.path.join(case_root, "run")})
+    for key, value in config.get("env", {}).items():
+        if value is None:
+            execution_env.pop(key, None)
+        else:
+            execution_env[key] = value.replace("ROOT", case_root) if git_case else value
+    if "setup" in config:
+        config["setup"](case_root, root, repo)
+    resolved_args = [item.replace("ROOT", case_root) for item in args] if git_case else args
     with open(os.path.join(root, "project.yml"), "wb") as project:
         project.write(b"project: alpha\n")
     command = [program]
     if cpp:
         command += ["--program", "workspace", "--"]
-    command += args
+    command += resolved_args
     try:
         received = []
         project = name.startswith("folder-create-base-")
         canonical = fixture_project(root, repo, env, name) if project else None
         project_reply = "repo=" + canonical + "\nref=refs/heads/published\n" if project else None
+        script = list(config.get("script", []))
+        if project:
+            script.insert(0, {"prefix": ["project"], "stdout": project_reply})
+
         def receive():
-            received.append(receive_request(listener, project_reply))
-            if project:
-                received.append(receive_request(listener, project_reply))
+            while True:
+                got = handle_request(listener, root, case_root if git_case else None, script)
+                if got is None:
+                    break
+                received.append(got)
         receiver = threading.Thread(target=receive)
         receiver.start()
-        process = subprocess.Popen(command, cwd=repo if name.startswith("folder-") else root, env=execution_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        cwd = root
+        if config.get("cwd") == "repo":
+            cwd = repo
+        elif config.get("cwd") == "gitrepo":
+            cwd = os.path.join(root, "gitrepo")
+        elif config.get("cwd") == "case":
+            cwd = case_root
+        elif name.startswith("folder-"):
+            cwd = repo
+        process = subprocess.Popen(command, cwd=cwd, env=execution_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = process.communicate()
         if receiver.is_alive():
             wake = socket.socket(socket.AF_UNIX)
@@ -234,10 +491,18 @@ def run_case(program, cpp, name, args, root, repo, env):
         final = requests[-1]
         request = None if final is None else normalize_request(final["line"].decode("utf-8", errors="surrogateescape"))
         payloads = [] if final is None else final["payloads"]
-        observed = {"exit": process.returncode, "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape")),
-                    "stderr": normalize(stderr.decode("utf-8", errors="surrogateescape")), "request": request}
-        if project:
+        observed = {"exit": process.returncode,
+                    "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape"), root,
+                                        case_root if git_case else None),
+                    "stderr": normalize(stderr.decode("utf-8", errors="surrogateescape"), root,
+                                        case_root if git_case else None),
+                    "request": request}
+        if project or git_case:
             observed["payloads"] = payloads
+        if git_case:
+            observed["requests"] = [normalize_request(item["line"].decode("utf-8", errors="surrogateescape"))
+                                    for item in received]
+            observed["disk"] = disk_snapshot(case_root)
         return observed
     finally:
         listener.close()

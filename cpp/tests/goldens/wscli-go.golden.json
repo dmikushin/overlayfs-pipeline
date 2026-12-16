@@ -338,6 +338,665 @@
     "stderr": "",
     "stdout": ""
   },
+  "git-bare": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git takes create NAME DIRECTORY, ls, or rm NAME\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-bad-name": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git name \\\"Bad\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-dir-absent": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create: CASE/absent is not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-dir-file": {
+    "disk": [
+      "plainfile",
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create: CASE/plainfile is not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-dot-dir": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "git-create-empty-root": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create needs the git root (--git-root or WORKSPACE_GIT_ROOT): a directory under the service's project_paths where the git's build path is made\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-flag-novalue": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: --git-root takes a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-missing-root": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create needs the git root (--git-root or WORKSPACE_GIT_ROOT): a directory under the service's project_paths where the git's build path is made\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-name-48": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create: CASE/nope is not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-name-49": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git name \\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-noargs": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create takes NAME DIRECTORY\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-not-repo": {
+    "disk": [
+      "plain/",
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 128,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\ntime=TIME level=ERROR msg=\"git rev-parse --verify HEAD^{commit}: exit status 128\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=128\n",
+    "stdout": ""
+  },
+  "git-create-ok": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "git-create-ok-env": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "git-create-ok-equals": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "git-create-ok-flag-last": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "git-create-onearg": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create takes NAME DIRECTORY\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-runtime-blocked": {
+    "disk": [
+      "run",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"git create: write CASE/run/overlayfs-workspace/git-v-PID.yml: open CASE/run/overlayfs-workspace/git-v-PID.yml: not a directory\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-create-three": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git create takes NAME DIRECTORY\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-create-trailing-slash": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": ""
+  },
+  "git-create-up-fails": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 7,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "up says no\n"
+  },
+  "git-create-up-refused": {
+    "disk": [
+      "run/",
+      "run/overlayfs-workspace/",
+      "tmp/"
+    ],
+    "exit": 3,
+    "payloads": [
+      "dmVyc2lvbjogMQpwcm9qZWN0OiB2CnBhdGg6IENBU0UvZ2l0cy92Cg==",
+      "UEFDSwAAAAIAAAAClAp4nJXLSwoCMQwA0H1Pkb0gac3UFkS8StNmMNDOyEz8HF/wBq7e6tkmAsQpTK1GCpWjcC4YUSbiObWYQ0ozi1BGcuVp93WD9167wuXHTT5lPLocdXmVru0KOXl/PnmMcEBEdHUdQ83k3+d0UdPS3ReXNTMAIHicAwAAAAABT3IsZTVJm2iP5crmrrR2YQWr20g=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\",\"-objects-fd\",\"4\",\"-modules-fd\",\"5\",\"-tip\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\"]}\n"
+    ],
+    "stderr": "workspace: daemon refused up (request r3): bad project\n",
+    "stdout": ""
+  },
+  "git-ls-basic": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "NAME\tATTACHMENTS\nvola\t2\nvolb\t0\nvolc\t0\n"
+  },
+  "git-ls-empty": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "NAME\tATTACHMENTS\n"
+  },
+  "git-ls-extra": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git takes create NAME DIRECTORY, ls, or rm NAME\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-ls-folder-bad-json": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: `folder ls -json` printed no JSON: \\\"{\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-ls-folder-fails": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: `folder ls -json` failed (exit 2): bad\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-ls-folder-no-json": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: `folder ls -json` printed no JSON: \\\"\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-ls-project-fails": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"project\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: listing the gits: `project` failed (exit 1): boom\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-ls-project-refused": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"project\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n"
+    ],
+    "stderr": "workspace: daemon refused project (request r1): nope\ntime=TIME level=ERROR msg=\"workspace: listing the gits: `project` failed (exit 3): \" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-ls-root-flag": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "NAME\tATTACHMENTS\nvola\t0\n"
+  },
+  "git-ls-trim": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "NAME\tATTACHMENTS\nvola\t0\nvolb\t0\n"
+  },
+  "git-rm-absent": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"project\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git vola does not exist\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-bad-name": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git rm: name \\\"Bad\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-rm-down-fails": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: removing git vola: `down -project vola -purge` failed (exit 1): cannot purge\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-down-refused": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n"
+    ],
+    "stderr": "workspace: daemon refused down (request r2): busy\ntime=TIME level=ERROR msg=\"workspace: removing git vola: `down -project vola -purge` failed (exit 2): \" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-name-49": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"project\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa does not exist\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-name-65": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git rm: name \\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\" must match ^[a-z0-9][a-z0-9-]{0,63}$ (a-z, 0-9 and '-', at most 64 characters)\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-rm-noargs": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git takes create NAME DIRECTORY, ls, or rm NAME\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-rm-other-project": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "git vola removed: project vola is purged\n"
+  },
+  "git-rm-referenced-container": {
+    "disk": [
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git vola is still referenced: folder folder-123 (container c1); remove those containers first (workspace rm NAME [--discard])\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-referenced-nocontainer": {
+    "disk": [
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git vola is still referenced: folder folder-123; remove those containers first (workspace rm NAME [--discard])\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-referenced-two": {
+    "disk": [
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c2.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git vola is still referenced: folder folder-1 (container c1); folder folder-2 (container c2); remove those containers first (workspace rm NAME [--discard])\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-remove": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"down\",\"-project\",\"vola\",\"-purge\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "git vola removed: project vola is purged: 2 snapshots released, canonical repository deleted\n"
+  },
+  "git-rm-state-invalid": {
+    "disk": [
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c9.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"project\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git vola is still referenced: folder folder-1; remove those containers first (workspace rm NAME [--discard])\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "git-rm-two": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git takes create NAME DIRECTORY, ls, or rm NAME\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "git-unknown-sub": {
+    "disk": [
+      "tmp/"
+    ],
+    "exit": 2,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: git takes create NAME DIRECTORY, ls, or rm NAME\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
   "head": {
     "exit": 0,
     "request": "{\"argv\":[\"head\"]}\n",
