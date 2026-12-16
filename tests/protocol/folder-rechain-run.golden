@@ -302,3 +302,247 @@ state/locks/job-leased
 state/locks/maintenance.gate
 state/locks/maintenance.lock
 root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-job-garbage-report]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: the rechain job printed no report: invalid character \'o\' in literal null (expecting \'u\'): \\"not json at all\\\\n\\"" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<t> level=ERROR msg="folder leased: the rechain job printed no report: invalid character \'o\' in literal null (expecting \'u\'): \\"not json at all\\\\n\\"" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: the rechain job printed no report: invalid character \'o\' in literal null (expecting \'u\'): \\"not json at all\\\\n\\"","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain <self> folder-job -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased settle <self> folder-job -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemd-run --user --quiet --collect --unit=run-folder-git@leased.service -p Description=overlayfs-pipeline folder leased (p) repository -p Type=forking -p Restart=on-failure -p RestartSec=1 -p ExecStopPost=-/usr/bin/fusermount3 -u -z  <self> folder-mount -config <fx>/config.json -id leased -git\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemd-run --user --quiet --collect --unit=run-folder@leased.service -p Description=overlayfs-pipeline folder leased (p) tree -p Type=forking -p Restart=on-failure -p RestartSec=1 -p ExecStopPost=-/usr/bin/fusermount3 -u -z  <self> folder-mount -config <fx>/config.json -id leased\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "folder-leased-1",
+ "views": 1,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "git": {
+  "base": "<B1>",
+  "gen_commit": "",
+  "head": "<P>",
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 0
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-job-garbage-report-plan]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: the rechain job printed no report: invalid character \'o\' in literal null (expecting \'u\'): \\"not json at all\\\\n\\"; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<t> level=ERROR msg="folder leased: the rechain job printed no report: invalid character \'o\' in literal null (expecting \'u\'): \\"not json at all\\\\n\\"; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: the rechain job printed no report: invalid character \'o\' in literal null (expecting \'u\'): \\"not json at all\\\\n\\"; the rechain\'s plan exists, so the next recovery pass finishes it","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain <self> folder-job -config <fx>/config.json -id leased\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [],
+ "view": "folder-leased-1",
+ "views": 1,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "pending": {
+  "op": "rechain",
+  "base": "<P>",
+  "old_base": "<B1>",
+  "new_lowers": [
+   "<fx>/root/snapshots/1/fs"
+  ]
+ },
+ "git": {
+  "base": "<B1>",
+  "gen_commit": "",
+  "head": "<P>",
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 0
+ }
+}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-report-without-head]
+exit=0
+stdout='{"agent_socket":"agent.sock","base":"<P>","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":{"base":"<P>","files":0,"bytes":5},"conflicts":["c.txt"],"created":"<time>","generation":"p.1.git-<P>","git_store":{"source":"<fx>/projects/p.git","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechain":{"conflicts":["c.txt",7],"deleted_build_bytes":5,"deleted_build_outputs":[],"mode":"rechain","written":["a",1]},"rechains":1,"repo":"<fx>/folders/leased.repo/leased.git","repo_bind":{"source":"<fx>/folders/leased.repo","target":"<fx>/folders/leased.repo"},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","unit":"run-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stderr='time=<t> level=INFO msg="folder rechained" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=leased base=<P> head="" conflicts=1 written=1 deleted_build_outputs=0 dropped_same=0\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder rechained","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"leased","base":"<P>","head":"","conflicts":1,"written":1,"deleted_build_outputs":0,"dropped_same":0}\n'
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain <self> folder-job -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemd-run --user --quiet --collect --unit=run-folder-git@leased.service -p Description=overlayfs-pipeline folder leased (p) repository -p Type=forking -p Restart=on-failure -p RestartSec=1 -p ExecStopPost=-/usr/bin/fusermount3 -u -z  <self> folder-mount -config <fx>/config.json -id leased -git\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemd-run --user --quiet --collect --unit=run-folder@leased.service -p Description=overlayfs-pipeline folder leased (p) tree -p Type=forking -p Restart=on-failure -p RestartSec=1 -p ExecStopPost=-/usr/bin/fusermount3 -u -z  <self> folder-mount -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active run-folder@leased.service\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "p.1.git-<P>",
+ "lowers": [
+  "<fx>/root/snapshots/1/fs"
+ ],
+ "view": "folder-leased-2",
+ "views": 2,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "git": {
+  "base": "<P>",
+  "gen_commit": "<P>",
+  "head": "",
+  "conflicts": [
+   "c.txt"
+  ],
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 1,
+  "cleaned": {
+   "base": "<P>",
+   "files": 0,
+   "bytes": 5
+  }
+ }
+}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-kill-view]
+exit=-9
+stdout=''
+stderr=''
+audit=''
+calls=''
+disk:
+state/folders/
+state/folders/leased.json {"id": "leased", "project": "p", "owner_uid": <n>, "owner_gid": <n>, "kind": "git", "generation": "", "lowers": [], "view": "folder-leased-1", "views": 1, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "<time>", "git": {"base": "<B1>", "gen_commit": "", "head": "<P>", "materialized": null, "conflicts": null, "sent_objects": "", "repo": "<fx>/folders/leased.repo/leased.git", "repo_parent": "<fx>/folders/leased.repo", "repo_mount": "", "empty_hooks": "<fx>/folders/hooks", "canonical": "<fx>/projects/p.git", "rechains": 0, "cleaned": null, "shadow": null, "shadow_refused": null, "waiting": null, "waiting_rechain": null}}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-kill-stopped]
+exit=-9
+stdout=''
+stderr=''
+audit=''
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n'
+disk:
+state/folders/
+state/folders/leased.json {"id": "leased", "project": "p", "owner_uid": <n>, "owner_gid": <n>, "kind": "git", "generation": "", "lowers": [], "view": "folder-leased-1", "views": 1, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "<time>", "git": {"base": "<B1>", "gen_commit": "", "head": "<P>", "materialized": null, "conflicts": null, "sent_objects": "", "repo": "<fx>/folders/leased.repo/leased.git", "repo_parent": "<fx>/folders/leased.repo", "repo_mount": "", "empty_hooks": "<fx>/folders/hooks", "canonical": "<fx>/projects/p.git", "rechains": 0, "cleaned": null, "shadow": null, "shadow_refused": null, "waiting": null, "waiting_rechain": null}}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-kill-old-view-removed]
+exit=-9
+stdout=''
+stderr=''
+audit=''
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain -E BUILD_SNAPSHOTTER_TEST_KILL_AT=folder-old-view-removed <self> folder-job -config <fx>/config.json -id leased\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "p.1.git-<P>",
+ "lowers": [
+  "<fx>/root/snapshots/1/fs"
+ ],
+ "view": "folder-leased-2",
+ "views": 2,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "git": {
+  "base": "<P>",
+  "gen_commit": "<P>",
+  "head": "headfix",
+  "conflicts": [
+   "c.txt"
+  ],
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 1,
+  "cleaned": {
+   "base": "<P>",
+   "files": 1,
+   "bytes": 123
+  }
+ }
+}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}

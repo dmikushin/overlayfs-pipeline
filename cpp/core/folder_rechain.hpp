@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Rechain and materialize (internal/engine/folder_rechain_go.go runRechainGo,
-// and the journal/kill lifecycle in folder.go folderRechain / finishRechain /
-// rollBackRechain / recoverOne). The snapshot store is not this slice: the
-// caller names the new lowers and the view directory. The journal is written
-// before any of those steps, and a kill at each exported folder-rechain point
-// is finished or undone by recover_rechain.
+// Rechain and materialize (internal/engine/folder_rechain_go.go runRechainGo).
+// The rechain command's journal, units, folder-job and recovery live in
+// commands.cpp and folder_lifecycle.cpp; run_rechain is the folder-job body.
 
 #pragma once
 
@@ -129,39 +126,6 @@ std::expected<RechainRun, IoError> run_rechain(const FolderRecord &record, const
 std::expected<void, IoError> save_folder_record(const Layout &layout, const FolderRecord &record);
 std::expected<FolderRecord, IoError> load_folder_record(const Layout &layout, std::string_view id);
 std::string folder_record_path(const Layout &layout, std::string_view id);
-
-/// What folderRechain needs besides the record. The view directories live
-/// under views_root/<view>. A mount, when present, is the folder's tree
-/// daemon started by start_folder_mount; stop and start go through that
-/// supervisor.
-struct RechainWorld {
-    Layout layout;
-    std::string fuse_bin;
-    std::string views_root;
-    std::string object_store;
-    bool have_mount = false;
-    SupervisedMount mount{};
-    FolderMountRequest mount_request;
-    /// recoverOne's folder-<id> lock is already held by the caller.
-    bool folder_locked = false;
-    /// Recovery's INFO records (Go's logger.Info in recoverOne).
-    std::function<void(std::string_view message,
-                       const std::vector<std::pair<std::string, std::string>> &attrs)>
-        info_log;
-    AuditRecordSink *audit = nullptr;
-};
-
-/// folderRechain's destructive sequence for a base the caller already
-/// checked. Returns the job's JSON line. A waiting rechain is rolled back
-/// and the record's waiting_rechain is set; the return is still the waiting
-/// JSON, not an error (ruling F8).
-std::expected<std::string, IoError> folder_rechain(RechainWorld &world, FolderRecord record, const std::string &base,
-                                                   const std::string &generation,
-                                                   const std::vector<std::string> &new_lowers);
-
-/// recoverOne's rechain arm. Rolled back before the plan exists, rolled
-/// forward from it, or finished when the record already names the new view.
-std::expected<void, IoError> recover_rechain(RechainWorld &world, std::string_view id);
 
 /// fusermount3 -u -z, ignored when the path is not a mount. The job and the
 /// tests use this for the private views; a folder tree mount is stopped with

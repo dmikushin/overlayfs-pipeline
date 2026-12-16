@@ -713,21 +713,29 @@ exit 0
         R"({"base": "x", "conflicts": ["c.txt"], "deleted": ["old.txt"], "deleted_build_bytes": 123, "deleted_build_outputs": ["out.o"], "dropped_same_as_new_lower": ["lib.h"], "head": "headfix", "mode": "rechain", "resumed": false, "skipped_gitlinks": [], "touched": ["a.txt"], "written": ["a.txt"]})";
     const std::string waiting_report =
         R"({"mode": "rechain", "waiting": "objects of HEAD or the index: not in the store"})";
+    const std::string no_head_report =
+        R"({"mode": "rechain", "conflicts": ["c.txt", 7], "written": ["a", 1], "deleted_build_bytes": 5.0, "deleted_build_outputs": []})";
     struct Case {
         const char *name;
         bool json;
         const char *report;
         std::vector<std::string> env;
         bool plan_exists;
-        bool killed;
+        const char *kill_point;
     };
     const std::vector<Case> cases = {
-        {"rechain-success-json", true, success_report.c_str(), {}, false, false},
-        {"rechain-waiting-json", true, waiting_report.c_str(), {}, false, false},
-        {"rechain-job-fails-plan", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, true, false},
-        {"rechain-job-fails-rollback", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, false, false},
-        {"rechain-stop-fails-rollback", false, waiting_report.c_str(), {"FAKE_STOP_FAIL=1"}, false, false},
-        {"rechain-kill-recorded", false, success_report.c_str(), {}, false, true},
+        {"rechain-success-json", true, success_report.c_str(), {}, false, nullptr},
+        {"rechain-waiting-json", true, waiting_report.c_str(), {}, false, nullptr},
+        {"rechain-job-fails-plan", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, true, nullptr},
+        {"rechain-job-fails-rollback", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, false, nullptr},
+        {"rechain-stop-fails-rollback", false, waiting_report.c_str(), {"FAKE_STOP_FAIL=1"}, false, nullptr},
+        {"rechain-job-garbage-report", false, "not json at all", {}, false, nullptr},
+        {"rechain-job-garbage-report-plan", false, "not json at all", {}, true, nullptr},
+        {"rechain-report-without-head", true, no_head_report.c_str(), {}, false, nullptr},
+        {"rechain-kill-recorded", false, success_report.c_str(), {}, false, "folder-recorded"},
+        {"rechain-kill-view", false, success_report.c_str(), {}, false, "folder-view"},
+        {"rechain-kill-stopped", false, success_report.c_str(), {}, false, "folder-stopped"},
+        {"rechain-kill-old-view-removed", false, success_report.c_str(), {}, false, "folder-old-view-removed"},
     };
     const std::vector<std::pair<std::string, std::string>> genv = {
         {"GIT_CONFIG_NOSYSTEM", "1"},
@@ -744,7 +752,7 @@ exit 0
         const GoldenBlock want = parse_golden_block(golden, c.name);
         ASSERT_FALSE(want.exit.empty()) << "Go recording missing in " << WS_PROTOCOL;
 #if !defined(WS_TESTHOOKS)
-        if (c.killed) continue;
+        if (c.kill_point != nullptr) continue;
 #endif
         ws::test::TempDir dir;
         const std::string fx = dir.path();
@@ -848,7 +856,7 @@ exit 0
                 const auto eq = entry.find('=');
                 if (eq != std::string::npos) ::setenv(entry.substr(0, eq).c_str(), entry.substr(eq + 1).c_str(), 1);
             }
-            if (c.killed) ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-recorded", 1);
+            if (c.kill_point != nullptr) ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", c.kill_point, 1);
             std::vector<std::string> arguments = {WS_CONTROL, "folder", "-config", config,
                                                   "-op", "rechain", "-id", "leased", "-base", P};
             if (c.json) arguments.push_back("-json");
