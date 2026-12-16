@@ -1,0 +1,14 @@
+mnt/dead=gone
+mnt/live=kept
+projects/one.git/HEAD.lock=gone
+projects/one.git/refs/heads/main.lock=gone
+projects/one.git/fresh.lock=kept
+purged=gone
+state/purges/purge.json=gone
+state/releases/released=gone
+log=time=2026-12-16T04:35:20.295+01:00 level=INFO msg="mount point of a dead transient removed" component=workspaced path=<root>/state/mnt/dead
+time=2026-12-16T04:35:20.295+01:00 level=INFO msg="stale git lock removed" component=workspaced path=<root>/projects/one.git/HEAD.lock age_s=7200
+time=2026-12-16T04:35:20.295+01:00 level=WARN msg="stale git lock removed" component=workspaced path=<root>/projects/one.git/HEAD.lock age_s=7200
+time=2026-12-16T04:35:20.295+01:00 level=INFO msg="stale git lock removed" component=workspaced path=<root>/projects/one.git/refs/heads/main.lock age_s=7200
+time=2026-12-16T04:35:20.295+01:00 level=WARN msg="stale git lock removed" component=workspaced path=<root>/projects/one.git/refs/heads/main.lock age_s=7200
+time=2026-12-16T04:35:20.296+01:00 level=WARN msg="interrupted purge finished" component=workspaced project=purge

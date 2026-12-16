@@ -201,22 +201,21 @@ void append_module_mirrors(const Layout &layout, std::vector<std::string> &dirs)
     if (layout.projects.empty()) {
         return;
     }
-    // filepath.Glob(projects/*.modules/*.git): '*' does not cross '/'.
     auto modules = ovl::sys::stdfs::read_dir(layout.projects);
     if (!modules) {
         return;
     }
     for (const auto &mod : *modules) {
-        if (!mod.name.ends_with(".modules")) {
+        if (!mod.ok() || !S_ISDIR(mod.metadata->st_mode) || !mod.name.ends_with(".modules")) {
             continue;
         }
-        auto gits = ovl::sys::stdfs::read_dir(mod.path);
-        if (!gits) {
-            continue;
-        }
-        for (const auto &git : *gits) {
-            if (git.name.ends_with(".git")) {
-                dirs.push_back(git.path);
+        std::error_code ec;
+        for (std::filesystem::recursive_directory_iterator it(mod.path, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto status = it->symlink_status(ec);
+            if (!ec && status.type() == std::filesystem::file_type::directory &&
+                it->path().filename().string().ends_with(".git")) {
+                dirs.push_back(it->path().string());
+                it.disable_recursion_pending();
             }
         }
     }
@@ -804,7 +803,7 @@ void sweep_mount_points(const Layout &layout) {
         }
         std::error_code ec;
         if (std::filesystem::remove(entry.path, ec)) {
-            std::fputs(slog_text_line("mount point of a dead transient removed", {{"path", entry.path}}, "INFO").c_str(), stderr);
+            std::fputs(slog_text_line("mount point of a dead transient removed", {{"component", "workspaced"}, {"path", entry.path}}, "INFO").c_str(), stderr);
         }
         if (fd >= 0) {
             ::close(fd);
@@ -830,11 +829,12 @@ void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point
     for (const std::string &repo : repos) {
         auto remove_old = [&](const std::filesystem::path &path) {
             struct stat st {};
-            if (::stat(path.c_str(), &st) != 0) {
+            if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
                 return;
             }
-            const auto age = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() -
-                             static_cast<int64_t>(st.st_mtim.tv_sec);
+            const auto age_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count() -
+                                static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL - static_cast<int64_t>(st.st_mtim.tv_nsec);
+            const auto age = age_ns / 1000000000LL;
             if (age < 3600) {
                 return;
             }
@@ -845,7 +845,7 @@ void sweep_git_locks(const Layout &layout, std::chrono::system_clock::time_point
                 if (audit != nullptr) {
                     audit->record(Level::Info, "stale git lock removed", attrs);
                 }
-                std::fputs(slog_text_line("stale git lock removed", {{"path", path.string()}, {"age_s", std::to_string(age)}}, "WARN").c_str(), stderr);
+                std::fputs(slog_text_line("stale git lock removed", {{"component", "workspaced"}, {"path", path.string()}, {"age_s", std::to_string(age)}}, "WARN").c_str(), stderr);
             }
         };
         auto top = ovl::sys::stdfs::read_dir(repo);

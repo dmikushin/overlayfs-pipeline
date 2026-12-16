@@ -47,8 +47,8 @@ func TestRecordRecoveryGoValues(t *testing.T) {
 
 	var log bytes.Buffer
 	oldLogger, oldAudit := logger, auditLogger
-	logger = slog.New(slog.NewTextHandler(&log, nil))
-	auditLogger = slog.New(slog.NewTextHandler(&log, nil))
+	logger = slog.New(slog.NewTextHandler(&log, nil)).With("component", "workspaced")
+	auditLogger = slog.New(slog.NewTextHandler(&log, nil)).With("component", "workspaced")
 	defer func() { logger, auditLogger = oldLogger, oldAudit; _ = fd.Close() }()
 	// These are the states a kill after purge-removing and after beginRelease
 	// leaves. The pass's first and fourth steps must finish both journals.
