@@ -264,7 +264,9 @@ struct Fixture {
         Process child;
         auto child_env = environment;
         child_env.insert(child_env.end(), env.begin(), env.end());
-        if (!child.start(bin, args, dir(side), child_env)) return {127, {}, "start failed"};
+        const std::string capture_dir = dir(side + "-run");
+        std::filesystem::create_directories(capture_dir);
+        if (!child.start(bin, args, capture_dir, child_env)) return {127, {}, "start failed"};
         const int code = child.wait();
         return {code, ws::test::read_file(child.out), ws::test::read_file(child.err)};
     }
