@@ -1976,13 +1976,10 @@ void log_info_number(std::string_view message, std::string_view key, int64_t val
                                             {"pid", std::to_string(pid)}, {std::string(key), std::to_string(value)}},
                                            "INFO"));
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
-    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
-    const std::string line = audit_json_record(identity, Level::Info, message,
-                                               {Attr::integer(std::string(key), value)});
-    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                 std::chrono::milliseconds{5000});
-    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+    if (g_audit_session) {
+        g_audit_session->record(Level::Info, message, {Attr::integer(std::string(key), value)});
+        g_audit_session->flush();
+    }
 }
 
 void log_info_compacted(std::string_view parent, int layers, std::string_view checkpoint, uint64_t bytes_bound) {
@@ -1996,14 +1993,12 @@ void log_info_compacted(std::string_view parent, int layers, std::string_view ch
                                             {"request", g_request_id}, {"invocation", g_invocation},
                                             {"pid", std::to_string(pid)}, attrs[0], attrs[1], attrs[2], attrs[3]}, "INFO"));
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
-    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
-    const std::string line = audit_json_record(identity, Level::Info, "compacted",
-                                               {Attr::str("parent", attrs[0].second), Attr::integer("layers", layers),
-                                                Attr::str("checkpoint", attrs[2].second), Attr::uinteger("bytes_bound", bytes_bound)});
-    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                 std::chrono::milliseconds{5000});
-    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+    if (g_audit_session) {
+        g_audit_session->record(Level::Info, "compacted",
+                                {Attr::str("parent", attrs[0].second), Attr::integer("layers", layers),
+                                 Attr::str("checkpoint", attrs[2].second), Attr::uinteger("bytes_bound", bytes_bound)});
+        g_audit_session->flush();
+    }
 }
 
 void log_cancelled(int exit_code) {
@@ -2032,12 +2027,10 @@ void log_error(int exit_code) {
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) {
         return;
     }
-    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
-    const std::string line = audit_json_record(identity, Level::Error, g_last_error, {Attr::integer("exit", exit_code)});
-    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                 std::chrono::milliseconds{5000});
-    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+    if (g_audit_session) {
+        g_audit_session->record(Level::Error, g_last_error, {Attr::integer("exit", exit_code)});
+        g_audit_session->flush();
+    }
 }
 
 
