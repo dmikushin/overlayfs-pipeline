@@ -35,14 +35,17 @@ def clean(text, fx, binary=None):
     return text
 
 
-def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=None, extra=None):
+def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=None, extra=None,
+            record=None, raw_text=None):
     state = fx / "state"; (state / "folders").mkdir(parents=True)
     (state / "format_version").write_text("1\n")
     (fx / "projects").mkdir()
     (fx / "config.json").write_text(json.dumps({"root": str(fx / "root"), "state": str(state), "view": str(fx / "view"), "projects": str(fx / "projects"), "socket": str(fx / "socket"), "control": str(fx / "control.sock"), "log_file": str(fx / "audit.jsonl"), "log_max_bytes": 1 << 20, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "readonly_plugin_timeout_seconds": 1, "max_clients": 1, "user_quota": "off", "project_paths": ["/source"]}) + "\n")
     (fx / "projects" / "p.json").write_text(json.dumps({"file": project_yaml, "epoch": 1, "down": False, "kind": "overlay"}) + "\n")
     rec = {"project": "p", "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}
-    (state / "folders" / "leased.json").write_text(json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid()} | ({"lease": lease} if lease else {})) + "\n")
+    extra_record = record(fx) if callable(record) else (record or {})
+    body = raw_text if raw_text is not None else json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid()} | ({"lease": lease} if lease else {}) | extra_record) + "\n"
+    (state / "folders" / "leased.json").write_text(body)
     if extra:
         extra(fx, state, rec)
 
@@ -57,6 +60,11 @@ def raw(name, text):
     def make(fx, state, rec):
         (state / "folders" / name).write_text(text)
     return make
+
+
+def trash_regular_file(fx, state, rec):
+    (fx / "store").mkdir(parents=True)
+    (fx / "store" / "trash").write_text("x")
 
 
 def snapshot(fx):
@@ -116,6 +124,7 @@ CASES = [
     ("idle-0-never-expires", ["-op", "lease", "-id", "leased", "-pid", str(os.getppid())], {}, {"lease": live | {"renewed": 1}, "project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  lease_idle_seconds: 0\n"}, None, False),
     ("lock-busy-lease", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {}, "folder-leased", False),
     ("status-leased", ["-op", "status", "-id", "leased"], {}, {}, None, False),
+    ("status-trash-file", ["-op", "status", "-id", "leased"], {}, {"record": lambda fx: {"store": str(fx / "store")}, "extra": trash_regular_file}, None, False),
     ("op-absent", ["-id", "leased"], {}, {}, None, False),
     ("unlease-dead-holder-peer", ["-op", "unlease", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid())}, {"lease": live | {"pid": 999999999}}, None, False),
     ("lease-pid-zero", ["-op", "lease", "-id", "leased", "-pid", "0"], {}, {}, None, False),

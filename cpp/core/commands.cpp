@@ -3936,12 +3936,10 @@ std::expected<std::vector<FolderTrashEntry>, IoError> folder_trash_entries(const
     auto stamps = ovl::sys::stdfs::read_dir(trash);
     if (!stamps) {
         if (stamps.error() == ENOENT) return std::vector<FolderTrashEntry>{};
-        // os.ReadDir opens NAME, then lists it: a path that is not a directory
-        // opens and fails in readdirent, everything else at open.
-        const auto st = ovl::sys::stdfs::symlink_metadata(trash);
-        const char *operation =
-            stamps.error() == ENOTDIR && st.has_value() && !S_ISDIR(st->st_mode) ? "readdirent" : "open";
-        return std::unexpected(IoError{stamps.error(), go_path_error(operation, trash, stamps.error())});
+        // os.ReadDir's error is the PathError of the open that fails; a
+        // regular file at the trash path reports "open <path>: not a
+        // directory" (measured against Go's own workspaced on this host).
+        return std::unexpected(IoError{stamps.error(), go_path_error("open", trash, stamps.error())});
     }
     std::sort(stamps->begin(), stamps->end(),
               [](const auto &a, const auto &b) { return a.name < b.name; });
