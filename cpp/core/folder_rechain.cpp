@@ -421,6 +421,11 @@ merge_trees(const Runner &runner, const std::string &obj, const std::string &bas
         if (conflicts.empty()) {
             auto listed = runner.git("", obj, {"ls-tree", "-r", "-z", tree});
             if (!listed) return std::unexpected(listed.error());
+            if (listed->code != 0) {
+                return std::unexpected(fail(EIO, "folder " + runner.record.id + ": git ls-tree -r -z " + tree +
+                                                     ": exit status " + std::to_string(listed->code) + ": " +
+                                                     trim_space(listed->err)));
+            }
             for (std::size_t start = 0; start < listed->out.size();) {
                 const std::size_t end = listed->out.find('\0', start);
                 const std::string_view entry(listed->out.data() + start, (end == std::string::npos ? listed->out.size() : end) - start);
