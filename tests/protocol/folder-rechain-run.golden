@@ -546,3 +546,227 @@ state/locks/job-leased
 state/locks/maintenance.gate
 state/locks/maintenance.lock
 root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-kill-planned]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain -E BUILD_SNAPSHOTTER_TEST_KILL_AT=folder-planned <self> folder-job -config <fx>/config.json -id leased\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [
+  "<fx>/lower1"
+ ],
+ "view": "folder-leased-1",
+ "views": 1,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "pending": {
+  "op": "rechain",
+  "base": "<P>",
+  "old_base": "<B1>",
+  "new_lowers": [
+   "<fx>/root/snapshots/1/fs"
+  ]
+ },
+ "git": {
+  "base": "<B1>",
+  "gen_commit": "",
+  "head": "<P>",
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 0
+ }
+}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-kill-applying]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain -E BUILD_SNAPSHOTTER_TEST_KILL_AT=folder-applying <self> folder-job -config <fx>/config.json -id leased\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [
+  "<fx>/lower1"
+ ],
+ "view": "folder-leased-1",
+ "views": 1,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "pending": {
+  "op": "rechain",
+  "base": "<P>",
+  "old_base": "<B1>",
+  "new_lowers": [
+   "<fx>/root/snapshots/1/fs"
+  ]
+ },
+ "git": {
+  "base": "<B1>",
+  "gen_commit": "",
+  "head": "<P>",
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 0
+ }
+}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-kill-written]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain -E BUILD_SNAPSHOTTER_TEST_KILL_AT=folder-written <self> folder-job -config <fx>/config.json -id leased\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [
+  "<fx>/lower1"
+ ],
+ "view": "folder-leased-1",
+ "views": 1,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "pending": {
+  "op": "rechain",
+  "base": "<P>",
+  "old_base": "<B1>",
+  "new_lowers": [
+   "<fx>/root/snapshots/1/fs"
+  ]
+ },
+ "git": {
+  "base": "<B1>",
+  "gen_commit": "",
+  "head": "<P>",
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 0
+ }
+}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}
+
+[rechain-kill-applied]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<t> level=ERROR msg="folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: the rechain job (unit run-folder-job@leased.<attempt>.service) failed: signal: killed: ; the rechain\'s plan exists, so the next recovery pass finishes it","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop run-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=run-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased rechain -E BUILD_SNAPSHOTTER_TEST_KILL_AT=folder-applied <self> folder-job -config <fx>/config.json -id leased\n'
+disk:
+state/folders/
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid": <n>,
+ "owner_gid": <n>,
+ "kind": "git",
+ "generation": "",
+ "lowers": [
+  "<fx>/lower1"
+ ],
+ "view": "folder-leased-1",
+ "views": 1,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "<fx>/store",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "<time>",
+ "pending": {
+  "op": "rechain",
+  "base": "<P>",
+  "old_base": "<B1>",
+  "new_lowers": [
+   "<fx>/root/snapshots/1/fs"
+  ]
+ },
+ "git": {
+  "base": "<B1>",
+  "gen_commit": "",
+  "head": "<P>",
+  "repo": "<fx>/folders/leased.repo/leased.git",
+  "repo_parent": "<fx>/folders/leased.repo",
+  "repo_mount": "",
+  "empty_hooks": "<fx>/folders/hooks",
+  "canonical": "<fx>/projects/p.git",
+  "rechains": 0
+ }
+}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","lowers":["<fx>/root/snapshots/1/fs"],"started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+state/locks/job-leased
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+root/metadata.db {"version":1,"next":3,"snaps":[{"id":"1","name":"p.1.git-<P>","parent":"","kind":"committed","size":0,"inodes":0,"created":<n>,"updated":<n>},{"id":"3","name":"folder-leased-2","parent":"p.1.git-<P>","kind":"view","size":0,"inodes":0,"created":<n>,"updated":<n>}]}

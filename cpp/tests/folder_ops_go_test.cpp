@@ -700,6 +700,22 @@ case "$*" in
   case "$*" in
   *"folder leased settle"*) exit 0 ;;
   *"folder leased rechain"*)
+    if [ -n "$FAKE_REAL_JOB" ]; then
+      while [ $# -gt 0 ]; do
+        case "$1" in
+        -E)
+          export "$2"
+          shift 2 ;;
+        -p)
+          shift 2 ;;
+        --*)
+          shift ;;
+        *)
+          break ;;
+        esac
+      done
+      exec "$@"
+    fi
     if [ -n "$FAKE_JOB_FAIL" ]; then echo boom >&2; exit 1; fi
     cat "$FAKE_REPORT"; exit 0 ;;
   esac
@@ -722,20 +738,28 @@ exit 0
         std::vector<std::string> env;
         bool plan_exists;
         const char *kill_point;
+        bool real_job;
     };
     const std::vector<Case> cases = {
-        {"rechain-success-json", true, success_report.c_str(), {}, false, nullptr},
-        {"rechain-waiting-json", true, waiting_report.c_str(), {}, false, nullptr},
-        {"rechain-job-fails-plan", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, true, nullptr},
-        {"rechain-job-fails-rollback", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, false, nullptr},
-        {"rechain-stop-fails-rollback", false, waiting_report.c_str(), {"FAKE_STOP_FAIL=1"}, false, nullptr},
-        {"rechain-job-garbage-report", false, "not json at all", {}, false, nullptr},
-        {"rechain-job-garbage-report-plan", false, "not json at all", {}, true, nullptr},
-        {"rechain-report-without-head", true, no_head_report.c_str(), {}, false, nullptr},
-        {"rechain-kill-recorded", false, success_report.c_str(), {}, false, "folder-recorded"},
-        {"rechain-kill-view", false, success_report.c_str(), {}, false, "folder-view"},
-        {"rechain-kill-stopped", false, success_report.c_str(), {}, false, "folder-stopped"},
-        {"rechain-kill-old-view-removed", false, success_report.c_str(), {}, false, "folder-old-view-removed"},
+        {"rechain-success-json", true, success_report.c_str(), {}, false, nullptr, false},
+        {"rechain-waiting-json", true, waiting_report.c_str(), {}, false, nullptr, false},
+        {"rechain-job-fails-plan", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, true, nullptr, false},
+        {"rechain-job-fails-rollback", false, waiting_report.c_str(), {"FAKE_JOB_FAIL=1"}, false, nullptr, false},
+        {"rechain-stop-fails-rollback", false, waiting_report.c_str(), {"FAKE_STOP_FAIL=1"}, false, nullptr, false},
+        {"rechain-job-garbage-report", false, "not json at all", {}, false, nullptr, false},
+        {"rechain-job-garbage-report-plan", false, "not json at all", {}, true, nullptr, false},
+        {"rechain-report-without-head", true, no_head_report.c_str(), {}, false, nullptr, false},
+        {"rechain-kill-recorded", false, success_report.c_str(), {}, false, "folder-recorded", false},
+        {"rechain-kill-view", false, success_report.c_str(), {}, false, "folder-view", false},
+        {"rechain-kill-stopped", false, success_report.c_str(), {}, false, "folder-stopped", false},
+        {"rechain-kill-old-view-removed", false, success_report.c_str(), {}, false, "folder-old-view-removed", false},
+        // The four job-body points, reached through the command: the fake
+        // systemd-run executes the real folder-job (FAKE_REAL_JOB), which dies
+        // at the point; the plan exists, so the command refuses to roll back.
+        {"rechain-kill-planned", false, "{}", {"FAKE_REAL_JOB=1"}, false, "folder-planned", true},
+        {"rechain-kill-applying", false, "{}", {"FAKE_REAL_JOB=1"}, false, "folder-applying", true},
+        {"rechain-kill-written", false, "{}", {"FAKE_REAL_JOB=1"}, false, "folder-written", true},
+        {"rechain-kill-applied", false, "{}", {"FAKE_REAL_JOB=1"}, false, "folder-applied", true},
     };
     const std::vector<std::pair<std::string, std::string>> genv = {
         {"GIT_CONFIG_NOSYSTEM", "1"},
@@ -769,7 +793,11 @@ exit 0
                  << "/run/plugin.sock\",\"state\":\"" << fx << "/state\",\"view\":\"" << fx
                  << "/view\",\"projects\":\"" << fx << "/projects\",\"log_file\":\"" << fx
                  << "/audit.jsonl\",\"control\":\"" << fx
-                 << "/run/control.sock\",\"project_paths\":[\"/source\"],\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":5,\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}\n";
+                 << "/run/control.sock\",\"project_paths\":[\"/source\"]";
+            if (c.real_job) {
+                file << ",\"fuse_overlayfs\":\"" << fx << "/fakebin/fuse-overlayfs\"";
+            }
+            file << ",\"lock_timeout_seconds\":1,\"sweep_timeout_seconds\":5,\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,\"user_quota\":\"off\",\"maintenance_every\":1,\"publication_wait_seconds\":1,\"max_clients\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":5,\"cleanup_timeout_seconds\":2}\n";
         }
         {
             std::ofstream(fx + "/projects/p.json")
@@ -813,6 +841,27 @@ exit 0
             meta << "{\"version\": 1, \"next\": 2, \"snaps\": [{\"id\": \"1\", \"name\": \"p.1.git-" << P
                  << "\", \"parent\": \"\", \"kind\": \"committed\", \"size\": 0, \"inodes\": 0, \"created\": 0, \"updated\": 0}]}\n";
         }
+        if (c.real_job) {
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/folders/leased.repo/leased.git/refs/heads"));
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/folders/leased.repo/leased.git/objects/info"));
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/folders/hooks"));
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/store/upper"));
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/store/work"));
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/store/trash"));
+            ASSERT_TRUE(std::filesystem::create_directories(fx + "/lower1"));
+            const std::string repo = fx + "/folders/leased.repo/leased.git";
+            std::ofstream(repo + "/HEAD") << B1 << "\n";
+            std::ofstream(repo + "/config") << "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+            std::ofstream(repo + "/objects/info/alternates") << bare << "/objects\n";
+            std::vector<std::pair<std::string, std::string>> read_tree_env = genv;
+            read_tree_env.emplace_back("GIT_DIR", repo);
+            read_tree_env.emplace_back("GIT_INDEX_FILE", repo + "/index");
+            ASSERT_EQ(run_git({"read-tree", B1}, fx, fx + "/.g-read-tree", read_tree_env).code, 0);
+            std::ofstream(fx + "/store/upper/.git") << "gitdir: " << repo << "\n";
+            std::ofstream(fx + "/lower1/a.txt") << "A\n";
+            std::ofstream(fx + "/lower1/b.txt") << "B1\n";
+            ASSERT_EQ(::symlink(WS_FUSE_BIN, (fx + "/fakebin/fuse-overlayfs").c_str()), 0);
+        }
         if (c.plan_exists) {
             std::filesystem::create_directories(fx + "/store/rechain-plan");
             std::ofstream(fx + "/store/rechain-plan/plan.json") << "{}\n";
@@ -826,7 +875,9 @@ exit 0
             std::ofstream record(fx + "/state/folders/leased.json");
             record << "{\"id\": \"leased\", \"project\": \"p\", \"owner_uid\": " << ::geteuid()
                    << ", \"owner_gid\": " << ::getegid()
-                   << ", \"kind\": \"git\", \"generation\": \"\", \"lowers\": [], \"view\": \"folder-leased-1\", \"views\": 1, \"mount\": \"\", \"parent\": \"\", \"path_in_container\": \"\", \"store\": \""
+                   << ", \"kind\": \"git\", \"generation\": \"\", \"lowers\": "
+                   << (c.real_job ? "[\"" + fx + "/lower1\"]" : "[]")
+                   << ", \"view\": \"folder-leased-1\", \"views\": 1, \"mount\": \"\", \"parent\": \"\", \"path_in_container\": \"\", \"store\": \""
                    << fx << "/store\", \"max_upper_bytes\": 0, \"trash_max_bytes\": 0, \"created\": \"2026-12-16T00:00:00Z\", \"git\": {\"base\": \""
                    << B1 << "\", \"gen_commit\": \"\", \"head\": \"" << P
                    << "\", \"materialized\": null, \"conflicts\": null, \"sent_objects\": \"\", \"repo\": \"" << fx
