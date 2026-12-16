@@ -399,6 +399,13 @@ target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELE
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+add_test(NAME StateFormat.GoCppMatrix
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/statefmt_matrix.py"
+        --control "$<TARGET_FILE:wscore_control>" --repo "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        --golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/statefmt-go-daemon.json")
+set_tests_properties(StateFormat.GoCppMatrix PROPERTIES
+    ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR};OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+
 add_test(NAME WorkspaceCache.Golden
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/record.py"
         --verify "$<TARGET_FILE:wscore_client>"

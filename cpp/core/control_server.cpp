@@ -1409,7 +1409,16 @@ int serve(const ServerOptions &options) {
         auto bounded_format = fsread::read_format_bounded(options.config_path, serving_config->state,
                                                           serving_config->request_timeout_seconds);
         if (!bounded_format) {
-            migrated = std::unexpected("state format: " + bounded_format.error());
+            std::string error = bounded_format.error();
+            const std::string helper = "filesystem unresponsive: fs-read format (" + serving_config->state + ")";
+            if (error.starts_with(helper)) {
+                error.replace(0, helper.size(), "filesystem unresponsive: read the state format " +
+                                                join_path(serving_config->state, "format_version"));
+                if (const std::size_t helper_pid = error.find("; its helper pid "); helper_pid != std::string::npos) {
+                    error.erase(helper_pid);
+                }
+            }
+            migrated = std::unexpected("state format: " + error);
         } else if (!bounded_format->error.empty()) {
             migrated = std::unexpected(bounded_format->error);
         } else if (bounded_format->value > kStateFormatVersion) {
@@ -1431,7 +1440,51 @@ int serve(const ServerOptions &options) {
                 return 1;
             }
             const std::string reason = migrated.error();
-            std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
+            LogConfig refusal_log_config;
+            refusal_log_config.config_path = options.config_path;
+            refusal_log_config.config_json = serving_config->config_json;
+            refusal_log_config.log_file = serving_config->log_file;
+            refusal_log_config.state_dir = serving_config->state;
+            refusal_log_config.helper_bound = std::chrono::seconds(options.request_timeout_seconds);
+            refusal_log_config.append_bound = refusal_log_config.helper_bound + std::chrono::seconds(2);
+            // One invocation for every line, as Go's single daemon logger.
+            auto refusal_audit = AuditSession::open(
+                refusal_log_config, "daemon",
+                LogIdentity{std::string(kProgramName), "daemon", daemon_invocation, daemon_invocation, sysx::get_pid(), false});
+            if (!refusal_audit) {
+                std::fprintf(stderr, "daemon: setup logging: %s\n", refusal_audit.error().to_string().c_str());
+                ::close(listen_fd);
+                return 1;
+            }
+            const auto refusal_sink = std::shared_ptr<AuditSession>(std::move(*refusal_audit));
+            const auto refusal_log = [refusal_sink](Level level, std::string_view message, std::vector<Attr> attrs = {}) {
+                const auto &identity = refusal_sink->identity();
+                std::vector<std::pair<std::string, std::string>> fields{{"component", identity.component}, {"op", identity.op},
+                                                                         {"invocation", identity.invocation}, {"pid", std::to_string(identity.pid)}};
+                for (const Attr &attr : attrs) {
+                    if (attr.kind == Attr::Kind::String) fields.emplace_back(attr.key, attr.text);
+                    if (attr.kind == Attr::Kind::Int) fields.emplace_back(attr.key, std::to_string(attr.i));
+                    if (attr.kind == Attr::Kind::Json) {
+                        if (const auto group = json::parse(attr.text); group && group->is_object()) {
+                            for (const auto &[key, value] : group->object()) {
+                                fields.emplace_back(attr.key + "." + key, value.kind() == json::Value::Kind::String ? value.str() : value.dump());
+                            }
+                        }
+                    }
+                }
+                std::fputs(slog_text_line(message, fields, level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+                refusal_sink->record(level, message, std::move(attrs));
+                refusal_sink->flush();
+            };
+            // Go's setupLogging opened the audit log before setupJobCgroups,
+            // so its cgroup record (already on stderr above) is in the audit.
+            if (!cgroups.error.empty()) {
+                refusal_sink->record(Level::Error,
+                                     "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+                                     {Attr::str("error", cgroups.error)});
+            }
+            refusal_log(Level::Error, "daemon: state not usable by this release; every request is refused", {Attr::str("error", reason)});
+            refusal_log(Level::Info, "daemon listening (refusing every request)", {Attr::str("control", options.socket_path), Attr::str("reason", reason), Attr::integer("max_clients", serving_config->max_clients)});
             struct RefuseState {
                 explicit RefuseState(int stop) : stop_fd(stop) {}
                 ~RefuseState() { ::close(stop_fd); }
@@ -1461,8 +1514,11 @@ int serve(const ServerOptions &options) {
                     for (ssize_t i = 0; i < count; ++i) {
                         if (bytes[i] == 'h') {
                             log_ignored_hup(daemon_invocation);
+                            refusal_sink->record(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)", {});
                         } else if (bytes[i] == 'i' || bytes[i] == 't') {
                             log_stopping(bytes[i], daemon_invocation);
+                            refusal_sink->record(Level::Info, "daemon stopping",
+                                                 {Attr::str("signal", bytes[i] == 'i' ? "interrupt" : "terminated")});
                             stop = true;
                         }
                     }
@@ -1488,12 +1544,17 @@ int serve(const ServerOptions &options) {
                         continue;
                     }
                     const ServerOptions refusal_options = options;
-                    std::thread([refusing, reason, refusal_options, fd] {
+                    std::thread([refusing, reason, refusal_options, fd, refusal_log, refusal_sink] {
                         const int flags = ::fcntl(fd, F_GETFL);
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
                         write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                        ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
+                        const std::string ref = new_short_id();
+                        refusal_sink->request_command_line("argv", read.request.argv, ref, refusal_sink->identity().invocation);
+                        refusal_log(Level::Warn, "client request refused: state format",
+                                    {Attr::json("argv", redacted_argv_json(read.request.argv, ref, true))});
                         pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
                         const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
                         while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
@@ -1510,6 +1571,8 @@ int serve(const ServerOptions &options) {
             ::close(starter_stop[1]);
             g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
             log_stopped(daemon_invocation);
+            refusal_sink->record(Level::Info, "daemon stopped", {});
+            refusal_sink->flush();
             return 0;
         }
     }

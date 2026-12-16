@@ -1,0 +1,472 @@
+{
+  "absent": {
+    "argv": null,
+    "audit": [],
+    "disk": {
+      "format_version": "1\n"
+    },
+    "replies": [
+      {
+        "format_refusal": false
+      },
+      {
+        "format_refusal": false
+      },
+      {
+        "format_refusal": false
+      }
+    ],
+    "stderr": ""
+  },
+  "current": {
+    "argv": null,
+    "audit": [],
+    "disk": {
+      "format_version": "1\n"
+    },
+    "replies": [
+      {
+        "format_refusal": false
+      },
+      {
+        "format_refusal": false
+      },
+      {
+        "format_refusal": false
+      }
+    ],
+    "stderr": ""
+  },
+  "future": {
+    "argv": [
+      {
+        "argv": [
+          "status"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      },
+      {
+        "argv": [
+          "sweep"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      },
+      {
+        "argv": [
+          "up"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      }
+    ],
+    "audit": [
+      {
+        "component": "workspaced",
+        "error": "per-job cgroups unavailable under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-00836dca-c3b5-466b-84f9-<release>.scope: the cgroup also holds pids <pids>; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)",
+        "invocation": "<invocation>",
+        "level": "ERROR",
+        "msg": "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "error": "state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999",
+        "invocation": "<invocation>",
+        "level": "ERROR",
+        "msg": "daemon: state not usable by this release; every request is refused",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "control": "<fixture>/control.sock",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "max_clients": 4,
+        "msg": "daemon listening (refusing every request)",
+        "op": "daemon",
+        "pid": "<pid>",
+        "reason": "state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "status",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "sweep",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "up",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "msg": "daemon stopping",
+        "op": "daemon",
+        "pid": "<pid>",
+        "signal": "terminated",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "msg": "daemon stopped",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      }
+    ],
+    "disk": {
+      "format_version": "999\n"
+    },
+    "replies": [
+      {
+        "error": "state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999",
+        "exit": 75
+      },
+      {
+        "error": "state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999",
+        "exit": 75
+      },
+      {
+        "error": "state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999",
+        "exit": 75
+      }
+    ],
+    "stderr": "time=<time> level=ERROR msg=\"cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes\" component=workspaced op=daemon invocation=<id> pid=<pid> error=\"per-job cgroups unavailable under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-00836dca-c3b5-466b-84f9-<release>.scope: the cgroup also holds pids <pids>; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)\"\ntime=<time> level=ERROR msg=\"daemon: state not usable by this release; every request is refused\" component=workspaced op=daemon invocation=<id> pid=<pid> error=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\"\ntime=<time> level=INFO msg=\"daemon listening (refusing every request)\" component=workspaced op=daemon invocation=<id> pid=<pid> control=<fixture>/control.sock reason=\"state format 999 is not supported by this release (<release> reads format 1 and migrates older ones at the daemon's start): activate a release that supports format 999\" max_clients=4\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=status argv.args=0 argv.ref=<release>\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=sweep argv.args=0 argv.ref=<release>\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=up argv.args=0 argv.ref=<release>\ntime=<time> level=INFO msg=\"daemon stopping\" component=workspaced op=daemon invocation=<id> pid=<pid> signal=terminated\ntime=<time> level=INFO msg=\"daemon stopped\" component=workspaced op=daemon invocation=<id> pid=<pid>"
+  },
+  "hung": {
+    "argv": [
+      {
+        "argv": [
+          "status"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      },
+      {
+        "argv": [
+          "sweep"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      },
+      {
+        "argv": [
+          "up"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      }
+    ],
+    "audit": [
+      {
+        "component": "workspaced",
+        "error": "per-job cgroups unavailable under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-00836dca-c3b5-466b-84f9-<release>.scope: the cgroup also holds pids <pids>; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)",
+        "invocation": "<invocation>",
+        "level": "ERROR",
+        "msg": "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "error": "state format: filesystem unresponsive: read the state format <fixture>/state/format_version has not returned for <elapsed> (bound 1s)",
+        "invocation": "<invocation>",
+        "level": "ERROR",
+        "msg": "daemon: state not usable by this release; every request is refused",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "control": "<fixture>/control.sock",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "max_clients": 4,
+        "msg": "daemon listening (refusing every request)",
+        "op": "daemon",
+        "pid": "<pid>",
+        "reason": "state format: filesystem unresponsive: read the state format <fixture>/state/format_version has not returned for <elapsed> (bound 1s)",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "status",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "sweep",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "up",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "msg": "daemon stopping",
+        "op": "daemon",
+        "pid": "<pid>",
+        "signal": "terminated",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "msg": "daemon stopped",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      }
+    ],
+    "disk": {
+      "format_version": "<nonregular>"
+    },
+    "replies": [
+      {
+        "error": "state format: filesystem unresponsive: read the state format <fixture>/state/format_version has not returned for <elapsed> (bound 1s)",
+        "exit": 75
+      },
+      {
+        "error": "state format: filesystem unresponsive: read the state format <fixture>/state/format_version has not returned for <elapsed> (bound 1s)",
+        "exit": 75
+      },
+      {
+        "error": "state format: filesystem unresponsive: read the state format <fixture>/state/format_version has not returned for <elapsed> (bound 1s)",
+        "exit": 75
+      }
+    ],
+    "stderr": "time=<time> level=ERROR msg=\"cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes\" component=workspaced op=daemon invocation=<id> pid=<pid> error=\"per-job cgroups unavailable under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-00836dca-c3b5-466b-84f9-<release>.scope: the cgroup also holds pids <pids>; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)\"\ntime=<time> level=ERROR msg=\"daemon: state not usable by this release; every request is refused\" component=workspaced op=daemon invocation=<id> pid=<pid> error=\"state format: filesystem unresponsive: read the state format <fixture>/state/format_version has not returned for <elapsed> (bound 1s)\"\ntime=<time> level=INFO msg=\"daemon listening (refusing every request)\" component=workspaced op=daemon invocation=<id> pid=<pid> control=<fixture>/control.sock reason=\"state format: filesystem unresponsive: read the state format <fixture>/state/format_version has not returned for <elapsed> (bound 1s)\" max_clients=4\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=status argv.args=0 argv.ref=<release>\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=sweep argv.args=0 argv.ref=<release>\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=up argv.args=0 argv.ref=<release>\ntime=<time> level=INFO msg=\"daemon stopping\" component=workspaced op=daemon invocation=<id> pid=<pid> signal=terminated\ntime=<time> level=INFO msg=\"daemon stopped\" component=workspaced op=daemon invocation=<id> pid=<pid>"
+  },
+  "unreadable": {
+    "argv": [
+      {
+        "argv": [
+          "status"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      },
+      {
+        "argv": [
+          "sweep"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      },
+      {
+        "argv": [
+          "up"
+        ],
+        "key": "argv",
+        "ref": "<ref>",
+        "request": "<request>",
+        "time": "<time>"
+      }
+    ],
+    "audit": [
+      {
+        "component": "workspaced",
+        "error": "per-job cgroups unavailable under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-00836dca-c3b5-466b-84f9-<release>.scope: the cgroup also holds pids <pids>; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)",
+        "invocation": "<invocation>",
+        "level": "ERROR",
+        "msg": "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "error": "state format: read <fixture>/state/format_version: read <fixture>/state/format_version: is a directory",
+        "invocation": "<invocation>",
+        "level": "ERROR",
+        "msg": "daemon: state not usable by this release; every request is refused",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "control": "<fixture>/control.sock",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "max_clients": 4,
+        "msg": "daemon listening (refusing every request)",
+        "op": "daemon",
+        "pid": "<pid>",
+        "reason": "state format: read <fixture>/state/format_version: read <fixture>/state/format_version: is a directory",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "status",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "sweep",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "argv": {
+          "args": 0,
+          "command": "up",
+          "ref": "<ref>"
+        },
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "WARN",
+        "msg": "client request refused: state format",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "msg": "daemon stopping",
+        "op": "daemon",
+        "pid": "<pid>",
+        "signal": "terminated",
+        "time": "<time>"
+      },
+      {
+        "component": "workspaced",
+        "invocation": "<invocation>",
+        "level": "INFO",
+        "msg": "daemon stopped",
+        "op": "daemon",
+        "pid": "<pid>",
+        "time": "<time>"
+      }
+    ],
+    "disk": {
+      "format_version": "<nonregular>"
+    },
+    "replies": [
+      {
+        "error": "state format: read <fixture>/state/format_version: read <fixture>/state/format_version: is a directory",
+        "exit": 75
+      },
+      {
+        "error": "state format: read <fixture>/state/format_version: read <fixture>/state/format_version: is a directory",
+        "exit": 75
+      },
+      {
+        "error": "state format: read <fixture>/state/format_version: read <fixture>/state/format_version: is a directory",
+        "exit": 75
+      }
+    ],
+    "stderr": "time=<time> level=ERROR msg=\"cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes\" component=workspaced op=daemon invocation=<id> pid=<pid> error=\"per-job cgroups unavailable under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-00836dca-c3b5-466b-84f9-<release>.scope: the cgroup also holds pids <pids>; run the daemon in a delegated cgroup of its own (systemd Delegate=yes)\"\ntime=<time> level=ERROR msg=\"daemon: state not usable by this release; every request is refused\" component=workspaced op=daemon invocation=<id> pid=<pid> error=\"state format: read <fixture>/state/format_version: read <fixture>/state/format_version: is a directory\"\ntime=<time> level=INFO msg=\"daemon listening (refusing every request)\" component=workspaced op=daemon invocation=<id> pid=<pid> control=<fixture>/control.sock reason=\"state format: read <fixture>/state/format_version: read <fixture>/state/format_version: is a directory\" max_clients=4\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=status argv.args=0 argv.ref=<release>\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=sweep argv.args=0 argv.ref=<release>\ntime=<time> level=WARN msg=\"client request refused: state format\" component=workspaced op=daemon invocation=<id> pid=<pid> argv.command=up argv.args=0 argv.ref=<release>\ntime=<time> level=INFO msg=\"daemon stopping\" component=workspaced op=daemon invocation=<id> pid=<pid> signal=terminated\ntime=<time> level=INFO msg=\"daemon stopped\" component=workspaced op=daemon invocation=<id> pid=<pid>"
+  }
+}

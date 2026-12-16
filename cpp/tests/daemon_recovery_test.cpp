@@ -1235,8 +1235,11 @@ TEST(StateFormat, HungFormatReadIsBoundedThenRefusesEverySocketRequest) {
         ::usleep(5000);
     }
     EXPECT_EQ(reply.exit, 75) << reply.error;
-    EXPECT_NE(reply.error.find("filesystem unresponsive: fs-read format (" + f.state() + ")"), std::string::npos)
+    // Go's boundedFS sentence; the elapsed time is rounded wall clock.
+    EXPECT_TRUE(reply.error.starts_with("state format: filesystem unresponsive: read the state format " + format +
+                                        " has not returned for "))
         << reply.error;
+    EXPECT_TRUE(reply.error.ends_with(" (bound 1s)")) << reply.error;
     EXPECT_FALSE(exists(f.state() + "/daemon.json"));
     struct stat info {};
     ASSERT_EQ(::stat(format.c_str(), &info), 0);
