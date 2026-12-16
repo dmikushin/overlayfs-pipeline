@@ -563,6 +563,7 @@ RequestRun record_program_request(const std::string &program, const std::vector<
     RecordedRequest request;
     std::thread recorder([&] { request = record_request(listen_fd); });
     std::vector<std::string> full_env = env;
+    if (const char *path = std::getenv("PATH"); path != nullptr) full_env.push_back(std::string("PATH=") + path);
     full_env.push_back(std::string(ws::control::kControlEnv) + "=" + socket);
     Captured process = run_exec(program, args, full_env, dir);
     recorder.join();
@@ -853,12 +854,23 @@ TEST(ControlClient, ClientArgvMatchesGoClient) {
         {"logs-request-and-project-refusal", {"logs", "0123456789ab", "alpha"}, &go_workspaced},
         {"status-verbatim", {"status", "-json"}, &go_workspace},
         {"up-project-file", {"up", "-f", "project.yml"}, &go_workspace},
+        {"up-source", {"up", "-f", "project.yml", "-source", "source"}, &go_workspace},
     };
     const std::string project = dir.path() + "/project.yml";
     {
         std::ofstream out(project);
         out << "project: alpha\n";
     }
+    ASSERT_EQ(::mkdir((dir.path() + "/source").c_str(), 0700), 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"init", "-q", "source"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "source", "config", "user.email", "test@example.invalid"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "source", "config", "user.name", "test"}, {}, dir.path()).code, 0);
+    {
+        std::ofstream out(dir.path() + "/source/file");
+        out << "source\n";
+    }
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "source", "add", "file"}, {}, dir.path()).code, 0);
+    ASSERT_EQ(run_exec("/usr/bin/git", {"-C", "source", "commit", "-qm", "source"}, {}, dir.path()).code, 0);
     int equal = 0;
     for (const Case &c : cases) {
         const RequestRun go = record_program_request(*c.go, c.argv, {}, dir.path());
@@ -873,11 +885,14 @@ TEST(ControlClient, ClientArgvMatchesGoClient) {
         EXPECT_EQ(cpp.request.argv, go.request.argv) << c.name;
         EXPECT_EQ(cpp.request.descriptors.size(), go.request.descriptors.size()) << c.name;
         if (c.argv[0] == "up") {
-            ASSERT_EQ(go.request.descriptors.size(), 4u) << c.name;
-            EXPECT_EQ(cpp.request.descriptors[3], go.request.descriptors[3]) << c.name;
+            ASSERT_GE(go.request.descriptors.size(), 4u) << c.name;
+            ASSERT_EQ(cpp.request.descriptors.size(), go.request.descriptors.size()) << c.name;
+            for (std::size_t i = 3; i < go.request.descriptors.size(); ++i) {
+                EXPECT_EQ(cpp.request.descriptors[i], go.request.descriptors[i]) << c.name << " descriptor " << i;
+            }
         }
         if (cpp.request.argv == go.request.argv && cpp.request.descriptors.size() == go.request.descriptors.size() &&
-            (c.argv[0] != "up" || cpp.request.descriptors[3] == go.request.descriptors[3])) {
+            (c.argv[0] != "up" || cpp.request.descriptors == go.request.descriptors)) {
             ++equal;
         }
     }

@@ -6,6 +6,7 @@
 // dial_control is exit 2 and does not connect.
 
 #include "core/control_client.hpp"
+#include "core/git_source.hpp"
 #include "core/path_util.hpp"
 #include "core/workspace_cache.hpp"
 
@@ -13,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -203,6 +205,23 @@ std::string git_commit(const std::string &revision) {
 }
 
 
+int spool_bytes(std::string_view bytes, std::string_view name, std::string &error) {
+    const char *tmpdir = std::getenv("TMPDIR");
+    const std::string dir = tmpdir == nullptr ? "/tmp" : tmpdir;
+    const int fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        error = "client: spool " + std::string(name) + " in " + dir + " (TMPDIR): open an unnamed file (O_TMPFILE): " + std::strerror(errno);
+        return -1;
+    }
+    if (::write(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) || ::lseek(fd, 0, SEEK_SET) < 0) {
+        const int saved = errno;
+        ::close(fd);
+        error = "client: spool " + std::string(name) + " in " + dir + " (TMPDIR): " + std::strerror(saved);
+        return -1;
+    }
+    return fd;
+}
+
 bool workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
     const std::vector<std::string> args = tail(request.argv);
@@ -293,23 +312,60 @@ bool workspace_frontend(ws::control::Call &request) {
     } else if (command == "up") {
         if (!flag_before(args, "name")) {
             std::string file = "overlayfs-pipeline.yml";
+            std::string source;
+            std::string dir;
             for (std::size_t i = 0; i < args.size(); ++i) {
-                if (args[i] == "-f" && i + 1 < args.size()) {
-                    file = args[i + 1];
-                    break;
-                }
-                if (args[i].starts_with("-f=")) {
-                    file = args[i].substr(3);
-                    break;
-                }
+                const std::string &arg = args[i];
+                auto take = [&](std::string_view flag, std::string &value) {
+                    if (arg == flag && i + 1 < args.size()) {
+                        value = args[++i];
+                        return true;
+                    }
+                    const std::string equals = std::string(flag) + "=";
+                    if (arg.starts_with(equals)) {
+                        value = arg.substr(equals.size());
+                        return true;
+                    }
+                    return false;
+                };
+                (void)(take("-f", file) || take("-source", source) || take("-dir", dir));
             }
-            const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+            const auto local = [&](const std::string &path) {
+                return !dir.empty() && !path.starts_with('/') ? dir + "/" + path : path;
+            };
+            const int fd = ::open(local(file).c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0) {
                 report_workspace_error("client: read project file: " + std::string(std::strerror(errno)), 1);
                 return false;
             }
             request.argv = {"up", "-file-fd", "3"};
             request.extra_fds.push_back(fd);
+            if (!source.empty()) {
+                const std::string source_dir = local(source);
+                const auto tip = ws::git_in_dir(source_dir, {"rev-parse", "--verify", "HEAD^{commit}"});
+                if (!tip) {
+                    ::close(fd);
+                    request.extra_fds.clear();
+                    report_workspace_error(tip.error().to_string(), 1);
+                    return false;
+                }
+                const ws::GitCaptured packed = ws::git_capture({"-C", source_dir, "pack-objects", "--stdout", "--revs", "--thin", "-q"}, *tip + "\n");
+                std::string error;
+                const int objects = packed.code == 0 ? spool_bytes(packed.out, "objects", error) : -1;
+                if (packed.code != 0) error = "client: prepare objects: exit status " + std::to_string(packed.code);
+                static constexpr std::array<char, 1024> empty_tar{};
+                const int modules = objects >= 0 ? spool_bytes({empty_tar.data(), empty_tar.size()}, "modules", error) : -1;
+                if (objects < 0 || modules < 0) {
+                    if (objects >= 0) ::close(objects);
+                    ::close(fd);
+                    request.extra_fds.clear();
+                    report_workspace_error(error, 1);
+                    return false;
+                }
+                request.argv.insert(request.argv.end(), {"-objects-fd", "4", "-modules-fd", "5", "-tip", *tip});
+                request.extra_fds.push_back(objects);
+                request.extra_fds.push_back(modules);
+            }
         }
     } else if (command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
         report_workspace_error("unknown workspace command " + ws::control::go_quote(command), 2);
