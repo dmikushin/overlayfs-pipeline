@@ -5810,7 +5810,75 @@ int dispatch_main(int argc, char **argv) {
                         code = 0;
                     }
                 } else {
-                    code = fail_with("folder shadow not implemented");
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    auto held = lock_folder(layout, id->second, std::chrono::seconds{cfg->lock_timeout_seconds});
+                    if (!held) {
+                        code = folder_lock_failure(held.error());
+                    } else {
+                        auto record = load_folder(layout, id->second);
+                        if (!record) {
+                            if (record.error().classification == IoError::Classification::Usage) {
+                                code = command_usage_error("folder", record.error().to_string());
+                            } else {
+                                code = fail_with(record.error().to_string());
+                            }
+                        } else if (record->lost) {
+                            code = fail_with("folder " + id->second + " is lost (" + record->lost->reason + "); no shadow");
+                        } else {
+                            const std::string why = folder_lost_reason(*record);
+                            if (!why.empty()) {
+                                code = fail_with("folder " + id->second + ": " + why + "; the folder pass restores it from its shadow");
+                            } else {
+                                LifecycleWorld world;
+                                world.layout = layout;
+                                world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                                world.config_path = cfg->path;
+                                world.cancel = folder_cancel.get();
+                                {
+                                    std::error_code self_ec;
+                                    world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                                }
+                                world.project_paths = cfg->project_paths;
+                                world.fuse_bin = WS_FUSE_BIN;
+                                world.audit = g_audit_session.get();
+                                world.plugin_socket = cfg->socket;
+                                world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                                world.info_log = [](std::string_view message,
+                                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs);
+                                };
+                                world.warn_log = [](std::string_view message,
+                                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs, "WARN");
+                                };
+                                world.error_log = [](std::string_view message,
+                                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                    log_info(message, attrs, "ERROR");
+                                };
+                                auto took = take_folder_shadow(world, *record);
+                                if (!took) {
+                                    const IoError &error = took.error();
+                                    if (error.errno_value == ETIMEDOUT) {
+                                        code = folder_lock_failure(error);
+                                    } else {
+                                        code = fail_with(error.to_string());
+                                    }
+                                } else {
+                                    const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                                    if (as_json) {
+                                        write_fd(STDOUT_FILENO, *took);
+                                    } else if (record->git && record->git->waiting) {
+                                        write_fd(STDOUT_FILENO, id->second + "\twaiting\t" + record->git->waiting->reason + "\n");
+                                    } else if (record->git && record->git->shadow) {
+                                        write_fd(STDOUT_FILENO, id->second + "\tshadow=" + record->git->shadow->commit + "\tclean=" +
+                                                                    (record->git->shadow->clean ? "true" : "false") + "\tignored_work=" +
+                                                                    std::to_string(record->git->shadow->ignored_work.size()) + "\n");
+                                    }
+                                    code = 0;
+                                }
+                            }
+                        }
+                    }
                 }
             } else if (op->second == "release") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};

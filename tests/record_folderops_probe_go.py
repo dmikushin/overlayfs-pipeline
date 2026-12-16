@@ -154,6 +154,9 @@ CASES = [
     ("tick-no-upper", ["-op", "tick"], {}, {}, None, False),
     ("tick-none-json", ["-op", "tick", "-id", "q", "-json"], {}, {}, None, False),
     ("tick-no-repo", ["-op", "tick", "-json"], {}, {"extra": shadow_no_repo_extra}, None, False),
+    ("shadow-missing", ["-op", "shadow", "-id", "missing"], {}, {}, None, False),
+    ("shadow-no-upper", ["-op", "shadow", "-id", "leased"], {}, {}, None, False),
+    ("shadow-no-repo", ["-op", "shadow", "-id", "leased"], {}, {"extra": shadow_no_repo_extra}, None, False),
 ]
 
 
