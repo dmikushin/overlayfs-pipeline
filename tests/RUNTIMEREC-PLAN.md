@@ -20,6 +20,40 @@ implementation named below; no substitute mechanism is permitted.
 | ledger admission of `up`, `internal/engine/daemon.go:1250-1266` | PARTIAL: generic client admission at `cpp/core/control_server.cpp:1085-1099`; no Go `admissionKind`/space-job ledger admission is in this up path. | Port Go's `admissionKind` and space-ledger lifetime ordering for up. Test exact Go refusal/admission recording without test-only hooks. |
 | `recheckAfterUp`, `internal/engine/storeloss.go:688-714`; call at `internal/engine/daemon.go:1365-1371` | NOT-PORTED: after request exit, `cpp/core/control_server.cpp:1183-1194` logs, replies, flushes and triggers reaper only. | Before reply for successful up, remove completed failed restore state if the runtime is now complete, persist removal, and show `up` with Go's detail. Prove with Go recording. |
 
+## Parking prerequisites (recorded 2026-12-16)
+
+This slice is parked until both `swarm/RUN` and `swarm/DISPATCH` land. The
+following prerequisites were established from the current branch and must be
+rechecked against the landed trees before implementation; they are not inferred
+expected results.
+
+1. `swarm/RUN` must provide the `run -commit` source-seed path used by Go's
+   `restoreProject`. Until then, C++ cannot implement the real
+   `restore-runtime` body without inventing a host-checkout substitute that Go
+   does not have.
+2. `swarm/DISPATCH` must make `restore-runtime` an actual direct command
+   dispatch. At this baseline it appears only in `cpp/core/commands.cpp` usage
+   text (line 1990); `cpp/control_main.cpp` has no branch for it.
+3. C++ request completion must gain the three Go `runRequest` hook points:
+   gated `generation` and `folder -op create` before the child starts;
+   `takeOverRestore`/deferred `releaseTakeOver` after a successfully parsed
+   `up` descriptor; and `recheckAfterUp` before the successful `up` reply.
+   The current `cpp/core/control_server.cpp` owns the corresponding C++ request
+   lifecycle but has no runtime-recovery state interface.
+4. `commands::EngineConfig` must carry `restore_timeout_seconds`, which Go's
+   `superviseRestore` consumes. `ControlConfig` parses that field, but
+   `EngineConfig` and `engine_config()` omit it at this baseline.
+5. `run_check_runtimes` deliberately stops after persistence and the restoring
+   display state at `cpp/core/commands.cpp:5178`; its comment says no worker is
+   launched. The port must replace this boundary with the real supervisor,
+   rather than start a substitute process.
+6. Before implementation, record Go runs for gate refusals, exact child argv,
+   scrubbed environment and supervisor outcome, running/cancel/done/failed
+   transitions, persisted failure/backoff state, audit/daemon log records, and
+   successful-up recheck removal. The existing C++ tests only record the state
+   immediately before this unported worker boundary; source reading is not an
+   oracle for these values.
+
 ## Commit order
 
 1. Implement `restore-runtime` dispatch and its direct Go-equal results.
