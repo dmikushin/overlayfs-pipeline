@@ -102,6 +102,8 @@ CASES = [
     ("restore-garbage", ["-op", "recover"], {}, {"extra": raw("leased.restore", "garbage\n")}, None, False),
     ("restore-array", ["-op", "recover"], {}, {"extra": raw("leased.restore", "[]\n")}, None, False),
     ("restore-no-record", ["-op", "recover"], {}, {"extra": raw("z.restore", '{"why":"w"}\n')}, None, False),
+    ("recover-id-nojournal", ["-op", "recover", "-id", "leased"], {}, {}, None, False),
+    ("recover-id-other", ["-op", "recover", "-id", "q"], {}, {"extra": raw("x.remove", "garbage\n")}, None, False),
     ("busy-release", ["-op", "release", "-id", "leased"], {}, {}, "folder-leased", False),
 ]
 

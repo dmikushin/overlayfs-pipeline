@@ -795,12 +795,51 @@ std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std:
     take(".create", [&](const std::string &id) { return recover_create(world, id); }, "create");
     take(".remove", [&](const std::string &id) { return recover_remove(world, id); }, "remove");
     take(".restore", [&](const std::string &id) { return recover_folder_restore(world, id); }, "restore");
-    take(".rechain", [&](const std::string &id) -> std::expected<void, IoError> {
-        if (!world.recover_rechain) {
-            return std::unexpected(fail(EINVAL, "folder recovery has no rechain job world"));
+    // folderRecover's rechain loop: recoverOne takes the folder lock even
+    // when no rechain journal exists (the lock file is Go's side effect) and
+    // defers a busy folder.
+    std::vector<std::string> rechain_ids;
+    if (only.empty()) {
+        rechain_ids = list_suffix(dir, ".rechain");
+    } else {
+        rechain_ids.push_back(std::string(only));
+    }
+    for (const std::string &id : rechain_ids) {
+        auto held = lock_folder(world.layout, id, std::chrono::milliseconds{0});
+        if (!held) {
+            const std::string message = "folder recovery deferred: the folder is busy";
+            const std::vector<std::pair<std::string, std::string>> fields{
+                {"folder", id}, {"error", held.error().to_string()}};
+            if (world.info_log) {
+                world.info_log(message, fields);
+            }
+            if (world.audit) {
+                world.audit->record(Level::Info, message,
+                                    {Attr::str("folder", id), Attr::str("error", held.error().to_string())});
+            }
+            continue;
         }
-        return world.recover_rechain(id);
-    }, "rechain");
+        auto journal = read_folder_rechain_journal(world.layout, id);
+        if (!journal) {
+            if (journal.error().errno_value == ENOENT) {
+                continue;
+            }
+            IoError error = journal.error();
+            error.text = "folder " + id + ": parse its rechain journal: " + error.to_string();
+            error.text = "folder " + id + ": " + error.text;
+            errors.push_back(std::move(error));
+            continue;
+        }
+        std::expected<void, IoError> ran = std::unexpected(fail(EINVAL, "folder recovery has no rechain job world"));
+        if (world.recover_rechain) {
+            ran = world.recover_rechain(id);
+        }
+        if (!ran) {
+            IoError error = ran.error();
+            error.text = "folder " + id + ": " + error.to_string();
+            errors.push_back(std::move(error));
+        }
+    }
     if (!errors.empty()) {
         std::string joined;
         bool usage = false;

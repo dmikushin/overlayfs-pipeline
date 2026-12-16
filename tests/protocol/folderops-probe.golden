@@ -349,6 +349,43 @@ state/format_version 1
 state/locks/
 state/locks/folder-z
 
+[recover-id-nojournal]
+exit=0
+stdout=''
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[recover-id-other]
+exit=0
+stdout=''
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/folders/x.remove garbage
+state/format_version 1
+state/locks/
+state/locks/folder-q
+
 [busy-release]
 exit=75
 stdout=''

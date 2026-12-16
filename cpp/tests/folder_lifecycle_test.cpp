@@ -656,6 +656,36 @@ TEST(Reaper, ShutdownDuringPassOmitsFinishedRecord) {
     reopened->close();
 }
 
+TEST(FolderLifecycle, RecoverOneIdWithoutJournalLocksAndDefers) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/folders");
+    ws::LifecycleWorld world;
+    world.layout = layout;
+    auto locked = ws::recover_folder_journals(world, "leased");
+    ASSERT_TRUE(locked) << locked.error().to_string();
+    EXPECT_TRUE(std::filesystem::exists(layout.state + "/locks/folder-leased"));
+
+    auto held = ws::lock_folder(layout, "leased", std::chrono::milliseconds{0});
+    ASSERT_TRUE(held) << held.error().to_string();
+    std::string message;
+    std::vector<std::pair<std::string, std::string>> fields;
+    world.info_log = [&](std::string_view text,
+                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+        message = std::string(text);
+        fields = attrs;
+    };
+    auto deferred = ws::recover_folder_journals(world, "leased");
+    ASSERT_TRUE(deferred) << deferred.error().to_string();
+    EXPECT_EQ(message, "folder recovery deferred: the folder is busy");
+    ASSERT_EQ(fields.size(), 2u);
+    EXPECT_EQ(fields[0].first, "folder");
+    EXPECT_EQ(fields[0].second, "leased");
+    EXPECT_EQ(fields[1].first, "error");
+    EXPECT_NE(fields[1].second.find("not acquired within 0s"), std::string::npos) << fields[1].second;
+}
+
 TEST(FolderLifecycle, KillPointsConverge) {
     const auto create_points = family_points("folder-create");
     const auto remove_points = family_points("folder-remove");

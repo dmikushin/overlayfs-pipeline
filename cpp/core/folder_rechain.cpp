@@ -1607,12 +1607,16 @@ std::expected<std::string, IoError> folder_rechain(RechainWorld &world, FolderRe
 }
 
 std::expected<void, IoError> recover_rechain(RechainWorld &world, std::string_view id) {
-    auto lock = lock_folder(world.layout, id);
-    if (!lock) {
-        if (lock.error().text.find("not acquired") != std::string::npos) {
-            return {};
+    std::optional<FolderLock> held;
+    if (!world.folder_locked) {
+        auto lock = lock_folder(world.layout, id);
+        if (!lock) {
+            if (lock.error().text.find("not acquired") != std::string::npos) {
+                return {};
+            }
+            return std::unexpected(lock.error());
         }
-        return std::unexpected(lock.error());
+        held.emplace(std::move(*lock));
     }
     auto journal = read_folder_rechain_journal(world.layout, id);
     if (!journal) {

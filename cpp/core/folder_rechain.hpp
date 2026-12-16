@@ -138,6 +138,8 @@ struct RechainWorld {
     bool have_mount = false;
     SupervisedMount mount{};
     FolderMountRequest mount_request;
+    /// recoverOne's folder-<id> lock is already held by the caller.
+    bool folder_locked = false;
 };
 
 /// folderRechain's destructive sequence for a base the caller already
