@@ -4057,6 +4057,16 @@ int dispatch_main(int argc, char **argv) {
         return kExitUsage;
     }
     const RequestFlagSet &remove_flags = early_flags;
+    const bool workspace_command = command == "status" || command == "list" || command == "head" ||
+                                   command == "config" || command == "explain";
+    const bool has_config = early_flags.values.count("config") != 0 || !sysx::get_env(kConfigEnv).empty();
+    if (workspace_command && !has_config) {
+        const std::string error = command + " is the workspace program's command: run `workspace " + command +
+                                  "` as yourself, or set the service's config (workspaced " + command +
+                                  " -config FILE) to run it here as the service user";
+        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
+    }
     // A file or document that does not load at all is the loader's failure; a
     // document validate refuses is the loader's record too, and the request
     // stops there (Go's runtime gate refuses it with the same sentence). No
