@@ -1,0 +1,110 @@
+{
+  "config-flags": {
+    "exit": 0,
+    "request": "{\"argv\":[\"config\",\"-json\",\"-project\",\"alpha\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "config-project": {
+    "exit": 0,
+    "request": "{\"argv\":[\"config\",\"-project\",\"alpha\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "empty": {
+    "exit": 2,
+    "request": null,
+    "stderr": "usage: workspace up -f FILE --name NAME [--bwrap BIN]\n       workspace git create NAME DIRECTORY [--git-root DIR]\n       workspace git ls\n       workspace git rm NAME\n       workspace overlay create NAME DIRECTORY [--git-root DIR]\n       workspace overlay ls\n       workspace overlay rm NAME\n       workspace cache create NAME SOCKET\n       workspace cache rm NAME\n       workspace ps\n       workspace down NAME\n       workspace rm NAME [--discard]\n       workspace logs NAME\ntime=TIME level=ERROR msg=\"no workspace command given\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "explain": {
+    "exit": 0,
+    "request": "{\"argv\":[\"explain\",\"0123456789ab\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-ls": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "head": {
+    "exit": 0,
+    "request": "{\"argv\":[\"head\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "help": {
+    "exit": 0,
+    "request": null,
+    "stderr": "",
+    "stdout": "usage: workspace up -f FILE --name NAME [--bwrap BIN]\n       workspace git create NAME DIRECTORY [--git-root DIR]\n       workspace git ls\n       workspace git rm NAME\n       workspace overlay create NAME DIRECTORY [--git-root DIR]\n       workspace overlay ls\n       workspace overlay rm NAME\n       workspace cache create NAME SOCKET\n       workspace cache rm NAME\n       workspace ps\n       workspace down NAME\n       workspace rm NAME [--discard]\n       workspace logs NAME\n"
+  },
+  "list": {
+    "exit": 0,
+    "request": "{\"argv\":[\"list\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "service-logs-flags": {
+    "exit": 0,
+    "request": "{\"argv\":[\"logs\",\"-full-argv\",\"-project\",\"alpha\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "service-logs-project": {
+    "exit": 0,
+    "request": "{\"argv\":[\"logs\",\"-project\",\"alpha\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "service-logs-request": {
+    "exit": 0,
+    "request": "{\"argv\":[\"logs\",\"0123456789ab\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "status": {
+    "exit": 0,
+    "request": "{\"argv\":[\"status\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "status-flags": {
+    "exit": 0,
+    "request": "{\"argv\":[\"status\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "sweep": {
+    "exit": 0,
+    "request": "{\"argv\":[\"sweep\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "sweep-after-dash": {
+    "exit": 0,
+    "request": "{\"argv\":[\"sweep\",\"--\",\"-apply\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "sweep-apply": {
+    "exit": 2,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"sweep -apply is the service's: it runs on the daemon's own machine (`workspaced sweep -config FILE -apply`); this program prints the plan\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "unknown": {
+    "exit": 2,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"unknown workspace command \\\"frobnicate\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "up-file": {
+    "exit": 0,
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  }
+}

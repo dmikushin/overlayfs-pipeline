@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Record the Go workspace front-end and verify wscore_client against it.
+
+The recorder owns a Unix socket under its temporary directory, reads the exact
+JSON request line the client sends, and returns one successful control reply.
+It never uses a socket below /run.  `--record` runs only the Go oracle;
+`--verify` runs only the C++ client and compares all observable results.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+
+
+CASES = [
+    ("empty", []),
+    ("help", ["--help"]),
+    ("unknown", ["frobnicate"]),
+    ("status", ["status"]),
+    ("status-flags", ["status", "-json"]),
+    ("explain", ["explain", "0123456789ab"]),
+    ("list", ["list"]),
+    ("head", ["head"]),
+    ("config-project", ["config", "alpha"]),
+    ("config-flags", ["config", "-json", "alpha"]),
+    ("service-logs-request", ["service-logs", "0123456789ab"]),
+    ("service-logs-project", ["service-logs", "alpha"]),
+    ("service-logs-flags", ["service-logs", "-full-argv", "alpha"]),
+    ("sweep", ["sweep", "-json"]),
+    ("sweep-apply", ["sweep", "-apply"]),
+    ("sweep-after-dash", ["sweep", "--", "-apply"]),
+    ("folder-ls", ["folder", "ls"]),
+    ("up-file", ["up", "-f", "project.yml"]),
+]
+
+
+def normalize(text):
+    text = re.sub(r"time=[^ ]+", "time=TIME", text)
+    text = re.sub(r"(?:request|invocation)=[0-9a-f]+", lambda m: m.group(0).split("=")[0] + "=ID", text)
+    return re.sub(r"pid=[0-9]+", "pid=PID", text)
+
+
+def receive_request(listener):
+    conn, _ = listener.accept()
+    try:
+        line, ancillary, _, _ = conn.recvmsg(1 << 20, socket.CMSG_SPACE(16 * 4))
+        for level, kind, data in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                for offset in range(0, len(data), 4):
+                    fd = int.from_bytes(data[offset:offset + 4], byteorder="little", signed=True)
+                    if fd >= 0:
+                        os.close(fd)
+        conn.sendall(b'{"exit":0}\n')
+        return line
+    finally:
+        conn.close()
+
+
+def run_case(program, cpp, name, args, root):
+    path = os.path.join(root, name + ".sock")
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    listener.listen(1)
+    env = {"PATH": os.environ["PATH"], "HOME": root, "BUILD_SNAPSHOTTER_CONTROL": path}
+    with open(os.path.join(root, "project.yml"), "wb") as project:
+        project.write(b"project: alpha\n")
+    command = [program]
+    if cpp:
+        command += ["--program", "workspace", "--"]
+    command += args
+    try:
+        process = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        request = None
+        if name not in {"empty", "help", "unknown", "sweep-apply"}:
+            request = receive_request(listener)
+        stdout, stderr = process.communicate()
+        if request is not None:
+            request = request.decode("utf-8", errors="surrogateescape")
+        return {"exit": process.returncode, "stdout": normalize(stdout.decode("utf-8", errors="surrogateescape")),
+                "stderr": normalize(stderr.decode("utf-8", errors="surrogateescape")), "request": request}
+    finally:
+        listener.close()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def record(program, cpp):
+    scratch = os.environ.get("OVERLAYFS_PIPELINE_SCRATCH")
+    if not scratch:
+        raise RuntimeError("OVERLAYFS_PIPELINE_SCRATCH is required")
+    root = tempfile.mkdtemp(prefix="wscli-", dir=scratch)
+    try:
+        return {name: run_case(program, cpp, name, args, root) for name, args in CASES}
+    finally:
+        shutil.rmtree(root)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--record", metavar="GO")
+    action.add_argument("--verify", metavar="CPP")
+    parser.add_argument("--golden", required=True)
+    ns = parser.parse_args()
+    if ns.record:
+        with open(ns.golden, "w", encoding="utf-8") as stream:
+            json.dump(record(ns.record, False), stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        return 0
+    expected = json.load(open(ns.golden, encoding="utf-8"))
+    actual = record(ns.verify, True)
+    failed = [name for name in expected if expected[name] != actual.get(name)]
+    if failed:
+        for name in failed:
+            print(f"{name}: expected={expected[name]!r} actual={actual.get(name)!r}")
+        return 1
+    print(f"wscli Go equality: {len(actual)}/{len(expected)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

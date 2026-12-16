@@ -377,6 +377,12 @@ add_test(NAME WorkspaceCache.Golden
         --golden "${CMAKE_CURRENT_SOURCE_DIR}/../tests/workspace_cache/golden.json")
 set_tests_properties(WorkspaceCache.Golden PROPERTIES
     ENVIRONMENT "OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
+add_test(NAME Workspace.GoFrontEndGolden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/wscli_record.py"
+        --verify "$<TARGET_FILE:wscore_client>"
+        --golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/wscli-go.golden.json")
+set_tests_properties(Workspace.GoFrontEndGolden PROPERTIES
+    ENVIRONMENT "OVERLAYFS_PIPELINE_SCRATCH=$ENV{OVERLAYFS_PIPELINE_SCRATCH}")
 # The refusal: a test binary started with no TMPDIR must fail the test that asks
 # for a TempDir, naming the variable, not quietly use /tmp. ctest's environment
 # is replaced here, which is also how a caller's TMPDIR stops mattering.
