@@ -139,6 +139,7 @@ int run_generation(const EngineConfig &cfg, const std::vector<std::string> &posi
 /// dispatch_main's one logging pipeline, used by operator bodies.
 void command_failure(std::string_view message, int code);
 void command_record(std::string_view message, const std::vector<Attr> &attrs);
+void command_record(std::string_view level, std::string_view message, const std::vector<Attr> &attrs);
 
 /// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
 /// fillReserve does. A full filesystem leaves the pool short.

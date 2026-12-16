@@ -1927,20 +1927,22 @@ std::unique_ptr<AuditSession> g_audit_session;
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
-void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
+void log_info(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs,
+              std::string_view level = "INFO") {
     const int pid = sysx::get_pid();
     std::vector<std::pair<std::string, std::string>> fields = {
         {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
         {"invocation", g_invocation}, {"pid", std::to_string(pid)},
     };
     fields.insert(fields.end(), attrs.begin(), attrs.end());
-    write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, level));
     if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    const Level audit_level = level == "WARN" ? Level::Warn : level == "ERROR" ? Level::Error : Level::Info;
     std::vector<Attr> audit_attrs;
     audit_attrs.reserve(attrs.size());
     for (const auto &[key, value] : attrs) audit_attrs.push_back(Attr::str(key, value));
     const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
-    const std::string line = audit_json_record(identity, Level::Info, message, audit_attrs);
+    const std::string line = audit_json_record(identity, audit_level, message, audit_attrs);
     auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
                                  static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
                                  std::chrono::milliseconds{5000});
@@ -3573,15 +3575,7 @@ int cmd_explain(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
-// The operator's `sweep` as a request child runs it (control_sweep.hpp): the
-// command line with the daemon's `-config FILE` already in it, its names and
-// result line on stdout, its refusal record on stderr, and its exit code.
-//
-// The id line is this file's, written once above (Go's setupLogging as the
-// child opens its logger), so the one control_sweep_run would write first is
-// dropped here: the same child, one line. It is Go's line for the request,
-// `workspaced: request <id> (explain: workspaced explain <id>)`, which run's
-// stderr_text starts with when the request names an id and is not quiet.
+// The sweep body receives dispatch_main's parsed flags and loaded config.
 int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
     // request_main parsed pin's flags before setupLogging, as Go does.
@@ -3689,18 +3683,11 @@ int cmd_pin(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : kExitFailure;
 }
 
-int cmd_sweep(const std::vector<std::string> &argv) {
-    const std::string id = sysx::get_env(control::kRequestEnv);
-    const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
-    ws::ControlSweepRun run = ws::control_sweep_run(argv, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-    std::string err = run.stderr_text;
-    const std::string id_line = std::string(kProgramName) + ": request " + id + " (explain: " + std::string(kProgramName) +
-                                " explain " + id + ")\n";
-    if (!id.empty() && err.starts_with(id_line)) {
-        err.erase(0, id_line.size());
-    }
+int cmd_sweep(const EngineConfig &cfg, const RequestFlagSet &flags) {
+    const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
+    const bool everything = flags.bools.count("everything") != 0 && flags.bools.at("everything");
+    ws::ControlSweepRun run = ws::control_sweep_run(cfg, flags.positional, apply, everything);
     write_fd(STDOUT_FILENO, run.stdout_text);
-    write_fd(STDERR_FILENO, err);
     return run.code;
 }
 
@@ -3882,12 +3869,16 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 void command_failure(std::string_view message, int) { g_last_error = message; }
 
 void command_record(std::string_view message, const std::vector<Attr> &attrs) {
+    command_record("INFO", message, attrs);
+}
+
+void command_record(std::string_view level, std::string_view message, const std::vector<Attr> &attrs) {
     std::vector<std::pair<std::string, std::string>> fields;
     fields.reserve(attrs.size());
     for (const Attr &attr : attrs) {
         fields.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
     }
-    log_info(message, fields);
+    log_info(message, fields, level);
 }
 
 // The one dispatch for direct invocations and control-server request children.
@@ -4141,6 +4132,13 @@ int dispatch_main(int argc, char **argv) {
             log_error(kExitFailure);
             return kExitFailure;
         }
+        if (auto store = SnapshotStore::open_shared(cfg->root); !store) {
+            const std::string detail = store.error().text.empty() ? IoError{store.error().errno_value}.to_string()
+                                                                   : store.error().text;
+            g_last_error = "open snapshot store " + cfg->root + ": " + detail;
+            log_error(kExitFailure);
+            return kExitFailure;
+        }
     }
     int code = kExitFailure;
     if (command == "status") {
@@ -4167,11 +4165,7 @@ int dispatch_main(int argc, char **argv) {
         }
         return 0;
     } else if (command == "sweep") {
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        code = cmd_sweep(request);
-        g_recorded = true;
+        code = cmd_sweep(*cfg, early_flags);
     } else if (ws::request::handles(command)) {
         std::vector<std::string> updown_argv;
         updown_argv.push_back(command);
