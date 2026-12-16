@@ -165,7 +165,13 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
     if (!restored) {
         return std::unexpected(restored.error());
     }
-    return save_folder(world.layout, *record);
+    if (auto saved = save_folder(world.layout, *record); !saved) {
+        return std::unexpected(saved.error());
+    }
+    if (*restored == "lost") {
+        folder_lost_record(world, *record, why);
+    }
+    return {};
 }
 
 TickEntry from_git_tick(const FolderRecord &record, LifecycleWorld &world) {
@@ -325,6 +331,9 @@ std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::st
         }
         if (auto saved = save_folder(world.layout, *record); !saved) {
             return std::unexpected(saved.error());
+        }
+        if (*ran == "lost") {
+            folder_lost_record(world, *record, why);
         }
         TickEntry entry;
         entry.present = true;
