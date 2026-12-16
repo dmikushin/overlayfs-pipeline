@@ -71,14 +71,14 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     workspace record, leases, and bwrap runtime.** Go calls
     `workspaceBridgeArgs`; no stand-in control socket can establish this local
     runtime behavior, and this slice must not start containers.
-15. **`cache`** — Go parses `create` and `rm` locally.  This slice excludes
-    cache subcommands.  C++ has an existing partial local implementation, but
-    it is **out of scope and not accepted by this slice**.
-16. **`ps`** — Go validates no tail and calls `workspacePs`.  This slice excludes
-    container commands: **out of scope**.
-17. **`down`** — Go requires one container name and calls `workspaceDown`.
-    This slice excludes container commands; the `client()` rewrite rule for a
-    daemon `down` remains inventoried separately below: **out of scope here**.
+15. **`cache`** — **SKIPPED: local cache registration.** Go parses `create`
+    and `rm` locally; the existing C++ local implementation is outside this
+    front-end control-routing slice and is not accepted by it.
+16. **`ps`** — **SKIPPED: local container listing.** Go validates no tail and
+    calls `workspacePs`; this slice excludes container commands.
+17. **`down`** — **SKIPPED: local container stop.** Go requires one container
+    name and calls `workspaceDown`; this slice excludes container commands.
+    The daemon `client()` positional rewrite remains covered separately below.
 18. **`rm`** — **SKIPPED: container removal requires workspace record,
     systemd unit state, and folder release operations.** Go calls
     `workspaceRmArgs`; this slice does not run or emulate container lifecycle
