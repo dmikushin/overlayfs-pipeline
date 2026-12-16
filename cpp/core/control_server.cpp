@@ -2048,20 +2048,34 @@ public:
         for (const auto &listener : listeners) {
             close_listener(listener);
         }
+        // Owner-exchange per connection (the listener_owner pattern): a
+        // worker's slot is the fd's only owner and the worker closes it, so
+        // close_all trades the fd out of the slot instead of shutting down
+        // fd numbers copied from the set. A worker that loses the exchange
+        // leaves the close to close_all once every worker has returned; the
+        // fd therefore cannot be closed and reused under another request.
+        std::vector<std::shared_ptr<std::atomic<int>>> owners;
+        std::vector<int> owned_fds;
         for (;;) {
-            std::set<int> fds;
             {
-                std::unique_lock lock(mu_);
+                std::lock_guard lock(mu_);
                 if (active_workers_ == 0) {
                     break;
                 }
-                fds = active_fds_;
+                owners = active_fds_;
             }
-            for (const int fd : fds) {
-                ::shutdown(fd, SHUT_RDWR);
+            for (const auto &owner : owners) {
+                const int fd = owner->exchange(-1);
+                if (fd >= 0) {
+                    ::shutdown(fd, SHUT_RDWR);
+                    owned_fds.push_back(fd);
+                }
             }
             std::unique_lock lock(mu_);
             workers_cv_.wait_for(lock, std::chrono::milliseconds(20), [&] { return active_workers_ == 0; });
+        }
+        for (const int fd : owned_fds) {
+            ::close(fd);
         }
     }
 
@@ -2169,32 +2183,37 @@ private:
                 return;
             }
             bool starting = true;
+            auto fd_owner = std::make_shared<std::atomic<int>>(conn);
             try {
                 {
                     std::lock_guard lock(mu_);
-                    active_fds_.insert(conn);
+                    active_fds_.insert(fd_owner);
                     ++active_workers_;
                 }
-                std::thread([this, id = listener->id, conn] {
+                std::thread([this, id = listener->id, conn, fd_owner] {
                     try {
                         agent_handle(id, conn);
                     } catch (...) {
                     }
+                    if (const int fd = fd_owner->exchange(-1); fd >= 0) {
+                        ::close(fd);
+                    }
                     {
                         std::lock_guard lock(mu_);
-                        active_fds_.erase(conn);
+                        active_fds_.erase(fd_owner);
                         --active_workers_;
                     }
                     workers_cv_.notify_all();
-                    ::close(conn);
                 }).detach();
                 starting = false;
             } catch (...) {
                 if (starting) {
+                    if (const int fd = fd_owner->exchange(-1); fd >= 0) {
+                        ::close(fd);
+                    }
                     std::lock_guard lock(mu_);
-                    active_fds_.erase(conn);
+                    active_fds_.erase(fd_owner);
                     --active_workers_;
-                    ::close(conn);
                 }
             }
         }
@@ -2988,7 +3007,7 @@ private:
     std::map<std::string, std::shared_ptr<AgentListener>> open_;
     std::vector<std::shared_ptr<AgentListener>> all_listeners_;
     int active_workers_ = 0;
-    std::set<int> active_fds_;
+    std::set<std::shared_ptr<std::atomic<int>>> active_fds_;
     std::condition_variable workers_cv_;
 };
 
