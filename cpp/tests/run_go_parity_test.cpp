@@ -447,10 +447,14 @@ TEST(RunGoParity, SigtermDuringBuild) {
     Process go_serve, cpp_serve, go_run, cpp_run;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
     const std::vector<std::string> args{"run", "-config", fixture.go_config, "-commit", "term", "--", "sh", "-c", "sleep 30"};
-    ASSERT_TRUE(go_run.start(WS_GO_WORKSPACED, args, fixture.dir("go"), fixture.environment));
+    const std::string go_capture = fixture.dir("go-run");
+    const std::string cpp_capture = fixture.dir("cpp-run");
+    std::filesystem::create_directories(go_capture);
+    std::filesystem::create_directories(cpp_capture);
+    ASSERT_TRUE(go_run.start(WS_GO_WORKSPACED, args, go_capture, fixture.environment));
     auto cpp_args = args;
     cpp_args[2] = fixture.cpp_config;
-    ASSERT_TRUE(cpp_run.start(WS_CONTROL, cpp_args, fixture.dir("cpp"), fixture.environment));
+    ASSERT_TRUE(cpp_run.start(WS_CONTROL, cpp_args, cpp_capture, fixture.environment));
     ASSERT_TRUE(go_run.wait_stderr("build prepared"));
     ASSERT_TRUE(cpp_run.wait_stderr("build prepared"));
     ASSERT_EQ(::kill(go_run.pid, SIGTERM), 0);
