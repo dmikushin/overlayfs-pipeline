@@ -23,6 +23,24 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-create": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-create-json": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"folder-123\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-lease": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-123\",\"-pid\",\"42\",\"-label\",\"worker\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "folder-ls": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"ls\"]}\n",
@@ -44,6 +62,12 @@
   "folder-status": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"status\",\"-id\",\"folder-123\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-unlease": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-123\",\"-pid\",\"42\"]}\n",
     "stderr": "",
     "stdout": ""
   },

@@ -38,6 +38,10 @@ CASES = [
     ("folder-ls-json", ["folder", "ls", "-json"]),
     ("folder-release", ["folder", "release", "folder-123"]),
     ("folder-status", ["folder", "status", "folder-123"]),
+    ("folder-create", ["folder", "create", "-project", "alpha", "-name", "folder-123"]),
+    ("folder-create-json", ["folder", "create", "-project=alpha", "-name=folder-123", "-json"]),
+    ("folder-lease", ["folder", "lease", "folder-123", "-pid", "42", "-label", "worker", "-json"]),
+    ("folder-unlease", ["folder", "unlease", "folder-123", "-pid=42"]),
     ("up-file", ["up", "-f", "project.yml"]),
     ("up-file-equals", ["up", "-f=project.yml"]),
 ]

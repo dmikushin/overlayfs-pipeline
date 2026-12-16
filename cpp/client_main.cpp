@@ -180,6 +180,53 @@ bool workspace_frontend(ws::control::Call &request) {
             }
         } else if (args.size() == 2 && (args[0] == "release" || args[0] == "status")) {
             request.argv = {"folder", "-op", args[0], "-id", args[1]};
+        } else if (!args.empty() && args[0] == "create") {
+            std::string project;
+            std::string name;
+            bool as_json = false;
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                if (args[i] == "-project" && i + 1 < args.size()) {
+                    project = args[++i];
+                } else if (args[i].starts_with("-project=")) {
+                    project = args[i].substr(9);
+                } else if (args[i] == "-name" && i + 1 < args.size()) {
+                    name = args[++i];
+                } else if (args[i].starts_with("-name=")) {
+                    name = args[i].substr(6);
+                } else if (args[i] == "-json") {
+                    as_json = true;
+                }
+            }
+            if (!project.empty() && !name.empty()) {
+                request.argv = {"folder", "-op", "create", "-project", project, "-id", name};
+                if (as_json) {
+                    request.argv.push_back("-json");
+                }
+            }
+        } else if (args.size() >= 2 && (args[0] == "lease" || args[0] == "unlease")) {
+            std::string pid;
+            std::string label;
+            bool as_json = false;
+            for (std::size_t i = 2; i < args.size(); ++i) {
+                if (args[i] == "-pid" && i + 1 < args.size()) {
+                    pid = args[++i];
+                } else if (args[i].starts_with("-pid=")) {
+                    pid = args[i].substr(5);
+                } else if (args[i] == "-label" && i + 1 < args.size()) {
+                    label = args[++i];
+                } else if (args[i] == "-json") {
+                    as_json = true;
+                }
+            }
+            if (!pid.empty()) {
+                request.argv = {"folder", "-op", args[0], "-id", args[1], "-pid", pid};
+                if (!label.empty()) {
+                    request.argv.insert(request.argv.end(), {"-label", label});
+                }
+                if (as_json) {
+                    request.argv.push_back("-json");
+                }
+            }
         }
     } else if (command == "up") {
         if (!flag_before(args, "name")) {
