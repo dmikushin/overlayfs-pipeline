@@ -14,7 +14,9 @@ class FolderPass {
 public:
     using Log = std::function<void(const std::string &, const std::string &, const std::string &)>;
 
-    FolderPass(std::string self, std::string config, std::string state, Log log);
+    using Sync = std::function<void()>;
+
+    FolderPass(std::string self, std::string config, std::string state, Log log, Sync sync = {});
     ~FolderPass();
     FolderPass(const FolderPass &) = delete;
     FolderPass &operator=(const FolderPass &) = delete;
@@ -31,6 +33,7 @@ private:
     std::string config_;
     std::string state_;
     Log log_;
+    Sync sync_;
     struct State;
     State *state_impl_;
 };

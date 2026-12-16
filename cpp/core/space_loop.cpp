@@ -8,11 +8,15 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <map>
 #include <string>
 #include <thread>
 #include <utility>
 
 #include "core/folder_lifecycle.hpp"
+#include "core/folder_repo.hpp"
+#include "core/folder_shadow.hpp"
 #include "core/journal.hpp"
 #include "core/path_util.hpp"
 #include "core/space_sample.hpp"
@@ -117,6 +121,69 @@ void SpaceLoopRunner::stop() {
         thread_.join();
     }
     started_ = false;
+}
+
+void SpaceLoopRunner::sync_folders() {
+    struct ShadowBooking {
+        std::string project;
+        uint64_t cap = 0;
+        uint64_t bytes = 0;
+        uint64_t dev = 0;
+    };
+    std::map<std::string, uint64_t> charged;
+    std::map<std::string, ShadowBooking> shadows;
+    Layout layout;
+    layout.root = inputs_.root;
+    layout.state = inputs_.folder_state_dir.substr(0, inputs_.folder_state_dir.rfind('/'));
+    for (const std::string &file : folder_record_files(inputs_.folder_state_dir)) {
+        const std::string base = file.substr(file.rfind('/') + 1);
+        auto record = load_folder(layout, base.substr(0, base.size() - 5));
+        if (!record) continue;
+        const std::string id = record->id;
+        charged[id] = dir_bytes(folder_upper(*record));
+        if (record->git && !record->git->repo.empty()) {
+            const std::string repo = shadow_repo(*record);
+            const std::string private_dir = std::filesystem::path(record->git->repo).parent_path().parent_path().string();
+            shadows.emplace(id, ShadowBooking{record->project,
+                std::max<uint64_t>(record->max_upper_bytes < 0 ? 0 : static_cast<uint64_t>(record->max_upper_bytes), 1),
+                dir_bytes(repo), sampler_.stat_device(private_dir).value_or(0)});
+        }
+    }
+    std::lock_guard lock(mu_);
+    std::map<std::string, bool> booked;
+    for (auto it = state_.ledger.live.begin(); it != state_.ledger.live.end();) {
+        if (it->kind != "folder" || !it->created) {
+            ++it;
+            continue;
+        }
+        const auto charge = charged.find(it->key);
+        if (charge == charged.end()) {
+            it = state_.ledger.live.erase(it);
+            continue;
+        }
+        if (it->shadow) {
+            booked[it->key] = true;
+            if (const auto shadow = shadows.find(it->key); shadow != shadows.end()) {
+                it->upper = shadow->second.bytes;
+                it->reserve = shadow->second.cap;
+            }
+        } else {
+            it->upper = charge->second;
+        }
+        ++it;
+    }
+    uint64_t next_id = 0;
+    for (const SpaceJob &job : state_.ledger.live) next_id = std::max(next_id, job.id);
+    for (const auto &[id, shadow] : shadows) {
+        if (!charged.contains(id) || booked.contains(id)) continue;
+        state_.ledger.live.push_back(SpaceJob{++next_id, "folder", shadow.project, id, shadow.cap,
+                                              "folder shadow cap", shadow.dev, true, shadow.bytes, true});
+    }
+}
+
+std::size_t SpaceLoopRunner::live_jobs() const {
+    std::lock_guard lock(mu_);
+    return state_.ledger.live.size();
 }
 
 void SpaceLoopRunner::run() {

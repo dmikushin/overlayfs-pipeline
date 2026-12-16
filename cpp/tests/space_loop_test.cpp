@@ -166,6 +166,18 @@ TEST(SpaceLoop, StartBooksTheFoldersThatLoad) {
     EXPECT_TRUE(state.ledger.queue.empty());
 }
 
+TEST(SpaceLoop, FolderPassSyncRemovesBookingsWhenNoRecordsRemain) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    SpaceLoopState state = ws::space_loop_start(f.inputs, f.sampler);
+    ASSERT_EQ(state.ledger.live.size(), 2u);
+    ASSERT_EQ(::unlink((f.root + "/state/folders/f1.json").c_str()), 0);
+    ASSERT_EQ(::unlink((f.root + "/state/folders/f2.json").c_str()), 0);
+    ws::SpaceLoopRunner runner(std::move(state), f.inputs, f.sampler, "");
+    runner.sync_folders();
+    EXPECT_EQ(runner.live_jobs(), 0u);
+}
+
 TEST(SpaceLoop, StartSaysWhyTheLeafIsNotCapped) {
     ws::test::TempDir dir;
     Fixture f = make_fixture(dir);

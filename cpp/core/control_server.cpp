@@ -1753,6 +1753,7 @@ int serve(const ServerOptions &options) {
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
                     recovery->start([] { return false; }, period);
+                    space_loop = commands::start_space_loop(*serving_config, cgroups);
                     folder_pass = std::make_unique<FolderPass>(options.stub_path, options.config_path, serving_config->state,
                         [&daemon_invocation](const std::string &message, const std::string &error, const std::string &output) {
                             std::vector<std::pair<std::string, std::string>> fields{
@@ -1760,9 +1761,9 @@ int serve(const ServerOptions &options) {
                                 {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())},
                                 {"error", error}, {"output", output}};
                             std::fputs(slog_text_line(message, fields, "WARN").c_str(), stderr);
-                        });
+                        },
+                        [&space_loop] { space_loop->sync_folders(); });
                     folder_pass->start();
-                    space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
                     const std::string listening_line = ws::slog_text_line(
                         "daemon listening", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},

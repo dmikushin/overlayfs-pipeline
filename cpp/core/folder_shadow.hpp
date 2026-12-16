@@ -30,6 +30,9 @@
 
 namespace ws {
 
+/// dirBytes (folder_shadow.go): allocated blocks beneath ROOT, each inode once.
+std::uint64_t dir_bytes(const std::string &root);
+
 inline constexpr std::string_view kShadowRefPrefix = "refs/overlayfs-pipeline/shadow/";
 inline constexpr std::string_view kShadowHeadRef = "refs/overlayfs-pipeline/head/";
 inline constexpr std::string_view kGitStateRef = "refs/overlayfs-pipeline/gitstate/";

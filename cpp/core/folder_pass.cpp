@@ -50,8 +50,8 @@ struct FolderPass::State {
     std::thread thread;
 };
 
-FolderPass::FolderPass(std::string self, std::string config, std::string state, Log log)
-    : self_(std::move(self)), config_(std::move(config)), state_(std::move(state)), log_(std::move(log)), state_impl_(new State) {}
+FolderPass::FolderPass(std::string self, std::string config, std::string state, Log log, Sync sync)
+    : self_(std::move(self)), config_(std::move(config)), state_(std::move(state)), log_(std::move(log)), sync_(std::move(sync)), state_impl_(new State) {}
 
 FolderPass::~FolderPass() { stop(); delete state_impl_; }
 
@@ -170,6 +170,7 @@ void FolderPass::run() {
     auto next_tick = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     for (;;) {
         one_pass();
+        if (sync_) sync_();
         std::unique_lock lock(state_impl_->mu);
         if (state_impl_->stopped) return;
         // time.NewTicker keeps one delivery while the Go pass is running.  A
