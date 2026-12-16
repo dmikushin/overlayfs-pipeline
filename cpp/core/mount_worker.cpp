@@ -146,7 +146,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
 } // namespace
 
 int run_mount_worker(const std::string &target, const std::vector<SnapMount> &snapshot,
-                     const std::vector<std::string> &argv, int lease_fd) {
+                     const std::vector<std::string> &argv, int lease_fd, volatile sig_atomic_t *child_pid) {
     if (argv.empty()) return 1;
     char self[4096];
     const ssize_t self_n = ::readlink("/proc/self/exe", self, sizeof self - 1);
@@ -170,6 +170,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     if (::pipe2(ready, O_CLOEXEC) != 0) return 1;
     const pid_t child = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | SIGCHLD, nullptr));
     if (child < 0) { ::close(ready[0]); ::close(ready[1]); return 1; }
+    if (child_pid != nullptr) *child_pid = child;
     if (child == 0) {
         ::close(ready[1]);
         char byte;
@@ -206,6 +207,7 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
     ::close(ready[1]);
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (child_pid != nullptr) *child_pid = -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;
 }

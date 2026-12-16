@@ -107,6 +107,18 @@ bool g_recorded = false;
 volatile sig_atomic_t g_pin_child = -1;
 volatile sig_atomic_t g_folder_job_cancel_signal = 0;
 volatile sig_atomic_t g_pin_cancelled = 0;
+volatile sig_atomic_t g_run_child = -1;
+volatile sig_atomic_t g_run_cancelled = 0;
+
+void run_cancel(int) {
+    g_run_cancelled = 1;
+    const sig_atomic_t child = g_run_child;
+    if (child > 0) {
+        // exec.CommandContext kills the namespace init after Go receives the
+        // request's SIGTERM; the PID namespace then reaps every build process.
+        (void)::kill(static_cast<pid_t>(child), SIGKILL);
+    }
+}
 
 void pin_cancel(int) {
     g_pin_cancelled = 1;
@@ -3760,10 +3772,28 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                     std::pair<std::string, std::string>{"commit", commit->second}});
     WS_KILL_POINT("vfolder-prepared");
     auto forked = run_fork_mounts(*mounts);
-    int status = forked ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd()) : 1;
+    struct sigaction action {};
+    struct sigaction old_term {};
+    action.sa_handler = run_cancel;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (::sigaction(SIGTERM, &action, &old_term) != 0) {
+        return fail_with("sigaction: " + std::string(std::strerror(errno)));
+    }
+    g_run_cancelled = 0;
+    g_run_child = -1;
+    int status = forked ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd(),
+                                            &g_run_child) : 1;
+    g_run_child = -1;
+    (void)::sigaction(SIGTERM, &old_term, nullptr);
     restore_workdirs(*mounts);
     WS_KILL_POINT("vfolder-ran");
     if (!forked) return fail_with(forked.error().text);
+    if (g_run_cancelled != 0) {
+        g_last_error = "build cancelled (its request was stopped): signal: killed";
+        log_info("build cancelled", {{"build", active->id()}, {"build_exit", "signal: killed"}});
+        return kExitFailure;
+    }
     if (status != 0) {
         const std::string exit = "exit status " + std::to_string(status);
         g_last_error = "build command: " + exit;
@@ -4330,7 +4360,7 @@ int request_main(int argc, char **argv) {
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
     if (code != 0 && !g_recorded) {
-        if (g_pin_cancelled != 0) {
+        if (g_pin_cancelled != 0 || g_run_cancelled != 0) {
             log_cancelled(code);
             return code;
         }
