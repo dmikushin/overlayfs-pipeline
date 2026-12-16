@@ -2057,7 +2057,10 @@ int serve(const ServerOptions &options) {
             return;
         }
         stopping.store(true);
-        ::shutdown(listen_fd, SHUT_RDWR);
+        // Closing is sufficient for this daemon's listener. shutdown() acts on
+        // the shared open socket, so a predecessor would disable the successor
+        // listener inherited through start_successor; Go's listener.Close only
+        // releases the predecessor descriptor (daemon.go:349-354).
         ::close(listen_fd);
         if (handover_drain.load()) {
             return;
