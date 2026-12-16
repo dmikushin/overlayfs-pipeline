@@ -4478,14 +4478,37 @@ std::expected<void, RestoreFailure> restore_project_body(const EngineConfig &cfg
         return std::unexpected(RestoreFailure{false, io_error_text(prepared.error())});
     }
     if (prepared->noop) return {};
+    if (g_restore_cancelled != 0) {
+        // Go's Cmd.Start checks ctx before starting (os/exec exec.go:713-719):
+        // a restore already stopped refuses the seed with context.Canceled.
+        return std::unexpected(RestoreFailure{false, "context canceled"});
+    }
+    // A signal between the spawn and g_restore_child's assignment found no pid
+    // to kill and the seed outlived the stop. Hold SIGTERM/SIGINT across the
+    // spawn and the assignment so the handler sees the pid and kills it.
+    sigset_t restore_block {};
+    sigset_t restore_old {};
+    ::sigemptyset(&restore_block);
+    ::sigaddset(&restore_block, SIGTERM);
+    ::sigaddset(&restore_block, SIGINT);
+    const bool masked = ::sigprocmask(SIG_BLOCK, &restore_block, &restore_old) == 0;
     auto spawned = sysx::spawn_piped_session(prepared->program, prepared->args, prepared->env, prepared->dir, true);
+    ovl::sys::Spawned child;
+    if (spawned) {
+        child = std::move(*spawned);
+        child.stdin_write.reset();
+        g_restore_child = child.pid;
+    }
+    if (masked) (void)::sigprocmask(SIG_SETMASK, &restore_old, nullptr);
     if (!spawned) {
         return std::unexpected(RestoreFailure{
             false, "fork/exec " + prepared->program + ": " + go_errno_text(spawned.error())});
     }
-    ovl::sys::Spawned child = std::move(*spawned);
-    child.stdin_write.reset();
-    g_restore_child = child.pid;
+    if (g_restore_cancelled != 0) {
+        // The signal was deferred by the mask (delivered on unblock) or ran on
+        // another thread while g_restore_child was still -1.
+        (void)::kill(child.pid, SIGKILL);
+    }
     const int out_fd = child.stdout_read.as_raw_fd();
     std::string output;
     bool reaped = false;
