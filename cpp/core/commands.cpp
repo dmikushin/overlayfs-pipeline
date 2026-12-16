@@ -4501,6 +4501,29 @@ int dispatch_main(int argc, char **argv) {
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.project_paths = cfg->project_paths;
                     world.snaps = snapshots ? &*snapshots : nullptr;
+                    world.fuse_bin = WS_FUSE_BIN;
+                    world.recover_rechain = [&](std::string_view recover_id) -> std::expected<void, IoError> {
+                        auto record = load_folder_record(layout, recover_id);
+                        if (!record) return std::unexpected(record.error());
+                        auto project = ws::load_project(project_config_of(*cfg), record->project);
+                        if (!project) return std::unexpected(project.error());
+                        RechainWorld rechain;
+                        rechain.layout = layout;
+                        rechain.fuse_bin = WS_FUSE_BIN;
+                        rechain.views_root = cfg->view;
+                        rechain.object_store = project->repo + "/objects";
+                        rechain.mount_request.id = record->id;
+                        rechain.mount_request.store = record->store;
+                        rechain.mount_request.lowers = record->lowers;
+                        rechain.mount_request.mountpoint = record->mount;
+                        rechain.mount_request.owner_uid = static_cast<int>(record->owner_uid);
+                        rechain.mount_request.owner_gid = static_cast<int>(record->owner_gid);
+                        rechain.mount_request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
+                        rechain.mount_request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes);
+                        rechain.mount_request.build_dirs = record->build_dirs;
+                        if (record->git) rechain.mount_request.git_repo = record->git->repo;
+                        return recover_rechain(rechain, recover_id);
+                    };
                     auto recovered = recover_folder_journals(world, id->second);
                     if (!recovered) {
                         code = fail_with(recovered.error().to_string());

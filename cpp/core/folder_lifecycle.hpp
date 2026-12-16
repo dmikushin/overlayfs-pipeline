@@ -135,6 +135,9 @@ struct LifecycleWorld {
     /// The folder pass's audit sink (folderTickAfter, folderReap). Null writes
     /// nothing: the daemon passes its session, a test a recorder.
     AuditRecordSink *audit = nullptr;
+    /// folderRecover's rechain arm needs the folder-job world (project object
+    /// store, views root and mount host), which the command supplies.
+    std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
 };
 
 struct FolderCreateResult {

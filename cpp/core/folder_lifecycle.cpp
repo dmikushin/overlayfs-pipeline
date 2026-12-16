@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/folder_lifecycle.hpp"
+#include "core/folder_tick.hpp"
 
 #include "core/atomic_write.hpp"
 #include "core/sysx.hpp"
@@ -713,8 +714,13 @@ std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std:
     };
     take(".create", [&](const std::string &id) { return recover_create(world, id); }, "create");
     take(".remove", [&](const std::string &id) { return recover_remove(world, id); }, "remove");
-    // restore and rechain have their own recovery worlds (folder_tick and
-    // folder_rechain); this lifecycle pass currently has no job hosts for them.
+    take(".restore", [&](const std::string &id) { return recover_folder_restore(world, id); }, "restore");
+    take(".rechain", [&](const std::string &id) -> std::expected<void, IoError> {
+        if (!world.recover_rechain) {
+            return std::unexpected(fail(EINVAL, "folder recovery has no rechain job world"));
+        }
+        return world.recover_rechain(id);
+    }, "rechain");
     if (!errors.empty()) {
         std::string joined;
         for (const auto &error : errors) { if (!joined.empty()) joined += "\n"; joined += error; }

@@ -52,6 +52,11 @@ struct TickReport {
     std::string printed;
 };
 
+/// recoverRestore, called by folderRecover with the folder lock held. It
+/// finishes the journal or resumes the loss restore with the same job host as
+/// the folder command.
+std::expected<void, IoError> recover_folder_restore(LifecycleWorld &world, std::string_view id);
+
 /// folderTickOne. hours is the project's idle reap threshold. now_ns 0 reads
 /// the clock.
 std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::string_view id, double hours,
