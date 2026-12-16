@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/io.hpp"
 #include "sys/stdfs.hpp"
@@ -43,26 +44,6 @@ std::string join_path(std::string_view dir, std::string_view name) {
         out.push_back('/');
     }
     out.append(name);
-    return out;
-}
-
-std::string go_quote(std::string_view s) {
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
-            out.append("\\n");
-        } else if (c < 0x20) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out.append(buf);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    out.push_back('"');
     return out;
 }
 
