@@ -20,6 +20,7 @@
 #include "core/workspace_record.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -388,9 +389,19 @@ ServiceResult workspace_service(const std::vector<std::string> &args) {
     return result;
 }
 
+// workspaceFolderLease (workspace.go): the `lease` field of a folder view; the
+// JSON decoder rejects a wrong type even though only its presence is read.
+struct FolderLeaseView {
+    int64_t pid = 0;
+    bool live = false;
+};
+
 struct FolderView {
     std::string id;
     std::string project;
+    std::string mount;
+    bool has_lease = false;
+    FolderLeaseView lease;
 };
 
 struct FoldersResult {
@@ -440,7 +451,8 @@ FoldersResult workspace_folders() {
         result.failure = Failure{"json: cannot unmarshal " + json_type_name(*list) + " into Go struct field .folders of type []*engine.workspaceFolderView", 1};
         return result;
     }
-    for (const ws::json::Value &item : list->array()) {
+    for (std::size_t index = 0; index < list->array().size(); ++index) {
+        const ws::json::Value &item = list->array()[index];
         if (item.is_null()) {
             continue;
         }
@@ -448,17 +460,86 @@ FoldersResult workspace_folders() {
             result.failure = Failure{"json: cannot unmarshal " + json_type_name(item) + " into Go value of type engine.workspaceFolderView", 1};
             return result;
         }
+        const std::string prefix = ".folders." + std::to_string(index) + ".";
         FolderView view;
-        for (const auto &[key, target] : {std::pair{"id", &view.id}, std::pair{"project", &view.project}}) {
+        for (const auto &[key, target] : {std::pair{"id", &view.id}, std::pair{"project", &view.project},
+                                          std::pair{"mount", &view.mount}}) {
             const ws::json::Value *value = item.field(key);
             if (value == nullptr || value->is_null()) {
                 continue;
             }
             if (value->kind() != ws::json::Value::Kind::String) {
-                result.failure = Failure{"json: cannot unmarshal " + json_type_name(*value) + " into Go struct field .folders." + key + " of type string", 1};
+                result.failure = Failure{"json: cannot unmarshal " + json_type_name(*value) +
+                                             " into Go struct field " + prefix + key + " of type string", 1};
                 return result;
             }
             *target = value->str();
+        }
+        const ws::json::Value *lease = item.field("lease");
+        if (lease != nullptr && !lease->is_null()) {
+            if (!lease->is_object()) {
+                result.failure = Failure{"json: cannot unmarshal " + json_type_name(*lease) +
+                                             " into Go struct field " + prefix +
+                                             "lease of type engine.workspaceFolderLease", 1};
+                return result;
+            }
+            view.has_lease = true;
+            const ws::json::Value *pid = lease->field("pid");
+            if (pid != nullptr && !pid->is_null()) {
+                if (pid->kind() != ws::json::Value::Kind::Int) {
+                    result.failure = Failure{"json: cannot unmarshal " + json_type_name(*pid) +
+                                                 " into Go struct field " + prefix + "lease.pid of type int", 1};
+                    return result;
+                }
+                view.lease.pid = pid->integer();
+            }
+            const ws::json::Value *live = lease->field("live");
+            if (live != nullptr && !live->is_null()) {
+                if (live->kind() != ws::json::Value::Kind::Bool) {
+                    result.failure = Failure{"json: cannot unmarshal " + json_type_name(*live) +
+                                                 " into Go struct field " + prefix + "lease.live of type bool", 1};
+                    return result;
+                }
+                view.lease.live = live->boolean();
+            }
+        }
+        const ws::json::Value *shadow = item.field("shadow");
+        if (shadow != nullptr && !shadow->is_null()) {
+            if (!shadow->is_object()) {
+                result.failure = Failure{"json: cannot unmarshal " + json_type_name(*shadow) +
+                                             " into Go struct field " + prefix +
+                                             "shadow of type engine.workspaceFolderShadow", 1};
+                return result;
+            }
+            const ws::json::Value *clean = shadow->field("clean");
+            if (clean != nullptr && !clean->is_null() && clean->kind() != ws::json::Value::Kind::Bool) {
+                result.failure = Failure{"json: cannot unmarshal " + json_type_name(*clean) +
+                                             " into Go struct field " + prefix + "shadow.clean of type bool", 1};
+                return result;
+            }
+            for (const char *key : {"git_work", "ignored_work"}) {
+                const ws::json::Value *list_value = shadow->field(key);
+                if (list_value == nullptr || list_value->is_null()) {
+                    continue;
+                }
+                if (!list_value->is_array()) {
+                    result.failure = Failure{"json: cannot unmarshal " + json_type_name(*list_value) +
+                                                 " into Go struct field " + prefix + "shadow." + key +
+                                                 " of type []string", 1};
+                    return result;
+                }
+                for (const ws::json::Value &entry : list_value->array()) {
+                    if (entry.is_null()) {
+                        continue;
+                    }
+                    if (entry.kind() != ws::json::Value::Kind::String) {
+                        result.failure = Failure{"json: cannot unmarshal " + json_type_name(entry) +
+                                                     " into Go struct field " + prefix + "shadow." + key +
+                                                     " of type string", 1};
+                        return result;
+                    }
+                }
+            }
         }
         result.folders[view.id] = view;
     }
@@ -1657,6 +1738,121 @@ int workspace_ps_command(const std::vector<std::string> &args) {
     return 0;
 }
 
+// workspaceStopUnit (workspace_unit.go): systemctl --user stop UNIT, then the
+// unit's state; a stop is confirmed when the unit is gone or inactive/failed
+// with no main pid, else the caller is told what systemd answered.
+struct StopUnitResult {
+    UnitShowResult show;
+    std::string error;
+};
+
+StopUnitResult workspace_stop_unit(const std::string &unit) {
+    StopUnitResult result;
+    const SystemctlResult stop = workspace_systemctl({"stop", unit});
+    result.show = workspace_unit_show(unit);
+    if (!result.show.error.empty()) {
+        result.error = result.show.error;
+        return result;
+    }
+    const auto field = [&](const std::string &key) -> std::string {
+        const auto it = result.show.fields.find(key);
+        return it == result.show.fields.end() ? std::string() : it->second;
+    };
+    const std::string state = field("ActiveState");
+    if (field("LoadState") == "not-found" ||
+        ((state == "inactive" || state == "failed") && field("MainPID") == "0")) {
+        return result;
+    }
+    result.error = "workspace: cannot confirm unit " + unit + " stopped (state " + state + ", pid " +
+                   field("MainPID") + ", stop exit " + std::to_string(stop.code) + ": " + ws::trim_space(stop.out) +
+                   "): " + (stop.error.empty() ? "<nil>" : stop.error);
+    return result;
+}
+
+// `workspace down NAME` (workspace.go): under the container's lock, stop its
+// unit and drop the leases still held on its folders; the uppers are kept.
+int workspace_down_command(const std::vector<std::string> &args) {
+    if (args.empty()) {
+        report_workspace_error("missing argument 2 (see the usage)", 2);
+        return 2;
+    }
+    const std::string &name = args[0];
+    if (args.size() > 1) {
+        report_workspace_error("unexpected argument " + ws::go_quote(args[1]), 2);
+        return 2;
+    }
+    const StateDirResult state = workspace_command_state_dir();
+    if (!state.error.empty()) {
+        report_workspace_error(state.error, 1);
+        return 1;
+    }
+    const std::string lock_path = ws::join_path(state.dir, name + ".lock");
+    const int lock_fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0) {
+        const int err = errno;
+        report_workspace_error(ws::go_path_error("open", lock_path, err), 1);
+        return 1;
+    }
+    struct LockCloser {
+        int fd;
+        ~LockCloser() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } lock{lock_fd};
+    if (::flock(lock.fd, LOCK_EX | LOCK_NB) != 0) {
+        report_workspace_error("workspace: container " + name + ": another workspace up/down holds its lock", 1);
+        return 1;
+    }
+    const auto loaded = ws::load_workspace_record(name);
+    if (!loaded) {
+        report_workspace_error(workspace_record_read_error(name, state.dir, loaded.error()), 1);
+        return 1;
+    }
+    if (!loaded->has_value()) {
+        report_workspace_error("workspace: container " + name + " does not exist", 1);
+        return 1;
+    }
+    const ws::WorkspaceRecord &rec = loaded->value();
+    const StopUnitResult stopped = workspace_stop_unit(rec.unit);
+    if (!stopped.error.empty()) {
+        report_workspace_error(stopped.error, 1);
+        return 1;
+    }
+    // A unit that failed stays failed: reset it so the next up starts clean.
+    (void)workspace_systemctl({"reset-failed", rec.unit});
+    const FoldersResult folders = workspace_folders();
+    if (folders.failure) {
+        return report_failure(*folders.failure);
+    }
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        const auto found = folders.folders.find(attachment.folder);
+        if (found != folders.folders.end() && found->second.has_lease) {
+            // workspaceUnleaseFree: a refusal is ignored (the service refuses
+            // to drop a live lease of another pid).
+            (void)workspace_call({"folder", "-op", "unlease", "-id", attachment.folder,
+                                  "-pid", std::to_string(::getpid())});
+        }
+    }
+    const auto field = [&](const std::string &key) -> std::string {
+        const auto it = stopped.show.fields.find(key);
+        return it == stopped.show.fields.end() ? std::string() : it->second;
+    };
+    std::string active = field("ActiveState");
+    if (active.empty()) {
+        active = "gone";
+    }
+    std::vector<std::string> uppers;
+    for (const ws::WorkspaceAttachment &attachment : rec.attachments) {
+        uppers.push_back(attachment.folder);
+    }
+    const std::string line = "container " + name + " is down (unit " + rec.unit + " " + active + "); uppers kept: " +
+                             join_strings(uppers, " ") + "\n";
+    (void)write_stdout_all(line);
+    return 0;
+}
+
 // `workspace logs NAME` (workspace_logs.go): the container unit's own log file
 // <runtime>/NAME.log, then the exit result systemd recorded for its unit.
 int workspace_logs_command(const std::vector<std::string> &args) {
@@ -1963,12 +2159,14 @@ int workspace_frontend(ws::control::Call &request) {
         return workspace_logs_command(args);
     } else if (command == "ps") {
         return workspace_ps_command(args);
+    } else if (command == "down") {
+        return workspace_down_command(args);
     } else if (command == "agent") {
         return workspace_agent_command(args);
-    } else if (command == "run-container" || command == "down" || command == "rm") {
-        // Local container front-end words (tests/WSCLI-PLAN.md items 14, 17-18)
-        // still excluded from this control-client slice; say so rather than
-        // claim the word does not exist.
+    } else if (command == "run-container" || command == "rm") {
+        // Local container front-end words (tests/WSCLI-PLAN.md items 14 and
+        // 18) still excluded from this control-client slice; say so rather
+        // than claim the word does not exist.
         report_workspace_error("workspace " + ws::go_quote(command) + " route is excluded from this control-client slice", 2);
         return workspace_error_exit;
     } else if (command != "cache" && command != "status" && command != "explain" && command != "config" && command != "list" && command != "head") {
