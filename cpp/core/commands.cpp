@@ -1818,6 +1818,14 @@ int fail_with(const std::string &message) {
     return kExitFailure;
 }
 
+// A failed IoError whose chain carries a child's positive exit status: the
+// process exits with it (main.go exitCode:197-198), and the final stderr and
+// audit records name that exit.
+int fail_with_error(const IoError &error) {
+    g_last_error = error.text.empty() ? error.to_string() : error.text;
+    return error.exit_code > 0 ? error.exit_code : kExitFailure;
+}
+
 int folder_lock_failure(const IoError &error) {
     g_last_error = error.to_string();
     return error.errno_value == ETIMEDOUT ? kExitTemporary : kExitFailure;
@@ -5991,7 +5999,7 @@ int dispatch_main(int argc, char **argv) {
                                 if (error.errno_value == ETIMEDOUT) {
                                     return folder_lock_failure(error);
                                 }
-                                return fail_with(error.text.empty() ? error.to_string() : error.text);
+                                return fail_with_error(error);
                             }
                             std::vector<Attr> attrs;
                             attrs.push_back(Attr::str("folder", started->record.id));
@@ -6035,7 +6043,7 @@ int dispatch_main(int argc, char **argv) {
                                 if (error.errno_value == ETIMEDOUT) {
                                     return folder_lock_failure(error);
                                 }
-                                return fail_with(error.text.empty() ? error.to_string() : error.text);
+                                return fail_with_error(error);
                             }
                             std::vector<Attr> attrs;
                             attrs.push_back(Attr::str("folder", started->record.id));

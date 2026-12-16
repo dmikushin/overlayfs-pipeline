@@ -339,8 +339,12 @@ std::expected<void, IoError> receive_objects(const std::string &repo, std::strin
     };
     GitResult indexed = git_run({"-C", repo, "index-pack", "--stdin", "--fix-thin", "--strict"}, stream, env);
     if (indexed.code != 0) {
-        return std::unexpected(IoError{
-            EIO, "receive objects into " + repo + ": " + exit_text(indexed.code) + ": " + trim_space(indexed.err)});
+        IoError error{EIO, "receive objects into " + repo + ": " + exit_text(indexed.code) + ": " +
+                               trim_space(indexed.err)};
+        // Go wraps the *exec.ExitError with %w (project.go:927), so main.go
+        // exitCode returns index-pack's positive status.
+        if (indexed.code > 0) error.exit_code = indexed.code;
+        return std::unexpected(std::move(error));
     }
 
     auto entries = ovl::sys::stdfs::read_dir(quarantine + "/pack");

@@ -2260,7 +2260,14 @@ std::expected<std::string, IoError> git_output_go(const std::string &dir, const 
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         return trim_go_space(out);
     }
-    return std::unexpected(fail(EIO, "git " + join_arg_words(args) + ": " + git_status_text(status)));
+    IoError error = fail(EIO, "git " + join_arg_words(args) + ": " + git_status_text(status));
+    // Go's exec.Cmd.Output returns *exec.ExitError and every wrapper on this
+    // path uses %w, so main.go exitCode (197-198) returns the child's positive
+    // status; a signalled child reports -1 there and falls to exitFailure.
+    if (WIFEXITED(status) && WEXITSTATUS(status) > 0) {
+        error.exit_code = WEXITSTATUS(status);
+    }
+    return std::unexpected(std::move(error));
 }
 
 std::string git_capture_status_text(int code) {
@@ -2271,23 +2278,29 @@ std::string git_capture_status_text(int code) {
 }
 
 // initBorrowing (project.go:1171-1185): a bare repository borrowing canonical
-// objects. Errors are Go's.
+// objects. Errors are Go's, including the child's exit status through the
+// %w wrap (main.go exitCode).
 std::expected<void, IoError> init_borrowing(const std::string &repo, const std::string &objects) {
     auto init = git_capture({"init", "-q", "--bare", repo});
     if (init.code != 0) {
-        return std::unexpected(fail(EIO, "init " + repo + ": " + git_capture_status_text(init.code) + ": " +
-                                            trim_go_space(init.out + init.err)));
+        IoError error = fail(EIO, "init " + repo + ": " + git_capture_status_text(init.code) + ": " +
+                                      trim_go_space(init.out + init.err));
+        if (init.code > 0) error.exit_code = init.code;
+        return std::unexpected(std::move(error));
     }
     auto config = git_capture({"-C", repo, "config", "uploadpack.allowAnySHA1InWant", "true"});
     if (config.code != 0) {
-        return std::unexpected(fail(EIO, "configure " + repo + ": " + git_capture_status_text(config.code) + ": " +
-                                            trim_go_space(config.out + config.err)));
+        IoError error = fail(EIO, "configure " + repo + ": " + git_capture_status_text(config.code) + ": " +
+                                      trim_go_space(config.out + config.err));
+        if (config.code > 0) error.exit_code = config.code;
+        return std::unexpected(std::move(error));
     }
     auto fsync = git_capture({"config", "--file", join_path(repo, "config"), "core.fsync", std::string(kGitFsync)});
     if (fsync.code != 0) {
-        return std::unexpected(fail(EIO, "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": " +
-                                            git_capture_status_text(fsync.code) + ": " +
-                                            trim_go_space(fsync.out + fsync.err)));
+        IoError error = fail(EIO, "set core.fsync=" + std::string(kGitFsync) + " in " + repo + ": " +
+                                      git_capture_status_text(fsync.code) + ": " + trim_go_space(fsync.out + fsync.err));
+        if (fsync.code > 0) error.exit_code = fsync.code;
+        return std::unexpected(std::move(error));
     }
     if (!objects.empty()) {
         const std::string info = join_path(join_path(repo, "objects"), "info");
@@ -2308,8 +2321,10 @@ nearest_generation(const ProjectRecord &project, const std::string &repo, const 
                    const SnapshotRecords &records) {
     auto ran = git_capture({"-C", repo, "rev-list", "--first-parent", "--max-count=256", commit, "--"});
     if (ran.code != 0) {
-        return std::unexpected(fail(EIO, "folder: list the first-parent history of " + commit + ": " +
-                                            git_capture_status_text(ran.code)));
+        IoError error = fail(EIO, "folder: list the first-parent history of " + commit + ": " +
+                                      git_capture_status_text(ran.code));
+        if (ran.code > 0) error.exit_code = ran.code;
+        return std::unexpected(std::move(error));
     }
     const std::string prefix = project.name + "." + std::to_string(project.epoch) + ".git-";
     std::istringstream fields(ran.out);
@@ -2510,6 +2525,7 @@ std::expected<void, IoError> folder_create_overlay(LifecycleWorld &world, Folder
                                                              undone.error().to_string() +
                                                              " (the next recovery pass retries)");
             combined.classification = error.classification;
+            combined.exit_code = error.exit_code;
             return std::unexpected(std::move(combined));
         }
         return std::unexpected(std::move(error));
@@ -2562,6 +2578,7 @@ std::expected<std::string, IoError> folder_create_git(LifecycleWorld &world, Fol
                                                              undone.error().to_string() +
                                                              " (the next recovery pass retries)");
             combined.classification = error.classification;
+            combined.exit_code = error.exit_code;
             return std::unexpected(std::move(combined));
         }
         return std::unexpected(std::move(error));
@@ -2575,9 +2592,11 @@ std::expected<std::string, IoError> folder_create_git(LifecycleWorld &world, Fol
         auto published = git_output_go(project.repo,
                                        {"rev-parse", "--verify", "refs/heads/published^{commit}"}, true);
         if (!published) {
-            return fail_with_undo(fail(published.error().errno_value,
-                                       "folder: project " + project.name + " has no published line: " +
-                                           published.error().to_string()));
+            IoError error = fail(published.error().errno_value,
+                                 "folder: project " + project.name + " has no published line: " +
+                                     published.error().to_string());
+            error.exit_code = published.error().exit_code;
+            return fail_with_undo(std::move(error));
         }
         resolved_base = *published;
     } else if (objects_fd >= 0) {
