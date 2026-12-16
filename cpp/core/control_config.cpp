@@ -1028,6 +1028,9 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
     };
     cfg.project_paths = strings_of("project_paths");
     cfg.protect = strings_of("protect");
+    cfg.protect_present = last("protect") != nullptr;
+    cfg.folders = text_of("folders");
+    cfg.fuse_overlayfs = strings_of("fuse_overlayfs");
     // A key the file does not name is the struct's zero: config.go declares
     // no tag defaults (600 and 60 are initPipeline's write, not the struct's),
     // and validate judges an unnamed key's zero like any other value
@@ -1203,6 +1206,14 @@ std::expected<ControlConfig, std::string> parse_control_config(const std::string
 }
 
 std::expected<ControlConfig, std::string> decode_control_config(std::string_view data) {
+    // fsReadMain uses json.Unmarshal for RawMessage Config, not Decoder.Decode:
+    // unlike a request stream it rejects trailing values and reports an empty
+    // input as "unexpected end of JSON input".
+    DocValue document;
+    std::string error;
+    if (!parse_document(data, document, error)) {
+        return std::unexpected(error);
+    }
     auto decoded = parse_control_config("", data, false, false);
     if (!decoded) {
         constexpr std::string_view prefix = "config loader: parse : ";
