@@ -19,8 +19,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -243,15 +241,7 @@ std::expected<FolderLock, IoError> lock_named(const Layout &layout, const std::s
     }
     auto fd = lock_verified(path, LockMode::Exclusive, timeout, what);
     if (!fd) {
-        IoError error = fd.error();
-        if (error.text.empty()) {
-            std::string errno_text = std::strerror(error.errno_value);
-            std::transform(errno_text.begin(), errno_text.end(), errno_text.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            error.text = "open " + std::string(what) + " " + path + ": open " + path + ": " + errno_text;
-        }
-        return std::unexpected(std::move(error));
+        return std::unexpected(fd.error());
     }
     return FolderLock{std::move(*fd)};
 }
@@ -1109,10 +1099,35 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
             EBUSY, "folder release " + std::string(id) + " refused: it is leased by " + lease_holder(*record->lease) +
                        "; the holder releases it, or the lease frees when the holder exits or stops renewing"));
     }
-    // Go stops here: stopFolderMount hands removal to the systemd folder-remove
-    // unit.  The request child neither shadows nor removes a folder itself.
-    return std::unexpected(fail(ENOSYS, "folder release " + std::string(id) +
-                                        " reaches the folder remove job unit"));
+    if (auto stopped = stop_folder_daemon(*record); !stopped) {
+        return std::unexpected(stopped.error());
+    }
+    const bool has_repo = record->git && !record->git->repo.empty();
+    if (!record->lost && has_repo && folder_lost_reason(*record).empty()) {
+        if (!world.take_shadow) {
+            auto remounted = start_folder_mount(world.fuse_bin, mount_request_of(*record));
+            std::string text = "folder release " + std::string(id) +
+                               " refused: its shadow could not be taken, so its upper stays: no shadow taker";
+            if (!remounted) {
+                text += "; and the folder could not be mounted again: " + remounted.error().to_string();
+            }
+            return std::unexpected(fail(EAGAIN, text));
+        }
+        auto took = world.take_shadow(*record);
+        if (!took) {
+            auto remounted = start_folder_mount(world.fuse_bin, mount_request_of(*record));
+            std::string text = "folder release " + std::string(id) +
+                               " refused: its shadow could not be taken, so its upper stays: " + took.error().to_string();
+            if (!remounted) {
+                text += "; and the folder could not be mounted again: " + remounted.error().to_string();
+            }
+            return std::unexpected(fail(took.error().errno_value, text));
+        }
+    }
+    if (auto removed = finish_remove(world, *record); !removed) {
+        return std::unexpected(removed.error());
+    }
+    return "released " + std::string(id) + "\n";
 }
 
 std::string live_lease_holder(const LifecycleWorld &world, const FolderRecord &record) {

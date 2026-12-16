@@ -505,7 +505,7 @@ TEST(FolderLifecycle, OverlayCreateRefusesABaseWithNoVersionYet) {
 // 60 s is a guard against hanging, not the property; no passing run depends on
 // its value, and on a fail the future is waited for so its 1 h is paid here
 // rather than in the fixture's unwinding.
-TEST(FolderLifecycle, OverlayCreateReachesRemoveJobWithoutRemovingIt) {
+TEST(FolderLifecycle, OverlayCreateAndReleaseLeaveNothing) {
     Fixture fixture("life");
     auto world = fixture.world();
     // The pin wait only: the create also takes its folder and job locks for
@@ -524,13 +524,10 @@ TEST(FolderLifecycle, OverlayCreateReachesRemoveJobWithoutRemovingIt) {
     EXPECT_FALSE(std::filesystem::exists(ws::folder_create_path(fixture.layout, "f1")));
     EXPECT_TRUE(std::filesystem::exists(ran->record.mount));
     auto released = ws::folder_release(world, static_cast<int>(::getuid()), "f1");
-    ASSERT_FALSE(released);
-    EXPECT_EQ(released.error().errno_value, ENOSYS);
-    EXPECT_EQ(released.error().text, "folder release f1 reaches the folder remove job unit");
-    // The request child must not perform the remove job that Go delegates to
-    // systemd: the record and mount remain for that unit.
-    EXPECT_TRUE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
-    EXPECT_FALSE(mount_gone(fixture.folders + "/f1/tree"));
+    ASSERT_TRUE(released) << released.error().to_string();
+    EXPECT_EQ(*released, "released f1\n");
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+    EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));
 }
 
 TEST(Reaper, IdleDefaultAndGitClean) {
