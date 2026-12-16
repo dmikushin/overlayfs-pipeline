@@ -795,6 +795,9 @@ void sweep_mount_points(const Layout &layout) {
         }
         const std::string lease = join_path(join_path(layout.state, "leases"), entry.name + ".lease");
         const int fd = ::open(lease.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0 && errno != ENOENT) {
+            continue;
+        }
         if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
             ::close(fd);
             continue;
