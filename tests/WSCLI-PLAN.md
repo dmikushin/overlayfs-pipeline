@@ -50,9 +50,10 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    `flagBefore` behavior.
 8. **`sweep` without that refusal** — Go sends `sweep` and its tail unchanged.
    C++ has no front-end branch: **not ported**.  Port and record.
-9. **`agent`** — Go calls the separate agent socket client, not the control
-   socket.  This slice excludes agent transport, so it is **out of scope** and
-   must not be routed to the control recorder.
+9. **`agent`** — **SKIPPED: separate agent transport.** Go calls the separate
+   agent socket client, not the control socket.  This slice excludes that
+   transport, and routing it to the control recorder would invent a Go-absent
+   mechanism.
 10. **`git`** — Go calls `workspaceGitMain`.  This slice excludes git
     subcommands: **out of scope**.
 11. **`overlay`** — Go calls `workspaceOverlayMain`.  This slice excludes
