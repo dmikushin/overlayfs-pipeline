@@ -1245,6 +1245,7 @@ _RV_DOCS = {
     'ctrl': b'{"name":"c\x011","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
     'badutf8-unit': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1\xff.service","attachments":[],"caches":[]}',
     'badutf8-name': b'{"name":"c\xff1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'lone-surrogate-unit': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1\\ud800.service","attachments":[],"caches":[]}',
     'nested-git-array': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"kind":"git","git":["x"]}],"caches":[]}',
     'nested-target-obj': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[{"kind":"git","target":{"a":1}}],"caches":[]}',
     'caches-object': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":{"cache":"k"}}',
@@ -1267,6 +1268,8 @@ _RV_DOCS = {
     't-git7': b'{"attachments":[{"git":7}]}',
     't-attstr': b'{"attachments":"x"}',
     't-name-true': b'{"name":true}',
+    'x-surrogate-pair-name': b'{"name":"c1\\ud83d\\ude00","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
+    'x-lone-surrogate-name': b'{"name":"c1\\udc00","uid":1000,"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
     'x-native-invalid': b'{"name":"c1","uid":1000,"unit":"overlayfs-workspace-c1.service","native":{"a":"x\xffy"},"attachments":[],"caches":[]}',
     'x-invalid-utf8-key': b'{"name":"c1","uid":1000,"nam\xffe":"z","unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]}',
 }

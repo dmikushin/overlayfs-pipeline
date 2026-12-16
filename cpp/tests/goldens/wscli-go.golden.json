@@ -2602,6 +2602,29 @@
     "stdout": "line\nexit: result=success status=0 state=active\n",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
+  "logs-rv-lone-surrogate-unit": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "line\nunit overlayfs-workspace-c1\ufffd.service: not known to systemd (never started under this name, or reset since)\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1\ufffd.service>\n"
+  },
   "logs-rv-name-1e400": {
     "disk": [
       "bin/",
@@ -3066,7 +3089,53 @@
     "stdout": "line\nexit: result=success status=0 state=active\n",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
+  "logs-rv-x-lone-surrogate-name": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "line\nexit: result=success status=0 state=active\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
   "logs-rv-x-native-invalid": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "line\nexit: result=success status=0 state=active\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "logs-rv-x-surrogate-pair-name": {
     "disk": [
       "bin/",
       "bin/systemctl",
@@ -4423,6 +4492,29 @@
     "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tactive\t\t-\n",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
+  "ps-rv-lone-surrogate-unit": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tdown\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1\ufffd.service>\n"
+  },
   "ps-rv-name-1e400": {
     "disk": [
       "bin/",
@@ -4890,6 +4982,29 @@
     "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tactive\t\t-\n",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
+  "ps-rv-x-lone-surrogate-name": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\ufffd\tactive\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
   "ps-rv-x-native-invalid": {
     "disk": [
       "bin/",
@@ -4911,6 +5026,29 @@
     "requests": [],
     "stderr": "",
     "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\tactive\t\t-\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "ps-rv-x-surrogate-pair-name": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "",
+    "stdout": "NAME\tSTATE\tGITS\tCACHES\nc1\ud83d\ude00\tactive\t\t-\n",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
   "ps-state-blocked": {

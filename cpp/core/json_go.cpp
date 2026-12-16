@@ -16,7 +16,51 @@ void append_hex4(std::string &out, unsigned code) {
     out.append(buf);
 }
 
+// UTF-8 encoding of one code point, as Go's utf8.EncodeRune. A surrogate
+// passed in by the caller is already the replacement code point.
+void append_utf8(std::string &out, unsigned cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else {
+        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+}
+
 void append_replacement(std::string &out) { out.append("\xef\xbf\xbd"); }
+
+// Four hex digits at AT decoded as a UTF-16 code unit; false when they are
+// not all hex or lie past the input.
+bool hex4_at(std::string_view in, std::size_t at, unsigned &out) {
+    if (at + 4 > in.size()) {
+        return false;
+    }
+    unsigned cp = 0;
+    for (std::size_t k = 0; k < 4; ++k) {
+        const char h = in[at + k];
+        cp <<= 4;
+        if (h >= '0' && h <= '9') {
+            cp |= static_cast<unsigned>(h - '0');
+        } else if (h >= 'a' && h <= 'f') {
+            cp |= static_cast<unsigned>(h - 'a' + 10);
+        } else if (h >= 'A' && h <= 'F') {
+            cp |= static_cast<unsigned>(h - 'A' + 10);
+        } else {
+            return false;
+        }
+    }
+    out = cp;
+    return true;
+}
 
 // utf8.DecodeRune: the width of a well-formed UTF-8 sequence at AT (shortest
 // encoding, scalar value, at most U+10FFFF), else 1 for a malformed byte.
@@ -197,32 +241,33 @@ struct Parser {
                         return fail("truncated \\u escape");
                     }
                     unsigned cp = 0;
-                    for (int k = 0; k < 4; ++k) {
-                        const char h = in[i++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') {
-                            cp |= static_cast<unsigned>(h - '0');
-                        } else if (h >= 'a' && h <= 'f') {
-                            cp |= static_cast<unsigned>(h - 'a' + 10);
-                        } else if (h >= 'A' && h <= 'F') {
-                            cp |= static_cast<unsigned>(h - 'A' + 10);
+                    if (!hex4_at(in, i, cp)) {
+                        // Report at the offending digit, as the old loop did.
+                        for (std::size_t k = 0; k < 4; ++k) {
+                            i++;
+                            const char h = in[i - 1];
+                            if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) {
+                                break;
+                            }
+                        }
+                        return fail("bad \\u hex");
+                    }
+                    i += 4;
+                    // utf16.DecodeRune, as Go's unquoteBytes applies it: a
+                    // high surrogate followed by a \u low halves combines into
+                    // one code point; any other surrogate half becomes U+FFFD
+                    // and a following escape stays for the next iteration.
+                    if (cp >= 0xd800 && cp <= 0xdfff) {
+                        unsigned low = 0;
+                        if (cp <= 0xdbff && i + 6 <= in.size() && in[i] == '\\' && in[i + 1] == 'u' &&
+                            hex4_at(in, i + 2, low) && low >= 0xdc00 && low <= 0xdfff) {
+                            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                            i += 6;
                         } else {
-                            return fail("bad \\u hex");
+                            cp = 0xfffd;
                         }
                     }
-                    if (cp >= 0xd800 && cp <= 0xdfff) {
-                        return fail("lone UTF-16 surrogate");
-                    }
-                    if (cp < 0x80) {
-                        out.push_back(static_cast<char>(cp));
-                    } else if (cp < 0x800) {
-                        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
-                        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
-                    } else {
-                        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
-                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
-                        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
-                    }
+                    append_utf8(out, cp);
                     break;
                 }
                 default:
