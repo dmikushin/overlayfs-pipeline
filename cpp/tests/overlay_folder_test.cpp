@@ -538,7 +538,7 @@ TEST(FolderTick, ResolvesEachProjectsIdleReapHours) {
 
     // The resolved project threshold overrides the caller's hours argument.
     std::string seen_project;
-    world.idle_reap_hours_for = [&seen_project](std::string_view project) -> std::expected<double, ws::IoError> {
+    world.idle_hours = [&seen_project](std::string_view project) -> std::expected<double, ws::IoError> {
         seen_project = std::string(project);
         return 48.0;
     };
@@ -547,12 +547,12 @@ TEST(FolderTick, ResolvesEachProjectsIdleReapHours) {
     EXPECT_EQ(seen_project, "p");
     EXPECT_EQ(kept->text.count("reap"), 0u) << "25 idle hours are below the project's 48";
 
-    world.idle_reap_hours_for = [](std::string_view) -> std::expected<double, ws::IoError> { return 0.0; };
+    world.idle_hours = [](std::string_view) -> std::expected<double, ws::IoError> { return 0.0; };
     auto never = ws::folder_tick_one(world, "g", 24, idle_now);
     ASSERT_TRUE(never) << never.error().to_string();
     EXPECT_EQ(never->text.count("reap"), 0u) << "idle_reap_hours 0 means never reap";
 
-    world.idle_reap_hours_for = [](std::string_view project) -> std::expected<double, ws::IoError> {
+    world.idle_hours = [](std::string_view project) -> std::expected<double, ws::IoError> {
         return std::unexpected(ws::IoError(ENOENT, "project " + std::string(project) + " does not exist on this service"));
     };
     auto failed = ws::folder_tick_one(world, "g", 24, idle_now);
@@ -560,20 +560,20 @@ TEST(FolderTick, ResolvesEachProjectsIdleReapHours) {
     EXPECT_EQ(failed.error().to_string(), "project p does not exist on this service");
     const ws::TickReport report = ws::folder_tick(world, "g", false, 24, idle_now);
     EXPECT_EQ(report.error, "folder g: project p does not exist on this service");
-    EXPECT_FALSE(report.usage_error) << "a missing project record is exit 1 in Go";
+    EXPECT_FALSE(report.error_usage) << "a missing project record is exit 1 in Go";
     EXPECT_NE(report.printed.find("\"error\":\"project p does not exist on this service\""), std::string::npos)
         << report.printed;
 
     // loadProject's usageError refusals (project file problems, invalid name,
     // no projects dir) keep their class through errors.Join, so Go's tick
     // exits 2.
-    world.idle_reap_hours_for = [](std::string_view) -> std::expected<double, ws::IoError> {
+    world.idle_hours = [](std::string_view) -> std::expected<double, ws::IoError> {
         ws::IoError error(EINVAL, "stored file of project p: project file: version must be 1, got 2");
         error.classification = ws::IoError::Classification::Usage;
         return std::unexpected(std::move(error));
     };
     const ws::TickReport usage = ws::folder_tick(world, "g", false, 24, idle_now);
-    EXPECT_TRUE(usage.usage_error);
+    EXPECT_TRUE(usage.error_usage);
     EXPECT_EQ(usage.error, "folder g: stored file of project p: project file: version must be 1, got 2");
 }
 

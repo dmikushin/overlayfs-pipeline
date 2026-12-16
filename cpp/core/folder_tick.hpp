@@ -8,9 +8,10 @@
 // hours > 0 and idle >= hours and no live lease holds it (d49bcce, default 24h).
 //
 // hours is the project's folder.idle_reap_hours, already resolved (idle_reap_hours).
-// This slice does not load project YAML. now_ns 0 is CLOCK_REALTIME, which is
-// what Go's time.Now is; a test passes the clock so the same record decides
-// the same branch Go's comparison would.
+// When world.idle_hours is set (the command), folderTickAfter resolves the
+// record's project and reports loadProject's failure instead of the argument.
+// now_ns 0 is CLOCK_REALTIME, which is what Go's time.Now is; a test passes the
+// clock so the same record decides the same branch Go's comparison would.
 //
 // idle_hours is printed as a float64 (format_idle, json_float_text), and the
 // lease keep and folderReap's outcome go to world.audit (folderTickAfter's
@@ -42,17 +43,21 @@ struct TickEntry {
     std::optional<FolderRestored> restored;
     bool has_lost = false;
     std::optional<FolderLost> lost;
+    /// The failure behind text["error"], kept so folderTick's errors.Join
+    /// preserves its class (an ETIMEDOUT shadow deferral exits 75).
+    std::optional<IoError> error_cause;
 };
 
 struct TickReport {
     std::vector<TickEntry> folders;
     /// errors.Join of "folder <id>: <cause>", newline-separated. Empty is success.
     std::string error;
-    /// errors.Join keeps a usageError (a project's load refusal) in its chain,
-    /// so Go's exitCode answers 2 for the whole tick; the command exits 1
-    /// otherwise.
-    bool usage_error = false;
-    /// as_json: one object {"folders":[...]}. Otherwise one JSON object per line.
+    /// errors.Join keeps the class of any error it joins: a usageError makes
+    /// main.go exit 2 and a refusal exit 75, as Go's exitCode checks use first.
+    bool error_usage = false;
+    bool error_tempfail = false;
+    /// as_json: one object {"folders":[...]} (null with no entries, Go's nil
+    /// slice). Otherwise one JSON object per line.
     std::string printed;
 };
 

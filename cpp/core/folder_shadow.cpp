@@ -43,6 +43,7 @@ extern char **environ;
 namespace ws {
 
 std::string trim_space(std::string_view text);
+std::string go_errno_text(int err);
 
 ShadowCaptured shadow_exec_capture(const std::vector<std::string> &argv, const std::vector<std::string> &env,
                                    std::string_view in) {
@@ -1475,7 +1476,7 @@ std::expected<std::string, IoError> restore_lost(const Layout &layout, FolderRec
         return std::unexpected(wrote.error());
     }
     WS_KILL_POINT("folder-restore-journaled");
-    auto shadow = read_shadow_commit(folder);
+    auto shadow = read_shadow_commit(folder, true);
     if (!shadow) {
         folder.lost = FolderLost{now_rfc3339(), shadow.error().to_string(), std::string(why)};
         auto gone = remove_folder_restore_journal(layout, folder.id);
@@ -1523,10 +1524,18 @@ std::expected<std::string, IoError> restore_lost(const Layout &layout, FolderRec
     return std::string("restored");
 }
 
-std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder) {
+std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder, bool lost_reason) {
     const std::string repo = shadow_repo(folder);
-    std::error_code ec;
-    if (!std::filesystem::is_directory(repo, ec)) {
+    struct stat st {};
+    if (::stat(repo.c_str(), &st) != 0) {
+        if (lost_reason) {
+            const int err = errno;
+            return std::unexpected(err_text("no shadow repository " + repo + " (stat " + repo + ": " +
+                                            go_errno_text(err) + "): the folder was never shadowed"));
+        }
+        return std::unexpected(err_text("no shadow repository " + repo));
+    }
+    if (!lost_reason && !S_ISDIR(st.st_mode)) {
         return std::unexpected(err_text("no shadow repository " + repo));
     }
     const std::string ref = std::string(kShadowRefPrefix) + folder.id + "^{commit}";

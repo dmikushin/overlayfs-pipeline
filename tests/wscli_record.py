@@ -230,6 +230,10 @@ CASES = [
     ("ps-state-blocked", ["ps"]),
     ("ps-no-systemctl", ["ps"]),
     ("ps-home-missing", ["ps"]),
+    ("ps-record-empty", ["ps"]),
+    ("ps-record-truncated", ["ps"]),
+    ("ps-record-garbage", ["ps"]),
+    ("ps-record-wrong-type", ["ps"]),
     # `workspace down` (workspace.go:workspaceDown): argument refusals, the
     # record lock, the stop+show unit confirmation, reset-failed, the folder
     # lease drop through `folder -op ls -json` and `folder -op unlease`, the
@@ -260,6 +264,12 @@ CASES = [
     ("down-lock-busy", ["down", "c1"]),
     ("down-uid-other", ["down", "c1"]),
     ("down-no-systemctl", ["down", "c1"]),
+    # A record encoding/json refuses: empty, truncated, garbage and a
+    # wrong-typed field, through down, ps and logs.
+    ("down-record-empty", ["down", "c1"]),
+    ("down-record-truncated", ["down", "c1"]),
+    ("down-record-garbage", ["down", "c1"]),
+    ("down-record-wrong-type", ["down", "c1"]),
     # `workspace logs` (internal/engine/workspace_logs.go): argv and name
     # refusals, the record lookup and uid refusal, the log file (content,
     # empty, missing, directory), and the unit's systemd result lines.
@@ -289,6 +299,10 @@ CASES = [
     ("logs-state-blocked", ["logs", "c1"]),
     ("logs-runtime-blocked", ["logs", "c1"]),
     ("logs-no-systemctl", ["logs", "c1"]),
+    ("logs-record-empty", ["logs", "c1"]),
+    ("logs-record-truncated", ["logs", "c1"]),
+    ("logs-record-garbage", ["logs", "c1"]),
+    ("logs-record-wrong-type", ["logs", "c1"]),
     # `workspace agent` (workspace_command.go:79-83, folder_agent.go:agentClient):
     # the folder's agent channel socket, its request frames and pack payload,
     # the subcommands, replies, refusal and error texts, and explain's
@@ -376,6 +390,16 @@ def write_workspace_record(case_root, name, attachments, uid=None, unit=None, ca
     with open(os.path.join(directory, name + ".json"), "w", encoding="utf-8") as stream:
         json.dump(record, stream, indent=1)
         stream.write("\n")
+
+
+def raw_record(text):
+    """Write TEXT verbatim as the c1 record (encoding/json decode cases)."""
+    def setup(case_root, root=None, repo=None):
+        directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "c1.json"), "w", encoding="utf-8") as stream:
+            stream.write(text)
+    return setup
 
 
 # The scripted user manager for `workspace logs` cases, matching the Go tests'
@@ -791,6 +815,10 @@ CASE_CONFIG = {
     "down-record-dir": {"setup": logs_setup(
         records=[],
         extra=lambda case_root: make_dir(case_root, "state/overlayfs-pipeline/workspaces/c1.json"))},
+    "down-record-empty": {"setup": logs_setup(records=[], extra=raw_record(""))},
+    "down-record-truncated": {"setup": logs_setup(records=[], extra=raw_record('{"name": "c1"'))},
+    "down-record-garbage": {"setup": logs_setup(records=[], extra=raw_record("{not-json"))},
+    "down-record-wrong-type": {"setup": logs_setup(records=[], extra=raw_record('{"uid":1.5}'))},
     "down-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
     "down-home-missing": {"env": {"XDG_STATE_HOME": None, "HOME": None}},
     "down-active": {
@@ -918,6 +946,11 @@ CASE_CONFIG = {
     "ps-record-dir": {"setup": logs_setup(
         units=[], records=[],
         extra=lambda case_root: make_dir(case_root, "state/overlayfs-pipeline/workspaces/c1.json"))},
+    "ps-record-empty": {"setup": logs_setup(units=[], records=[], extra=raw_record(""))},
+    "ps-record-truncated": {"setup": logs_setup(units=[], records=[], extra=raw_record('{"name": "c1"'))},
+    "ps-record-garbage": {"setup": logs_setup(units=[], records=[], extra=raw_record("{not-json"))},
+    "ps-record-wrong-type": {"setup": logs_setup(units=[], records=[],
+                                                 extra=raw_record('{"attachments":[1]}'))},
     "ps-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
     "ps-no-systemctl": {
         "env": {"PATH": "ROOT/tmp"},
@@ -984,6 +1017,14 @@ CASE_CONFIG = {
         extra=lambda case_root: open(
             os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces", "c1.json"), "w").write(
                 "{\"uid\":\"x\"}"))},
+    "logs-record-empty": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record(""))},
+    "logs-record-truncated": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record('{"name": "c1"'))},
+    "logs-record-garbage": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record("{not-json"))},
+    "logs-record-wrong-type": {"setup": logs_setup(
+        units=[("overlayfs-workspace-c1.service", "active")], records=[], extra=raw_record('{"name":true}'))},
     "logs-state-blocked": {"setup": lambda case_root, root, repo: make_file(case_root, "state")},
     "logs-runtime-blocked": {"setup": logs_setup(
         records=[("c1", None, "overlayfs-workspace-c1.service")],
@@ -1181,6 +1222,121 @@ for _name in ("git-create-ok", "git-create-ok-equals", "git-create-ok-flag-last"
               "git-create-ok-env", "git-create-dot-dir", "git-create-up-fails", "git-create-up-refused",
               "git-create-runtime-blocked"):
     CASE_CONFIG.setdefault(_name, {}).setdefault("script", [{"prefix": ["up"], "exit": 0}])
+
+
+# Raw record files handed to `workspace logs NAME` and `workspace ps`: Go's
+# decoding of invalid UTF-8 and lone surrogates (U+FFFD replacement), of
+# duplicate and case-folded keys (every occurrence decodes, the last wins, any
+# wrong-typed one is an error), and the review's probe.py/probe2.py documents.
+# Every expected value is recorded from the Go binary.
+_RV_U = "overlayfs-workspace-c1.service"
+_RV_UID = str(os.getuid()).encode()
+_RV_REST = b'"unit":"overlayfs-workspace-c1.service","attachments":[],"caches":[]'
+
+
+def _rv(body):
+    return b"{" + body + b"}"
+
+
+_RV_DOCS = {
+    # probe.py documents
+    "esc": _rv(b'"name":"c\\u0031","uid":' + _RV_UID + b',' + _RV_REST),
+    "esc-unit": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                    b'"unit":"overlayfs-workspace-c\\u0031.service","attachments":[],"caches":[]'),
+    "badesc": _rv(b'"name":"c\\x1","uid":' + _RV_UID + b',' + _RV_REST),
+    "ctrl": _rv(b'"name":"c\x011","uid":' + _RV_UID + b',' + _RV_REST),
+    "badutf8-unit": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                        b'"unit":"overlayfs-workspace-c1\xff.service","attachments":[],"caches":[]'),
+    "badutf8-name": _rv(b'"name":"c\xff1","uid":' + _RV_UID + b',' + _RV_REST),
+    "lone-surrogate-unit": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                               b'"unit":"overlayfs-workspace-c1\\ud800.service","attachments":[],"caches":[]'),
+    "nested-git-array": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                            b'","attachments":[{"kind":"git","git":["x"]}],"caches":[]'),
+    "nested-target-obj": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                             b'","attachments":[{"kind":"git","target":{"a":1}}],"caches":[]'),
+    "caches-object": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                         b'","attachments":[],"caches":{"cache":"k"}'),
+    "attach-array-of-array": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                                 b'","attachments":[[1]],"caches":[]'),
+    "toplevel-array": b'[{"name":"c1"}]',
+    "toplevel-null": b'null',
+    "toplevel-string": b'"c1"',
+    "uid-1e400": _rv(b'"name":"c1","uid":1e400,' + _RV_REST),
+    "name-1e400": _rv(b'"name":1e400,"uid":' + _RV_UID + b',' + _RV_REST),
+    "uid-minus0": _rv(b'"name":"c1","uid":-0,' + _RV_REST),
+    "uid-1.0": _rv(b'"name":"c1","uid":1.0,' + _RV_REST),
+    "uid-hugeexp": _rv(b'"name":"c1","uid":1e99999999999999999999,' + _RV_REST),
+    "uid-int64max1": _rv(b'"name":"c1","uid":9223372036854775808,' + _RV_REST),
+    "uid-int64min": _rv(b'"name":"c1","uid":-9223372036854775808,' + _RV_REST),
+    "dup-unit-str-then-num": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                                 b'"unit":"overlayfs-workspace-zz.service","unit":7,"attachments":[],"caches":[]'),
+    "dup-unit-num-then-str": _rv(b'"name":"c1","uid":' + _RV_UID + b','
+                                 b'"unit":7,"unit":"' + _RV_U.encode() + b'","attachments":[],"caches":[]'),
+    "dup-unit-two-str": _rv(b'"name":"c1","uid":' + _RV_UID + b',' + b'"unit":"overlayfs-workspace-zz.service",'
+                            b'"unit":"' + _RV_U.encode() + b'","attachments":[],"caches":[]'),
+    "dup-uid": _rv(b'"name":"c1","uid":4242,"uid":' + _RV_UID + b',' + _RV_REST),
+    "case-insensitive": _rv(b'"NAME":"c1","UID":' + _RV_UID + b',"Unit":"' + _RV_U.encode() +
+                            b'","attachments":[],"caches":[]'),
+    "trailing-garbage": _rv(b'"name":"c1","uid":' + _RV_UID + b',' + _RV_REST) + b' x',
+    "unknown-field": _rv(b'"name":"c1","uid":' + _RV_UID + b',"zzz":[1,{"a":null}],' + _RV_REST),
+    # probe2.py documents
+    "t-1e2": b'{"uid":1e2}',
+    "t-neg": b'{"uid":-99999999999999999999}',
+    "t-caches1": b'{"caches":[1]}',
+    "t-git7": b'{"attachments":[{"git":7}]}',
+    "t-attstr": b'{"attachments":"x"}',
+    "t-name-true": b'{"name":true}',
+    # duplicate keys, case-folded names and surrogates beyond the probes
+    "x-dup-unit-num-mid": _rv(b'"name":"c1","uid":' + _RV_UID +
+                              b',"unit":"a","unit":7,"unit":"b","attachments":[],"caches":[]'),
+    "x-dup-unit-err-case": _rv(b'"name":"c1","uid":' + _RV_UID +
+                               b',"unit":"a","UNIT":7,"attachments":[],"caches":[]'),
+    "x-dup-uid-string": _rv(b'"name":"c1","uid":4242,"uid":"7",' + _RV_REST),
+    "x-dup-name": _rv(b'"name":"c1","name":"c2","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                      b'","attachments":[],"caches":[]'),
+    "x-dup-attachments": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                             b'","attachments":[{"git":"a","target":"/a","folder":"fa"}],'
+                             b'"attachments":[{"git":"b","target":"/b","folder":"fb"}],"caches":[]'),
+    "x-dup-attachments-wrong": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                                   b'","attachments":[{"git":"a","target":"/a","folder":"fa"}],'
+                                   b'"attachments":7,"caches":[]'),
+    "x-case-nested": _rv(b'"NAME":"c1","UID":' + _RV_UID + b',"Unit":"' + _RV_U.encode() +
+                         b'","ATTACHMENTS":[{"KIND":"git","Git":"g","TARGET":"/t","FOLDER":"f"}],'
+                         b'"CACHES":[{"Cache":"k","TARGET":"/d","SOCKET":"/s/k.sock"}],'
+                         b'"Control_Socket":"/cs"'),
+    "x-case-nested-err": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                              b'","attachments":[{"GIT":7}],"caches":[]'),
+    "x-nested-dup-case": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                             b'","attachments":[{"git":"a","GIT":"b","target":"/t","folder":"f"}],"caches":[]'),
+    "x-kelvin-kind": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                         b'","attachments":[{"\\u212Aind":"git","git":"g","target":"/t","folder":"f"}],"caches":[]'),
+    "x-longs-socket": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                          b'","attachments":[],"caches":[{"cache":"k","target":"/d","\\u017Focket":"/s/k.sock"}]'),
+    "x-surrogate-pair-name": _rv(b'"name":"c1\\ud83d\\ude00","uid":' + _RV_UID + b',' + _RV_REST),
+    "x-lone-surrogate-name": _rv(b'"name":"c1\\udc00","uid":' + _RV_UID + b',' + _RV_REST),
+    "x-native-invalid": _rv(b'"name":"c1","uid":' + _RV_UID + b',"unit":"' + _RV_U.encode() +
+                            b'","native":{"a":"x\xffy"},"attachments":[],"caches":[]'),
+    "x-invalid-utf8-key": _rv(b'"name":"c1","uid":' + _RV_UID + b',"nam\xffe":"z",' + _RV_REST),
+    "x-control-camel-ignored": _rv(b'"name":"c1","uid":' + _RV_UID + b',"ControlSocket":"/cs",' + _RV_REST),
+}
+
+
+def _rv_record_setup(doc):
+    def setup(case_root):
+        directory = os.path.join(case_root, "state", "overlayfs-pipeline", "workspaces")
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "c1.json"), "wb") as stream:
+            stream.write(doc)
+    return setup
+
+
+for _key, _doc in _RV_DOCS.items():
+    for _cmd in ("logs", "ps"):
+        _name = _cmd + "-rv-" + _key
+        CASES.append((_name, ["logs", "c1"] if _cmd == "logs" else ["ps"]))
+        CASE_CONFIG[_name] = {"setup": logs_setup(
+            units=[(_RV_U, "active"), ("overlayfs-workspace-zz.service", "failed")],
+            records=[], log=b"line\n", extra=_rv_record_setup(_doc))}
 
 
 def normalize(text, root=None, case_root=None):

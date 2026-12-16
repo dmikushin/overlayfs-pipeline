@@ -171,11 +171,23 @@ std::string build_dirs_joined(const FolderRecord &record) {
     return out;
 }
 
+// Go's logger.Info writes stderr and the audit log: the command's record_log
+// is that single writer, a test's audit sink the only listener it has.
+void record_info(LifecycleWorld *world, AuditRecordSink *sink, std::string_view message, std::vector<Attr> attrs) {
+    if (world != nullptr && world->record_log) {
+        world->record_log(Level::Info, message, attrs);
+        return;
+    }
+    if (sink != nullptr) {
+        sink->record(Level::Info, message, std::move(attrs));
+    }
+}
+
 // Go writes shadow only on the not-clean line (folder_shadow.go:640); the lease
 // line (:563) and the waitKeep lines (:604) never carry it.
-void write_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours, const std::string &reason,
-                bool with_project, bool with_shadow = false) {
-    if (sink == nullptr) {
+void write_kept(LifecycleWorld *world, AuditRecordSink *sink, const FolderRecord &record, double idle, double hours,
+                const std::string &reason, bool with_project, bool with_shadow = false) {
+    if ((sink == nullptr) && (world == nullptr || !world->record_log)) {
         return;
     }
     std::vector<Attr> attrs;
@@ -192,11 +204,12 @@ void write_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, 
             attrs.push_back(Attr::str("shadow", *shadow));
         }
     }
-    sink->record(Level::Info, "folder reaper: idle folder kept", std::move(attrs));
+    record_info(world, sink, "folder reaper: idle folder kept", std::move(attrs));
 }
 
-void write_reaped(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours) {
-    if (sink == nullptr) {
+void write_reaped(LifecycleWorld *world, AuditRecordSink *sink, const FolderRecord &record, double idle,
+                  double hours) {
+    if ((sink == nullptr) && (world == nullptr || !world->record_log)) {
         return;
     }
     std::vector<Attr> attrs;
@@ -210,14 +223,14 @@ void write_reaped(AuditRecordSink *sink, const FolderRecord &record, double idle
     }
     attrs.push_back(Attr::str("shadow_repo", shadow_repo(record)));
     attrs.push_back(Attr::str("proof", "clean; no ignored work outside " + build_dirs_joined(record)));
-    sink->record(Level::Info, "folder reaped", std::move(attrs));
+    record_info(world, sink, "folder reaped", std::move(attrs));
 }
 
 } // namespace
 
-void audit_reap_kept(AuditRecordSink *sink, const FolderRecord &record, double idle, double hours,
+void audit_reap_kept(LifecycleWorld &world, const FolderRecord &record, double idle, double hours,
                      const std::string &reason, bool with_project) {
-    write_kept(sink, record, idle, hours, reason, with_project);
+    write_kept(&world, world.audit, record, idle, hours, reason, with_project);
 }
 
 double idle_reap_hours(std::optional<double> configured) {
@@ -278,7 +291,7 @@ namespace {
 std::expected<ReapResult, IoError> folder_reap_impl(LifecycleWorld &world, FolderRecord record, double idle,
                                                    double hours, AuditRecordSink *sink) {
     auto kept = [&](std::string reason, bool with_shadow = false) -> ReapResult {
-        write_kept(sink, record, idle, hours, reason, true, with_shadow);
+        write_kept(&world, sink, record, idle, hours, reason, true, with_shadow);
         return ReapResult{"kept: " + reason};
     };
     if (record.git && record.git->waiting && folder_stamp(record) <= record.git->waiting->stamp) {
@@ -323,7 +336,7 @@ std::expected<ReapResult, IoError> folder_reap_impl(LifecycleWorld &world, Folde
     if (auto removed = finish_remove(world, record); !removed) {
         return std::unexpected(removed.error());
     }
-    write_reaped(sink, record, idle, hours);
+    write_reaped(&world, sink, record, idle, hours);
     return ReapResult{"removed"};
 }
 

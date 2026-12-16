@@ -252,27 +252,43 @@ TEST(WorkspaceRecord, MalformedRecordIsRefusedWithGoText) {
     write_text(*path, std::string("{not-json"));
     auto bad = ws::load_workspace_record("bad");
     ASSERT_FALSE(bad) << "a record that does not parse was read";
-    // Measured from internal/engine (Go probe, 2026-12-14): the engine names
-    // the container and the record's path. The trailing note is json_go's own
-    // (encoding/json would indent its SyntaxError instead); the sentence
-    // before it is Go's.
+    // Measured from the Go 1.27.1 binary (`workspace logs c1`): the engine names
+    // the container and the record's path, and the decoder reports
+    // encoding/json's own syntax sentence.
     const std::string text = bad.error().to_string();
     EXPECT_EQ(bad.error().errno_value, 0) << "a refusal sentence is not a syscall failure";
-    const std::string prefix = "workspace: container bad: parse its record " + *path + ": ";
-    EXPECT_EQ(text.substr(0, prefix.size()), prefix) << text;
-    EXPECT_EQ(text.substr(prefix.size(), std::string("syntax error").size()), "syntax error") << text;
+    EXPECT_EQ(text, "workspace: container bad: parse its record " + *path +
+                        ": invalid character 'n' looking for beginning of object key string");
+
+    for (const std::string &document : {std::string(""), std::string("{\"name\": \"c1\"")}) {
+        write_text(*path, document);
+        auto refused = ws::load_workspace_record("bad");
+        ASSERT_FALSE(refused) << document << " was read";
+        EXPECT_EQ(refused.error().to_string(),
+                  "workspace: container bad: parse its record " + *path + ": unexpected end of JSON input")
+            << document;
+    }
 
     // A field of the wrong JSON type is refused with Go's sentence. Each
-    // expected text was measured from Go 1.27's encoding/json on the same
-    // document (probe of 2026-12-14), UnmarshalTypeError's Field being the key
-    // path below the struct and Error() skipping the struct half for an
-    // element that is not a struct.
+    // expected text was measured from Go 1.27.1's encoding/json on the same
+    // document (`workspace logs c1`): UnmarshalTypeError's Field is the key
+    // path below workspaceRecord, the phrase "Go struct field " is dropped when
+    // the last path segment is a slice index, and an int field's number carries
+    // its text.
     const std::vector<std::pair<std::string, std::string>> wrong = {
         {"{\"uid\":\"x\"}", "json: cannot unmarshal string into Go struct field workspaceRecord.uid of type int"},
+        {"{\"uid\":1.5}",
+         "json: cannot unmarshal number 1.5 into Go struct field workspaceRecord.uid of type int"},
+        {"{\"uid\":1e2}",
+         "json: cannot unmarshal number 1e2 into Go struct field workspaceRecord.uid of type int"},
+        {"{\"uid\":-99999999999999999999}",
+         "json: cannot unmarshal number -99999999999999999999 into Go struct field workspaceRecord.uid of type int"},
+        {"{\"name\":true}",
+         "json: cannot unmarshal bool into Go struct field workspaceRecord.name of type string"},
         {"{\"attachments\":\"x\"}",
          "json: cannot unmarshal string into Go struct field workspaceRecord.attachments of type "
          "[]engine.workspaceAttachment"},
-        {"{\"caches\":[1]}", "json: cannot unmarshal number into caches.0 of type engine.workspaceCache"},
+        {"{\"caches\":[1]}", "json: cannot unmarshal number into workspaceRecord.caches.0 of type engine.workspaceCache"},
         {"{\"attachments\":[{\"git\":7}]}",
          "json: cannot unmarshal number into Go struct field workspaceRecord.attachments.0.git of type string"},
     };

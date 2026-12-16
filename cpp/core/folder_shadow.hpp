@@ -152,7 +152,10 @@ struct ShadowCommit {
     std::string body;
 };
 
-std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder);
+/// readShadowRecord's message when LOST_REASON is true ("no shadow repository
+/// <repo> (stat <repo>: ...): the folder was never shadowed"); readRestoreShadow's
+/// short sentence otherwise.
+std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder, bool lost_reason = false);
 
 /// readRestoreShadow (folder_restore_go.go:85-125): the shadow ref's commit
 /// and the record of the folder's state restore reads, or the refusal naming
