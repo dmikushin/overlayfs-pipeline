@@ -11,13 +11,27 @@
 // (QuotaLimit < Size, Free = the remaining quota), and the fake steps change
 // only the free value, exactly as the Go probe's fake measure does.
 
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,6 +40,9 @@
 
 #include "core/json_go.hpp"
 #include "core/space_ledger.hpp"
+#include "core/space_loop.hpp"
+#include "core/space_sample.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #ifndef WS_CPP_GOLDENS
@@ -401,6 +418,291 @@ ws::json::Value run_episode(const ws::json::Value &row) {
     });
 }
 
+ws::json::Value episode_result_value(const ws::SpaceLedgerSnapshot &snap, const std::vector<std::string> &order,
+                                     const std::vector<ws::json::Value> &logs) {
+    const std::uint64_t sample_free =
+        snap.state.sample.filesystems.empty() ? 0 : snap.state.sample.filesystems.front().free;
+    return ws::json::Value::object({
+        {"steps_run", ws::json::Value::strings(order)},
+        {"logs", ws::json::Value::array(logs)},
+        {"episodes", ws::json::Value::number(std::to_string(snap.episodes))},
+        {"episode_starts", ws::json::Value::number(std::to_string(snap.episode_starts))},
+        {"exhausted_seq", ws::json::Value::number(std::to_string(snap.exhausted_seq))},
+        {"running", ws::json::Value::boolean(snap.running)},
+        {"healthy", ws::json::Value::boolean(snap.state.healthy(snap.state.sample))},
+        {"sample_free", ws::json::Value::number(std::to_string(sample_free))},
+        {"sample_mem_headroom", ws::json::Value::number(std::to_string(snap.state.sample.mem_headroom))},
+        {"sample_psi_mem", ws::json::Value::string(float_g_text(snap.state.sample.psi_mem))},
+    });
+}
+
+ws::json::Value run_trigger(const ws::json::Value &row, const ws::json::Value &want, bool *fast) {
+    const FixtureSpec spec = parse_fixture(*row.field("fixture"));
+    auto state = std::make_shared<MutableState>();
+    FsView base_fs;
+    if (!spec.sample.filesystems.empty()) {
+        state->free = spec.sample.filesystems[0].free;
+        base_fs = spec.sample.filesystems[0];
+    }
+    ws::Sampler sampler = ws::Sampler::on_this_host();
+    sampler.paths.proc_meminfo = "/sp2-nonexistent/meminfo";
+    sampler.paths.proc_pressure_dir = "/sp2-nonexistent/pressure";
+    sampler.paths.proc_self_cgroup = "/sp2-nonexistent/cgroup";
+    sampler.paths.proc_self_fd = "/sp2-nonexistent/fd";
+    sampler.paths.proc_self_mountinfo = "/sp2-nonexistent/mountinfo";
+    sampler.paths.fuse_conf = "/sp2-nonexistent/fuse.conf";
+    sampler.clock = [] { return int64_t{1737000000}; };
+    const uint64_t dev = base_fs.dev == 0 ? uint64_t{1} : base_fs.dev;
+    sampler.stat_device = [dev](std::string_view) -> std::optional<uint64_t> { return dev; };
+    std::atomic<int> statfs_calls{0};
+    sampler.statfs = [state, base_fs, &statfs_calls](std::string_view) {
+        statfs_calls.fetch_add(1);
+        std::scoped_lock lock(state->mu);
+        ws::FsView view = base_fs;
+        view.free = state->free;
+        return view;
+    };
+    struct LogCapture {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<ws::json::Value> records;
+        bool finished = false;
+    };
+    auto capture = std::make_shared<LogCapture>();
+    ws::SpaceLoopInputs inputs;
+    inputs.engine_paths = base_fs.paths.empty() ? std::vector<std::string>{"/fake/store"} : base_fs.paths;
+    inputs.root = inputs.engine_paths.front();
+    inputs.quota.user_quota = "off";
+    inputs.folder_state_dir = "/sp2-nonexistent/folders";
+    inputs.default_reserve = spec.default_reserve;
+    for (const StepSpec &step : spec.steps) {
+        inputs.steps.push_back(ws::ReclaimStep{
+            step.name, [state, step](const ws::CancelContext *) -> std::string {
+                std::scoped_lock lock(state->mu);
+                state->free = static_cast<uint64_t>(static_cast<int64_t>(state->free) + step.free_delta);
+                state->order.push_back(step.name);
+                return step.error;
+            }});
+    }
+    inputs.log = [capture](std::string_view level, std::string_view message,
+                           const std::vector<std::pair<std::string, std::string>> &attrs) {
+        std::vector<ws::json::Value> attr_values;
+        for (const auto &[key, value] : attrs) {
+            attr_values.push_back(ws::json::Value::object({
+                {"key", ws::json::Value::string(key)},
+                {"value", ws::json::Value::string(value)},
+            }));
+        }
+        ws::json::Value record = ws::json::Value::object({
+            {"level", ws::json::Value::string(std::string(level))},
+            {"message", ws::json::Value::string(std::string(message))},
+            {"attrs", ws::json::Value::array(std::move(attr_values))},
+        });
+        {
+            std::scoped_lock lock(capture->mu);
+            capture->records.push_back(std::move(record));
+            if (message == "reclaim finished") {
+                capture->finished = true;
+            }
+        }
+        capture->cv.notify_all();
+    };
+    ws::SpaceLoopState loop_state = ws::space_loop_start(inputs, sampler);
+    ws::SpaceLoopRunner runner(std::move(loop_state), inputs, sampler, "");
+    runner.start();
+    const auto began = std::chrono::steady_clock::now();
+    runner.kick();
+    const auto deadline = began + std::chrono::seconds(3);
+    if (json_field_i64(want, "episodes") > 0) {
+        std::unique_lock lock(capture->mu);
+        const bool ok = capture->cv.wait_until(lock, deadline, [&] { return capture->finished; });
+        EXPECT_TRUE(ok) << "kick did not run the reclaim episode within 3 s";
+    } else {
+        while (statfs_calls.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (;;) {
+            const ws::SpaceLedgerSnapshot snap = runner.snapshot();
+            if (!snap.state.sample.filesystems.empty() || std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    *fast = std::chrono::steady_clock::now() - began < std::chrono::seconds(2);
+    runner.stop();
+    const ws::SpaceLedgerSnapshot snap = runner.snapshot();
+    std::vector<std::string> order;
+    {
+        std::scoped_lock lock(state->mu);
+        order = state->order;
+    }
+    std::vector<ws::json::Value> logs;
+    {
+        std::scoped_lock lock(capture->mu);
+        logs = capture->records;
+    }
+    return episode_result_value(snap, order, logs);
+}
+
+bool write_file_text(const std::string &path, const std::string &text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << text;
+    return static_cast<bool>(out);
+}
+
+bool write_proc_text(const char *path, const std::string &text) {
+    const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const bool wrote = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+    ::close(fd);
+    return wrote;
+}
+
+bool enter_tmpfs_store(const std::string &store, std::string *why) {
+    const uid_t host_uid = ::getuid();
+    const gid_t host_gid = ::getgid();
+    if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 ||
+        !write_proc_text("/proc/self/setgroups", "deny\n") ||
+        !write_proc_text("/proc/self/uid_map",
+                         std::to_string(host_uid) + " " + std::to_string(host_uid) + " 1\n") ||
+        !write_proc_text("/proc/self/gid_map",
+                         std::to_string(host_gid) + " " + std::to_string(host_gid) + " 1\n") ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", store.c_str(), "tmpfs", 0, "size=8m,mode=0700") != 0 ||
+        ::setresgid(host_gid, host_gid, host_gid) != 0 ||
+        ::setresuid(host_uid, host_uid, host_uid) != 0) {
+        *why = std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+std::string daemon_fixture_config(const std::string &d) {
+    auto str = [](std::string value) { return ws::json::Value::string(std::move(value)); };
+    return ws::json::Value::object({
+        {"root", str(d + "/store")},
+        {"socket", str(d + "/s/plugin.sock")},
+        {"control", str(d + "/s/control.sock")},
+        {"state", str(d + "/state")},
+        {"view", str(d + "/view")},
+        {"projects", str(d + "/projects")},
+        {"project_paths", ws::json::Value::strings({d})},
+        {"log_file", str(d + "/logs/audit.jsonl")},
+        {"log_max_bytes", ws::json::Value::integer(1 << 20)},
+        {"log_keep", ws::json::Value::integer(1)},
+        {"checkpoint_depth", ws::json::Value::integer(2)},
+        {"maintenance_every", ws::json::Value::integer(1)},
+        {"maintenance_min_interval_seconds", ws::json::Value::integer(3600)},
+        {"maintenance_interval_seconds", ws::json::Value::integer(3600)},
+        {"lock_timeout_seconds", ws::json::Value::integer(5)},
+        {"publication_wait_seconds", ws::json::Value::integer(5)},
+        {"sweep_timeout_seconds", ws::json::Value::integer(5)},
+        {"reap_interval_seconds", ws::json::Value::integer(3600)},
+        {"request_timeout_seconds", ws::json::Value::integer(5)},
+        {"cleanup_timeout_seconds", ws::json::Value::integer(1)},
+        {"max_clients", ws::json::Value::integer(8)},
+        {"user_quota", str("off")},
+        {"min_free_bytes", ws::json::Value::integer(0)},
+        {"max_backend_bytes", ws::json::Value::integer(0)},
+        {"readonly_plugin_timeout_seconds", ws::json::Value::integer(2)},
+    }).dump() + "\n";
+}
+
+std::string normalize_root_path(std::string text, const std::string &root) {
+    for (std::size_t at = 0; (at = text.find(root, at)) != std::string::npos;) {
+        text.replace(at, root.size(), "<root>");
+        at += std::string_view("<root>").size() - 1;
+    }
+    return text;
+}
+
+bool run_daemon_refusal(const std::string &root, const std::vector<std::string> &request_argv,
+                        ws::json::Value *out, std::string *why) {
+    std::error_code ec;
+    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "s", "logs"}) {
+        std::filesystem::create_directories(root + "/" + sub, ec);
+    }
+    const std::string config = root + "/config.json";
+    if (!write_file_text(config, daemon_fixture_config(root))) {
+        *why = "write config";
+        return false;
+    }
+    const std::string project_file = "version: 1\nproject: alpha\npath: " + root + "/src/alpha\n";
+    const std::string record = ws::json::Value::object({
+        {"file", ws::json::Value::string(project_file)},
+        {"epoch", ws::json::Value::integer(1)},
+        {"down", ws::json::Value::boolean(true)},
+    }).dump() + "\n";
+    if (!write_file_text(root + "/projects/alpha.json", record)) {
+        *why = "write project";
+        return false;
+    }
+    int result_pipe[2]{};
+    if (::pipe2(result_pipe, O_CLOEXEC) != 0) {
+        *why = std::string("pipe2: ") + std::strerror(errno);
+        return false;
+    }
+    const pid_t parent = ::getpid();
+    const pid_t child = ::fork();
+    if (child < 0) {
+        ::close(result_pipe[0]);
+        ::close(result_pipe[1]);
+        *why = std::string("fork: ") + std::strerror(errno);
+        return false;
+    }
+    if (child == 0) {
+        ::close(result_pipe[0]);
+        std::string failure;
+        if (!ws::test::set_parent_death_signal(SIGKILL) || ::getppid() != parent) {
+            failure = "parent gone";
+        } else if (!enter_tmpfs_store(root + "/store", &failure)) {
+            failure = "namespace setup: " + failure;
+        } else {
+            ws::Server server(root);
+            if (!server.start(config)) {
+                failure = "server start: " + server.log();
+            } else {
+                const ws::Reply reply = server.request(request_argv);
+                if (!reply.fail.empty()) {
+                    failure = "request: " + reply.fail;
+                } else {
+                    failure = ws::json::Value::object({
+                        {"exit", ws::json::Value::integer(reply.exit)},
+                        {"error", ws::json::Value::string(normalize_root_path(reply.error_text, root))},
+                    }).dump();
+                }
+                server.stop();
+            }
+        }
+        (void)::write(result_pipe[1], failure.data(), failure.size());
+        ::_exit(failure.starts_with('{') ? 0 : 1);
+    }
+    ::close(result_pipe[1]);
+    std::string result;
+    char buffer[4096];
+    for (ssize_t got = 0; (got = ::read(result_pipe[0], buffer, sizeof buffer)) > 0;) {
+        result.append(buffer, static_cast<std::size_t>(got));
+    }
+    ::close(result_pipe[0]);
+    int status = 0;
+    ::waitpid(child, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        *why = result.empty() ? "child failed" : result;
+        return false;
+    }
+    const auto parsed = ws::json::parse(result);
+    if (!parsed || !parsed->is_object()) {
+        *why = "bad result: " + result;
+        return false;
+    }
+    *out = *parsed;
+    return true;
+}
+
 } // namespace
 
 TEST(SpaceAdmission, GoRecordedKindAndAdmitRows) {
@@ -529,5 +831,61 @@ TEST(SpaceReclaim, GoRecordedEpisodeAndGarbageRows) {
         }
     }
     std::cout << "space-reclaim rows=" << rows_equal << "/" << rows_total << std::endl;
+    EXPECT_EQ(rows_equal, rows_total);
+}
+
+TEST(SpaceTrigger, GoRecordedKickAndDaemonRows) {
+    const ws::json::Value golden =
+        [&] {
+            const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_CPP_GOLDENS) +
+                                                                    "/space_admission_go.json"));
+            EXPECT_TRUE(parsed.has_value()) << (parsed ? "" : parsed.error());
+            return parsed ? *parsed : ws::json::Value::object({});
+        }();
+    ASSERT_TRUE(golden.is_object());
+    int rows_equal = 0;
+    int rows_total = 0;
+    const ws::json::Value *triggers = golden.field("triggers");
+    ASSERT_NE(triggers, nullptr);
+    ASSERT_TRUE(triggers->is_array());
+    for (const ws::json::Value &row : triggers->array()) {
+        SCOPED_TRACE(json_str(row, "name"));
+        const ws::json::Value *want = row.field("result");
+        ASSERT_NE(want, nullptr);
+        bool fast = false;
+        const ws::json::Value got = run_trigger(row, *want, &fast);
+        ++rows_total;
+        if (fast && got.dump() == want->dump()) {
+            ++rows_equal;
+        } else {
+            ADD_FAILURE() << "trigger row differs (fast=" << fast << ")\n got: " << got.dump()
+                          << "\nwant: " << want->dump();
+        }
+    }
+
+    const auto daemon_golden = ws::json::parse(
+        ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/space_admission_daemon_go.json"));
+    ASSERT_TRUE(daemon_golden.has_value()) << (daemon_golden ? "" : daemon_golden.error());
+    ASSERT_TRUE(daemon_golden->is_object());
+    std::vector<std::string> request_argv;
+    for (const ws::json::Value &word : daemon_golden->field("request")->array()) {
+        request_argv.push_back(word.str());
+    }
+    const int want_exit = static_cast<int>(json_field_i64(*daemon_golden, "exit"));
+    const std::string want_error = json_str(*daemon_golden, "error");
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    ws::json::Value got;
+    std::string why;
+    bool ok = run_daemon_refusal(dir.path(), request_argv, &got, &why);
+    ++rows_total;
+    if (ok && static_cast<int>(json_field_i64(got, "exit")) == want_exit &&
+        json_str(got, "error") == want_error) {
+        ++rows_equal;
+    } else {
+        ADD_FAILURE() << "daemon refusal differs: " << why << "\n got: " << got.dump()
+                      << "\nwant: exit=" << want_exit << " error=" << want_error;
+    }
+    std::cout << "space-trigger rows=" << rows_equal << "/" << rows_total << std::endl;
     EXPECT_EQ(rows_equal, rows_total);
 }

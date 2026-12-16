@@ -1,0 +1,13 @@
+{
+  "request": [
+    "folder",
+    "-op",
+    "create",
+    "-project",
+    "alpha",
+    "-id",
+    "f1"
+  ],
+  "exit": 75,
+  "error": "admission refused (space): folder of project alpha reserves 536870912 bytes (folder cap); filesystem of <root>/store: free 8380416 of 8388608 bytes, booked 536870912 over 1 jobs (a folder's cap each), E=419430, LOW=838860: free - booked - E = -528909926 <= LOW; largest consumers: <root>/store/.store-id 4096 bytes, <root>/store/metadata.db 4096 bytes, <root>/store/boot.lock 0 bytes, <root>/store/metadata.lock 0 bytes, <root>/store/snapshots 0 bytes"
+}

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
 
 type sp2FS struct {
@@ -195,6 +196,7 @@ type sp2Golden struct {
 	Scenarios []sp2Scenario   `json:"scenarios"`
 	Episodes  []sp2EpisodeRow `json:"episodes"`
 	Garbage   []sp2GarbageRow `json:"garbage"`
+	Triggers  []sp2EpisodeRow `json:"triggers"`
 }
 
 type sp2State struct {
@@ -343,23 +345,7 @@ func sp2Run(t *testing.T, scenario sp2Scenario) sp2Scenario {
 	return scenario
 }
 
-func sp2RunEpisode(row sp2EpisodeRow) sp2EpisodeRow {
-	capture := &sp2CaptureHandler{}
-	saved := logger
-	logger = slog.New(capture)
-	defer func() { logger = saved }()
-	state := &sp2State{}
-	if len(row.Fixture.Sample.FS) != 0 {
-		state.free = row.Fixture.Sample.FS[0].Free
-	}
-	l := sp2BuildLedger(row.Fixture, state)
-	ctx := context.Background()
-	if row.Cancel {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		cancel()
-	}
-	l.episode(ctx)
+func sp2EpisodeResultOf(l *spaceLedger, state *sp2State, capture *sp2CaptureHandler) sp2EpisodeResult {
 	l.mu.Lock()
 	sample := l.sample
 	result := sp2EpisodeResult{
@@ -381,7 +367,87 @@ func sp2RunEpisode(row sp2EpisodeRow) sp2EpisodeRow {
 	if result.Logs == nil {
 		result.Logs = []sp2LogRecord{}
 	}
-	row.Result = result
+	return result
+}
+
+func sp2RunEpisode(row sp2EpisodeRow) sp2EpisodeRow {
+	capture := &sp2CaptureHandler{}
+	saved := logger
+	logger = slog.New(capture)
+	defer func() { logger = saved }()
+	state := &sp2State{}
+	if len(row.Fixture.Sample.FS) != 0 {
+		state.free = row.Fixture.Sample.FS[0].Free
+	}
+	l := sp2BuildLedger(row.Fixture, state)
+	ctx := context.Background()
+	if row.Cancel {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		cancel()
+	}
+	l.episode(ctx)
+	row.Result = sp2EpisodeResultOf(l, state, capture)
+	return row
+}
+
+func sp2RunTrigger(t *testing.T, row sp2EpisodeRow, expectEpisode bool) sp2EpisodeRow {
+	t.Helper()
+	capture := &sp2CaptureHandler{}
+	saved := logger
+	logger = slog.New(capture)
+	defer func() { logger = saved }()
+	state := &sp2State{}
+	if len(row.Fixture.Sample.FS) != 0 {
+		state.free = row.Fixture.Sample.FS[0].Free
+	}
+	l := sp2BuildLedger(row.Fixture, state)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.loop(ctx)
+	}()
+	l.kick()
+	deadline := time.Now().Add(3 * time.Second)
+	if expectEpisode {
+		for {
+			finished := false
+			for _, record := range capture.snapshot() {
+				if record.Message == "reclaim finished" {
+					finished = true
+				}
+			}
+			if finished {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				<-done
+				t.Fatalf("%s: kick did not run the episode within 3 s", row.Name)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	} else {
+		for {
+			l.mu.Lock()
+			sample := l.sample
+			l.mu.Unlock()
+			if len(sample.FS) != 0 && sample.FS[0].Free == row.Fixture.Sample.FS[0].Free {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				<-done
+				t.Fatalf("%s: kick did not run a sample within 3 s", row.Name)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	row.Result = sp2EpisodeResultOf(l, state, capture)
+	cancel()
+	<-done
 	return row
 }
 
@@ -622,6 +688,31 @@ func TestSpaceAdmissionProbe(t *testing.T) {
 			row.Error = errString(steps[0].run(context.Background()))
 		}
 		golden.Garbage = append(golden.Garbage, row)
+	}
+	triggerFixture := func(free uint64, steps ...sp2Step) sp2Fixture {
+		return sp2Fixture{
+			Sample: sp2Sample{
+				FS: []sp2FS{{
+					Dev: 1, Paths: []string{"/fake/store"}, Size: 1000 * mib, Free: free,
+					Inodes: 100000, FreeInodes: 90000,
+				}},
+			},
+			DefaultReserve: 64 * mib,
+			Steps:          steps,
+		}
+	}
+	golden.Triggers = []sp2EpisodeRow{
+		sp2RunTrigger(t, sp2EpisodeRow{
+			Name: "kick-runs-short-episode",
+			Fixture: triggerFixture(40*mib,
+				sp2Step{Name: "garbage", FreeDelta: int64(400 * mib)},
+				sp2Step{Name: "folders", FreeDelta: int64(500 * mib)}),
+		}, true),
+		sp2RunTrigger(t, sp2EpisodeRow{
+			Name: "kick-healthy-runs-no-episode",
+			Fixture: triggerFixture(300*mib,
+				sp2Step{Name: "garbage", FreeDelta: int64(400 * mib)}),
+		}, false),
 	}
 	data, err := json.MarshalIndent(golden, "", " ")
 	if err != nil {

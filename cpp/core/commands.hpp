@@ -67,6 +67,8 @@ struct EngineConfig {
     /// (readIdle, modules.go:285-329; validate requires at least 1).
     int64_t request_timeout_seconds = 0;
     uint64_t min_free_bytes = 0;
+    uint64_t default_reservation_bytes = 0;
+    uint64_t default_worktree_reservation_bytes = 0;
     uint64_t max_backend_bytes = 0;
     uint64_t quota_bytes = 0;
     /// log_max_bytes truncates the audit log and one request transcript (Go's

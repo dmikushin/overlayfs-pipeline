@@ -6774,6 +6774,8 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.previous_log_file = source.previous_log_file;
     cfg.user_quota = source.user_quota;
     cfg.min_free_bytes = source.min_free_bytes;
+    cfg.default_reservation_bytes = source.default_reservation_bytes;
+    cfg.default_worktree_reservation_bytes = source.default_worktree_reservation_bytes;
     cfg.max_backend_bytes = source.max_backend_bytes;
     cfg.quota_bytes = source.quota_bytes;
     cfg.log_max_bytes = static_cast<uint64_t>(source.log_max_bytes);
@@ -6892,6 +6894,46 @@ bool has_fields_word(const std::string &text, std::string_view want) {
     return false;
 }
 
+/// parseSize (project.go:386): a positive decimal with optional K, M, G, T;
+/// 0 on the error Go discards in folderCaps.
+uint64_t parse_size_or_zero(std::string text) {
+    uint64_t multiplier = 1;
+    if (!text.empty()) {
+        const char unit = text.back();
+        uint64_t factor = 0;
+        if (unit == 'K') {
+            factor = uint64_t{1} << 10;
+        } else if (unit == 'M') {
+            factor = uint64_t{1} << 20;
+        } else if (unit == 'G') {
+            factor = uint64_t{1} << 30;
+        } else if (unit == 'T') {
+            factor = uint64_t{1} << 40;
+        }
+        if (factor != 0) {
+            multiplier = factor;
+            text.pop_back();
+        }
+    }
+    if (text.empty()) {
+        return 0;
+    }
+    uint64_t value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        const unsigned digit = static_cast<unsigned>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            return 0;
+        }
+        value = value * 10 + digit;
+    }
+    if (value == 0) {
+        return 0;
+    }
+    return value * multiplier;
+}
 
 } // namespace
 
@@ -6905,6 +6947,23 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgr
     inputs.folder_state_dir = join_path(cfg.state, "folders");
     inputs.service_cgroup = cgroups.service;
     inputs.delegation_error = cgroups.error;
+    inputs.default_reserve = cfg.default_reservation_bytes == 0 ? (uint64_t{1} << 30)
+                                                                : cfg.default_reservation_bytes;
+    const uint64_t worktree_floor = cfg.default_worktree_reservation_bytes == 0
+                                        ? (uint64_t{256} << 20)
+                                        : cfg.default_worktree_reservation_bytes;
+    const ProjectConfig project_cfg = project_config_of(cfg);
+    inputs.folder_cap = [project_cfg, worktree_floor](const std::string &project) -> uint64_t {
+        auto loaded = ws::load_project(project_cfg, project);
+        if (!loaded) {
+            return 0;
+        }
+        uint64_t max_upper = 2 * worktree_floor; // reservationFactor Q = 2
+        if (!loaded->file.folder.max_upper_bytes.empty()) {
+            max_upper = parse_size_or_zero(loaded->file.folder.max_upper_bytes);
+        }
+        return max_upper;
+    };
     SpaceReclaimConfig reclaim;
     reclaim.socket = cfg.socket;
     reclaim.root = cfg.root;
@@ -6915,6 +6974,9 @@ SpaceLoopInputs space_loop_inputs(const EngineConfig &cfg, const JobCgroups &cgr
     reclaim.sweep_timeout_seconds = cfg.sweep_timeout_seconds;
     reclaim.lock_timeout_seconds = cfg.lock_timeout_seconds;
     inputs.steps = space_steps(reclaim);
+    inputs.consumers = [](const FsView &view, bool by_inodes) -> std::string {
+        return largest_consumers(view, by_inodes);
+    };
     inputs.log = [](std::string_view level, std::string_view message,
                     const std::vector<std::pair<std::string, std::string>> &attrs) {
         const char *text = level == "WARN" ? "WARN" : level == "ERROR" ? "ERROR" : "INFO";

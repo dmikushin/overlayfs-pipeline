@@ -198,6 +198,11 @@ inline constexpr std::string_view kReservationCeilingReason = "25% of MemTotal";
 /// reservationCeiling (spaceloop.go:289): 25 % of MemTotal, with the reason.
 std::pair<uint64_t, std::string> reservation_ceiling(uint64_t mem_total);
 
+/// largestConsumers (spaceloop.go:959): the five largest entries below the
+/// filesystem's mount root, by bytes or inodes, joined as Go prints them and
+/// cached per device and mode for P (30 s).
+std::string largest_consumers(const FsView &view, bool by_inodes);
+
 /// The view publish writes (spaceLedger.view, spaceloop.go:585) as the JSON
 /// value. DELEGATION is l.delegation, RUNNING l.running, EPISODES
 /// l.episodes; AT is l.sample.At's formatting. The object's keys are inserted
@@ -324,6 +329,10 @@ struct SpaceLedgerSnapshot {
 class SpaceLedger {
   public:
     explicit SpaceLedger(SpaceLedgerHooks hooks);
+    /// The ledger of a SpaceLoopRunner: STATE and MUTEX belong to the runner,
+    /// so its own state access and the ledger's methods share one lock. Both
+    /// must outlive the ledger.
+    SpaceLedger(SpaceLedgerHooks hooks, SpaceLedgerState *external_state, std::mutex *external_mutex);
 
     SpaceLedger(const SpaceLedger &) = delete;
     SpaceLedger &operator=(const SpaceLedger &) = delete;
@@ -348,6 +357,13 @@ class SpaceLedger {
     /// may be null).
     bool wait_kick(const std::atomic<bool> *stop);
 
+    enum class WaitEvent { Kick, Timeout, Stop };
+    /// wait_event_until is the loop's select on the 5 s ticker and the
+    /// cap-1 trigger (spaceloop.go:706-712): waits until DEADLINE, a kick, or
+    /// STOP; returns Kick when a pending kick was consumed, Timeout at the
+    /// deadline without advancing time, Stop when STOP is set.
+    WaitEvent wait_event_until(std::chrono::steady_clock::time_point deadline, const std::atomic<bool> *stop);
+
     /// episode (spaceloop.go:640): runs the reclaim steps in order until HIGH
     /// holds. No-op while another episode runs.
     void episode(const CancelContext *ctx);
@@ -355,19 +371,32 @@ class SpaceLedger {
     /// publish (spaceloop.go:617): write the view to hooks.state_path.
     void publish();
 
+    /// notify_waiters_locked is Go's l.cond.Broadcast() from syncFolders: the
+    /// caller holds the shared mutex (SpaceLoopRunner's).
+    void notify_waiters_locked() { cond_.notify_all(); }
+
     SpaceLedgerSnapshot snapshot() const;
+    /// snapshot_locked requires the caller to hold the shared mutex (the
+    /// external one of SpaceLoopRunner).
+    SpaceLedgerSnapshot snapshot_locked() const;
 
   private:
+    SpaceLedgerState &state() { return state_ != nullptr ? *state_ : owned_state_; }
+    const SpaceLedgerState &state() const { return state_ != nullptr ? *state_ : owned_state_; }
+    std::mutex &lock_mutex() const { return mu_ != nullptr ? *mu_ : owned_mu_; }
+
     void dequeue_locked(uint64_t id);
     bool rate_ok_locked(std::chrono::steady_clock::time_point now) const;
     bool short_locked(const SpaceSample &sample) const;
 
     SpaceLedgerHooks hooks_;
-    mutable std::mutex mu_;
+    mutable std::mutex owned_mu_;
+    std::mutex *mu_ = nullptr;
+    SpaceLedgerState owned_state_;
+    SpaceLedgerState *state_ = nullptr;
     std::condition_variable cond_;
     std::condition_variable kick_cv_;
     bool kicked_ = false;
-    SpaceLedgerState state_;
     uint64_t next_id_ = 0;
     uint64_t episode_starts_ = 0;
     uint64_t episodes_ = 0;

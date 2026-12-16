@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -63,6 +64,14 @@ struct SpaceLoopInputs {
     std::string delegation_error;
     /// <state>/folders: startSpaceLoop books every record there that loads.
     std::string folder_state_dir;
+    /// cfg.defaultReservation(): 0 means Go's 1 GiB floor.
+    uint64_t default_reserve = 0;
+    /// l.folderCap: a folder's booking, its project's upper cap (folderCaps).
+    std::function<uint64_t(const std::string &project)> folder_cap;
+    /// l.warm: a project's warm tree size, 0 when unknown.
+    std::function<uint64_t(std::string_view kind, const std::string &project)> warm;
+    /// l.consumers: largest consumers of a filesystem, for refusals.
+    std::function<std::string(const FsView &view, bool by_inodes)> consumers;
     /// l.steps (startSpaceLoop spaceloop.go:1057): space_steps(cfg), the
     /// reclaim steps the loop runs in order when a sample is short.
     std::vector<ReclaimStep> steps;
@@ -137,9 +146,19 @@ class SpaceLoopRunner {
     void sync_folders();
     std::size_t live_jobs() const;
 
+    /// The request path's ledger operations (daemon.go runRequest):
+    /// admissionKind's admit (spaceloop.go:436), the create's lifetime end
+    /// folderCreated (spaceloop.go:500) and the admission kick (spaceloop.go:
+    /// 413) that wakes the loop at once.
+    std::expected<SpaceJob, std::string> admit(const CancelContext *ctx, const std::string &kind,
+                                               const std::string &project, const std::string &key);
+    void folder_created(const SpaceJob &job, bool ok);
+    void kick();
+    SpaceLedgerSnapshot snapshot() const;
+
   private:
     void run();
-    void run_episode(const CancelContext *ctx);
+    void sync_counters_locked();
 
     SpaceLoopState state_;
     SpaceLoopInputs inputs_;
@@ -150,6 +169,7 @@ class SpaceLoopRunner {
     bool stopping_ = false;
     bool started_ = false;
     std::atomic<bool> stop_requested_{false};
+    std::unique_ptr<SpaceLedger> runtime_;
     std::thread thread_;
 };
 

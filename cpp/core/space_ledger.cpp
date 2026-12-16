@@ -5,6 +5,9 @@
 
 #include "core/space_ledger.hpp"
 
+#include <dirent.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -13,10 +16,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <mutex>
+#include <set>
+#include <utility>
+#include <vector>
 
 #include "core/audit.hpp"
 #include "core/gc_sweep.hpp"
+#include "core/path_util.hpp"
 #include "core/snapclient.hpp"
 #include "core/snapstore.hpp"
 
@@ -327,6 +335,146 @@ bool SpaceLedgerState::short_now(const SpaceSample &s) const {
 
 std::pair<uint64_t, std::string> reservation_ceiling(uint64_t mem_total) {
     return {mem_total / 4, std::string(kReservationCeilingReason)};
+}
+
+namespace {
+
+std::string path_dirname(const std::string &path) {
+    const std::string cleaned = clean_path(path);
+    if (cleaned == "/") {
+        return "/";
+    }
+    const std::size_t slash = cleaned.rfind('/');
+    if (slash == std::string::npos) {
+        return ".";
+    }
+    if (slash == 0) {
+        return "/";
+    }
+    return cleaned.substr(0, slash);
+}
+
+/// mountRoot (spaceloop.go:910): climb from PATH while the device stays the
+/// same.
+std::string mount_root(const std::string &path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        return path;
+    }
+    const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+    std::string current = path;
+    while (current != "/") {
+        const std::string parent = path_dirname(current);
+        struct stat parent_st {};
+        if (::stat(parent.c_str(), &parent_st) != 0 ||
+            static_cast<uint64_t>(parent_st.st_dev) != dev) {
+            break;
+        }
+        current = parent;
+    }
+    return current;
+}
+
+/// treeUsage (spaceloop.go:926): bytes (st_blocks * 512) and inodes below
+/// PATH on DEV, each inode counted once across SEEN.
+void tree_usage(const std::string &path, uint64_t dev, std::set<uint64_t> &seen, uint64_t &bytes,
+                uint64_t &inodes) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return;
+    }
+    if (static_cast<uint64_t>(st.st_dev) != dev) {
+        return; // WalkDir's SkipDir on a directory of another device
+    }
+    if (seen.insert(static_cast<uint64_t>(st.st_ino)).second) {
+        bytes += static_cast<uint64_t>(st.st_blocks) * 512;
+        inodes++;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return;
+    }
+    DIR *dir = ::opendir(path.c_str());
+    if (dir == nullptr) {
+        return;
+    }
+    std::vector<std::string> names;
+    while (dirent *const entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name != "." && name != "..") {
+            names.push_back(name);
+        }
+    }
+    ::closedir(dir);
+    std::sort(names.begin(), names.end());
+    for (const std::string &name : names) {
+        tree_usage(join_path(path, name), dev, seen, bytes, inodes);
+    }
+}
+
+} // namespace
+
+std::string largest_consumers(const FsView &view, bool by_inodes) {
+    struct Cache {
+        std::mutex mu;
+        std::map<std::pair<uint64_t, bool>,
+                 std::pair<std::chrono::steady_clock::time_point, std::string>> entries;
+    };
+    static Cache cache;
+    // Go holds consumerCache's lock across the whole walk (spaceloop.go:959).
+    std::lock_guard lock(cache.mu);
+    const auto key = std::make_pair(view.dev, by_inodes);
+    const auto now = std::chrono::steady_clock::now();
+    if (const auto found = cache.entries.find(key);
+        found != cache.entries.end() && now - found->second.first < kReclaimPeriod) {
+        return found->second.second;
+    }
+    if (view.paths.empty()) {
+        return "unknown (filesystem has no path)";
+    }
+    const std::string root = mount_root(view.paths.front());
+    DIR *dir = ::opendir(root.c_str());
+    if (dir == nullptr) {
+        return "unknown (open " + root + ": " + go_errno_text(errno) + ")";
+    }
+    std::vector<std::string> names;
+    while (dirent *const entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name != "." && name != "..") {
+            names.push_back(name);
+        }
+    }
+    ::closedir(dir);
+    std::sort(names.begin(), names.end());
+    struct Usage {
+        std::string path;
+        uint64_t bytes = 0;
+        uint64_t inodes = 0;
+    };
+    std::vector<Usage> all;
+    std::set<uint64_t> seen;
+    for (const std::string &name : names) {
+        const std::string path = join_path(root, name);
+        uint64_t bytes = 0;
+        uint64_t inodes = 0;
+        tree_usage(path, view.dev, seen, bytes, inodes);
+        all.push_back(Usage{path, bytes, inodes});
+    }
+    std::stable_sort(all.begin(), all.end(), [by_inodes](const Usage &a, const Usage &b) {
+        return by_inodes ? a.inodes > b.inodes : a.bytes > b.bytes;
+    });
+    const std::size_t count = std::min<std::size_t>(5, all.size());
+    std::string text;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i != 0) {
+            text += ", ";
+        }
+        text += all[i].path;
+        text.push_back(' ');
+        text += std::to_string(by_inodes ? all[i].inodes : all[i].bytes);
+        text += by_inodes ? " inodes" : " bytes";
+    }
+    cache.entries[key] = std::make_pair(now, text);
+    return text;
 }
 
 namespace {
@@ -676,15 +824,22 @@ void log_reclaim_finished(const SpaceLogSink &log, const ReclaimRun &run) {
          {"psi_mem_avg10", slog_float_text(run.sample.psi_mem)}});
 }
 
-SpaceLedger::SpaceLedger(SpaceLedgerHooks hooks) : hooks_(std::move(hooks)) {
-    state_.default_reserve = hooks_.default_reserve;
+SpaceLedger::SpaceLedger(SpaceLedgerHooks hooks)
+    : hooks_(std::move(hooks)), mu_(&owned_mu_), state_(&owned_state_) {
+    state().default_reserve = hooks_.default_reserve;
+}
+
+SpaceLedger::SpaceLedger(SpaceLedgerHooks hooks, SpaceLedgerState *external_state, std::mutex *external_mutex)
+    : hooks_(std::move(hooks)), mu_(external_mutex != nullptr ? external_mutex : &owned_mu_),
+      state_(external_state != nullptr ? external_state : &owned_state_) {
+    state().default_reserve = hooks_.default_reserve;
 }
 
 void SpaceLedger::dequeue_locked(uint64_t id) {
-    state_.queue.erase(
-        std::remove_if(state_.queue.begin(), state_.queue.end(),
+    state().queue.erase(
+        std::remove_if(state().queue.begin(), state().queue.end(),
                        [id](const SpaceJob &job) { return job.id == id; }),
-        state_.queue.end());
+        state().queue.end());
 }
 
 bool SpaceLedger::rate_ok_locked(std::chrono::steady_clock::time_point now) const {
@@ -700,13 +855,13 @@ bool SpaceLedger::rate_ok_locked(std::chrono::steady_clock::time_point now) cons
     return recent < kResumePerPeriod;
 }
 
-bool SpaceLedger::short_locked(const SpaceSample &sample) const { return state_.short_now(sample); }
+bool SpaceLedger::short_locked(const SpaceSample &sample) const { return state().short_now(sample); }
 
 std::expected<SpaceJob, std::string> SpaceLedger::admit(const CancelContext *ctx, const std::string &kind,
                                                          const std::string &project, const std::string &key) {
     auto [reserve, basis] = ledger_reservation(hooks_, kind, project);
     const uint64_t dev = hooks_.dev_of ? hooks_.dev_of(kind, project) : 0;
-    std::unique_lock lock(mu_);
+    std::unique_lock lock(lock_mutex());
     const uint64_t id = ++next_id_;
     SpaceJob job;
     job.id = id;
@@ -716,22 +871,22 @@ std::expected<SpaceJob, std::string> SpaceLedger::admit(const CancelContext *ctx
     job.reserve = reserve;
     job.basis = basis;
     job.dev = dev;
-    state_.queue.push_back(job);
+    state().queue.push_back(job);
     const uint64_t queued_after = episode_starts_;
     const auto deadline = std::chrono::steady_clock::now() + kRecoveryDeadline;
     for (;;) {
         const SpaceSample sample = hooks_.measure ? hooks_.measure() : SpaceSample{};
-        state_.sample = sample;
+        state().sample = sample;
         const auto now = std::chrono::steady_clock::now();
-        const FitDecision decision = state_.fits(sample, job);
-        if (decision.ok && !state_.queue.empty() && state_.queue.front().id == job.id &&
+        const FitDecision decision = state().fits(sample, job);
+        if (decision.ok && !state().queue.empty() && state().queue.front().id == job.id &&
             rate_ok_locked(now)) {
             dequeue_locked(job.id);
-            state_.live.push_back(job);
+            state().live.push_back(job);
             if (throttled_) {
                 admitted_at_.push_back(now);
             }
-            if (state_.queue.empty()) {
+            if (state().queue.empty()) {
                 throttled_ = false;
                 admitted_at_.clear();
             }
@@ -774,19 +929,19 @@ std::expected<SpaceJob, std::string> SpaceLedger::admit(const CancelContext *ctx
 
 void SpaceLedger::folder_created(const SpaceJob &job, bool ok) {
     {
-        std::lock_guard lock(mu_);
+        std::lock_guard lock(lock_mutex());
         if (ok) {
-            for (SpaceJob &live : state_.live) {
+            for (SpaceJob &live : state().live) {
                 if (live.id == job.id) {
                     live.created = true;
                     break;
                 }
             }
         } else {
-            state_.live.erase(
-                std::remove_if(state_.live.begin(), state_.live.end(),
+            state().live.erase(
+                std::remove_if(state().live.begin(), state().live.end(),
                                [&job](const SpaceJob &live) { return live.id == job.id; }),
-                state_.live.end());
+                state().live.end());
         }
         cond_.notify_all();
     }
@@ -794,22 +949,22 @@ void SpaceLedger::folder_created(const SpaceJob &job, bool ok) {
 }
 
 bool SpaceLedger::observe(const SpaceSample &sample) {
-    std::lock_guard lock(mu_);
-    state_.sample = sample;
+    std::lock_guard lock(lock_mutex());
+    state().sample = sample;
     cond_.notify_all();
     return short_locked(sample);
 }
 
 void SpaceLedger::kick() {
     {
-        std::lock_guard lock(mu_);
+        std::lock_guard lock(lock_mutex());
         kicked_ = true;
     }
     kick_cv_.notify_all();
 }
 
 bool SpaceLedger::wait_kick(const std::atomic<bool> *stop) {
-    std::unique_lock lock(mu_);
+    std::unique_lock lock(lock_mutex());
     for (;;) {
         if (kicked_) {
             kicked_ = false;
@@ -822,9 +977,27 @@ bool SpaceLedger::wait_kick(const std::atomic<bool> *stop) {
     }
 }
 
+SpaceLedger::WaitEvent SpaceLedger::wait_event_until(std::chrono::steady_clock::time_point deadline,
+                                                     const std::atomic<bool> *stop) {
+    std::unique_lock lock(lock_mutex());
+    for (;;) {
+        if (stop != nullptr && stop->load()) {
+            return WaitEvent::Stop;
+        }
+        if (kicked_) {
+            kicked_ = false;
+            return WaitEvent::Kick;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return WaitEvent::Timeout;
+        }
+        kick_cv_.wait_until(lock, deadline);
+    }
+}
+
 void SpaceLedger::episode(const CancelContext *ctx) {
     {
-        std::lock_guard lock(mu_);
+        std::lock_guard lock(lock_mutex());
         if (running_) {
             return;
         }
@@ -833,19 +1006,19 @@ void SpaceLedger::episode(const CancelContext *ctx) {
     }
     const auto measure = [this] { return hooks_.measure ? hooks_.measure() : SpaceSample{}; };
     const auto healthy = [this](const SpaceSample &sample) {
-        std::lock_guard lock(mu_);
-        state_.sample = sample;
-        return state_.healthy(sample);
+        std::lock_guard lock(lock_mutex());
+        state().sample = sample;
+        return state().healthy(sample);
     };
     const ReclaimRun run = run_reclaim_steps(hooks_.steps, measure, healthy, hooks_.log, ctx);
-    std::unique_lock lock(mu_);
-    state_.sample = run.sample;
+    std::unique_lock lock(lock_mutex());
+    state().sample = run.sample;
     running_ = false;
     ++episodes_;
     if (!run.reached) {
         exhausted_seq_ = episode_starts_;
         exhausted_at_ = std::chrono::steady_clock::now();
-    } else if (!state_.queue.empty()) {
+    } else if (!state().queue.empty()) {
         throttled_ = true;
         admitted_at_.clear();
     }
@@ -860,18 +1033,17 @@ void SpaceLedger::publish() {
     }
     std::string view;
     {
-        std::lock_guard lock(mu_);
-        view = space_view_bytes(state_, state_.sample.at, hooks_.delegation, running_, episodes_);
+        std::lock_guard lock(lock_mutex());
+        view = space_view_bytes(state(), state().sample.at, hooks_.delegation, running_, episodes_);
     }
     if (auto wrote = atomic_write(hooks_.state_path, view); !wrote) {
         std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
     }
 }
 
-SpaceLedgerSnapshot SpaceLedger::snapshot() const {
-    std::lock_guard lock(mu_);
+SpaceLedgerSnapshot SpaceLedger::snapshot_locked() const {
     SpaceLedgerSnapshot out;
-    out.state = state_;
+    out.state = state();
     out.next_id = next_id_;
     out.episode_starts = episode_starts_;
     out.episodes = episodes_;
@@ -880,6 +1052,11 @@ SpaceLedgerSnapshot SpaceLedger::snapshot() const {
     out.running = running_;
     out.admitted_at = admitted_at_.size();
     return out;
+}
+
+SpaceLedgerSnapshot SpaceLedger::snapshot() const {
+    std::lock_guard lock(lock_mutex());
+    return snapshot_locked();
 }
 
 } // namespace ws

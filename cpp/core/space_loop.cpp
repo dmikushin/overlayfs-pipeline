@@ -92,7 +92,27 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
 }
 
 SpaceLoopRunner::SpaceLoopRunner(SpaceLoopState state, SpaceLoopInputs inputs, Sampler sampler, std::string state_path)
-    : state_(std::move(state)), inputs_(std::move(inputs)), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {}
+    : state_(std::move(state)), inputs_(std::move(inputs)), sampler_(std::move(sampler)), state_path_(std::move(state_path)) {
+    SpaceLedgerHooks hooks;
+    hooks.measure = [this] {
+        return take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
+    };
+    hooks.dev_of = [this](std::string_view, const std::string &) -> uint64_t {
+        return sampler_.stat_device(clean_path(inputs_.root)).value_or(0);
+    };
+    hooks.warm = inputs_.warm;
+    hooks.folder_cap = inputs_.folder_cap;
+    hooks.ceiling = [this](std::string_view, const std::string &) -> std::pair<uint64_t, std::string> {
+        return reservation_ceiling(meminfo("MemTotal", sampler_.paths));
+    };
+    hooks.consumers = inputs_.consumers;
+    hooks.log = inputs_.log;
+    hooks.steps = inputs_.steps;
+    hooks.default_reserve = inputs_.default_reserve;
+    hooks.state_path = state_path_;
+    hooks.delegation = state_.delegation;
+    runtime_ = std::make_unique<SpaceLedger>(std::move(hooks), &state_.ledger, &mu_);
+}
 
 SpaceLoopRunner::~SpaceLoopRunner() {
     // A destructor must not leave the thread running against a state that is
@@ -117,6 +137,9 @@ void SpaceLoopRunner::stop() {
     {
         std::lock_guard lock(mu_);
         stopping_ = true;
+    }
+    if (runtime_) {
+        runtime_->kick();
     }
     wake_.notify_all();
     if (thread_.joinable()) {
@@ -186,6 +209,10 @@ void SpaceLoopRunner::sync_folders() {
         // Go's syncFolders ends with l.cond.Broadcast() under l.mu and then
         // l.publish() outside it: waiters wake to the new bookings and the
         // status view carries them at once instead of at the next 5 s sample.
+        sync_counters_locked();
+        if (runtime_) {
+            runtime_->notify_waiters_locked();
+        }
         wake_.notify_all();
         view_bytes = space_view_bytes(state_.ledger, state_.ledger.sample.at, state_.delegation,
                                       state_.running, state_.episodes);
@@ -203,35 +230,26 @@ std::size_t SpaceLoopRunner::live_jobs() const {
     return state_.ledger.live.size();
 }
 
-void SpaceLoopRunner::run_episode(const CancelContext *ctx) {
-    {
-        std::lock_guard lock(mu_);
-        if (state_.running) {
-            return;
-        }
-        state_.running = true;
-        ++state_.episode_starts;
+std::expected<SpaceJob, std::string> SpaceLoopRunner::admit(const CancelContext *ctx, const std::string &kind,
+                                                             const std::string &project, const std::string &key) {
+    return runtime_->admit(ctx, kind, project, key);
+}
+
+void SpaceLoopRunner::folder_created(const SpaceJob &job, bool ok) { runtime_->folder_created(job, ok); }
+
+void SpaceLoopRunner::kick() { runtime_->kick(); }
+
+SpaceLedgerSnapshot SpaceLoopRunner::snapshot() const { return runtime_->snapshot(); }
+
+void SpaceLoopRunner::sync_counters_locked() {
+    if (!runtime_) {
+        return;
     }
-    const auto measure = [this] {
-        return take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
-    };
-    const auto healthy = [this](const SpaceSample &sample) {
-        std::lock_guard lock(mu_);
-        state_.ledger.sample = sample;
-        return state_.ledger.healthy(sample);
-    };
-    const ReclaimRun run = run_reclaim_steps(inputs_.steps, measure, healthy, inputs_.log, ctx);
-    {
-        std::lock_guard lock(mu_);
-        state_.ledger.sample = run.sample;
-        state_.running = false;
-        ++state_.episodes;
-        if (!run.reached) {
-            state_.exhausted_seq = state_.episode_starts;
-        }
-        wake_.notify_all();
-    }
-    log_reclaim_finished(inputs_.log, run);
+    const SpaceLedgerSnapshot snap = runtime_->snapshot_locked();
+    state_.running = snap.running;
+    state_.episodes = snap.episodes;
+    state_.episode_starts = snap.episode_starts;
+    state_.exhausted_seq = snap.exhausted_seq;
 }
 
 void SpaceLoopRunner::run() {
@@ -240,12 +258,22 @@ void SpaceLoopRunner::run() {
     auto next = std::chrono::steady_clock::now() + kSpaceSampleInterval;
     bool buffered_tick = false;
     while (!stopping_) {
+        bool kicked = false;
         if (!buffered_tick) {
-            wake_.wait_until(lock, next, [this] { return stopping_; });
-            if (stopping_) {
+            // Go's select (spaceloop.go:706-712): ctx.Done, the 5 s ticker or
+            // the cap-1 trigger. A kick does not advance the ticker's next
+            // deadline; a missed ticker tick is retained once below.
+            lock.unlock();
+            const SpaceLedger::WaitEvent event = runtime_->wait_event_until(next, &stop_requested_);
+            lock.lock();
+            if (event == SpaceLedger::WaitEvent::Stop || stopping_) {
                 return;
             }
-            next += kSpaceSampleInterval;
+            if (event == SpaceLedger::WaitEvent::Kick) {
+                kicked = true;
+            } else {
+                next += kSpaceSampleInterval;
+            }
         }
         buffered_tick = false;
         // Go's loop: s := l.measure() outside l.mu, observe(s) under it,
@@ -255,13 +283,12 @@ void SpaceLoopRunner::run() {
         lock.unlock();
         const SpaceSample sample =
             take_space_sample(inputs_.engine_paths, inputs_.root, inputs_.quota, inputs_.service_cgroup, sampler_);
+        const bool short_now = runtime_->observe(sample);
         lock.lock();
-        SpaceLedgerState &ledger = state_.ledger;
-        ledger.sample = sample;
-        const bool short_now = ledger.short_now(sample);
+        sync_counters_locked();
         wake_.notify_all();
-        const std::string view = space_view_bytes(ledger, ledger.sample.at, state_.delegation, state_.running,
-                                                  state_.episodes);
+        const std::string view = space_view_bytes(state_.ledger, state_.ledger.sample.at, state_.delegation,
+                                                  state_.running, state_.episodes);
         lock.unlock();
         if (!state_path_.empty()) {
             if (auto wrote = atomic_write(state_path_, view); !wrote) {
@@ -269,13 +296,14 @@ void SpaceLoopRunner::run() {
                 std::fprintf(stderr, "space ledger: write status view: %s\n", wrote.error().to_string().c_str());
             }
         }
+        (void)kicked;
         if (short_now && !stop_requested_.load()) {
             // spaceloop.go:725-727: a short sample starts the ordered reclaim
-            // episode. The triggered/kicked arm and its idle backoff are the
-            // next slice; this is the sampler's own short-sample arm.
+            // episode; the idle suppression after an exhausted episode is the
+            // next slice.
             CancelContext episode_ctx;
             episode_ctx.cancelled = &stop_requested_;
-            run_episode(&episode_ctx);
+            runtime_->episode(&episode_ctx);
         }
         lock.lock();
         const auto now = std::chrono::steady_clock::now();
