@@ -30,6 +30,7 @@
 namespace ws {
 class AuditRecordSink;
 class SnapshotStore;
+struct Attr;
 }
 
 namespace ws::commands {
@@ -121,11 +122,17 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
 /// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
-/// Run an operator command selected by dispatch_main. It parses its one Go
-/// FlagSet before loading the configuration, establishes its logging identity,
-/// applies the shared state-format gate once (except check-state), then enters
-/// its command body. std::nullopt means COMMAND is not an operator command.
-std::optional<int> dispatch_operator_command(std::string_view command, const std::vector<std::string> &args);
+/// Operator command bodies run after dispatch_main parsed flags, loaded config,
+/// established logging and applied its single state-format gate.
+int run_pause_resume(bool pause, const EngineConfig &cfg, const std::vector<std::string> &positional,
+                     const std::string &reason);
+int run_check_state(const EngineConfig &cfg, const std::vector<std::string> &positional);
+int run_project(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+int run_generation(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+
+/// dispatch_main's one logging pipeline, used by operator bodies.
+void command_failure(std::string_view message, int code);
+void command_record(std::string_view message, const std::vector<Attr> &attrs);
 
 /// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
 /// fillReserve does. A full filesystem leaves the pool short.
@@ -140,6 +147,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
 /// the private directories it makes, and one JSON object written atomically.
 /// Returns the process exit code.
 int run_init(const std::vector<std::string> &args);
+int run_journal_points(const std::vector<std::string> &args);
 
 /// jobcgroup.go's daemon setup result. An empty error means the daemon joined
 /// SERVICE/daemon and memory was enabled for children.

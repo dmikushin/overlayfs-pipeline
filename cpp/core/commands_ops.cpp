@@ -471,7 +471,7 @@ private:
 
 /// configFlag (config.go:234): the -config every command but init and
 /// journal-points defines.
-void config_flag(FlagSet &flags, std::string &value) {
+[[maybe_unused]] void config_flag(FlagSet &flags, std::string &value) {
     flags.string_flag("config", "pipeline config file (default $" + std::string(kConfigEnv) + ")", &value);
 }
 
@@ -587,7 +587,7 @@ std::string unsupported_format(const std::string &found) {
            " and migrates older ones at the daemon's start): activate a release that supports format " + found;
 }
 
-std::optional<std::string> check_state_format(const EngineConfig &cfg) {
+[[maybe_unused]] std::optional<std::string> check_state_format(const EngineConfig &cfg) {
     const FormatRecord format = read_state_format(cfg.state);
     if (!format.error.empty()) {
         return format.error;
@@ -704,7 +704,7 @@ generation_of(const std::string &repo, const std::string &name, int64_t epoch,
 
 /// -config, or $BUILD_SNAPSHOTTER_CONFIG; an empty one is the loader's usage
 /// sentence "no config: ...".
-std::string load_command_config(const std::string &flag_value, EngineConfig &cfg) {
+[[maybe_unused]] std::string load_command_config(const std::string &flag_value, EngineConfig &cfg) {
     std::string path = flag_value;
     if (path.empty()) {
         path = sysx::get_env(kConfigEnv);
@@ -752,42 +752,42 @@ using commands_detail::unsupported_format;
 using commands_detail::generation_of;
 using commands_detail::check_state_format;
 
+} // namespace
+
 // ---- pause / resume --------------------------------------------------------------
 
-int run_pause_resume(bool pause, const EngineConfig &cfg, Session &session, const std::vector<std::string> &positional,
+int run_pause_resume(bool pause, const EngineConfig &cfg, const std::vector<std::string> &positional,
                      const std::string &reason) {
     const std::string op = pause ? "pause" : "resume";
     if (!positional.empty()) {
-        session.failure(op + " takes no positional arguments", kExitUsage);
+        command_failure(op + " takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
     if (pause) {
         if (trim_space(reason).empty()) {
-            session.failure("pause requires -reason", kExitUsage);
+            command_failure("pause requires -reason", kExitUsage);
             return kExitUsage;
         }
         const std::string path = join_path(cfg.state, "paused");
         if (auto wrote = atomic_write(path, reason + "\n"); !wrote) {
             const IoError &error = wrote.error();
             const std::string text = error.text.empty() ? error.to_string() : error.text;
-            session.failure("pause: " + text, kExitFailure);
+            command_failure("pause: " + text, kExitFailure);
             return kExitFailure;
         }
-        session.record("admission paused", {Attr::str("reason", reason)});
+        command_record("admission paused", {Attr::str("reason", reason)});
         return 0;
     }
     const std::string path = join_path(cfg.state, "paused");
     // os.Remove unlinks files and removes an empty directory; unlink alone
     // reports EISDIR where Go resumes admission successfully.
     if (::remove(path.c_str()) != 0 && errno != ENOENT) {
-        session.failure("resume: " + go_path_error("remove", path, errno), kExitFailure);
+        command_failure("resume: " + go_path_error("remove", path, errno), kExitFailure);
         return kExitFailure;
     }
-    session.record("admission resumed", {});
+    command_record("admission resumed", {});
     return 0;
 }
-
-} // namespace
 
 std::optional<std::string> state_format_error(const EngineConfig &cfg, int *found) {
     const commands_detail::FormatRecord format = commands_detail::read_state_format(cfg.state);
@@ -810,47 +810,30 @@ std::optional<std::string> state_format_error(const EngineConfig &cfg, int *foun
     return std::nullopt;
 }
 
-int run_check_state(const std::vector<std::string> &args) {
-    FlagSet flags;
-    flags.name = "check-state";
-    std::string config_flag_value;
-    config_flag(flags, config_flag_value);
-    if (auto code = flags.parse(args); code) {
-        if (*code != 0) {
-            early_failure(flags.failure_text, *code);
-        }
-        return *code;
-    }
-    EngineConfig cfg;
-    if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
-        early_failure(error, code);
-        return code;
-    }
-    Session session("check-state", cfg);
-    if (!flags.positional.empty()) {
-        session.failure("check-state takes no positional arguments", kExitUsage);
+int run_check_state(const EngineConfig &cfg, const std::vector<std::string> &positional) {
+    if (!positional.empty()) {
+        command_failure("check-state takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
     // checkState (statefmt.go:14): the state directory that is not there is an
     // error naming the config, never a format.
     auto st = ovl::sys::stdfs::metadata(cfg.state);
     if (!st || !S_ISDIR(st->st_mode)) {
-        session.failure("check-state: no state found at " + cfg.state + " (config " + cfg.path + "): nothing to check",
+        command_failure("check-state: no state found at " + cfg.state + " (config " + cfg.path + "): nothing to check",
                         kExitFailure);
         return kExitFailure;
     }
     const FormatRecord format = read_state_format(cfg.state);
     if (!format.error.empty()) {
-        session.failure(format.error, kExitFailure);
+        command_failure(format.error, kExitFailure);
         return kExitFailure;
     }
     if (format.unsupported) {
-        session.failure(unsupported_format(go_rune_quote(format.shown)), kExitRefused);
+        command_failure(unsupported_format(go_rune_quote(format.shown)), kExitRefused);
         return kExitRefused;
     }
     if (format.version > kStateFormatVersion) {
-        session.failure(unsupported_format(std::to_string(format.version)), kExitRefused);
+        command_failure(unsupported_format(std::to_string(format.version)), kExitRefused);
         return kExitRefused;
     }
     write_fd(STDOUT_FILENO, "state " + cfg.state + " format " + std::to_string(format.version) +
@@ -859,17 +842,17 @@ int run_check_state(const std::vector<std::string> &args) {
     return 0;
 }
 
-int run_project(const EngineConfig &cfg, Session &session, const std::vector<std::string> &positional,
+int run_project(const EngineConfig &cfg, const std::vector<std::string> &positional,
                 const std::string &project_flag) {
     if (!positional.empty()) {
-        session.failure("project takes no positional arguments", kExitUsage);
+        command_failure("project takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
     // projectCommand (project.go:564): no name lists every stored project.
     if (project_flag.empty()) {
         auto names = project_names(cfg);
         if (!names) {
-            session.failure(names.error(), kExitFailure);
+            command_failure(names.error(), kExitFailure);
             return kExitFailure;
         }
         std::string text;
@@ -882,7 +865,7 @@ int run_project(const EngineConfig &cfg, Session &session, const std::vector<std
     auto loaded = load_project(project_config_of(cfg), project_flag);
     if (!loaded) {
         const int code = project_error_exit(loaded.error());
-        session.failure(project_load_error_text(loaded.error()), code);
+        command_failure(project_load_error_text(loaded.error()), code);
         return code;
     }
     const ProjectRecord &record = *loaded;
@@ -895,22 +878,22 @@ int run_project(const EngineConfig &cfg, Session &session, const std::vector<std
     return 0;
 }
 
-int run_generation(const EngineConfig &cfg, Session &session, const std::vector<std::string> &positional,
+int run_generation(const EngineConfig &cfg, const std::vector<std::string> &positional,
                    const std::string &project_flag) {
     if (!positional.empty()) {
-        session.failure("generation takes no positional arguments", kExitUsage);
+        command_failure("generation takes no positional arguments", kExitUsage);
         return kExitUsage;
     }
     auto loaded = load_project(project_config_of(cfg), project_flag);
     if (!loaded) {
         const int code = project_error_exit(loaded.error());
-        session.failure(project_load_error_text(loaded.error()), code);
+        command_failure(project_load_error_text(loaded.error()), code);
         return code;
     }
     const ProjectRecord &record = *loaded;
     // kindOf (base_kind.go:41): a record without a kind is a git base.
     if (!record.kind.empty() && record.kind != "git" && record.kind != "overlay") {
-        session.failure("project " + record.name + ": its record names kind " + go_rune_quote(clip_client(record.kind)) +
+        command_failure("project " + record.name + ": its record names kind " + go_rune_quote(clip_client(record.kind)) +
                             ", and this release knows \"git\" and \"overlay\"",
                         kExitFailure);
         return kExitFailure;
@@ -920,7 +903,7 @@ int run_generation(const EngineConfig &cfg, Session &session, const std::vector<
     // store open is the part of that check this reader can make).
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        session.failure(store.error().text, kExitFailure);
+        command_failure(store.error().text, kExitFailure);
         return kExitFailure;
     }
     std::vector<std::pair<std::string, SnapKind>> records;
@@ -929,7 +912,7 @@ int run_generation(const EngineConfig &cfg, Session &session, const std::vector<
         return {};
     });
     if (!walked) {
-        session.failure(walked.error().text, kExitFailure);
+        command_failure(walked.error().text, kExitFailure);
         return kExitFailure;
     }
     std::string generation;
@@ -938,13 +921,13 @@ int run_generation(const EngineConfig &cfg, Session &session, const std::vector<
     if (record.kind != "overlay") {
         auto computed = generation_of(record.repo, record.name, record.epoch, records);
         if (!computed) {
-            session.failure(computed.error(), kExitFailure);
+            command_failure(computed.error(), kExitFailure);
             return kExitFailure;
         }
         generation = std::move(*computed);
     }
     if (generation.empty()) {
-        session.failure("project " + record.name + ": no snapshot of its published line in epoch " +
+        command_failure("project " + record.name + ": no snapshot of its published line in epoch " +
                             std::to_string(record.epoch) + "; the service recorded it",
                         kExitFailure);
         return kExitFailure;
@@ -1534,74 +1517,5 @@ int run_journal_points_in(const std::vector<std::string> &args) {
 
 int run_init(const std::vector<std::string> &args) { return init_detail::run_init(args); }
 int run_journal_points(const std::vector<std::string> &args) { return init_detail::run_journal_points_in(args); }
-
-std::optional<int> dispatch_operator_command(std::string_view command, const std::vector<std::string> &args) {
-    if (command == "init") return run_init(args);
-    if (command == "journal-points") return run_journal_points(args);
-    if (command == "check-state") return run_check_state(args);
-    if (command != "pause" && command != "resume" && command != "project" && command != "generation") {
-        return std::nullopt;
-    }
-    // Go main.go routes a client command before FlagSet.Parse when flagBefore
-    // finds no syntactic config flag before "--" and the environment is empty.
-    if (command == "project" && sysx::get_env(kConfigEnv).empty()) {
-        bool config_before = false;
-        for (const std::string &arg : args) {
-            if (arg == "--") break;
-            const std::size_t first = arg.find_first_not_of('-');
-            const std::string_view bare = first == std::string::npos ? std::string_view{} : std::string_view(arg).substr(first);
-            if (first != std::string::npos && first > 0 && (bare == "config" || bare.starts_with("config="))) {
-                config_before = true;
-                break;
-            }
-        }
-        if (!config_before) {
-            early_failure("project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
-                          "(workspaced project -config FILE) to run it here as the service user", kExitUsage);
-            return kExitUsage;
-        }
-    }
-
-    FlagSet flags;
-    flags.name = std::string(command);
-    std::string config_flag_value;
-    config_flag(flags, config_flag_value);
-    std::string project_flag;
-    std::string reason;
-    if (command == "pause") {
-        flags.string_flag("reason", "why builds are paused (required)", &reason);
-    } else if (command == "project" || command == "generation") {
-        flags.string_flag("project", "project name", &project_flag);
-    }
-    if (const auto code = flags.parse(args); code) {
-        if (*code != 0) early_failure(flags.failure_text, *code);
-        return *code;
-    }
-    EngineConfig cfg;
-    if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
-        const int code = error.starts_with("no config:") ? kExitUsage : kExitFailure;
-        early_failure(error, code);
-        return code;
-    }
-    Session session{std::string(command), cfg};
-    const bool top_of_request = !session.request.empty() && sysx::get_env(kRequestNestedEnv).empty();
-    if (top_of_request) {
-        ::setenv(std::string(kRequestNestedEnv).c_str(), "1", 1);
-        if (sysx::get_env(kRequestQuietEnv).empty()) {
-            write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + session.request + " (explain: " +
-                                        std::string(kProgramName) + " explain " + session.request + ")\n");
-        }
-    }
-    if (const auto format_error = check_state_format(cfg); format_error) {
-        const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
-        session.failure(*format_error, code);
-        return code;
-    }
-    session.audit = true;
-    if (command == "pause") return run_pause_resume(true, cfg, session, flags.positional, reason);
-    if (command == "resume") return run_pause_resume(false, cfg, session, flags.positional, reason);
-    if (command == "project") return run_project(cfg, session, flags.positional, project_flag);
-    return run_generation(cfg, session, flags.positional, project_flag);
-}
 
 } // namespace ws::commands

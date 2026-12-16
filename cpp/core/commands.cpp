@@ -3386,6 +3386,17 @@ std::string flag_usage(std::string_view command) {
     if (command == "ps") {
         return "Usage of ps:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
     }
+    if (command == "pause") {
+        return "Usage of pause:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -reason string\n    \twhy builds are paused (required)\n";
+    }
+    if (command == "generation" || command == "project") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
+               "  -project string\n    \tproject name\n";
+    }
+    if (command == "resume" || command == "check-state") {
+        return "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
     if (command == "archive") {
         return "Usage of archive:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
                "  -o string\n    \tabsolute path of the tar file to create\n";
@@ -3993,6 +4004,17 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
 
 } // namespace
 
+void command_failure(std::string_view message, int) { g_last_error = message; }
+
+void command_record(std::string_view message, const std::vector<Attr> &attrs) {
+    std::vector<std::pair<std::string, std::string>> fields;
+    fields.reserve(attrs.size());
+    for (const Attr &attr : attrs) {
+        fields.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
+    }
+    log_info(message, fields);
+}
+
 // The one dispatch for direct invocations and control-server request children.
 // Both enter with Go's COMMAND [ARGS...] shape; no private marker changes what
 // a command's FlagSet sees.
@@ -4006,11 +4028,8 @@ int dispatch_main(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // Operator dispatch remains responsible for bodies until their parsed-body
-    // interface is exposed; the client route below is Go's pre-FlagSet rule.
-    if (const std::optional<int> code = dispatch_operator_command(command, args)) {
-        return *code;
-    }
+    if (command == "init") return run_init(args);
+    if (command == "journal-points") return run_journal_points(args);
     const bool known_command = command == "status" || command == "ps" || command == "list" || command == "head" ||
                                command == "config" || command == "logs" || command == "explain" || command == "pin" ||
                                command == "folder" || command == "sweep" || command == "remove" || command == "archive" ||
@@ -4074,6 +4093,32 @@ int dispatch_main(int argc, char **argv) {
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
         early_usage = "Usage of pin:\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n";
+    }
+    // flagBefore in Go routes a project invocation before FlagSet.Parse when
+    // neither the environment nor an earlier syntactic -config selects service.
+    bool project_config_before = false;
+    if (command == "project" && early_flags.error.empty()) {
+        for (const std::string &arg : args) {
+            if (arg == "--") break;
+            if (arg == "-config" || arg.starts_with("-config=") || arg == "--config" || arg.starts_with("--config=")) {
+                project_config_before = true;
+                break;
+            }
+        }
+    }
+    bool project_invalid_flag = false;
+    if (command == "project") {
+        for (const std::string &arg : args) {
+            if (arg.starts_with("---")) project_invalid_flag = true;
+        }
+    }
+    const bool project_client_route = command == "project" && !project_invalid_flag &&
+                                      sysx::get_env(kConfigEnv).empty() && !project_config_before;
+    if (project_client_route) {
+        const std::string error = "project is the workspace program's command: run `workspace project` as yourself, or set the service's config "
+                                  "(workspaced project -config FILE) to run it here as the service user";
+        write_fd(STDERR_FILENO, slog_text(error, {{"exit", std::to_string(kExitUsage)}}));
+        return kExitUsage;
     }
     if (!early_usage.empty() && early_flags.help) {
         write_fd(STDERR_FILENO, early_usage);
@@ -4181,7 +4226,7 @@ int dispatch_main(int argc, char **argv) {
     // body except daemon and check-state. All request commands arrive here
     // after their FlagSet and config were accepted, so this is the sole gate.
     int state_format_version = 0;
-    if (const auto format_error = state_format_error(*cfg, &state_format_version); format_error) {
+    if (const auto format_error = state_format_error(*cfg, &state_format_version); command != "check-state" && format_error) {
         const int format_code = format_error->starts_with("state format: ") ? kExitFailure : 75;
         if (command == "status") {
             write_fd(STDOUT_FILENO, "release=" + release_id(WS_RELEASE_COMMIT) + "\nstate_format_version=" +
@@ -4238,6 +4283,16 @@ int dispatch_main(int argc, char **argv) {
         code = cmd_archive(*cfg, early_flags);
     } else if (command == "restore") {
         code = cmd_restore(*cfg, early_flags);
+    } else if (command == "pause") {
+        code = run_pause_resume(true, *cfg, early_flags.positional, early_flags.values["reason"]);
+    } else if (command == "resume") {
+        code = run_pause_resume(false, *cfg, early_flags.positional, "");
+    } else if (command == "project") {
+        code = run_project(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "generation") {
+        code = run_generation(*cfg, early_flags.positional, early_flags.values["project"]);
+    } else if (command == "check-state") {
+        code = run_check_state(*cfg, early_flags.positional);
     }
     // Flag-parser refusals returned before setupLogging; command argument
     // refusals reach main.go's deferred logger through log_error below.
