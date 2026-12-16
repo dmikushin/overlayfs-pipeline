@@ -674,7 +674,7 @@ bool folder_path_ok(std::string_view path) {
     return true;
 }
 
-std::string folder_paths(const std::vector<std::string> &args) {
+std::string folder_paths_impl(const std::vector<std::string> &args) {
     if (args.size() > 64) {
         return "at most 64 paths, got " + std::to_string(args.size());
     }
