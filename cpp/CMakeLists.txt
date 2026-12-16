@@ -176,6 +176,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_rechain.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_gitstate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_shadow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_lifecycle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
