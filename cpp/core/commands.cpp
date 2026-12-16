@@ -4012,19 +4012,6 @@ int dispatch_main(int argc, char **argv) {
     if (const std::optional<int> code = dispatch_operator_command(command, args)) {
         return *code;
     }
-    // sweep owns its flags and config loading before setupLogging. Its flag and
-    // missing-config refusals therefore carry neither a request banner nor the
-    // generic request child's exit-1 config record.
-    if (command == "sweep") {
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        const std::string peer_uid = sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID");
-        const ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-        write_fd(STDOUT_FILENO, run.stdout_text);
-        write_fd(STDERR_FILENO, run.stderr_text);
-        return run.code;
-    }
     // main.go parses every command's flag set before loadConfig and
     // setupLogging. A flag refusal therefore prints no request banner.
     RequestFlagSet early_flags;
@@ -4082,7 +4069,7 @@ int dispatch_main(int argc, char **argv) {
     }
     const RequestFlagSet &remove_flags = early_flags;
     const bool workspace_command = command == "status" || command == "list" || command == "head" ||
-                                   command == "config" || command == "explain";
+                                   command == "config" || command == "explain" || command == "sweep";
     const bool has_config = early_flags.values.count("config") != 0 || !sysx::get_env(kConfigEnv).empty();
     if (workspace_command && !has_config) {
         const std::string error = command + " is the workspace program's command: run `workspace " + command +
@@ -4181,14 +4168,15 @@ int dispatch_main(int argc, char **argv) {
         }
         return 0;
     } else if (command == "sweep") {
-        // The operator's sweep (W8A, control_sweep.hpp): its run writes the
-        // request's records itself, so main.go's deferred func logs nothing
-        // more (the record of a failed request is already the sweep's).
-        std::vector<std::string> request;
-        request.push_back(command);
-        request.insert(request.end(), args.begin(), args.end());
-        code = cmd_sweep(request);
-        g_recorded = true;
+        if (const auto socket_error = plugin_socket_error(*cfg); socket_error) {
+            code = fail_with(*socket_error);
+        } else {
+            std::vector<std::string> request;
+            request.push_back(command);
+            request.insert(request.end(), args.begin(), args.end());
+            code = cmd_sweep(request);
+            g_recorded = true;
+        }
     } else if (ws::request::handles(command)) {
         std::vector<std::string> updown_argv;
         updown_argv.push_back(command);
