@@ -55,9 +55,9 @@ bool request_id(const std::string &arg) {
     return true;
 }
 
-void report_workspace_error(std::string message, int exit_code) {
+void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
     const std::string invocation = ws::control::new_request_id();
-    std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", "workspace"},
+    std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", std::string(op)},
         {"request", invocation}, {"invocation", invocation}, {"pid", std::to_string(::getpid())},
         {"exit", std::to_string(exit_code)}}).c_str(), stderr);
 }
