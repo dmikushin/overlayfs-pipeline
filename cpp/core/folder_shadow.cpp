@@ -1088,30 +1088,6 @@ std::expected<ShadowReport, IoError> take_shadow(Take &s) {
     return rep;
 }
 
-std::uint64_t dir_bytes(const std::string &root) {
-    std::uint64_t total = 0;
-    std::set<std::uint64_t> seen;
-    std::error_code ec;
-    if (!std::filesystem::exists(root, ec)) {
-        return 0;
-    }
-    auto note = [&](const std::string &path) {
-        struct stat st {};
-        if (::lstat(path.c_str(), &st) != 0) {
-            return;
-        }
-        if (!seen.insert(st.st_ino).second) {
-            return;
-        }
-        total += static_cast<std::uint64_t>(st.st_blocks) * 512;
-    };
-    note(root);
-    for (const auto &ent : std::filesystem::recursive_directory_iterator(root, ec)) {
-        note(ent.path().string());
-    }
-    return total;
-}
-
 // lockShadowObjects is folder_repo.cpp's lock_objects: Go has one
 // lockShadowObjects (folder_agent.go:865), and keep_plan_objects takes the
 // same lock.
@@ -1201,6 +1177,20 @@ std::uint64_t shadow_cap_of(const FolderRecord &folder) {
 
 } // namespace
 
+std::uint64_t dir_bytes(const std::string &root) {
+    std::uint64_t total = 0;
+    std::set<std::uint64_t> seen;
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) return 0;
+    auto note = [&](const std::string &path) {
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) != 0 || !seen.insert(st.st_ino).second) return;
+        total += static_cast<std::uint64_t>(st.st_blocks) * 512;
+    };
+    note(root);
+    for (const auto &ent : std::filesystem::recursive_directory_iterator(root, ec)) note(ent.path().string());
+    return total;
+}
 
 const std::vector<ShadowGitCall> &last_shadow_git_calls() { return g_trace; }
 

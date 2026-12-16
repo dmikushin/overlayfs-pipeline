@@ -129,6 +129,10 @@ class SpaceLoopRunner {
     void start();
     /// Asks the thread to return and joins it. An iteration in flight finishes.
     void stop();
+    /// syncFolders (spaceloop.go): reconcile every created folder booking with
+    /// the records after a daemon folder pass, including an empty record set.
+    void sync_folders();
+    std::size_t live_jobs() const;
 
     /// Go's spaceLedger.admit / folderCreated / dropFolder, serialized against
     /// the loop's sampling and publishing.
@@ -146,7 +150,7 @@ class SpaceLoopRunner {
     std::string state_path_;
     std::shared_ptr<SpaceAdmissionLedger> admission_;
     std::mutex ledger_mu_;
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable wake_;
     bool stopping_ = false;
     bool started_ = false;

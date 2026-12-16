@@ -48,13 +48,25 @@ constexpr int kTmpfsMagic = 0x01021994;
 struct Fail {
     int errno_value = 0;
     std::string text;
+    IoError::Classification classification = IoError::Classification::Default;
     template <typename T>
     operator std::expected<T, IoError>() const {
-        return std::unexpected(IoError{errno_value, text});
+        IoError error{errno_value, text};
+        error.classification = classification;
+        return std::unexpected(std::move(error));
     }
 };
 
-Fail fail(int errno_value, std::string text = {}) { return Fail{errno_value, std::move(text)}; }
+Fail fail(int errno_value, std::string text = {},
+          IoError::Classification classification = IoError::Classification::Default) {
+    return Fail{errno_value, std::move(text), classification};
+}
+
+/// loadProject's usage-class refusal (project.go: usageError): the stored
+/// project cannot be used as named, and the command exits 2.
+Fail fail_usage(int errno_value, std::string text) {
+    return fail(errno_value, std::move(text), IoError::Classification::Usage);
+}
 
 std::string project_join_path(std::string_view dir, std::string_view name) {
     if (dir.empty()) {
@@ -259,7 +271,11 @@ bool build_dir_ok(std::string_view d) {
 std::expected<ProjectFile, IoError> parse_project_file_impl(const ProjectConfig &cfg, std::string_view data) {
     auto decoded = decode_project_yaml(data);
     if (!decoded) {
-        return std::unexpected(decoded.error());
+        // project.go parseProjectFile wraps both the decoder's error and the
+        // validation problems in usageError, so the command exits 2.
+        IoError error = decoded.error();
+        error.classification = IoError::Classification::Usage;
+        return std::unexpected(std::move(error));
     }
     ProjectFile file = std::move(*decoded);
     std::vector<std::string> problems;
@@ -330,7 +346,7 @@ std::expected<ProjectFile, IoError> parse_project_file_impl(const ProjectConfig 
         }
     }
     if (!problems.empty()) {
-        return fail(EINVAL, "project file: " + join_problems(problems));
+        return fail_usage(EINVAL, "project file: " + join_problems(problems));
     }
     return file;
 }
@@ -701,10 +717,10 @@ bool project_name_ok(std::string_view name) {
 
 std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std::string_view name) {
     if (cfg.layout.projects.empty()) {
-        return fail(EINVAL, "config " + cfg.config_path + " has no projects directory");
+        return fail_usage(EINVAL, "config " + cfg.config_path + " has no projects directory");
     }
     if (!project_name_ok(name)) {
-        return fail(EINVAL, "project name \"" + clip_client(name) + "\" must match " + name_rule());
+        return fail_usage(EINVAL, "project name \"" + clip_client(name) + "\" must match " + name_rule());
     }
     ProjectRecord record;
     record.name = std::string(name);
@@ -780,7 +796,10 @@ std::expected<ProjectRecord, IoError> load_project(const ProjectConfig &cfg, std
     }
     auto spec = parse_project_file(cfg, record.file_text);
     if (!spec) {
-        return fail(spec.error().errno_value, "stored file of project " + std::string(name) + ": " + spec.error().to_string());
+        IoError error{spec.error().errno_value,
+                      "stored file of project " + std::string(name) + ": " + spec.error().to_string()};
+        error.classification = spec.error().classification;
+        return std::unexpected(std::move(error));
     }
     record.file = std::move(*spec);
     project_loads(name);

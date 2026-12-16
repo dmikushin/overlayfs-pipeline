@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/snapstore.hpp"
 #include "core/space_loop.hpp"
 
 namespace ws {
@@ -112,6 +113,10 @@ struct EngineConfig {
     int64_t restore_timeout_seconds = 0;
     std::vector<std::string> protect;
     int max_clients = 0;
+    /// max_clients_per_uid and read_only_clients (Go's
+    /// Config.MaxClientsPerUID/ReadOnlyClients): the daemon's admission caps.
+    int max_clients_per_uid = 0;
+    int read_only_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;
@@ -159,6 +164,13 @@ int run_pause_resume(bool pause, const EngineConfig &cfg, const std::vector<std:
 int run_check_state(const EngineConfig &cfg, const std::vector<std::string> &positional);
 int run_project(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
 int run_generation(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+
+/// gitBase.Generation (git_base.go:66-94): the snapshot of the nearest
+/// first-parent ancestor of the published line that the store holds as
+/// committed, in EPOCH; "" when nothing is published.
+std::expected<std::string, std::string>
+generation_of(const std::string &repo, const std::string &name, int64_t epoch,
+              const std::vector<std::pair<std::string, SnapKind>> &records);
 
 /// dispatch_main's one logging pipeline, used by operator bodies.
 void command_failure(std::string_view message, int code);
@@ -306,6 +318,9 @@ struct RequestFlagSet {
 
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                            const std::vector<std::string> &bools);
+
+/// argv.go parseFlags: leading request flags, stopping at the first positional.
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args);
 
 /// The one command dispatch for direct operators and daemon request children.
 /// It selects the Go FlagSet before loading configuration, then performs the

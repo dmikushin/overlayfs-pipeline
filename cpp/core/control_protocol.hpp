@@ -59,6 +59,12 @@ std::string marshal_reply(const Reply &reply);
 /// a type error is its UnmarshalTypeError text. Measured against go1.27.1.
 std::expected<Request, std::string> parse_request(std::string_view line);
 
+/// encoding/json's syntax error for TEXT as json.Unmarshal reports it: the
+/// scanner's "invalid character 'x' ..." sentence at the byte it broke on, or
+/// "unexpected end of JSON input" for an unfinished value. Empty when TEXT is
+/// one JSON value followed only by whitespace.
+std::string json_syntax_error(std::string_view text);
+
 /// checkRequest (daemon.go:132-202). Empty when the request may start a
 /// process. Otherwise the refusal text, which the socket writes as exit 2.
 std::string check_request(const std::vector<std::string> &argv, int extra);

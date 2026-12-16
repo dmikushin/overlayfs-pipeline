@@ -187,6 +187,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_tick.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_pass.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
@@ -232,11 +233,6 @@ add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp
 # which nothing pulls atomic_write.cpp's section in. RESCAN searches wscore
 # again until an iteration adds nothing.
 target_link_libraries(wscore_samples PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
-
-# The rechain kill-point child. A fresh exec, so the kill hook reads this
-# process's environment and not a value the test process already cached.
-add_executable(wscore_rechain_child "${CMAKE_CURRENT_SOURCE_DIR}/rechain_child_main.cpp")
-target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # Fresh exec for the create/remove kill points. The hook reads this process's
 # environment, not a value the test process already cached.
@@ -348,7 +344,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
-    "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
     "WS_LIFECYCLE_CHILD=\"$<TARGET_FILE:wscore_lifecycle_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
@@ -397,6 +392,17 @@ target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELE
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_RELEASE_DATE=\"${WS_RELEASE_DATE}\"" "WS_RELEASE_DIRTY=${WS_RELEASE_DIRTY}")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+if(NOT WS_TESTHOOKS)
+    # The golden records the release scrubEnv dropping *_TEST_* from the tick
+    # child; the testhooks build deliberately keeps that environment unchanged.
+    add_test(NAME FolderPass.Golden
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_folder_pass.py"
+            --verify --cpp "$<TARGET_FILE:wscore_control>"
+            --out "${WS_TEST_TMPDIR}/folderpass"
+            --golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/folder_pass_go.golden")
+    set_tests_properties(FolderPass.Golden PROPERTIES
+        ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
+endif()
 add_test(NAME FolderOps.Golden
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_folderops_go.py"
         --binary "$<TARGET_FILE:wscore_control>"

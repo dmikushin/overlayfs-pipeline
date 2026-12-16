@@ -759,6 +759,10 @@ std::string json_string_array(const json::Value &value, const char *field, std::
 
 } // namespace
 
+std::string json_syntax_error(std::string_view text) {
+    return syntax_error(text);
+}
+
 std::string folder_paths(const std::vector<std::string> &args) {
     return folder_paths_impl(args);
 }
@@ -771,6 +775,9 @@ std::string marshal_reply(const Reply &reply) {
     }
     if (!reply.request.empty()) {
         fields.emplace_back("request", json::Value::string(reply.request));
+    }
+    if (!reply.folder_head.empty()) {
+        fields.emplace_back("folder_head", json::Value::strings(reply.folder_head));
     }
     return json::Value::object(std::move(fields)).dump();
 }

@@ -1,0 +1,60 @@
+[rechain-generated-equal-json]
+exit=0
+stdout='{"agent_socket":"agent.sock","base":"<P>","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":null,"conflicts":null,"created":"<time>","generation":"p.1.git-<P>","git_store":{"source":"<fx>/projects/p.git","target":"/git-store"},"head":"<P>","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"<fx>/folders/leased.repo/leased.git","repo_bind":{"source":"<fx>/folders/leased.repo","target":"<fx>/folders/leased.repo"},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","unit":"run-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+disk:
+state/folders/
+state/folders/leased.json {"id": "leased", "project": "p", "owner_uid": <n>, "owner_gid": <n>, "kind": "git", "generation": "p.1.git-<P>", "lowers": [], "view": "folder-leased-1", "views": 1, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "<time>", "git": {"base": "<P>", "gen_commit": "", "head": "<P>", "materialized": null, "conflicts": null, "sent_objects": "", "repo": "<fx>/folders/leased.repo/leased.git", "repo_parent": "<fx>/folders/leased.repo", "repo_mount": "", "empty_hooks": "<fx>/folders/hooks", "canonical": "<fx>/projects/p.git", "rechains": 0, "cleaned": null, "shadow": null, "shadow_refused": null, "waiting": null, "waiting_rechain": null}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[rechain-base-not-published]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder rechain: <S> is not on the published line of p" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<t> level=ERROR msg="folder rechain: <S> is not on the published line of p" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder rechain: <S> is not on the published line of p","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+disk:
+state/folders/
+state/folders/leased.json {"id": "leased", "project": "p", "owner_uid": <n>, "owner_gid": <n>, "kind": "git", "generation": "", "lowers": [], "view": "folder-leased-1", "views": 1, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "<time>", "git": {"base": "<B1>", "gen_commit": "", "head": "<P>", "materialized": null, "conflicts": null, "sent_objects": "", "repo": "<fx>/folders/leased.repo/leased.git", "repo_parent": "<fx>/folders/leased.repo", "repo_mount": "", "empty_hooks": "<fx>/folders/hooks", "canonical": "<fx>/projects/p.git", "rechains": 0, "cleaned": null, "shadow": null, "shadow_refused": null, "waiting": null, "waiting_rechain": null}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[rechain-base-not-descends]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder rechain: <R> does not descend from the folder\'s base <B1>" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<t> level=ERROR msg="folder rechain: <R> does not descend from the folder\'s base <B1>" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder rechain: <R> does not descend from the folder\'s base <B1>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+disk:
+state/folders/
+state/folders/leased.json {"id": "leased", "project": "p", "owner_uid": <n>, "owner_gid": <n>, "kind": "git", "generation": "", "lowers": [], "view": "folder-leased-1", "views": 1, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "<time>", "git": {"base": "<B1>", "gen_commit": "", "head": "<P>", "materialized": null, "conflicts": null, "sent_objects": "", "repo": "<fx>/folders/leased.repo/leased.git", "repo_parent": "<fx>/folders/leased.repo", "repo_mount": "", "empty_hooks": "<fx>/folders/hooks", "canonical": "<fx>/projects/p.git", "rechains": 0, "cleaned": null, "shadow": null, "shadow_refused": null, "waiting": null, "waiting_rechain": null}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[rechain-base-no-snapshot]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder rechain: <B1> has no snapshot p.1.git-<B1>" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<t> level=ERROR msg="folder rechain: <B1> has no snapshot p.1.git-<B1>" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder rechain: <B1> has no snapshot p.1.git-<B1>","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+disk:
+state/folders/
+state/folders/leased.json {"id": "leased", "project": "p", "owner_uid": <n>, "owner_gid": <n>, "kind": "git", "generation": "", "lowers": [], "view": "folder-leased-1", "views": 1, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "<time>", "git": {"base": "<B1>", "gen_commit": "", "head": "<P>", "materialized": null, "conflicts": null, "sent_objects": "", "repo": "<fx>/folders/leased.repo/leased.git", "repo_parent": "<fx>/folders/leased.repo", "repo_mount": "", "empty_hooks": "<fx>/folders/hooks", "canonical": "<fx>/projects/p.git", "rechains": 0, "cleaned": null, "shadow": null, "shadow_refused": null, "waiting": null, "waiting_rechain": null}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[rechain-journal-killed]
+exit=-9
+stdout=''
+stderr=''
+audit=''
+disk:
+state/folders/
+state/folders/leased.json {"id": "leased", "project": "p", "owner_uid": <n>, "owner_gid": <n>, "kind": "git", "generation": "", "lowers": [], "view": "folder-leased-1", "views": 1, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "<time>", "git": {"base": "<B1>", "gen_commit": "", "head": "<P>", "materialized": null, "conflicts": null, "sent_objects": "", "repo": "<fx>/folders/leased.repo/leased.git", "repo_parent": "<fx>/folders/leased.repo", "repo_mount": "", "empty_hooks": "<fx>/folders/hooks", "canonical": "<fx>/projects/p.git", "rechains": 0, "cleaned": null, "shadow": null, "shadow_refused": null, "waiting": null, "waiting_rechain": null}}
+state/folders/leased.rechain {"base":"<P>","old_base":"<B1>","generation":"p.1.git-<P>","view":"folder-leased-2","old_view":"folder-leased-1","started":"<time>"}
+state/format_version 1
+state/locks/
+state/locks/folder-leased

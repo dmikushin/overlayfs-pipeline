@@ -36,6 +36,7 @@
 #include "core/audit.hpp"
 #include "core/folder_fuse.hpp"
 #include "core/journal_folder.hpp"
+#include "core/json_go.hpp"
 #include "core/snapstore.hpp"
 
 namespace ws {
@@ -192,9 +193,9 @@ struct LifecycleWorld {
     /// hours argument the caller passed (unit tests inject a clock); set, the
     /// record's project provides the hours and its load error is the folder's.
     std::function<std::expected<double, IoError>(std::string_view project)> idle_hours;
-    /// folderRecover's rechain arm needs the folder-job world (project object
-    /// store, views root and mount host), which the command supplies.
-    std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
+    /// folderRecover's rechain arm needs the folder-job world (dialed snapshot
+    /// store, unit runner and job host), which the command supplies.
+    std::function<std::expected<void, IoError>(std::string_view, const FolderRechainJournal &)> recover_rechain;
     /// The folder command's Go context (Main's signal.NotifyContext): SIGTERM
     /// or SIGINT while a folder job waits cancels it. Null: never cancelled.
     FolderCancelContext *cancel = nullptr;
@@ -360,6 +361,12 @@ std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_v
 /// shadow (7ea5363).
 std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int uid, std::string_view id);
 
+/// folderUndeleteCommand: stop the tree unit, run the undelete job with
+/// PATHS, clear pending, save, start the mount units, and return the job's
+/// JSON report line. Order and error texts are folder_agent.go:545-580.
+std::expected<std::string, IoError> folder_undelete_command(LifecycleWorld &world, int uid, const std::string &id,
+                                                             const std::vector<std::string> &paths);
+
 /// folderPrepare's job step. Git folders build their repository and materialize
 /// from OBJECT_STORE when their generation differs from pending.base.
 std::expected<std::string, IoError> folder_prepare_job(const FolderRecord &record, const std::string &fuse_bin,
@@ -383,6 +390,40 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
 /// this function. *.restore is not either: restore recovery belongs to
 /// folder_shadow, and this pass must not finish or delete that journal.
 std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view id);
+
+/// stopFolderMount (folder.go:1106): stop the folder's tree and repository
+/// mount units through hostCtl. "not loaded" counts as stopped.
+std::expected<void, IoError> stop_folder_mount_units(const Layout &layout, const FolderRecord &record);
+
+/// startFolderMount (folder.go:1071): start the folder's repository unit (when
+/// it has a repository) and its tree unit through hostCtl, skipping each one
+/// `folderUnitStateOf` reports active.
+std::expected<void, IoError> start_folder_mount_units(const Layout &layout, const FolderRecord &record,
+                                                      const std::string &config_path,
+                                                      const std::string &self_path);
+
+/// folderJob (folder.go:989) returning the job unit's stdout (the JSON report).
+std::expected<std::string, IoError> folder_job_run(LifecycleWorld &world, const FolderRecord &source,
+                                                   const FolderPending &pending);
+
+/// Go's json.Unmarshal of a folder job's stdout into the report map[string]any
+/// (folder.go:1061-1064): the report as encoding/json holds it, with object
+/// keys sorted, a repeated key's last value and every number in Go's float64
+/// text (5.0 is 5). The error is Go's Unmarshal text: the scanner's sentence,
+/// or the type error for a value that is neither an object nor null.
+std::expected<json::Value, std::string> folder_report_unmarshal(std::string_view stdout_text);
+
+/// folderJob for the rechain operation with Go's report unmarshal
+/// (folder.go:1061-1064): the report, or Go's error
+/// "folder <id>: the <op> job printed no report: <err>: %q".
+std::expected<json::Value, IoError> folder_job_report(LifecycleWorld &world, const FolderRecord &source,
+                                                      const FolderPending &pending);
+
+/// chainLowers (folder.go:562): shared maintenance locks, snapshotDepth of
+/// NAME, the SnapshotStore view KEY over that source and its lowerdirs (top
+/// first). A view whose lowers cannot be read is removed again.
+std::expected<std::vector<std::string>, IoError> folder_chain_lowers(LifecycleWorld &world, std::string_view name,
+                                                                     std::string_view key);
 
 /// folderLostReason. Empty when the upper and every lower exist.
 std::string folder_lost_reason(const FolderRecord &record);

@@ -301,7 +301,16 @@ int main(int argc, char **argv) {
         options.state_dir = cfg->state;
         options.request_timeout_seconds = static_cast<int>(cfg->request_timeout_seconds);
         options.cleanup_timeout_seconds = cfg->cleanup_timeout_seconds;
-        options.max_clients = cfg->max_clients > 0 ? cfg->max_clients : 1;
+        // Go's config.go:183-194: max_clients_per_uid defaults to
+        // min(64, max_clients) and is capped at max_clients; read_only_clients
+        // defaults to 16. All three are read from the document, not the
+        // CLI/test defaults of ServerOptions.
+        const int max_clients = cfg->max_clients > 0 ? static_cast<int>(cfg->max_clients) : 1;
+        options.max_clients = max_clients;
+        const int per_uid = cfg->max_clients_per_uid > 0 ? static_cast<int>(cfg->max_clients_per_uid) : 64;
+        options.max_clients_per_uid = per_uid < max_clients ? per_uid : max_clients;
+        options.read_only_clients =
+            cfg->read_only_clients > 0 ? static_cast<int>(cfg->read_only_clients) : 16;
         return ws::control::serve(options);
     }
     for (int i = option_start; i < argc; ++i) {
