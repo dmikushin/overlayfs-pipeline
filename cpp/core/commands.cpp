@@ -1372,6 +1372,9 @@ int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
+int fail_with(const std::string &message);
+std::optional<std::string> plugin_socket_error(const EngineConfig &cfg);
+
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
     if (flags.help) {
@@ -1382,6 +1385,9 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
+    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
+        return fail_with(*socket_error);
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
@@ -1417,6 +1423,9 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
     if (!flags.error.empty() || !flags.positional.empty()) {
         return command_usage_error("ps", flags.error.empty() ? "ps takes no positional arguments" : flags.error);
+    }
+    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
+        return fail_with(*socket_error);
     }
     std::string list_error;
     const std::vector<std::string> names = project_names(cfg, list_error);
@@ -1497,8 +1506,6 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return 0;
 }
 
-int fail_with(const std::string &message);
-
 std::optional<std::string> plugin_socket_error(const EngineConfig &cfg) {
     struct stat st {};
     if (::stat(cfg.socket.c_str(), &st) != 0) {
@@ -1521,9 +1528,6 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("status", flags.error.empty() ? "status takes no positional arguments" : flags.error);
     }
     const bool as_json = flags.bools.count("json") != 0 && flags.bools.at("json");
-    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
-        return fail_with("status: walk snapshots: " + *socket_error);
-    }
     std::vector<std::pair<std::string, json::Value>> fields;
     std::vector<std::pair<std::string, json::Value>> errs;
 
@@ -1654,6 +1658,9 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
     // Open the store before counting snapshots: a fresh root has no snapshots
     // directory until the store is initialized, and status then reports 0.
+    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
+        return fail_with("status: walk snapshots: " + *socket_error);
+    }
     Walked records = walk_records(cfg);
     if (!records.error.empty()) {
         write_fd(STDERR_FILENO, "status: walk snapshots: " + records.error + "\n");
