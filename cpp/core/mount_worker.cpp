@@ -60,15 +60,60 @@ void close_on_exec_above2() {
     ::closedir(fds);
 }
 
-int run_command(const std::vector<std::string> &argv, const std::string &cwd, bool isolate) {
+// syscall.writeIDMappings: open O_RDWR, write, close; the first failing call's
+// errno (0 when all succeed).
+int write_id_file(const std::string &path, std::string_view data) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return errno;
+    if (::write(fd, data.data(), data.size()) < 0) {
+        const int saved = errno;
+        ::close(fd);
+        return saved;
+    }
+    return ::close(fd) != 0 ? errno : 0;
+}
+
+// exec.LookPath for the path cmd.Run's fork/exec error names: a name with a
+// slash is itself, else the first $PATH entry holding a regular executable.
+std::string look_path(const std::string &name) {
+    if (name.find('/') != std::string::npos) return name;
+    const char *env = std::getenv("PATH");
+    std::string_view dirs = env != nullptr ? env : "";
+    for (;;) {
+        const std::size_t colon = dirs.find(':');
+        std::string dir(dirs.substr(0, colon));
+        if (dir.empty()) dir = ".";
+        const std::string path = dir + "/" + name;
+        struct stat st {};
+        if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0) return path;
+        if (colon == std::string_view::npos) break;
+        dirs.remove_prefix(colon + 1);
+    }
+    return name;
+}
+
+int run_command(const std::vector<std::string> &argv, const std::string &cwd, bool isolate, std::string &error) {
     int ready[2];
     if (::pipe2(ready, O_CLOEXEC) != 0) return 1;
     const int flags = isolate ? CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD : SIGCHLD;
     const pid_t child = isolate ? static_cast<pid_t>(::syscall(SYS_clone, flags, nullptr)) : ::fork();
-    if (child < 0) { ::close(ready[0]); ::close(ready[1]); return 1; }
+    if (child < 0) {
+        const int saved = errno;
+        error = "fork/exec " + look_path(argv[0]) + ": " + go_errno_text(saved);
+        ::close(ready[0]);
+        ::close(ready[1]);
+        return 1;
+    }
     if (child == 0) {
         ::close(ready[1]);
-        if (isolate) { char byte; while (::read(ready[0], &byte, 1) < 0 && errno == EINTR) {} }
+        if (isolate) {
+            // Go's child reads the parent's mapping errno and execs only when
+            // the maps were written; no byte means the parent refused.
+            char byte = 0;
+            ssize_t n;
+            while ((n = ::read(ready[0], &byte, 1)) < 0 && errno == EINTR) {}
+            if (n != 1) ::_exit(1);
+        }
         ::close(ready[0]);
         (void)::setsid();
         std::vector<char *> words;
@@ -84,21 +129,29 @@ int run_command(const std::vector<std::string> &argv, const std::string &cwd, bo
         ::_exit(1);
     }
     ::close(ready[0]);
+    int mapping_error = 0;
     if (isolate) {
+        // syscall.writeUidGidMappings' order: uid_map, setgroups (ENOENT is
+        // no error), gid_map; root maps to root (Go's ContainerID 0 HostID 0).
         const std::string base = "/proc/" + std::to_string(child) + "/";
-        int setgroups = ::open((base + "setgroups").c_str(), O_WRONLY | O_CLOEXEC);
-        if (setgroups >= 0) { (void)write_all(setgroups, "deny\n"); ::close(setgroups); }
-        const std::string id = "0 " + std::to_string(::getuid()) + " 1\n";
-        int uid_map = ::open((base + "uid_map").c_str(), O_WRONLY | O_CLOEXEC);
-        int gid_map = ::open((base + "gid_map").c_str(), O_WRONLY | O_CLOEXEC);
-        const bool mapped = uid_map >= 0 && gid_map >= 0 && write_all(uid_map, id) && write_all(gid_map, id);
-        if (uid_map >= 0) ::close(uid_map);
-        if (gid_map >= 0) ::close(gid_map);
-        if (mapped) (void)write_all(ready[1], "1");
+        const std::string id = "0 0 1\n";
+        mapping_error = write_id_file(base + "uid_map", id);
+        if (mapping_error == 0) {
+            mapping_error = write_id_file(base + "setgroups", "deny");
+            if (mapping_error == ENOENT) mapping_error = 0;
+        }
+        if (mapping_error == 0) mapping_error = write_id_file(base + "gid_map", id);
+        if (mapping_error == 0) (void)write_all(ready[1], "1");
     }
     ::close(ready[1]);
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (mapping_error != 0) {
+        // os.StartProcess's error for a child that failed before exec:
+        // &PathError{Op: "fork/exec", Path: cmd.Path, Err: errno}.
+        error = "fork/exec " + look_path(argv[0]) + ": " + go_errno_text(mapping_error);
+        return 1;
+    }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;
 }
@@ -405,7 +458,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         return 1;
     }
     close_on_exec_above2();
-    return run_command(argv, target, isolation != nullptr);
+    return run_command(argv, target, isolation != nullptr, error);
 }
 
 } // namespace

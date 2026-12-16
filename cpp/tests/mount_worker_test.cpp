@@ -112,6 +112,28 @@ WorkerRun namespaced_worker(const char *bin, const std::vector<std::string> &map
 
 } // namespace
 
+// syscall.forkAndExecInChild waits for the parent's uid_map/setgroups/gid_map
+// writes and fails the start with their errno: cmd.Run returns "fork/exec
+// PATH: errno" and the command never runs. Inside a namespace whose gid 0 is
+// unmapped, the worker's "0 0 1" gid_map write is refused; Go's own binary is
+// the reference for the record and for the command not running.
+TEST(MountWorker, MapWriteFailureStopsTheBuildAsGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string isolation = "{\"covers\":[],\"exposes\":null,\"network\":true,\"forbidden\":[],\"minimal_root\":false}";
+    const std::vector<std::string> maps{"--map-user=0", "--map-group=5"};
+    for (const auto &[side, bin] : {std::pair<std::string, const char *>{"go", WS_GO_WORKSPACED}, {"cpp", WS_CONTROL}}) {
+        SCOPED_TRACE(side);
+        const std::string ran = dir(side + "-ran");
+        const std::string target = dir.walk(side + "-target");
+        const WorkerRun got = namespaced_worker(bin, maps, target, isolation,
+                                                {"/bin/sh", "-c", "touch \"$0\"", ran}, dir(side + ".log"));
+        EXPECT_EQ(got.code, 1);
+        EXPECT_EQ(got.log, " level=ERROR msg=\"fork/exec /bin/sh: operation not permitted\" component=workspaced exit=1\n");
+        EXPECT_FALSE(std::filesystem::exists(ran));
+    }
+}
+
 // isolation.apply's per-step errors (isolation.go apply): a cover over a file
 // is "mount worker: cover F: not a directory", an expose that is a file below
 // a cover is "mount worker: open F to bind it back: not a directory".
