@@ -56,7 +56,12 @@ TEST(FolderJobSigtermTransientScope, MatchesGoRecorder) {
     ws::test::TempDir dir;
     const std::string go = dir("workspaced");
     const std::string build_log = dir("go-build.log");
-    const int built = run_program("/usr/bin/go", {"-C", WS_REPO, "build", "-o", go, "./cmd/workspaced"}, build_log);
+    std::vector<std::string> build{"-C", WS_REPO, "build"};
+    if (ws::testhooks_built()) {
+        build.insert(build.end(), {"-tags", "testhooks"});
+    }
+    build.insert(build.end(), {"-o", go, "./cmd/workspaced"});
+    const int built = run_program("/usr/bin/go", build, build_log);
     ASSERT_EQ(built, 0) << ws::test::read_file(build_log);
     const std::string go_record = dir("go.json");
     const std::string cpp_record = dir("cpp.json");
