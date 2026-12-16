@@ -4250,20 +4250,11 @@ std::vector<pid_t> end_folder_job_children(const ControlConfig &cfg, std::string
     }
 }
 
-[[noreturn]] void cancel_folder_job(const ControlConfig &cfg, std::string id, int signal) {
+void cancel_folder_job(const ControlConfig &cfg, std::string_view id, int signal) {
+    // Go's signal.NotifyContext cancels Main while this worker ends its
+    // children. The main path owns the resulting slog record and exit status.
     g_folder_job_cancel_signal = signal;
-    const std::vector<pid_t> left = end_folder_job_children(cfg, id);
-    std::string text = "folder-job " + id + ": cancelled by " + (signal == SIGTERM ? "SIGTERM" : "SIGINT");
-    if (!left.empty()) {
-        text += "; children still alive after SIGKILL (left to the kernel): [";
-        for (std::size_t i = 0; i < left.size(); ++i) {
-            if (i != 0) text += " ";
-            text += std::to_string(left[i]);
-        }
-        text += "]";
-    }
-    write_fd(STDERR_FILENO, text + "\n");
-    ::_exit(128 + signal);
+    (void)end_folder_job_children(cfg, id);
 }
 
 void cancel_folder_job_on_signal(const ControlConfig &cfg, std::string id) {
