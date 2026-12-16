@@ -1492,12 +1492,17 @@ int serve(const ServerOptions &options) {
                         continue;
                     }
                     const ServerOptions refusal_options = options;
-                    std::thread([refusing, reason, refusal_options, fd] {
+                    std::thread([refusing, reason, refusal_options, daemon_invocation, fd] {
                         const int flags = ::fcntl(fd, F_GETFL);
                         if (flags >= 0) {
                             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
                         }
                         write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                        ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
+                        std::vector<std::pair<std::string, std::string>> fields{
+                            {"component", std::string(kProgramName)}, {"op", "daemon"},
+                            {"invocation", daemon_invocation}, {"pid", std::to_string(sysx::get_pid())}};
+                        std::fputs(ws::slog_text_line("client request refused: state format", fields, "WARN").c_str(), stderr);
                         pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
                         const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
                         while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
