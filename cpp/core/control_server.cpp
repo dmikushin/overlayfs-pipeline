@@ -2052,6 +2052,16 @@ int serve(const ServerOptions &options) {
     std::atomic<bool> handed_over{false};
     std::atomic<bool> stopped{false};
     std::atomic<bool> handover_drain{false};
+    // The predecessor's Close is performed by the handover worker, immediately
+    // after successor readiness.  The atomic owner ensures later normal-stop
+    // cleanup cannot close a descriptor number that a worker has reused.
+    std::atomic<int> listener_owner{listen_fd};
+    auto close_listener = [&] {
+        const int fd = listener_owner.exchange(-1);
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    };
     auto stop = [&] {
         if (stopped.exchange(true)) {
             return;
@@ -2061,7 +2071,7 @@ int serve(const ServerOptions &options) {
         // the shared open socket, so a predecessor would disable the successor
         // listener inherited through start_successor; Go's listener.Close only
         // releases the predecessor descriptor (daemon.go:349-354).
-        ::close(listen_fd);
+        close_listener();
         if (handover_drain.load()) {
             return;
         }
@@ -2142,7 +2152,13 @@ int serve(const ServerOptions &options) {
             }
             if (successor) {
                 std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
+                // Go closes the predecessor listener in this SIGUSR2 owner
+                // immediately after startSuccessor returns ready, before its
+                // handover notification reaches the accept loop (daemon.go:443-448).
+                // This prevents the old daemon from accepting a queued client
+                // after the successor is ready and then exiting before replying.
                 handed_over.store(true);
+                close_listener();
             }
             const char completed = 'x';
             const ssize_t wrote = ::write(pipes[1], &completed, 1);
