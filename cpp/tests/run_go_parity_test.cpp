@@ -335,24 +335,39 @@ TEST(RunGoParity, IsolationViewMatchesGo) {
     const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
     ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    std::ofstream(fixture.dir("service/go-state/isolation-listing-marker")) << "go";
+    std::ofstream(fixture.dir("service/cpp-state/isolation-listing-marker")) << "cpp";
     Process go_serve, cpp_serve;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
     const std::string script =
         "printf 'root\\n'; LC_ALL=C ls -1 / | LC_ALL=C sort; "
         "printf 'proc-count\\n'; LC_ALL=C ls -1 /proc | wc -l; "
-        "printf 'state\\n'; LC_ALL=C ls -1 \"$1\" | LC_ALL=C sort; "
+        "printf 'state\\n'; state=$(LC_ALL=C ls -1a \"$1\" 2>state.err) || true; printf 'state-err=%s\\n' \"$(cat state.err)\"; printf '%s\\n' \"$state\" | LC_ALL=C sort; printf 'state-end\\n'; "
         "printf 'cwd\\n'; pwd; printf 'env\\n'; env | LC_ALL=C sort";
     const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config,
-                                  {"-commit", "isolation-go", "--", "sh", "-ec", script, "sh", fixture.dir("go/state")},
+                                  {"-commit", "isolation-go", "--", "sh", "-ec", script, "sh", fixture.dir("service/go-state")},
                                   "go", false);
     const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config,
-                                   {"-commit", "isolation-cpp", "--", "sh", "-ec", script, "sh", fixture.dir("cpp/state")},
+                                   {"-commit", "isolation-cpp", "--", "sh", "-ec", script, "sh", fixture.dir("service/cpp-state")},
                                    "cpp", true);
     go_serve.stop();
     cpp_serve.stop();
     ASSERT_EQ(go.code, 0) << go.err;
     EXPECT_EQ(cpp.code, go.code) << cpp.err;
     EXPECT_EQ(normalize(cpp.out), normalize(go.out));
+    // The state directory is a cover: Go's build sees it as an empty tmpfs.
+    // Listing it with -a must succeed (no stderr, "." and "..") and must not
+    // show the marker written on the host, so a missing path cannot pass.
+    for (const Result *side : {&go, &cpp}) {
+        constexpr std::string_view head = "state\nstate-err=\n";
+        const std::size_t begin = side->out.find(head);
+        const std::size_t end = side->out.find("state-end\n");
+        ASSERT_NE(begin, std::string::npos) << side->out;
+        ASSERT_NE(end, std::string::npos) << side->out;
+        const std::string listing = side->out.substr(begin + head.size(), end - begin - head.size());
+        EXPECT_EQ(listing, ".\n..\n");
+        EXPECT_EQ(side->out.find("isolation-listing-marker"), std::string::npos);
+    }
 }
 
 TEST(RunGoParity, FailingCommandAbortsActiveSnapshot) {
