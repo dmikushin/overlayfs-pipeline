@@ -65,7 +65,19 @@ void equal_refusal(std::vector<std::string> tail, bool plugin_present = true) {
 TEST(RunGoParity, RefusesNoCommand) { equal_refusal({"-commit", "name"}); }
 TEST(RunGoParity, RefusesBadCommitName) { equal_refusal({"-commit", "build-0123456789abcdef0123456789abcdef", "--", "true"}); }
 TEST(RunGoParity, RefusesMissingPlugin) { equal_refusal({"-commit", "name", "--", "true"}, false); }
+TEST(RunGoParity, RefusesReservedProtectName) { equal_refusal({"-commit", "name", "-protect", "arch-0123456789abcdef0123456789abcdef", "--", "true"}); }
+TEST(RunGoParity, RefusesPausedBuild) {
+    ws::test::TempDir d; ASSERT_FALSE(d.path().empty()); const std::string c=config(d);
+    std::filesystem::create_directories(d("go")); std::filesystem::create_directories(d("cpp"));
+    std::filesystem::create_directories(d("state")); std::ofstream(d("state/paused")) << "maintenance";
+    ws::PluginServer plugin; ASSERT_TRUE(plugin.start(d("s/p.sock")));
+    const std::vector<std::string> a{"run", "-config", c, "-commit", "name", "--", "true"};
+    auto go=invoke(WS_GO_WORKSPACED,a,d("go"),false); auto cpp=invoke(WS_CONTROL,a,d("cpp"),true);
+    EXPECT_EQ(cpp.code,go.code); EXPECT_EQ(cpp.out,go.out);
+    EXPECT_NE(cpp.err.find("admission paused by operator"), std::string::npos);
+    EXPECT_NE(go.err.find("admission paused by operator"), std::string::npos);
+}
 // Success, command-failure and kill/recovery require a host that permits the
-// worker's user and mount namespace sequence; the existing MountWorker test
-// demonstrates this host rejects its MS_PRIVATE step with EPERM.
+// real mount-worker namespace-and-mount sequence. The coordinator runs them
+// on that host; this sandbox's worker probe returns EPERM at MS_PRIVATE.
 } // namespace
