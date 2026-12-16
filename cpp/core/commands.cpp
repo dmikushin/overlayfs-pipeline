@@ -3788,13 +3788,6 @@ int request_main(int argc, char **argv) {
     if (!read_only) {
         g_log_cfg = &*cfg;
     }
-    // Go's setupLogging opens the deferred stderr record after loading the
-    // config, before the format gate. Read-only request children still write
-    // that record; their ordinary command output remains unaudited.
-    const bool format_gate_record = read_only;
-    if (format_gate_record) {
-        g_log_cfg = &*cfg;
-    }
     // main.go enables the audit sink before dispatch for any -full-argv
     // request, so even an argument or service-only-file refusal is recorded.
     if (command == "logs" || command == "explain") {
