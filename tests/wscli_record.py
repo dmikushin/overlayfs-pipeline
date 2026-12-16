@@ -61,6 +61,25 @@ CASES = [
     ("folder-create-base-equal-published", ["folder", "create", "-project", "alpha", "-name", "folder-123", "-base", "HEAD"]),
     ("up-file", ["up", "-f", "project.yml"]),
     ("up-file-equals", ["up", "-f=project.yml"]),
+    # Additional Go-flag cases from the independent probe.  These remain in
+    # this checked-in oracle rather than relying on its ad-hoc driver.
+    ("folder-json-equals-true", ["folder", "ls", "-json=true"]),
+    ("folder-pid-nonint", ["folder", "lease", "folder-123", "-pid", "abc"]),
+    ("folder-pid-leading-zero", ["folder", "unlease", "folder-123", "--pid=007"]),
+    ("folder-dashdash-positional", ["folder", "release", "--", "-x"]),
+    ("folder-undefined-flag", ["folder", "status", "folder-123", "-zap"]),
+    ("folder-help-late", ["folder", "create", "-project", "alpha", "-h"]),
+    ("folder-need-project", ["folder", "create", "--project"]),
+    ("folder-rechain-bad-revision", ["folder", "rechain", "folder-123", "-base", "nosuchrev"]),
+    ("folder-rechain-revision", ["folder", "rechain", "folder-123", "-base=HEAD", "-json"]),
+    ("folder-create-generated", ["folder", "create", "-project=alpha"]),
+    ("folder-create-bad-revision", ["folder", "create", "-project", "alpha", "-base", "nosuch"]),
+    ("up-positional-then-flag", ["up", "extra", "-f", "nope.yml"]),
+    ("up-f-needs-argument", ["up", "-f"]),
+    ("up-dir-slash", ["up", "-dir", "d/", "-f", "nope.yml"]),
+    ("up-dir-dot", ["up", "-dir", ".", "-f", "nope.yml"]),
+    ("up-dashdash", ["up", "--", "-f", "nope.yml"]),
+    ("up-container-help", ["up", "-name", "x", "-h"]),
 ]
 
 

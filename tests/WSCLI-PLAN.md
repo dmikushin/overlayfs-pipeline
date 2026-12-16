@@ -31,11 +31,10 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
 3. **First-argument validation (`workspaceArg(args, 0)`)** — **Completed as an
    unreachable Go guard.** The empty-argument case covers it; C++ deliberately
    adds no separate mechanism.
-4. **Root or changed-effective-UID refusal** — **SKIPPED: no permitted
-   privilege-changing test process is available.** Go returns its credential
-   usage error after help and before dispatch without a connection. `setpriv`
-   cannot change this user's supplementary groups here (`setgroups: Operation
-   not permitted`); no test-only product hook was added.
+4. **Root or changed-effective-UID refusal** — **Ported and Go-recorded.**
+   `unshare -r` supplies an isolated effective root without changing the host;
+   both front ends return Go's credential usage error before opening the
+   recorder socket. No test-only product hook was added.
 5. **Client words: `folder`, `status`, `explain`, `config`, `list`, `head`** —
    **Ported and Go-recorded.** The recorder covers each generic word and the
    distinct Go `folderClient` forms; matching includes exact request bytes,
@@ -49,41 +48,42 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    includes both an ordinary `-apply` refusal and `-- -apply`, which relays.
 8. **`sweep` without that refusal** — **Ported and Go-recorded.** C++ sends
    `sweep` and its tail unchanged.
-9. **`agent`** — **SKIPPED: separate agent transport.** Go calls the separate
+9. **`agent`** — **Excluded local front-end command: separate agent transport.** Go calls the separate
    agent socket client, not the control socket.  This slice excludes that
    transport, and routing it to the control recorder would invent a Go-absent
    mechanism.
-10. **`git`** — **SKIPPED: local git subcommands need workspace state and
+10. **`git`** — **Excluded local front-end command: local git subcommands need workspace state and
     source import, not a control-client route.** Go calls `workspaceGitMain`;
     this slice records only front-end control transport and excludes git
     subcommands.
-11. **`overlay`** — **SKIPPED: local overlay subcommands create and transmit
+11. **`overlay`** — **Excluded local front-end command: local overlay subcommands create and transmit
     a tar source descriptor.** Go calls `workspaceOverlayMain`; this slice does
     not add container/base creation beyond the existing tar writer and therefore
     excludes overlay subcommands.
 12. **`up` with no `-name` before `--`** — **Ported and Go-recorded.** C++
     follows Go's separate `clientUp` route; the recorder compares the project
     source descriptor and the nested-module descriptors byte for byte.
-13. **`up` with `-name` before `--`** — **SKIPPED: this is the local container
-    creation command.** Go calls `workspaceUpArgs`; this slice does not run or
-    emulate container commands.
-14. **`run-container`** — **SKIPPED: container bridge requires its FIFO,
+13. **`up` with `-name` before `--`** — **Excluded local front-end command.**
+    Go calls `workspaceUpArgs`; it is not server-dependent and this slice does
+    not run or emulate the container runtime. The control client rejects this
+    route locally, and its `-h` parse refusal is Go-recorded.
+14. **`run-container`** — **Excluded local front-end command: container bridge requires its FIFO,
     workspace record, leases, and bwrap runtime.** Go calls
     `workspaceBridgeArgs`; no stand-in control socket can establish this local
     runtime behavior, and this slice must not start containers.
-15. **`cache`** — **SKIPPED: local cache registration.** Go parses `create`
-    and `rm` locally; the existing C++ local implementation is outside this
-    front-end control-routing slice and is not accepted by it.
-16. **`ps`** — **SKIPPED: local container listing.** Go validates no tail and
+15. **`cache`** — **Done.** The C++ front end performs Go's local cache
+    registration and removal; the recorded golden covers no-argument, help,
+    create-help, and unknown-subcommand refusals without control traffic.
+16. **`ps`** — **Excluded local front-end command: local container listing.** Go validates no tail and
     calls `workspacePs`; this slice excludes container commands.
-17. **`down`** — **SKIPPED: local container stop.** Go requires one container
+17. **`down`** — **Excluded local front-end command: local container stop.** Go requires one container
     name and calls `workspaceDown`; this slice excludes container commands.
     The daemon `client()` positional rewrite remains covered separately below.
-18. **`rm`** — **SKIPPED: container removal requires workspace record,
+18. **`rm`** — **Excluded local front-end command: container removal requires workspace record,
     systemd unit state, and folder release operations.** Go calls
     `workspaceRmArgs`; this slice does not run or emulate container lifecycle
     commands.
-19. **`logs`** — **SKIPPED: local container logs.** Go calls
+19. **`logs`** — **Excluded local front-end command: local container logs.** Go calls
     `workspaceLogsArgs`; this remains distinct from the completed
     `service-logs` alias and is excluded with container commands.
 20. **Unknown top-level word** — **Ported and Go-recorded.** Both programs

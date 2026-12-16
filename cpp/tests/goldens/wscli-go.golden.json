@@ -29,6 +29,12 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-create-bad-revision": {
+    "exit": 1,
+    "request": "{\"argv\":[\"project\",\"-project\",\"alpha\"],\"quiet\":true}\n",
+    "stderr": "time=TIME level=ERROR msg=\"client: project alpha did not name its repository and ref (got \\\"\\\")\" component=workspace op=folder request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
   "folder-create-base-equal-published": {
     "exit": 0,
     "payloads": [
@@ -62,6 +68,12 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-create-generated": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"create\",\"-project\",\"alpha\",\"-id\",\"alpha-ID\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "folder-create-help": {
     "exit": 2,
     "request": null,
@@ -80,15 +92,33 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-dashdash-positional": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"-x\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
   "folder-help": {
     "exit": 2,
     "request": null,
     "stderr": "time=TIME level=ERROR msg=\"usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
     "stdout": ""
   },
+  "folder-help-late": {
+    "exit": 2,
+    "request": null,
+    "stderr": "Usage of folder create:\n  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -name string\n    \tfolder id (create; default: a generated one)\n  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default PID)\n  -project string\n    \tproject name (create)\ntime=TIME level=ERROR msg=\"flag: help requested\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
   "folder-json-before-id": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"folder-123\",\"-json\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-json-equals-true": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
     "stderr": "",
     "stdout": ""
   },
@@ -128,10 +158,34 @@
     "stderr": "",
     "stdout": ""
   },
+  "folder-need-project": {
+    "exit": 2,
+    "request": null,
+    "stderr": "flag needs an argument: -project\nUsage of folder create:\n  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -name string\n    \tfolder id (create; default: a generated one)\n  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default PID)\n  -project string\n    \tproject name (create)\ntime=TIME level=ERROR msg=\"flag needs an argument: -project\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "folder-pid-leading-zero": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"unlease\",\"-id\",\"folder-123\",\"-pid\",\"PID\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-pid-nonint": {
+    "exit": 2,
+    "request": null,
+    "stderr": "invalid value \"abc\" for flag -pid: parse error\nUsage of folder lease:\n  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -name string\n    \tfolder id (create; default: a generated one)\n  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default PID)\n  -project string\n    \tproject name (create)\ntime=TIME level=ERROR msg=\"invalid value \\\"abc\\\" for flag -pid: parse error\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
   "folder-rechain": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"rechain\",\"-id\",\"folder-123\",\"-base\",\"1cf63049f8823c6dc8c1010aee63466aa23e866e\",\"-json\"]}\n",
     "stderr": "",
+    "stdout": ""
+  },
+  "folder-rechain-bad-revision": {
+    "exit": 128,
+    "request": null,
+    "stderr": "fatal: Needed a single revision\ntime=TIME level=ERROR msg=\"git rev-parse --verify nosuchrev^{commit}: exit status 128\" component=workspace op=folder request=ID invocation=ID pid=PID exit=128\n",
     "stdout": ""
   },
   "folder-rechain-hex": {
@@ -143,6 +197,12 @@
   "folder-rechain-nobase": {
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"rechain\",\"-id\",\"folder-123\"]}\n",
+    "stderr": "",
+    "stdout": ""
+  },
+  "folder-rechain-revision": {
+    "exit": 0,
+    "request": "{\"argv\":[\"folder\",\"-op\",\"rechain\",\"-id\",\"folder-123\",\"-base\",\"afe17499c623ba1a1741d1b1b71397d860e94953\",\"-json\"]}\n",
     "stderr": "",
     "stdout": ""
   },
@@ -168,6 +228,12 @@
     "exit": 0,
     "request": "{\"argv\":[\"folder\",\"-op\",\"status\",\"-id\",\"folder-123\",\"-json\"]}\n",
     "stderr": "",
+    "stdout": ""
+  },
+  "folder-undefined-flag": {
+    "exit": 2,
+    "request": null,
+    "stderr": "flag provided but not defined: -zap\nUsage of folder status:\n  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -name string\n    \tfolder id (create; default: a generated one)\n  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default PID)\n  -project string\n    \tproject name (create)\ntime=TIME level=ERROR msg=\"flag provided but not defined: -zap\" component=workspace op=folder request=ID invocation=ID pid=PID exit=2\n",
     "stdout": ""
   },
   "folder-unlease": {
@@ -248,6 +314,36 @@
     "stderr": "time=TIME level=ERROR msg=\"unknown workspace command \\\"frobnicate\\\"\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
     "stdout": ""
   },
+  "up-container-help": {
+    "exit": 2,
+    "request": null,
+    "stderr": "Usage of workspace up:\n  -bwrap string\n    \tthe bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)\n  -f string\n    \tthe container file\n  -name string\n    \tthe container's name\ntime=TIME level=ERROR msg=\"flag: help requested\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
+  "up-dashdash": {
+    "exit": 1,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"client: read project file: open overlayfs-pipeline.yml: no such file or directory\" component=workspace op=up request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "up-dir-dot": {
+    "exit": 1,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"client: read project file: open nope.yml: no such file or directory\" component=workspace op=up request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "up-dir-slash": {
+    "exit": 1,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"client: read project file: open d/nope.yml: no such file or directory\" component=workspace op=up request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": ""
+  },
+  "up-f-needs-argument": {
+    "exit": 2,
+    "request": null,
+    "stderr": "flag needs an argument: -f\nUsage of up:\n  -dir string\n    \tdirectory for the project file's relative paths (default: the working directory)\n  -f string\n    \tproject file (default \"overlayfs-pipeline.yml\")\n  -source string\n    \trepository whose HEAD becomes the source of a new project, or fast-forwards an existing one\ntime=TIME level=ERROR msg=\"flag needs an argument: -f\" component=workspace op=up request=ID invocation=ID pid=PID exit=2\n",
+    "stdout": ""
+  },
   "up-file": {
     "exit": 0,
     "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\"]}\n",
@@ -258,6 +354,12 @@
     "exit": 0,
     "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\"]}\n",
     "stderr": "",
+    "stdout": ""
+  },
+  "up-positional-then-flag": {
+    "exit": 1,
+    "request": null,
+    "stderr": "time=TIME level=ERROR msg=\"client: read project file: open overlayfs-pipeline.yml: no such file or directory\" component=workspace op=up request=ID invocation=ID pid=PID exit=1\n",
     "stdout": ""
   }
 }
