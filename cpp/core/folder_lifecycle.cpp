@@ -711,6 +711,25 @@ std::expected<void, IoError> drop_view(LifecycleWorld &world, std::string_view v
     return {};
 }
 
+// removeFolder (folder_shadow.go:715): a view that does not go is a WARN and
+// recovery continues; the record and journal still go. A client that is not
+// there at all (the dial failed) is not this branch.
+std::expected<void, IoError> drop_view_for_remove(LifecycleWorld &world, const FolderRecord &folder) {
+    if (folder.view.empty()) {
+        return {};
+    }
+    if (world.snaps == nullptr) {
+        return std::unexpected(fail(ENOTCONN, "folder_lifecycle: remove view " + folder.view +
+                                               ": snapshot client is unavailable"));
+    }
+    auto removed = world.snaps->remove(folder.view);
+    if (!removed && !removed.error().is_not_found()) {
+        folder_warn_record(world, "folder view not removed",
+                           {{"folder", folder.id}, {"view", folder.view}, {"error", removed.error().text}});
+    }
+    return {};
+}
+
 std::expected<void, IoError> forget_folder(const Layout &layout, std::string_view id) {
     for (const std::string &path : {join_path(folder_state_dir(layout), std::string(id) + ".requests"),
                                     folder_job_lock_path(layout, id), folder_lock_path(layout, id)}) {
@@ -777,7 +796,7 @@ std::expected<void, IoError> finish_remove(LifecycleWorld &world, const FolderRe
                 return swept;
             }
         }
-        return drop_view(world, folder.view);
+        return drop_view_for_remove(world, folder);
     };
     if (auto removed = remove_folder(world.layout, record, host); !removed) {
         return removed;
@@ -867,6 +886,21 @@ void folder_info_record(LifecycleWorld &world, std::string_view message,
     }
 }
 
+void folder_warn_record(LifecycleWorld &world, std::string_view message,
+                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+    if (world.warn_log) {
+        world.warn_log(message, attrs);
+    }
+    if (world.audit) {
+        std::vector<Attr> record;
+        record.reserve(attrs.size());
+        for (const auto &[key, value] : attrs) {
+            record.push_back(Attr::str(key, value));
+        }
+        world.audit->record(Level::Warn, message, std::move(record));
+    }
+}
+
 std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id) {
     const std::string path = folder_create_path(world.layout, id);
     auto bytes = read_exact(path);
@@ -921,7 +955,7 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
         if (!store) {
             return std::unexpected(store.error());
         }
-        return drop_view(world, folder.view);
+        return drop_view_for_remove(world, folder);
     };
     if (auto removed = remove_folder(world.layout, *record, host); !removed) {
         return removed;

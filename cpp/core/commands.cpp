@@ -1946,6 +1946,16 @@ void log_info_stderr(std::string_view message, const std::vector<std::pair<std::
     write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
 }
 
+void log_warn_stderr(std::string_view message, const std::vector<std::pair<std::string, std::string>> &attrs) {
+    const int pid = sysx::get_pid();
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"component", std::string(kProgramName)}, {"op", g_op}, {"request", g_request_id},
+        {"invocation", g_invocation}, {"pid", std::to_string(pid)},
+    };
+    fields.insert(fields.end(), attrs.begin(), attrs.end());
+    write_fd(STDERR_FILENO, slog_text_line(message, fields, "WARN"));
+}
+
 // logger.Error(err, "exit", code) of the deferred func: the record on the
 // client's stderr, then in the audit log (the append is complete before this
 // returns, as flushAudit is before Go's process ends).
@@ -4906,6 +4916,10 @@ int dispatch_main(int argc, char **argv) {
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info_stderr(message, attrs);
                     };
+                    world.warn_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_warn_stderr(message, attrs);
+                    };
                     world.recover_rechain = [&](std::string_view recover_id) -> std::expected<void, IoError> {
                         auto record = load_folder_record(layout, recover_id);
                         if (!record) return std::unexpected(record.error());
@@ -4949,6 +4963,10 @@ int dispatch_main(int argc, char **argv) {
                 LifecycleWorld world;
                 world.layout = layout;
                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                world.warn_log = [](std::string_view message,
+                                    const std::vector<std::pair<std::string, std::string>> &attrs) {
+                    log_warn_stderr(message, attrs);
+                };
                 auto released = folder_release(world, caller, id->second);
                 if (!released) {
                     const IoError &error = released.error();

@@ -751,6 +751,45 @@ TEST(FolderLifecycle, RecoverRemoveDialsAfterTheFolderJobAndShadowRemoval) {
     EXPECT_TRUE(std::filesystem::exists(ws::folder_remove_path(layout, "x")));
 }
 
+// folder_shadow.go removeFolder: a view sn.Remove refuses (here it has a
+// child, snapshot: failed precondition) is a logger.Warn "folder view not
+// removed" with folder, view and error; the record and journal still go.
+TEST(FolderLifecycle, RecoverRemoveViewFailureWarnsAndContinues) {
+    Fixture fixture("warnview");
+    ASSERT_TRUE(fixture.store.prepare("vfilter", ""));
+    ASSERT_TRUE(fixture.store.commit("folder-f1-1", "vfilter"));
+    ASSERT_TRUE(fixture.store.prepare("childtmp", "folder-f1-1"));
+    ASSERT_TRUE(fixture.store.commit("child-1", "childtmp"));
+    ws::FolderRecord record;
+    record.id = "f1";
+    record.project = "ov";
+    record.kind = "overlay";
+    record.view = "folder-f1-1";
+    std::filesystem::create_directories(ws::folder_state_dir(fixture.layout));
+    ASSERT_TRUE(ws::save_folder(fixture.layout, record));
+    ASSERT_TRUE(ws::write_folder_remove_journal(fixture.layout, record));
+    auto world = fixture.world();
+    std::string warned;
+    std::vector<std::pair<std::string, std::string>> attrs;
+    world.warn_log = [&](std::string_view message,
+                         const std::vector<std::pair<std::string, std::string>> &fields) {
+        warned = std::string(message);
+        attrs = fields;
+    };
+    auto recovered = ws::recover_folder_journals(world, "f1");
+    ASSERT_TRUE(recovered) << recovered.error().to_string();
+    EXPECT_EQ(warned, "folder view not removed");
+    ASSERT_EQ(attrs.size(), 3u);
+    EXPECT_EQ(attrs[0], (std::pair<std::string, std::string>{"folder", "f1"}));
+    EXPECT_EQ(attrs[1], (std::pair<std::string, std::string>{"view", "folder-f1-1"}));
+    EXPECT_EQ(attrs[2].first, "error");
+    EXPECT_NE(attrs[2].second.find("has child \"child-1\""), std::string::npos) << attrs[2].second;
+    EXPECT_NE(attrs[2].second.find("snapshot: failed precondition"), std::string::npos) << attrs[2].second;
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(fixture.layout, "f1")));
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+    EXPECT_TRUE(fixture.store.stat("folder-f1-1").has_value());
+}
+
 TEST(FolderLifecycle, KillPointsConverge) {
     const auto create_points = family_points("folder-create");
     const auto remove_points = family_points("folder-remove");

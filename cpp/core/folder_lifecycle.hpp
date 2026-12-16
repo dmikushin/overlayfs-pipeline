@@ -146,6 +146,11 @@ struct LifecycleWorld {
     std::function<void(std::string_view message,
                        const std::vector<std::pair<std::string, std::string>> &attrs)>
         info_log;
+    /// A folder command's WARN record, like info_log with level WARN (Go's
+    /// logger.Warn): its stderr line and its audit record.
+    std::function<void(std::string_view message,
+                       const std::vector<std::pair<std::string, std::string>> &attrs)>
+        warn_log;
     /// folderRecover's rechain arm needs the folder-job world (project object
     /// store, views root and mount host), which the command supplies.
     std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
@@ -154,6 +159,11 @@ struct LifecycleWorld {
 /// Go's logger.Info record of a folder command: stderr through info_log and
 /// the audit sink when the world has them.
 void folder_info_record(LifecycleWorld &world, std::string_view message,
+                        const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// Go's logger.Warn record of a folder command: stderr through warn_log and
+/// the audit sink when the world has them.
+void folder_warn_record(LifecycleWorld &world, std::string_view message,
                         const std::vector<std::pair<std::string, std::string>> &attrs);
 
 /// A snapshot store recovery dialed for one journal (Go's dial(cfg)). The
