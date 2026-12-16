@@ -163,6 +163,16 @@ struct LifecycleWorld {
     std::function<void(std::string_view message,
                        const std::vector<std::pair<std::string, std::string>> &attrs)>
         warn_log;
+    /// A folder command's ERROR record, like info_log with level ERROR (Go's
+    /// logger.Error): its stderr line and its audit record; when unset, the
+    /// audit sink receives it alone.
+    std::function<void(std::string_view message,
+                       const std::vector<std::pair<std::string, std::string>> &attrs)>
+        error_log;
+    /// folderTickAfter's loadProject and folderIdleReapHours. Unset keeps the
+    /// hours argument the caller passed (unit tests inject a clock); set, the
+    /// record's project provides the hours and its load error is the folder's.
+    std::function<std::expected<double, IoError>(std::string_view project)> idle_hours;
     /// folderRecover's rechain arm needs the folder-job world (project object
     /// store, views root and mount host), which the command supplies.
     std::function<std::expected<void, IoError>(std::string_view)> recover_rechain;
@@ -204,6 +214,17 @@ void folder_info_record(LifecycleWorld &world, std::string_view message,
 /// the audit sink when the world has them.
 void folder_warn_record(LifecycleWorld &world, std::string_view message,
                         const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// Go's logger.Error record of a folder command: stderr through error_log and
+/// the audit sink when the world has them.
+void folder_error_record(LifecycleWorld &world, std::string_view message,
+                         const std::vector<std::pair<std::string, std::string>> &attrs);
+
+/// takeFolderShadow (folder_shadow.go): runs the folder's shadow job (pending
+/// shadow, base the published commit), records git.shadow, git.waiting or
+/// git.shadow_refused and saves the record. Reports the job's JSON text on
+/// success; an error is Go's text (the shadow refusal is one).
+std::expected<std::string, IoError> take_folder_shadow(LifecycleWorld &world, FolderRecord &record);
 
 /// A snapshot store recovery dialed for one journal (Go's dial(cfg)). The
 /// world's snaps points at the dialed store until the guard goes; an empty

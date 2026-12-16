@@ -110,6 +110,21 @@ def run_term(binary, fx, cmd, env, fake):
 
 
 live = {"pid": PID, "start": START, "uid": os.geteuid(), "label": "h", "at": "2026-12-16T00:00:00Z", "renewed": time.time_ns()}
+
+
+def tick_pending_extra(fx, state, rec):
+    (state / "folders" / "leased.json").write_text(
+        json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid(), "pending": {"op": "remove"}}) + "\n")
+
+
+def shadow_no_repo_extra(fx, state, rec):
+    store = fx / "root" / "folders" / "leased"
+    (store / "upper").mkdir(parents=True)
+    (state / "folders" / "leased.json").write_text(
+        json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid(), "kind": "git",
+                          "store": str(store), "git": {}}) + "\n")
+
+
 CASES = [
     ("lease-json-renewed", ["-op", "lease", "-id", "leased", "-pid", str(PID), "-json"], {}, {}, None, False),
     ("lease-prev-dead", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {"lease": live | {"pid": 999999999}}, None, False),
@@ -134,6 +149,11 @@ CASES = [
     ("two-bad", ["-op", "recover"], {}, {"extra": lambda fx, state, rec: (
         raw("a.remove", "garbage\n")(fx, state, rec), raw("b.restore", "{}\n")(fx, state, rec))}, None, False),
     ("busy-release", ["-op", "release", "-id", "leased"], {}, {}, "folder-leased", False),
+    ("tick-pending", ["-op", "tick"], {}, {"extra": tick_pending_extra}, None, False),
+    ("tick-busy", ["-op", "tick", "-json"], {}, {}, "folder-leased", False),
+    ("tick-no-upper", ["-op", "tick"], {}, {}, None, False),
+    ("tick-none-json", ["-op", "tick", "-id", "q", "-json"], {}, {}, None, False),
+    ("tick-no-repo", ["-op", "tick", "-json"], {}, {"extra": shadow_no_repo_extra}, None, False),
 ]
 
 

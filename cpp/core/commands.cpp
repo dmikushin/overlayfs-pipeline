@@ -70,6 +70,8 @@
 #include "core/folder_repo.hpp"
 #include "core/folder_restore.hpp"
 #include "core/folder_shadow.hpp"
+#include "core/folder_tick.hpp"
+#include "core/reaper.hpp"
 #include "core/gc_plan.hpp"
 #include "core/identity.hpp"
 #include "core/journal.hpp"
@@ -5685,9 +5687,7 @@ int dispatch_main(int argc, char **argv) {
             } else if (op->second == "recover" || op->second == "shadow" || op->second == "tick") {
                 if (!sysx::get_env("BUILD_SNAPSHOTTER_PEER_UID").empty()) {
                     code = command_usage_error("folder", "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]");
-                } else if (op->second != "recover") {
-                    code = fail_with("folder " + op->second + " not implemented");
-                } else {
+                } else if (op->second == "recover") {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     LifecycleWorld world;
                     world.layout = layout;
@@ -5710,6 +5710,10 @@ int dispatch_main(int argc, char **argv) {
                     world.warn_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "WARN");
+                    };
+                    world.error_log = [](std::string_view message,
+                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "ERROR");
                     };
                     world.recover_rechain = [&](std::string_view recover_id) -> std::expected<void, IoError> {
                         auto record = load_folder_record(layout, recover_id);
@@ -5749,6 +5753,64 @@ int dispatch_main(int argc, char **argv) {
                     } else {
                         code = 0;
                     }
+                } else if (op->second == "tick") {
+                    const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    LifecycleWorld world;
+                    world.layout = layout;
+                    world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    // Go's folderCommand leaves folderJobWait at its zero for a
+                    // tick: a running job is deferred to the next round.
+                    world.folder_job_wait = std::chrono::milliseconds{0};
+                    world.config_path = cfg->path;
+                    world.cancel = folder_cancel.get();
+                    {
+                        std::error_code self_ec;
+                        world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
+                    }
+                    world.project_paths = cfg->project_paths;
+                    world.fuse_bin = WS_FUSE_BIN;
+                    world.audit = g_audit_session.get();
+                    world.plugin_socket = cfg->socket;
+                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                    world.info_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs);
+                    };
+                    world.warn_log = [](std::string_view message,
+                                        const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "WARN");
+                    };
+                    world.error_log = [](std::string_view message,
+                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
+                        log_info(message, attrs, "ERROR");
+                    };
+                    world.take_shadow = [&world](FolderRecord &record) -> std::expected<void, IoError> {
+                        auto took = take_folder_shadow(world, record);
+                        if (!took) return std::unexpected(took.error());
+                        return {};
+                    };
+                    const ws::ProjectConfig pcfg = project_config_of(*cfg);
+                    world.idle_hours = [pcfg](std::string_view project) -> std::expected<double, IoError> {
+                        auto loaded = ws::load_project(pcfg, project);
+                        if (!loaded) return std::unexpected(loaded.error());
+                        return ws::idle_reap_hours(loaded->file.folder.idle_reap_hours);
+                    };
+                    const bool as_json = folder.bools.contains("json") && folder.bools.at("json");
+                    const TickReport report = folder_tick(world, id->second, as_json, ws::idle_reap_hours(std::nullopt), 0);
+                    write_fd(STDOUT_FILENO, report.printed);
+                    if (!report.error.empty()) {
+                        if (report.error_usage) {
+                            code = command_usage_error("folder", report.error);
+                        } else if (report.error_tempfail) {
+                            code = folder_lock_failure(IoError(ETIMEDOUT, report.error));
+                        } else {
+                            code = fail_with(report.error);
+                        }
+                    } else {
+                        code = 0;
+                    }
+                } else {
+                    code = fail_with("folder shadow not implemented");
                 }
             } else if (op->second == "release") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};

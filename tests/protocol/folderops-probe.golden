@@ -463,6 +463,94 @@ state/format_version 1
 state/locks/
 state/locks/folder-leased
 
+[tick-pending]
+exit=0
+stdout='{"busy":"a remove is unfinished (the recovery pass ends it)","id":"leased"}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>, "pending": {"op": "remove"}}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[tick-busy]
+exit=0
+stdout='{"folders":[{"busy":"lock folder leased lock (<fx>/state/locks/folder-leased) not acquired within 0s; held by pid <n>","id":"leased"}]}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[tick-no-upper]
+exit=0
+stdout='{"id":"leased","kind":"overlay","restore":"deferred: an overlay folder has no shadow to rebuild it from yet (O4); its store went with its upper upper is gone (stat upper: no such file or directory)"}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
+[tick-none-json]
+exit=0
+stdout='{"folders":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[tick-no-repo]
+exit=0
+stdout='{"folders":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "git", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/root/folders/leased", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": {}, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-leased
+
 [remove-valid]
 exit=1
 stdout=''
