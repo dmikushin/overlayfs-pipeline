@@ -5,6 +5,7 @@
 // sentence and the attempt/backoff shape are the Go engine's.
 
 #include "core/lock.hpp"
+#include "core/path_util.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -190,7 +191,9 @@ lock_verified(std::string_view path, LockMode mode, std::chrono::milliseconds ti
     for (std::size_t attempt = 1;; ++attempt) {
         auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
         if (!opened) {
-            return std::unexpected(IoError{opened.error()});
+            return std::unexpected(IoError{opened.error(),
+                                           "open " + std::string(what) + " " + path_copy + ": " +
+                                               go_path_error("open", path_copy, opened.error())});
         }
         {
             ovl::sys::UniqueFd file = std::move(*opened);

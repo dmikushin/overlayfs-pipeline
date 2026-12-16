@@ -53,7 +53,7 @@ PinResult pin(const std::string &cfg, const std::vector<std::string> &args) {
         ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd);
         ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1);
         ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1);
-        std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request")};
+        std::vector<char *> av{const_cast<char *>(WS_CONTROL)};
         for (const std::string &s : args) av.push_back(const_cast<char *>(s.c_str()));
         av.push_back(nullptr); ::execv(WS_CONTROL, av.data()); ::_exit(127);
     }
@@ -160,7 +160,7 @@ TEST(Pin, HoldsLeaseUntilCommandExitsThenReleases) {
     ASSERT_EQ(::mkfifo(go.c_str(), 0600), 0);
     const std::string script = "touch " + ready + "; read x < " + go;
     const pid_t pid = ::fork();
-    if (pid == 0) { const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(efd, 2); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    if (pid == 0) { const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(efd, 2); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
     ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     const std::string lease = dir("state/leases/alpha.lease");
     const int fd = ::open(lease.c_str(), O_RDWR); ASSERT_GE(fd, 0);
@@ -173,7 +173,7 @@ TEST(Pin, KillsTermIgnoringChildAfterCleanupTimeout) {
     ws::test::TempDir dir;
     const std::string cfg = config(dir), ready = dir("ready"), child_file = dir("child"), out = dir("out"), err = dir("err");
     const pid_t pid = ::fork();
-    if (pid == 0) { const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); const std::string script = "trap '' TERM; echo $$ > " + child_file + "; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    if (pid == 0) { const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); const std::string script = "trap '' TERM; echo $$ > " + child_file + "; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
     ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     const pid_t child = static_cast<pid_t>(std::stoi(ws::test::read_file(child_file)));
     const auto cancelled = std::chrono::steady_clock::now();
@@ -192,7 +192,7 @@ TEST(Pin, CancellationRecordsChildExitStatus) {
     ws::test::TempDir dir;
     const std::string cfg = config(dir), ready = dir("ready"), out = dir("out"), err = dir("err");
     const pid_t pid = ::fork();
-    if (pid == 0) { const std::string script = "trap 'exit 3' TERM; touch " + ready + "; while :; do :; done"; const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    if (pid == 0) { const std::string script = "trap 'exit 3' TERM; touch " + ready + "; while :; do :; done"; const int ofd = ::open(out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(ofd, 1); ::dup2(efd, 2); ::close(ofd); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); ::setenv("BUILD_SNAPSHOTTER_REQUEST", "0123456789ab", 1); std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
     ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     ASSERT_EQ(::kill(pid, SIGTERM), 0);
     int status = 0; ::waitpid(pid, &status, 0);
@@ -204,7 +204,7 @@ TEST(Pin, ForwardsSigtermToChild) {
     ws::test::TempDir dir;
     const std::string cfg = config(dir), ready = dir("ready"), got = dir("got"), err = dir("err");
     const pid_t pid = ::fork();
-    if (pid == 0) { const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(efd, 2); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap 'touch " + got + "; exit 0' TERM; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("--request"), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
+    if (pid == 0) { const int efd = ::open(err.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600); ::dup2(efd, 2); ::close(efd); ::setenv("BUILD_SNAPSHOTTER_CONFIG", cfg.c_str(), 1); const std::string script = "trap 'touch " + got + "; exit 0' TERM; touch " + ready + "; while :; do :; done"; std::vector<char *> av{const_cast<char *>(WS_CONTROL), const_cast<char *>("pin"), const_cast<char *>("alpha"), const_cast<char *>("--"), const_cast<char *>("/bin/sh"), const_cast<char *>("-c"), const_cast<char *>(script.c_str()), nullptr}; ::execv(WS_CONTROL, av.data()); ::_exit(127); }
     ASSERT_TRUE(wait_ready_or_child_exit(ready, pid, err));
     // cmd_pin installs its parent signal handlers after spawning; wait until
     // that setup cannot race the test's signal delivery.

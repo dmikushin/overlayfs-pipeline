@@ -31,6 +31,9 @@ struct HelperResult {
     int exit_status = 0;
 };
 
+/// The abstract-socket mark name shared by every bounded filesystem helper.
+std::string fs_read_name(const std::string &group, const std::string &path);
+
 /// Run this binary with ARGV in its own session. The caller supplies the
 /// in-flight NAME, stdin bytes and deadline; the runner owns every descriptor.
 /// A timeout kills but deliberately does not wait for the helper, preserving
@@ -49,6 +52,9 @@ struct FormatReply {
     int64_t value = 0;
     std::string error;
     bool refusal = false;
+    /// readStateFormat reports this so migrateState writes only an absent
+    /// format record, never rewrites the current recorded format.
+    bool recorded = false;
 };
 
 /// Read the state format through the fs-read helper, bounded by

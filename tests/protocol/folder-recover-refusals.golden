@@ -1,0 +1,54 @@
+[status-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=cd3b522273d5 invocation=cd3b522273d5 pid=1830705 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=cd3b522273d5 invocation=cd3b522273d5 pid=1830705 exit=2\n'
+
+[lease-no-pid]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=b1f218fbd45c invocation=b1f218fbd45c pid=1830760 exit=2\ntime=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=b1f218fbd45c invocation=b1f218fbd45c pid=1830760 exit=2\n'
+
+[lease-acquire]
+exit=0
+stdout='leased leased by pid 1830489 (uid 1000, label "go-holder", leased 2026-12-15T23:48:49Z)\n'
+stderr='time=<time> level=INFO msg="folder leased" component=workspaced op=folder request=9fb9860d02b8 invocation=9fb9860d02b8 pid=1830826 folder=leased holder_pid=1830489 holder_uid=1000 label=go-holder\n'
+
+[lease-missing-holder]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease leased refused: holder pid 999999999 does not exist" component=workspaced op=folder request=b94f579e6ef1 invocation=b94f579e6ef1 pid=1830889 exit=2\ntime=<time> level=ERROR msg="folder lease leased refused: holder pid 999999999 does not exist" component=workspaced op=folder request=b94f579e6ef1 invocation=b94f579e6ef1 pid=1830889 exit=2\n'
+
+[unlease-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=3dd519766142 invocation=3dd519766142 pid=1830949 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=3dd519766142 invocation=3dd519766142 pid=1830949 exit=2\n'
+
+[create-bad-id]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder id \\"Bad_Name\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" component=workspaced op=folder request=9f9ee5bfefff invocation=9f9ee5bfefff pid=1831005 exit=2\ntime=<time> level=ERROR msg="folder id \\"Bad_Name\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" component=workspaced op=folder request=9f9ee5bfefff invocation=9f9ee5bfefff pid=1831005 exit=2\n'
+
+[create-exists]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder leased exists" component=workspaced op=folder request=9a8cc8c0d9ac invocation=9a8cc8c0d9ac pid=1831061 exit=2\ntime=<time> level=ERROR msg="folder leased exists" component=workspaced op=folder request=9a8cc8c0d9ac invocation=9a8cc8c0d9ac pid=1831061 exit=2\n'
+
+[release-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=68ef3796df04 invocation=68ef3796df04 pid=1831116 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=68ef3796df04 invocation=68ef3796df04 pid=1831116 exit=2\n'
+
+[release-wrong-owner]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=2b553e1d2443 invocation=2b553e1d2443 pid=1831171 exit=2\ntime=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=2b553e1d2443 invocation=2b553e1d2443 pid=1831171 exit=2\n'
+
+[recover-empty]
+exit=0
+stdout=''
+stderr=''
+
+[recover-peer-refused]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]" component=workspaced exit=2\n'

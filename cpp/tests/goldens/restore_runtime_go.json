@@ -1,0 +1,183 @@
+[
+  {
+    "name": "success-generation-present",
+    "exit": 0,
+    "stdout": "",
+    "stderr": "",
+    "audit": [],
+    "path": "dir:700",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 1,
+    "snapshot_entries": [],
+    "leases": [
+      "p.1.git-<oid>.lease"
+    ]
+  },
+  {
+    "name": "success-generation-present-path-missing",
+    "exit": 0,
+    "stdout": "",
+    "stderr": "",
+    "audit": [],
+    "path": "dir:700",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 1,
+    "snapshot_entries": [],
+    "leases": [
+      "p.1.git-<oid>.lease"
+    ]
+  },
+  {
+    "name": "success-missing-generation-seed",
+    "exit": 0,
+    "stdout": "",
+    "stderr": "",
+    "audit": [],
+    "path": "dir:700",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 1,
+    "snapshot_entries": [
+      ".git",
+      "hello"
+    ],
+    "leases": [
+      "p.1.git-<oid>.lease"
+    ]
+  },
+  {
+    "name": "success-down",
+    "exit": 0,
+    "stdout": "",
+    "stderr": "",
+    "audit": [],
+    "path": "missing",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 0,
+    "snapshot_entries": [],
+    "leases": []
+  },
+  {
+    "name": "failure-symlink-path",
+    "exit": 1,
+    "stdout": "up: path <root>/src/p: <root>/src/p is a symlink or not a directory; symlinks are refused in the build path\n",
+    "stderr": "time=<time> level=ERROR msg=\"exit status 1\" component=workspaced op=restore-runtime request=<request> invocation=<invocation> pid=<pid> exit=1\n",
+    "audit": [
+      "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"exit status 1\",\"component\":\"workspaced\",\"op\":\"restore-runtime\",\"request\":\"<request>\",\"invocation\":\"<invocation>\",\"pid\":<pid>,\"exit\":1}"
+    ],
+    "path": "symlink",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 1,
+    "snapshot_entries": [],
+    "leases": [
+      "p.1.git-<oid>.lease"
+    ]
+  },
+  {
+    "name": "failure-unknown-kind",
+    "exit": 1,
+    "stdout": "project p: its record names kind \"bzr\", and this release knows \"git\" and \"overlay\"\n",
+    "stderr": "time=<time> level=ERROR msg=\"exit status 1\" component=workspaced op=restore-runtime request=<request> invocation=<invocation> pid=<pid> exit=1\n",
+    "audit": [
+      "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"exit status 1\",\"component\":\"workspaced\",\"op\":\"restore-runtime\",\"request\":\"<request>\",\"invocation\":\"<invocation>\",\"pid\":<pid>,\"exit\":1}"
+    ],
+    "path": "dir:700",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 0,
+    "snapshot_entries": [],
+    "leases": []
+  },
+  {
+    "name": "failure-project-missing",
+    "exit": 1,
+    "stdout": "project p does not exist on this service\n",
+    "stderr": "time=<time> level=ERROR msg=\"exit status 1\" component=workspaced op=restore-runtime request=<request> invocation=<invocation> pid=<pid> exit=1\n",
+    "audit": [
+      "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"exit status 1\",\"component\":\"workspaced\",\"op\":\"restore-runtime\",\"request\":\"<request>\",\"invocation\":\"<invocation>\",\"pid\":<pid>,\"exit\":1}"
+    ],
+    "path": "missing",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 0,
+    "snapshot_entries": [],
+    "leases": []
+  },
+  {
+    "name": "failure-no-published-ref",
+    "exit": 1,
+    "stdout": "read the published line: exit status 128\n",
+    "stderr": "time=<time> level=ERROR msg=\"exit status 1\" component=workspaced op=restore-runtime request=<request> invocation=<invocation> pid=<pid> exit=1\n",
+    "audit": [
+      "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"exit status 1\",\"component\":\"workspaced\",\"op\":\"restore-runtime\",\"request\":\"<request>\",\"invocation\":\"<invocation>\",\"pid\":<pid>,\"exit\":1}"
+    ],
+    "path": "dir:700",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 0,
+    "snapshot_entries": [],
+    "leases": []
+  },
+  {
+    "name": "failure-busy-up-lock",
+    "exit": 75,
+    "stdout": "restore-runtime: the project's up lock is held\n",
+    "stderr": "time=<time> level=ERROR msg=\"exit status 75\" component=workspaced op=restore-runtime request=<request> invocation=<invocation> pid=<pid> exit=75\n",
+    "audit": [
+      "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"exit status 75\",\"component\":\"workspaced\",\"op\":\"restore-runtime\",\"request\":\"<request>\",\"invocation\":\"<invocation>\",\"pid\":<pid>,\"exit\":75}"
+    ],
+    "path": "missing",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 1,
+    "snapshot_entries": [],
+    "leases": [
+      "p.1.git-<oid>.lease"
+    ]
+  },
+  {
+    "name": "refusal-no-project",
+    "exit": 2,
+    "stdout": "",
+    "stderr": "time=<time> level=ERROR msg=\"restore-runtime: -project is required\" component=workspaced op=restore-runtime request=<request> invocation=<invocation> pid=<pid> exit=2\n",
+    "audit": [
+      "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"restore-runtime: -project is required\",\"component\":\"workspaced\",\"op\":\"restore-runtime\",\"request\":\"<request>\",\"invocation\":\"<invocation>\",\"pid\":<pid>,\"exit\":2}"
+    ],
+    "path": "missing",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 0,
+    "snapshot_entries": [],
+    "leases": []
+  },
+  {
+    "name": "refusal-positional",
+    "exit": 2,
+    "stdout": "",
+    "stderr": "time=<time> level=ERROR msg=\"restore-runtime takes no positional arguments\" component=workspaced op=restore-runtime request=<request> invocation=<invocation> pid=<pid> exit=2\n",
+    "audit": [
+      "{\"time\":\"<time>\",\"level\":\"ERROR\",\"msg\":\"restore-runtime takes no positional arguments\",\"component\":\"workspaced\",\"op\":\"restore-runtime\",\"request\":\"<request>\",\"invocation\":\"<invocation>\",\"pid\":<pid>,\"exit\":2}"
+    ],
+    "path": "missing",
+    "path_entries": [],
+    "up_marker": false,
+    "restore_state": false,
+    "snapshots": 0,
+    "snapshot_entries": [],
+    "leases": []
+  }
+]

@@ -69,6 +69,7 @@ ws::Layout layout_of(const std::string &root) {
     layout.root = root + "/root";
     layout.state = root + "/state";
     layout.projects = root + "/projects";
+    layout.control = root + "/svc/control.sock";
     std::filesystem::create_directories(layout.root);
     std::filesystem::create_directories(ws::folder_state_dir(layout));
     std::filesystem::create_directories(layout.state + "/locks");
@@ -83,6 +84,22 @@ ws::LifecycleWorld world_of(const ws::Layout &layout) {
     world.lock_timeout = std::chrono::milliseconds{0};
     world.lease_idle_seconds = 300;
     world.check_linger = false;
+    const std::string root = std::filesystem::path(layout.state).parent_path().string();
+    const std::string config = root + "/fixture-config.json";
+    {
+        std::ofstream file(config);
+        file << "{\"root\":\"" << layout.root << "\",\"state\":\"" << layout.state << "\",\"view\":\"" << root
+             << "/view\",\"projects\":\"" << layout.projects << "\",\"socket\":\"" << root
+             << "/svc/plugin.sock\",\"control\":\"" << layout.control << "\",\"log_file\":\"" << root
+             << "/audit.jsonl\",\"log_max_bytes\":1048576,\"log_keep\":1,\"checkpoint_depth\":2,"
+                "\"maintenance_every\":1,\"lock_timeout_seconds\":1,\"publication_wait_seconds\":1,"
+                "\"sweep_timeout_seconds\":1,\"reap_interval_seconds\":1,\"request_timeout_seconds\":1,"
+                "\"cleanup_timeout_seconds\":1,\"readonly_plugin_timeout_seconds\":1,\"max_clients\":1,"
+                "\"user_quota\":\"off\",\"project_paths\":[\"/source\"],\"fuse_overlayfs\":\""
+             << kFuseBin << "\"}\n";
+    }
+    world.config_path = config;
+    world.self_path = WS_CONTROL;
     return world;
 }
 

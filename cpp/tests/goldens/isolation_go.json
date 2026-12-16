@@ -1,0 +1,1376 @@
+[
+  {
+    "name": "defaults",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/claimed/a",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": null,
+      "network": true,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys",
+        "/claimed/a"
+      ],
+      "minimal_root": false
+    },
+    "claims": {
+      "other.claim": "[\"/claimed/a\",\"worktree:retired\"]"
+    }
+  },
+  {
+    "name": "no-log-file",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/claimed/a",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": null,
+      "network": true,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys",
+        "/claimed/a"
+      ],
+      "minimal_root": false
+    },
+    "claims": {
+      "other.claim": "[\"/claimed/a\",\"worktree:retired\"]"
+    }
+  },
+  {
+    "name": "no-projects",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": null,
+      "network": true,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": false
+    }
+  },
+  {
+    "name": "relative-control",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "control must be an absolute canonical path other than /, got \"control.sock\""
+  },
+  {
+    "name": "relative-root",
+    "config": {
+      "root": "relative",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "root must be an absolute canonical path other than /, got \"relative\""
+  },
+  {
+    "name": "invalid-quota",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "bad",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "user_quota must be auto, required or off, got \"bad\""
+  },
+  {
+    "name": "invalid-log-limit",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4095,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "log_max_bytes must be at least 4096"
+  },
+  {
+    "name": "invalid-project-prefix",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "relative"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "project_paths entry \"relative\" must be an absolute canonical path other than /"
+  },
+  {
+    "name": "project-minimal-root",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/source/ov",
+          "writable": true,
+          "single": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/repos/ov.git",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/repos/ov.modules",
+          "writable": false
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys",
+        "/claimed/a"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "/dev/shm/isolation-golden/repos/ov.modules",
+      "OVERLAY_LAND_PATH": "/dev/shm/isolation-golden/source/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "/dev/shm/isolation-golden/repos/ov.git",
+      "OVERLAY_LAND_TAR": ""
+    },
+    "claims": {
+      "other.claim": "[\"/claimed/a\", \"worktree:retired\"]",
+      "ov.claim": "[\"/dev/shm/isolation-golden/source/ov\"]"
+    }
+  },
+  {
+    "name": "project-overlay-tar",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/source/ov",
+          "writable": true,
+          "single": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects/ov.overlay",
+          "writable": false
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "",
+      "OVERLAY_LAND_PATH": "/dev/shm/isolation-golden/source/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "",
+      "OVERLAY_LAND_TAR": "/dev/shm/isolation-golden/projects/ov.overlay/1.tar"
+    },
+    "claims": {
+      "ov.claim": "[\"/dev/shm/isolation-golden/source/ov\"]"
+    }
+  },
+  {
+    "name": "project-relative-path",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "",
+      "OVERLAY_LAND_PATH": "relative/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "relative/repo",
+      "OVERLAY_LAND_TAR": ""
+    }
+  },
+  {
+    "name": "project-claims-legacy-only",
+    "config": {
+      "root": "/dev/shm/isolation-golden/backend",
+      "socket": "/dev/shm/isolation-golden/plugin/plugin.sock",
+      "state": "/dev/shm/isolation-golden/state",
+      "view": "/dev/shm/isolation-golden/view",
+      "log_file": "/dev/shm/isolation-golden/log/audit.jsonl",
+      "log_max_bytes": 4096,
+      "log_keep": 1,
+      "checkpoint_depth": 2,
+      "min_free_bytes": 0,
+      "max_backend_bytes": 0,
+      "user_quota": "off",
+      "maintenance_every": 1,
+      "maintenance_min_interval_seconds": 0,
+      "lock_timeout_seconds": 1,
+      "publication_wait_seconds": 1,
+      "cleanup_timeout_seconds": 1,
+      "protect": null,
+      "projects": "/dev/shm/isolation-golden/projects",
+      "control": "/dev/shm/isolation-golden/control/control.sock",
+      "project_paths": [
+        "/dev/shm/isolation-golden/source"
+      ],
+      "max_clients": 1,
+      "request_timeout_seconds": 1,
+      "reap_interval_seconds": 1,
+      "sweep_timeout_seconds": 1,
+      "readonly_plugin_timeout_seconds": 0,
+      "restore_timeout_seconds": 0
+    },
+    "validation": "",
+    "isolation": {
+      "covers": [
+        {
+          "dir": "/dev/shm/isolation-golden/backend",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/control",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/log",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/plugin",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/projects",
+          "writable": false
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/state",
+          "writable": false
+        }
+      ],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/source/ov",
+          "writable": true,
+          "single": true
+        }
+      ],
+      "network": false,
+      "forbidden": [
+        "/dev/shm/isolation-golden/backend",
+        "/dev/shm/isolation-golden/state",
+        "/dev/shm/isolation-golden/view",
+        "/dev/shm/isolation-golden/projects",
+        "/dev/shm/isolation-golden/plugin",
+        "/dev/shm/isolation-golden/log",
+        "/dev/shm/isolation-golden/control",
+        "/run",
+        "/proc",
+        "/sys"
+      ],
+      "minimal_root": true
+    },
+    "env": {
+      "OVERLAY_LAND_MODULES": "",
+      "OVERLAY_LAND_PATH": "/dev/shm/isolation-golden/source/ov",
+      "OVERLAY_LAND_PROJECT": "ov",
+      "OVERLAY_LAND_REPO": "",
+      "OVERLAY_LAND_TAR": ""
+    },
+    "claims": {
+      "other.claim": "[\"worktree:old\"]"
+    }
+  },
+  {
+    "name": "layout-minimal-root",
+    "validation": "",
+    "payload": {
+      "covers": [],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/layout/view",
+          "writable": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/layout/source",
+          "writable": true,
+          "single": true
+        },
+        {
+          "dir": "/dev/shm/isolation-golden/layout/repo",
+          "writable": false
+        }
+      ],
+      "network": false,
+      "forbidden": [],
+      "minimal_root": true
+    },
+    "probe_args": [
+      "/dev/shm/isolation-golden/layout/view",
+      "/dev/shm/isolation-golden/layout/source",
+      "/dev/shm/isolation-golden/layout/repo"
+    ],
+    "root_layout": [
+      "/\tdir\t755\ttmpfs",
+      "/tmp\tdir\t1777\ttmpfs",
+      "/run\tdir\t755\ttmpfs",
+      "/dev\tdir\t700\ttmpfs",
+      "/dev/shm\tdir\t1777\ttmpfs",
+      "/dev/pts\tdir\t755\tdevpts",
+      "/dev/ptmx\tlink\tpts/ptmx",
+      "/dev/fd\tlink\t/proc/self/fd",
+      "/dev/stdin\tlink\t/proc/self/fd/0",
+      "/dev/stdout\tlink\t/proc/self/fd/1",
+      "/dev/stderr\tlink\t/proc/self/fd/2",
+      "/dev/null\tfile\t666\tcharacter special file",
+      "/dev/zero\tfile\t666\tcharacter special file",
+      "/dev/full\tfile\t666\tcharacter special file",
+      "/dev/random\tfile\t666\tcharacter special file",
+      "/dev/urandom\tfile\t666\tcharacter special file",
+      "/dev/tty\tfile\t666\tcharacter special file",
+      "/proc\tdir\t555\tproc",
+      "/.overlayfs-pipeline\tdir\t700\ttmpfs",
+      "/.overlayfs-pipeline/workspaced\tfile\t700\tregular file",
+      "/bin\tlink\tusr/bin",
+      "/sbin\tlink\tusr/bin",
+      "/lib\tlink\tusr/lib",
+      "/lib64\tlink\tusr/lib",
+      "/lib32\tmissing",
+      "/dev/shm/isolation-golden/layout/view\tdir\t755\ttmpfs",
+      "/dev/shm/isolation-golden/layout/source\tdir\t755\ttmpfs",
+      "/dev/shm/isolation-golden/layout/repo\tdir\t755\ttmpfs",
+      "mount-ns\tsame"
+    ]
+  },
+  {
+    "name": "layout-network-resolver",
+    "validation": "",
+    "payload": {
+      "covers": [],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/layout/view",
+          "writable": true
+        }
+      ],
+      "network": true,
+      "forbidden": [],
+      "minimal_root": true
+    },
+    "probe_args": [
+      "/dev/shm/isolation-golden/layout/view",
+      "/run/systemd/resolve"
+    ],
+    "root_layout": [
+      "/\tdir\t755\ttmpfs",
+      "/tmp\tdir\t1777\ttmpfs",
+      "/run\tdir\t755\ttmpfs",
+      "/dev\tdir\t700\ttmpfs",
+      "/dev/shm\tdir\t1777\ttmpfs",
+      "/dev/pts\tdir\t755\tdevpts",
+      "/dev/ptmx\tlink\tpts/ptmx",
+      "/dev/fd\tlink\t/proc/self/fd",
+      "/dev/stdin\tlink\t/proc/self/fd/0",
+      "/dev/stdout\tlink\t/proc/self/fd/1",
+      "/dev/stderr\tlink\t/proc/self/fd/2",
+      "/dev/null\tfile\t666\tcharacter special file",
+      "/dev/zero\tfile\t666\tcharacter special file",
+      "/dev/full\tfile\t666\tcharacter special file",
+      "/dev/random\tfile\t666\tcharacter special file",
+      "/dev/urandom\tfile\t666\tcharacter special file",
+      "/dev/tty\tfile\t666\tcharacter special file",
+      "/proc\tdir\t555\tproc",
+      "/.overlayfs-pipeline\tdir\t700\ttmpfs",
+      "/.overlayfs-pipeline/workspaced\tfile\t700\tregular file",
+      "/bin\tlink\tusr/bin",
+      "/sbin\tlink\tusr/bin",
+      "/lib\tlink\tusr/lib",
+      "/lib64\tlink\tusr/lib",
+      "/lib32\tmissing",
+      "/dev/shm/isolation-golden/layout/view\tdir\t755\ttmpfs",
+      "/run/systemd/resolve\tdir\t755\ttmpfs",
+      "mount-ns\tsame"
+    ]
+  },
+  {
+    "name": "layout-fork-helper",
+    "validation": "",
+    "payload": {
+      "covers": [],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/fork/view",
+          "writable": true
+        }
+      ],
+      "network": false,
+      "forbidden": [],
+      "minimal_root": true
+    },
+    "probe_args": [
+      "/dev/shm/isolation-golden/fork/view"
+    ],
+    "root_layout": [
+      "view-type\tfuse",
+      "view-files\t. .. hello ",
+      "view-hello\tfrom-lower",
+      "view-added\tnew",
+      "dev-fuse\tregular empty file\t600",
+      "fork-bin\tregular empty file\t500",
+      "layers-dir\tdirectory\t700",
+      "layer0\tdirectory\t700",
+      "mount-ns\tsame"
+    ],
+    "mounts": [
+      {
+        "Type": "fuse-overlayfs-fork",
+        "Source": "@FUSE_BIN@",
+        "Target": "",
+        "Options": [
+          "lowerdir=/dev/shm/isolation-golden/fork/lower",
+          "upperdir=/dev/shm/isolation-golden/fork/upper",
+          "workdir=/dev/shm/isolation-golden/fork/work",
+          "verify_cost"
+        ]
+      }
+    ],
+    "probe_script": "fork_mount_probe.sh"
+  },
+  {
+    "name": "wait-usage-none",
+    "validation": "",
+    "wait": {
+      "args": [],
+      "exit": 2,
+      "error": " level=ERROR msg=\"mount-worker-wait CHILD GATE-FD\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-usage-one",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"mount-worker-wait CHILD GATE-FD\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-usage-three",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1",
+        "2",
+        "3"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"mount-worker-wait CHILD GATE-FD\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-atoi-child",
+    "validation": "",
+    "wait": {
+      "args": [
+        "abc",
+        "5"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"strconv.Atoi: parsing \\\"abc\\\": invalid syntax\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-atoi-gate",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1",
+        "abc"
+      ],
+      "exit": 2,
+      "error": " level=ERROR msg=\"strconv.Atoi: parsing \\\"abc\\\": invalid syntax\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "wait-not-pid1",
+    "validation": "",
+    "wait": {
+      "args": [
+        "1",
+        "5"
+      ],
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount-worker-wait is pid \u003cpid\u003e, not the init of the build's PID namespace; refusing to run\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "wait-gate-write",
+    "validation": "",
+    "wait": {
+      "args": [
+        "2",
+        "99"
+      ],
+      "namespace": true,
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount-worker-wait: open the build's gate: write gate: bad file descriptor\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-invalid-args",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"invalid mount-worker arguments\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-relative-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "relative",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"invalid mount-worker arguments\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-make-private",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: make mounts private: operation not permitted\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-missing-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/missing",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "missing",
+      "exit": 1,
+      "error": " level=ERROR msg=\"lstat /dev/shm/isolation-golden/err/missing: no such file or directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-symlink-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/link",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "symlink",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount path /dev/shm/isolation-golden/err/link cannot contain symlinks (resolves to /dev/shm/isolation-golden/err/target)\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-nonempty-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/nonempty",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "nonempty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount path /dev/shm/isolation-golden/err/nonempty must be empty\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-file-target",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/file",
+        "[]",
+        "null",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"open /dev/shm/isolation-golden/err/file: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-expose-symlink",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/expose-link\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "expose-symlink",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: /dev/shm/isolation-golden/err/expose-link for the build: /dev/shm/isolation-golden/err/expose-link runs through a symlink; symlinks are refused in declared paths: too many levels of symbolic links\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-expose-notdir",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/expose-file\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "expose-file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: /dev/shm/isolation-golden/err/expose-file for the build: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-too-many-forks",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/x\",\"Target\":\"\",\"Options\":[]},{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/x\",\"Target\":\"\",\"Options\":[]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/empty\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: more than one verification folder for /dev/shm/isolation-golden/err/empty\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-missing-layer",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/x\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/missing\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/empty\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: open the layer /dev/shm/isolation-golden/err/missing: no such file or directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-missing-source",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/dev/shm/isolation-golden/err/no-such-fork\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: open the fork /dev/shm/isolation-golden/err/no-such-fork: no such file or directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-helper-exit",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/dev/shm/isolation-golden/err/forkfail\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork-fail-script",
+      "exit": 3,
+      "error": " level=ERROR msg=\"mount worker: the fork did not mount the verification folder at /dev/shm/isolation-golden/err/view: exit status 3\" component=workspaced exit=3"
+    }
+  },
+  {
+    "name": "worker-fork-helper-signal",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/dev/shm/isolation-golden/err/forksig\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork-fail-signal",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: the fork did not mount the verification folder at /dev/shm/isolation-golden/err/view: signal: terminated\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-statfs",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/view",
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":\"/bin/true\",\"Target\":\"\",\"Options\":[\"lowerdir=/dev/shm/isolation-golden/err/lower\",\"upperdir=/dev/shm/isolation-golden/err/upper\",\"workdir=/dev/shm/isolation-golden/err/work\",\"verify_cost\"]}]",
+        "{\"covers\":[],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/view\",\"writable\":true}],\"network\":false,\"forbidden\":[],\"minimal_root\":true}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "fork",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: /dev/shm/isolation-golden/err/view is not the fork's mount after the helper (statfs type 0x1021994, \u003cnil\u003e)\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-gate-usage",
+    "validation": "",
+    "worker": {
+      "args": [
+        "build-exec-gate"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"build-exec-gate -- COMMAND [ARG...]\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-bad-isolation",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"network\":1}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "empty",
+      "exit": 1,
+      "error": " level=ERROR msg=\"json: cannot unmarshal number into Go struct field .network of type bool\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-operator-cover-file",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[{\"dir\":\"/dev/shm/isolation-golden/err/covered/file\",\"writable\":false}],\"exposes\":[],\"network\":true,\"forbidden\":[],\"minimal_root\":false}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "covered-file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: cover /dev/shm/isolation-golden/err/covered/file: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-operator-expose-file",
+    "validation": "",
+    "worker": {
+      "args": [
+        "mount-worker",
+        "/dev/shm/isolation-golden/err/empty",
+        "[]",
+        "{\"covers\":[{\"dir\":\"/dev/shm/isolation-golden/err/covered\"}],\"exposes\":[{\"dir\":\"/dev/shm/isolation-golden/err/covered/file\"}],\"network\":true,\"forbidden\":[],\"minimal_root\":false}",
+        "/bin/true"
+      ],
+      "namespace": true,
+      "setup": "covered-file",
+      "exit": 1,
+      "error": " level=ERROR msg=\"mount worker: open /dev/shm/isolation-golden/err/covered/file to bind it back: not a directory\" component=workspaced exit=1"
+    }
+  },
+  {
+    "name": "worker-fork-helper-usage",
+    "validation": "",
+    "worker": {
+      "args": [
+        "fork-mount-helper"
+      ],
+      "setup": "none",
+      "exit": 2,
+      "error": " level=ERROR msg=\"fork-mount-helper TARGET OPTIONS\" component=workspaced exit=2"
+    }
+  },
+  {
+    "name": "worker-fork-helper-exec",
+    "validation": "",
+    "worker": {
+      "args": [
+        "fork-mount-helper",
+        "T",
+        "verify_cost"
+      ],
+      "setup": "none",
+      "exit": 1,
+      "error": " level=ERROR msg=\"fork-mount-helper: exec the fork: no such file or directory\" component=workspaced exit=1"
+    }
+  }
+]

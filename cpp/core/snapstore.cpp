@@ -677,8 +677,10 @@ std::expected<void, SnapError> SnapshotStore::discard_dir(std::string_view id) c
     }
     auto removed = ovl::sys::stdfs::remove_dir_all(dir);
     if (!removed && removed.error() != ENOENT) {
-        return std::unexpected(
-            err_io(removed.error(), "snapshot store: remove " + dir + ": " + ovl::sys::stdfs::io_error_text(removed.error())));
+        // Go's os.RemoveAll returns the *PathError of the failed unlinkat:
+        // "remove <dir>: unlinkat <dir>: <errno text>".
+        return std::unexpected(err_io(removed.error(), "snapshot store: remove " + dir + ": unlinkat " + dir + ": " +
+                                                           go_errno_text(removed.error())));
     }
     return {};
 }

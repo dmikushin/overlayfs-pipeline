@@ -1,0 +1,3 @@
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=2ab9cc062af0 invocation=2ab9cc062af0 pid=791042 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=2ab9cc062af0 invocation=2ab9cc062af0 pid=791042 exit=2\n'

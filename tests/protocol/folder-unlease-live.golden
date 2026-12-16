@@ -1,0 +1,94 @@
+[status-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=8c861a7f2563 invocation=8c861a7f2563 pid=2462146 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=8c861a7f2563 invocation=8c861a7f2563 pid=2462146 exit=2\n'
+
+[lease-no-pid]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=56cb4a5f50f7 invocation=56cb4a5f50f7 pid=2462202 exit=2\ntime=<time> level=ERROR msg="folder lease missing needs -pid" component=workspaced op=folder request=56cb4a5f50f7 invocation=56cb4a5f50f7 pid=2462202 exit=2\n'
+
+[lease-acquire]
+exit=0
+stdout='leased leased by pid 2461711 (uid 1000, label "go-holder", leased 2026-12-16T00:33:17Z)\n'
+stderr='time=<time> level=INFO msg="folder leased" component=workspaced op=folder request=bd72523449e0 invocation=bd72523449e0 pid=2462258 folder=leased holder_pid=2461711 holder_uid=1000 label=go-holder\n'
+
+[lease-missing-holder]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease leased refused: holder pid 999999999 does not exist" component=workspaced op=folder request=2e88b44a5fb2 invocation=2e88b44a5fb2 pid=2462314 exit=2\ntime=<time> level=ERROR msg="folder lease leased refused: holder pid 999999999 does not exist" component=workspaced op=folder request=2e88b44a5fb2 invocation=2e88b44a5fb2 pid=2462314 exit=2\n'
+
+[unlease-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=5a44cb42431d invocation=5a44cb42431d pid=2462370 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=5a44cb42431d invocation=5a44cb42431d pid=2462370 exit=2\n'
+
+[unlease-live]
+exit=0
+stdout='unleased leased\n'
+stderr='time=<time> level=INFO msg="folder unleased" component=workspaced op=folder request=9ace40303c06 invocation=9ace40303c06 pid=2462425 folder=leased holder_pid=2461711 by_pid=2461711\n'
+
+[create-bad-id]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder id \\"Bad_Name\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" component=workspaced op=folder request=3a238ade9bbb invocation=3a238ade9bbb pid=2462484 exit=2\ntime=<time> level=ERROR msg="folder id \\"Bad_Name\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" component=workspaced op=folder request=3a238ade9bbb invocation=3a238ade9bbb pid=2462484 exit=2\n'
+
+[create-exists]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder leased exists" component=workspaced op=folder request=46b6f4299424 invocation=46b6f4299424 pid=2462539 exit=2\ntime=<time> level=ERROR msg="folder leased exists" component=workspaced op=folder request=46b6f4299424 invocation=46b6f4299424 pid=2462539 exit=2\n'
+
+[release-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=a0b5c8d6717b invocation=a0b5c8d6717b pid=2462595 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=a0b5c8d6717b invocation=a0b5c8d6717b pid=2462595 exit=2\n'
+
+[release-wrong-owner]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=62941a98cacc invocation=62941a98cacc pid=2462650 exit=2\ntime=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=62941a98cacc invocation=62941a98cacc pid=2462650 exit=2\n'
+
+[release-live-lease]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder leased: the remove job (unit unlease-live-folder-job@leased.2225f1.service) failed: exit status 1: time=<time> level=ERROR msg=\\"folder: the fork\'s fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat /home/marcusmae/scratch/overlayfs-pipeline/swarm/folderops4/unlease-live/bin/fuse-overlayfs: no such file or directory\\" component=workspaced exit=1" component=workspaced op=folder request=d8255a6e4f0a invocation=d8255a6e4f0a pid=2462705 exit=1\ntime=<time> level=ERROR msg="folder leased: the remove job (unit unlease-live-folder-job@leased.2225f1.service) failed: exit status 1: time=<time> level=ERROR msg=\\"folder: the fork\'s fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat /home/marcusmae/scratch/overlayfs-pipeline/swarm/folderops4/unlease-live/bin/fuse-overlayfs: no such file or directory\\" component=workspaced exit=1" component=workspaced op=folder request=d8255a6e4f0a invocation=d8255a6e4f0a pid=2462705 exit=1\n'
+
+[recover-empty]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder leased: folder leased: the remove job (unit unlease-live-folder-job@leased.77d102.service) failed: exit status 1: time=<time> level=ERROR msg=\\"folder: the fork\'s fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat /home/marcusmae/scratch/overlayfs-pipeline/swarm/folderops4/unlease-live/bin/fuse-overlayfs: no such file or directory\\" component=workspaced exit=1" component=workspaced op=folder request=d51877f4a57b invocation=d51877f4a57b pid=2462850 exit=1\ntime=<time> level=ERROR msg="folder leased: folder leased: the remove job (unit unlease-live-folder-job@leased.77d102.service) failed: exit status 1: time=<time> level=ERROR msg=\\"folder: the fork\'s fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat /home/marcusmae/scratch/overlayfs-pipeline/swarm/folderops4/unlease-live/bin/fuse-overlayfs: no such file or directory\\" component=workspaced exit=1" component=workspaced op=folder request=d51877f4a57b invocation=d51877f4a57b pid=2462850 exit=1\n'
+
+[recover-peer-refused]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]" component=workspaced exit=2\n'
+
+[undelete-missing-id]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op undelete needs -id" component=workspaced exit=2\n'
+
+[undelete-bad-path]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder undelete: path \\"/absolute\\" must be relative and must not start with \'-\'" component=workspaced op=folder request=bfec8a19ec8c invocation=bfec8a19ec8c pid=2463026 exit=2\ntime=<time> level=ERROR msg="folder undelete: path \\"/absolute\\" must be relative and must not start with \'-\'" component=workspaced op=folder request=bfec8a19ec8c invocation=bfec8a19ec8c pid=2463026 exit=2\n'
+
+[undelete-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=c851e2df18dd invocation=c851e2df18dd pid=2463082 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=c851e2df18dd invocation=c851e2df18dd pid=2463082 exit=2\n'
+
+[undelete-wrong-owner]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=57f6562b2a46 invocation=57f6562b2a46 pid=2463137 exit=2\ntime=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=57f6562b2a46 invocation=57f6562b2a46 pid=2463137 exit=2\n'
+
+[rechain-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=60d59e814901 invocation=60d59e814901 pid=2463192 exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=60d59e814901 invocation=60d59e814901 pid=2463192 exit=2\n'
+
+[rechain-wrong-owner]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=1c5f990916d6 invocation=1c5f990916d6 pid=2463247 exit=2\ntime=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid 1002)" component=workspaced op=folder request=1c5f990916d6 invocation=1c5f990916d6 pid=2463247 exit=2\n'

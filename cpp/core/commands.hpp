@@ -11,6 +11,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +32,7 @@ namespace ws {
 class AuditRecordSink;
 struct ControlConfig;
 class SnapshotStore;
+struct Attr;
 }
 
 namespace ws::commands {
@@ -40,6 +42,8 @@ namespace ws::commands {
 /// default: init writes the default into the file.
 struct EngineConfig {
     std::string path;
+    /// Complete Config JSON sent to audit-append, as auditbound.go marshals it.
+    std::string config_json;
     std::string root;
     std::string socket;
     std::string state;
@@ -80,6 +84,9 @@ struct EngineConfig {
     int reap_interval_seconds = 0;
     int lock_timeout_seconds = 0;
     int cleanup_timeout_seconds = 0;
+    int checkpoint_depth = 0;
+    int maintenance_every = 0;
+    int maintenance_min_interval_seconds = 0;
     /// readonly_plugin_timeout_seconds (0: Go's 10-second default).
     int64_t readonly_plugin_timeout_seconds = 0;
     int maintenance_interval_seconds = 0;
@@ -107,11 +114,14 @@ struct EngineConfig {
 bool domain_command(std::string_view name);
 
 /// State-format gate shared by all operator request children. The caller maps a
-/// format refusal to exit 75 and a state read error to exit 1.
-std::optional<std::string> state_format_error(const EngineConfig &cfg);
+/// format refusal to exit 75 and a state read error to exit 1. When found is
+/// non-null, it receives Go's reported on-disk version (zero for a read error).
+std::optional<std::string> state_format_error(const EngineConfig &cfg, int *found = nullptr);
 
 /// Parse a config file. PATH is recorded so status can print it.
 std::expected<EngineConfig, std::string> load_config(std::string path);
+/// Config.isolation() serialized exactly as the mount worker receives it for an operator run.
+std::string run_isolation_json(const EngineConfig &cfg);
 /// Convert the validated config decoder's document into request-command fields.
 EngineConfig engine_config(const ControlConfig &source);
 
@@ -123,33 +133,33 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg);
 /// refills the reserve pool, and does not rewrite daemon.json.
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg);
 
+/// Operator command bodies run after dispatch_main parsed flags, loaded config,
+/// established logging and applied its single state-format gate.
+int run_pause_resume(bool pause, const EngineConfig &cfg, const std::vector<std::string> &positional,
+                     const std::string &reason);
+int run_check_state(const EngineConfig &cfg, const std::vector<std::string> &positional);
+int run_project(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+int run_generation(const EngineConfig &cfg, const std::vector<std::string> &positional, const std::string &project_flag);
+
+/// dispatch_main's one logging pipeline, used by operator bodies.
+void command_failure(std::string_view message, int code);
+void command_record(std::string_view message, const std::vector<Attr> &attrs);
+void command_record(std::string_view level, std::string_view message, const std::vector<Attr> &attrs);
+
 /// Creates or regrows state/.reserve/spare-0..3 and audit-dropped as Go's
 /// fillReserve does. A full filesystem leaves the pool short.
 void fill_reserve(const EngineConfig &cfg);
-
-/// The operator and client commands this slice added to main.go's dispatch:
-/// pause, resume, generation, project, check-state and journal-points. Each
-/// takes the words after the command name as the Go flag set takes them (the
-/// flag package's messages and `--` on stderr), and returns the process exit
-/// code. All but journal-points read the config named by -config or
-/// $BUILD_SNAPSHOTTER_CONFIG.
-int run_pause(const std::vector<std::string> &args);
-int run_resume(const std::vector<std::string> &args);
-int run_generation(const std::vector<std::string> &args);
-int run_project(const std::vector<std::string> &args);
-int run_check_state(const std::vector<std::string> &args);
-int run_journal_points(const std::vector<std::string> &args);
 
 /// `folder-mount` and `folder-job`: the two service-manager unit commands.
 /// They parse the direct invocation flags, load the folder record, and dispatch
 /// its FUSE mount or pending operation without contacting the control socket.
 int run_folder_unit(std::string_view command, const std::vector<std::string> &args,
                     std::string_view self_path);
-
 /// `init`: the flag set of config.go initPipeline with every Config default,
 /// the private directories it makes, and one JSON object written atomically.
 /// Returns the process exit code.
 int run_init(const std::vector<std::string> &args);
+int run_journal_points(const std::vector<std::string> &args);
 
 /// jobcgroup.go's daemon setup result. An empty error means the daemon joined
 /// SERVICE/daemon and memory was enabled for children.
@@ -180,11 +190,9 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const
 // recoverFolders.
 //
 // Registered here: finish_purges, finish_archives, finish_ups,
-// finish_releases, sweep_atomic_temps, sweep_incoming, sweep_quarantines --
-// this port has those (project.cpp, overlay_base.cpp, journal.cpp,
-// git_source.cpp) and they run in Go's positions. NOT registered, so they
-// stay no-ops: sweepMountPoints, sweepGitLocks and recoverFolders have no
-// C++ counterpart yet.
+// finish_releases, sweep_mount_points, sweep_atomic_temps, sweep_git_locks,
+// sweep_incoming, sweep_quarantines and recoverFolders. They run in Go's
+// positions; recoverFolders re-execs the engine's `folder -op recover` child.
 
 /// One pass over the config's layout. AUDIT is Go's auditLogger's sink (the
 /// daemon's AuditSession); NEEDS_AUDIT is whether the start set this pass's
@@ -195,7 +203,8 @@ std::unique_ptr<SpaceLoopRunner> start_space_loop(const EngineConfig &cfg, const
 /// (project.cpp) would refuse and every pass would re-warn and leave the
 /// journal. Go's step order keeps finish_ups before finishArchives; skipping
 /// one step moves nothing else. Every other step runs exactly as Go's does.
-void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit);
+void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool needs_audit,
+                       const std::atomic_bool *cancelled = nullptr);
 
 /// checkRuntimes' first operation, dropStaleLeases (storeloss.go): remove an
 /// unheld, older-than-one-minute lease whose snapshot key is absent. AUDIT is
@@ -228,6 +237,7 @@ private:
     std::mutex mu_;
     std::condition_variable wake_;
     bool stop_ = false;
+    std::atomic_bool cancelled_{false};
     std::thread thread_;
 };
 
@@ -246,9 +256,10 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
 /// argv.go parseFlags: leading request flags, stopping at the first positional.
 std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args);
 
-/// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
-/// Returns the process exit code.
-int request_main(int argc, char **argv);
+/// The one command dispatch for direct operators and daemon request children.
+/// It selects the Go FlagSet before loading configuration, then performs the
+/// one shared state-format gate before entering a command body.
+int dispatch_main(int argc, char **argv);
 
 /// The config loader's refusal as this program states it: one slog text record
 /// at level=ERROR with the WHOLE sentence (Go's loader error reaches
@@ -256,7 +267,7 @@ int request_main(int argc, char **argv);
 /// exit=1, since Go's loader logs through the package logger before dispatch
 /// runs; a sentence this program wrote itself (prefix "commands:") keeps its
 /// plain line. Called by the request child and by the server's own start.
-std::string config_refusal_text(const std::string &error);
+std::string config_refusal_text(const std::string &error, int code = 1);
 
 /// load_serving_config reads the daemon's document at PATH. The server refuses
 /// its start for any returned error or a config whose `error` is non-empty,

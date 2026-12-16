@@ -805,6 +805,25 @@ TEST(UpJournal, EmptyProjectsRefusesRollbackAndDeletesNothing) {
     expect_ups(ws::up_dir(layout), {"demo.json"});
 }
 
+// Go's folderRecord.Lowers is a nil slice for a journal that omitted it or
+// held null, and encoding/json writes nil as null; an empty JSON array is a
+// non-nil empty slice and writes [].
+TEST(FolderJournal, RecordLowersNullIsGoNil) {
+    auto missing = ws::parse_folder_record_json(R"({"id":"leased","project":"p","kind":"overlay"})", "missing");
+    ASSERT_TRUE(missing) << (missing ? "" : missing.error().to_string());
+    EXPECT_TRUE(missing->lowers_null);
+    EXPECT_NE(ws::folder_record_compact_json(*missing).find("\"lowers\":null"), std::string::npos);
+    auto held_null =
+        ws::parse_folder_record_json(R"({"id":"leased","project":"p","kind":"overlay","lowers":null})", "null");
+    ASSERT_TRUE(held_null) << (held_null ? "" : held_null.error().to_string());
+    EXPECT_TRUE(held_null->lowers_null);
+    EXPECT_NE(ws::folder_record_compact_json(*held_null).find("\"lowers\":null"), std::string::npos);
+    auto empty = ws::parse_folder_record_json(R"({"id":"leased","project":"p","kind":"overlay","lowers":[]})", "empty");
+    ASSERT_TRUE(empty) << (empty ? "" : empty.error().to_string());
+    EXPECT_FALSE(empty->lowers_null);
+    EXPECT_NE(ws::folder_record_compact_json(*empty).find("\"lowers\":[]"), std::string::npos);
+}
+
 } // namespace
 
 static_assert(std::is_base_of_v<ws::AuditRecordSink, ws::AuditSession>, "the daemon passes its AuditSession to finish_ups");

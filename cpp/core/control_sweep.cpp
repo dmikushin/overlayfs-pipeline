@@ -1,405 +1,94 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// See control_sweep.hpp. The order is main.go dispatch's:
-//   - the command's own flags (main.go:333-355): -config, -apply,
-//     -everything; a bad flag is exit 2 with Go's flag text and usage;
-//   - the config (main.go:364-372) and the state format (main.go:390-404);
-//   - the store (main.go:612-616): a store that does not open is Go's
-//     "open snapshot store <root>: <err>";
-//   - the sweep and the result line (main.go:537-546);
-//   - the failure, logged on stderr before the exit status is chosen
-//     (main.go:409-418, 185-200: usage 2, refusal 75, else 1).
-//
-// The sweep runs as the request child, which is the daemon's own process tree:
-// it reaches the store and the state the daemon owns, exactly as Go's
-// request-supervisor child does.
+// main.go's sweep case after dispatch has completed its shared FlagSet,
+// configuration, logging, state-format and plugin-dial steps.
 
 #include "core/control_sweep.hpp"
 
-#include "core/commands.hpp"
-#include "core/audit.hpp"
-#include "core/go_tables.inc"
-
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include <algorithm>
-#include <cerrno>
 #include <chrono>
-#include <iterator>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <expected>
-#include <optional>
-#include <random>
+#include <climits>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "core/atomic_write.hpp"
-#include "core/control_config.hpp"
-#include "core/control_protocol.hpp"
+#include "core/commands.hpp"
 #include "core/gc_sweep.hpp"
-#include "core/identity.hpp"
-#include "core/path_util.hpp"
-#include "core/snapstore.hpp"
-#include "core/sysx.hpp"
-#include "sys/stdfs.hpp"
 
 namespace ws {
 
-namespace {
-
-// The program name a service command reports (main.go:174-179): the request
-// child is the daemon, so its lines say workspaced.
-constexpr std::string_view kProgram = "workspaced";
-
-// The state format this release reads (identity.go stateFormatVersion).
-constexpr int kStateFormatVersion = 1;
-
-// exitCode (main.go:185-200): usageError 2, refusal 75, else 1. Help is
-// flag.ErrHelp, which dispatch turns into success (main.go:350-353).
-enum class ErrorKind { Usage, Refusal, Failure, Help };
-
-struct Fault {
-    ErrorKind kind = ErrorKind::Failure;
-    std::string text;
-};
-
-int exit_code_of(const Fault &fault) {
-    switch (fault.kind) {
-    case ErrorKind::Usage:
-        return control::kExitUsage;
-    case ErrorKind::Refusal:
-        return control::kExitTempfail;
-    case ErrorKind::Help: // flag.ErrHelp: dispatch returns nil
-        return 0;
-    case ErrorKind::Failure:
-        break;
-    }
-    return control::kExitFailure;
-}
-
-// newID's 12-hex prefix (ops.go newID; setupLogging's invocation = newID()[:12]).
-std::string new_invocation_id() {
-    std::random_device device;
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    for (int i = 0; i < 6; ++i) {
-        const unsigned value = static_cast<unsigned>(device()) & 0xff;
-        out.push_back(kHex[value >> 4]);
-        out.push_back(kHex[value & 0x0f]);
-    }
-    return out;
-}
-
-// flag's PrintDefaults for `sweep`'s three flags (main.go:294-337, sorted by
-// name): "  -NAME" and its type word, then a tab and the usage line. Written
-// byte for byte from the toolchain's own output (probe, flag package in Go
-// 1.27.1): the tab is one byte, and -config's usage names the variable in
-// full.
-std::string flag_defaults() {
-    return "  -apply\n"
-           "    \tperform removals; without it only the plan is printed\n"
-           "  -config string\n"
-      "    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n"
-           "  -everything\n"
-           "    \tallow a sweep with no roots at all\n";
-}
-
-// The defaultUsage text (flag.go) that flag.FlagSet.Parse writes before the
-// error it returns: "Usage of sweep:" and the flag block, for every refusal
-// the sweep's flags can produce. Go never prints the program's command usage
-// from here; this port used to, and does not.
-std::string flag_usage() { return "Usage of sweep:\n" + flag_defaults(); }
-
-
-// The logger this process builds BEFORE setupLogging runs (setupLogging,
-// ops.go:82-148, is called at main.go:386, after the flags at :350 and the
-// config at :368): the package-logger default of ops.go:63-67 newLogger, a
-// text handler carrying component= only. Its records have no op, no request,
-// no invocation and no pid, because those are added by setupLogging's
-// logger = ... .With(...) (ops.go:95, 140). Measured: the w8a5 Go probe's
-// flag and config refusals print "component=workspaced exit=N" and no more.
-std::string slog_line_early(std::string_view level, const std::string &message,
-                            const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::vector<std::pair<std::string, std::string>> all = {{"component", std::string(kProgram)}};
-    all.insert(all.end(), attrs.begin(), attrs.end());
-    return slog_text_line(message, all, level);
-}
-
-// One slog text record as this command writes it after setupLogging (ops.go:
-// 95 and 140's .With chain): time, level, msg, the logger's component/op/
-// request, then invocation and pid, then the record's own attributes. The
-// request attribute is ops.go:88-98: $BUILD_SNAPSHOTTER_REQUEST, or this
-// invocation when no request named the process.
-std::string slog_attr_text(const GcSweepAttr &attr) {
-    switch (attr.kind) {
-    case GcSweepAttr::Kind::String:
-        return attr.text;
-    case GcSweepAttr::Kind::Int:
-        return std::to_string(attr.i);
-    case GcSweepAttr::Kind::Bool:
-        return attr.b ? "true" : "false";
-    }
-    return "";
-}
-
-std::string slog_line(std::string_view level, const std::string &message, const std::string &request,
-                      const std::string &invocation, const std::vector<GcSweepAttr> &attrs) {
-    std::vector<std::pair<std::string, std::string>> all = {
-        {"component", std::string(kProgram)}, {"op", "sweep"},
-        {"request", request.empty() ? invocation : request}, {"invocation", invocation},
-        {"pid", std::to_string(static_cast<long>(::getpid()))}};
-    all.reserve(all.size() + attrs.size());
-    for (const GcSweepAttr &attr : attrs) {
-        all.emplace_back(attr.key, slog_attr_text(attr));
-    }
-    return slog_text_line(message, all, level);
-}
-
-// strconv.Atoi: optional sign, then digits only, and int64's range (the port
-// is 64-bit like Go on this host). True only then; OUT is the value. Public
-// wrapper below (control_sweep.hpp).
-bool atoi_go_impl(std::string_view text, int64_t &out) {
-    if (text.empty()) {
-        return false;
-    }
+bool atoi_go(std::string_view text, int64_t &out) {
+    if (text.empty()) return false;
     bool negative = false;
     std::size_t at = 0;
-    if (text[0] == '+' || text[0] == '-') {
-        negative = text[0] == '-';
+    if (text.front() == '+' || text.front() == '-') {
+        negative = text.front() == '-';
         at = 1;
     }
-    if (at == text.size()) {
-        return false;
-    }
+    if (at == text.size()) return false;
     int64_t value = 0;
     for (; at < text.size(); ++at) {
-        if (text[at] < '0' || text[at] > '9') {
-            return false;
-        }
+        if (text[at] < '0' || text[at] > '9') return false;
         const int digit = text[at] - '0';
-        if (value > (INT64_MAX - digit) / 10) {
-            return false; // strconv: ErrRange, which readStateFormat refuses too
-        }
+        if (value > (INT64_MAX - digit) / 10) return false;
         value = value * 10 + digit;
     }
     out = negative ? -value : value;
     return true;
 }
 
-// checkStateFormat (identity.go:83-113): <state>/format_version, a missing
-// file being format 1 (no record, identity.go:84-87), a record that is not a
-// positive number or a format this release does not read an unsupported
-// format, which is a REFUSAL (exit 75, identity.go:74-78):
-//   "state format %s is not supported by this release (%s reads format %d and
-//    migrates older ones at the daemon's start): activate a release that
-//    supports format %s"
-// %s is the trimmed record quoted (strconv.Quote) when it is not a number,
-// and the number itself when it is. The release is this build's.
-std::expected<void, Fault> check_state_format(const ControlConfig &cfg) {
-    const std::string path = join_path(cfg.state, "format_version");
-    // Go's os.ReadFile: the bytes, readStateFormat's strings.TrimSpace and
-    // strconv.Atoi taking any of them (a record that is not UTF-8 is a
-    // format to report, not a read to fail: probe S7's "\xff" case).
-    auto read = ovl::sys::stdfs::read(path);
-    if (!read) {
-        if (read.error() == ENOENT) {
-            return {};
-        }
-        return std::unexpected(Fault{ErrorKind::Failure,
-                                     "state format: read " + path + ": " + ovl::sys::stdfs::io_error_text(read.error())});
-    }
-    const std::string text =
-        trim_space(std::string_view(reinterpret_cast<const char *>(read->data()), read->size()));
-    int64_t found = 0;
-    const bool numeric = atoi_go_impl(text, found);
-    auto unsupported = [&](const std::string &shown) {
-        const std::string release = release_id(WS_RELEASE_COMMIT);
-        return Fault{ErrorKind::Refusal,
-                     "state format " + shown + " is not supported by this release (" + release + " reads format " +
-                         std::to_string(kStateFormatVersion) +
-                         " and migrates older ones at the daemon's start): activate a release that supports format " +
-                         shown};
-    };
-    if (!numeric || found < 1) {
-        return std::unexpected(unsupported(go_quote(text)));
-    }
-    // identity.go:105-113: a format this release reads (1) migrates the
-    // older ones; the port reads 1, so only the record is not kept, as is.
-    if (found > kStateFormatVersion) {
-        return std::unexpected(unsupported(std::to_string(found)));
-    }
-    return {};
-}
-
-} // namespace
-
-bool atoi_go(std::string_view text, int64_t &out) { return ::ws::atoi_go_impl(text, out); }
-
-ControlSweepRun control_sweep_run(const std::vector<std::string> &argv, long peer_uid) {
+ControlSweepRun control_sweep_run(const commands::EngineConfig &cfg, const std::vector<std::string> &roots,
+                                  bool apply, bool everything) {
     ControlSweepRun run;
-    (void)peer_uid; // check_request's allow-list is the uid check (daemon.go:133-139)
-    std::vector<std::string> args(argv.size() > 1 ? std::vector<std::string>(argv.begin() + 1, argv.end())
-                                                  : std::vector<std::string>());
-    // The id line on stderr, unless the request is quiet (ops.go:99-107).
-    const std::string request = sysx::get_env(control::kRequestEnv);
-    // The id line is setupLogging's (ops.go:99-107), written once the logger
-    // exists: a flag (main.go:350) or config (main.go:368) refusal is
-    // returned before that call (main.go:386), so the client is told no
-    // request id there and the error record carries no op, request,
-    // invocation or pid. Measured: the w8a5 Go probe f3_order.sh, the
-    // operator's form and the top of a daemon request alike.
-    const std::string invocation = new_invocation_id();
-    auto fail_early = [&](const Fault &fault) {
-        const int code = exit_code_of(fault);
-        run.stderr_text += slog_line_early("ERROR", fault.text, {{"exit", std::to_string(code)}});
-        run.code = code;
-        return run;
-    };
-
-    const commands::RequestFlagSet flags = commands::parse_flags(args, {"config", "apply", "everything"}, {"apply", "everything"});
-    if (flags.help) {
-        run.stderr_text += flag_usage();
-        return run;
-    }
-    if (!flags.error.empty()) {
-        run.stderr_text += flags.error + "\n" + flag_usage();
-        return fail_early(Fault{ErrorKind::Usage, flags.error});
-    }
-    // Go's loadConfig performs the empty -config fallback itself; preserve its
-    // empty argument here so a cleared environment reaches the same usage error.
-    const std::string config_path = flags.values.count("config") != 0
-                                        ? flags.values.at("config")
-                                        : sysx::get_env("BUILD_SNAPSHOTTER_CONFIG");
-    auto cfg = load_control_config(config_path);
-    if (!cfg) {
-        const ErrorKind kind =
-            cfg.error().starts_with("no config: pass -config") ? ErrorKind::Usage : ErrorKind::Failure;
-        return fail_early(Fault{kind, cfg.error()});
-    }
-    // setupLogging (main.go:386): from here the logger carries op=sweep and
-    // request= (the request's id, or this invocation when none named the
-    // process: ops.go:88-98), invocation and pid, and the client hears its
-    // request id unless the request is quiet (ops.go:105).
-    if (!request.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
-        run.stderr_text += std::string(kProgram) + ": request " + request + " (explain: " + std::string(kProgram) +
-                            " explain " + request + ")\n";
-    }
-    std::unique_ptr<AuditSession> audit;
-    if (!cfg->log_file.empty()) {
-        LogConfig log_config;
-        log_config.log_file = cfg->log_file;
-        log_config.state_dir = cfg->state;
-        log_config.log_max_bytes = cfg->log_max_bytes;
-        log_config.log_keep = static_cast<int>(cfg->log_keep);
-        log_config.lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
-        LogIdentity identity{std::string(kProgramName), "sweep", request, invocation, sysx::get_pid(), true};
-        if (auto opened = AuditSession::open(std::move(log_config), "sweep", std::move(identity))) {
-            audit = std::move(*opened);
-        }
-    }
-    auto fail = [&](const Fault &fault) {
-        const int code = exit_code_of(fault);
-        run.stderr_text += slog_line("ERROR", fault.text, request, invocation,
-                                     {GcSweepAttr::integer("exit", code)});
-        if (audit) {
-            audit->record(Level::Error, fault.text, {Attr::integer("exit", code)});
-            audit->flush();
-        }
-        run.code = code;
-        return run;
-    };
-    if (auto format = check_state_format(*cfg); !format) {
-        return fail(format.error());
-    }
-    // The store (main.go:612-616): a store that does not open is a failure
-    // before the sweep runs, and there is no result line.
-    if (auto store = SnapshotStore::open_shared(cfg->root); !store) {
-        return fail(Fault{ErrorKind::Failure,
-                          "open snapshot store " + cfg->root + ": " + (store.error().text.empty() ? IoError{store.error().errno_value}.to_string() : store.error().text)});
-    }
-    // The sweep and the result line (main.go:537-546). A caller that does not
-    // read its stdout cannot hold a lock: the names go out after the sweep
-    // released the maintenance lock, which is also where Go prints them.
     GcSweepConfig sweep_cfg;
-    sweep_cfg.root = cfg->root;
-    sweep_cfg.state = cfg->state;
-    sweep_cfg.projects = cfg->projects;
-    sweep_cfg.protect = cfg->protect;
-    const int timeout_s = cfg->sweep_timeout_seconds;
+    sweep_cfg.root = cfg.root;
+    sweep_cfg.state = cfg.state;
+    sweep_cfg.projects = cfg.projects;
+    sweep_cfg.protect = cfg.protect;
+    const int timeout_s = cfg.sweep_timeout_seconds;
     const auto stop_at = std::chrono::system_clock::now() + std::chrono::seconds(timeout_s);
-    const auto lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg->lock_timeout_seconds) * 1000);
-    auto swept =
-        gc_sweep(sweep_cfg, flags.positional, flags.bools.count("apply") != 0 && flags.bools.at("apply"),
-                 flags.bools.count("everything") != 0 && flags.bools.at("everything"), stop_at, timeout_s, lock_timeout);
+    const auto lock_timeout = std::chrono::milliseconds(static_cast<long long>(cfg.lock_timeout_seconds) * 1000);
+    auto swept = gc_sweep(sweep_cfg, roots, apply, everything, stop_at, timeout_s, lock_timeout);
+
     GcSweepResult result;
     if (swept) {
         result = *swept;
     } else {
-        // A sweep that failed still logged everything up to its error (Go
-        // logs from inside the sweep, and errors.Join is returned after the
-        // last record), so the records it did make are written before the
-        // error record below.
         result.logs = swept.error().logs;
     }
-    // The sweep's own records go to stderr and the request audit in the order
-    // gc.go emits them (266, 300, 308, 313, 323, 333, 347).
     for (const GcSweepLog &record : result.logs) {
-        run.stderr_text += slog_line(record.level, record.msg, request, invocation, record.attrs);
-        if (audit) {
-            Level level = Level::Info;
-            if (record.level == "WARN") {
-                level = Level::Warn;
-            } else if (record.level == "ERROR") {
-                level = Level::Error;
+        std::vector<Attr> attrs;
+        attrs.reserve(record.attrs.size());
+        for (const GcSweepAttr &attr : record.attrs) {
+            switch (attr.kind) {
+            case GcSweepAttr::Kind::String:
+                attrs.push_back(Attr::str(attr.key, attr.text));
+                break;
+            case GcSweepAttr::Kind::Int:
+                attrs.push_back(Attr::integer(attr.key, attr.i));
+                break;
+            case GcSweepAttr::Kind::Bool:
+                attrs.push_back(Attr::str(attr.key, attr.b ? "true" : "false"));
+                break;
             }
-            std::vector<Attr> attrs;
-            attrs.reserve(record.attrs.size());
-            for (const GcSweepAttr &attr : record.attrs) {
-                switch (attr.kind) {
-                case GcSweepAttr::Kind::String:
-                    attrs.push_back(Attr::str(attr.key, attr.text));
-                    break;
-                case GcSweepAttr::Kind::Int:
-                    attrs.push_back(Attr::integer(attr.key, attr.i));
-                    break;
-                case GcSweepAttr::Kind::Bool:
-                    attrs.push_back(Attr::boolean(attr.key, attr.b));
-                    break;
-                }
-            }
-            audit->record(level, record.msg, std::move(attrs));
         }
+        commands::command_record(record.level, record.msg, attrs);
     }
-    // main.go:540-544: the first batch's plan names go out first, one per
-    // line, whatever the outcome (a refusal that stopped the sweep still
-    // shows what it had planned: a sweep that loses its store has no names).
-    // Go's Fprintln per name: each on its own line.
     for (const std::string &name : result.first_order) {
         run.stdout_text += name + "\n";
     }
     char line[256];
     std::snprintf(line, sizeof line, "kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%s\n",
                   result.kept, result.eligible, result.removed, result.failed, result.left, result.leases_removed,
-                  flags.bools.count("apply") != 0 && flags.bools.at("apply") ? "true" : "false");
+                  apply ? "true" : "false");
     run.stdout_text += line;
     if (swept) {
-        if (audit) {
-            audit->flush();
-        }
-        run.code = 0;
         return run;
     }
-    // Past sweep_timeout_seconds the sweep is Go's refusal (exit 75); any
-    // other failure is exit 1 (main.go:185-200).
-    const ErrorKind kind =
-        gc_sweep_timeout_seconds(swept.error().text) ? ErrorKind::Refusal : ErrorKind::Failure;
-    return fail(Fault{kind, swept.error().to_string()});
+    run.code = gc_sweep_timeout_seconds(swept.error().text) ? 75 : 1;
+    commands::command_failure(swept.error().to_string(), run.code);
+    return run;
 }
 
 } // namespace ws

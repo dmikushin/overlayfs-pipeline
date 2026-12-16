@@ -65,6 +65,7 @@
 #include "core/overlay_base.hpp"
 #include "core/runtime_state.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/journal_folder.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
 #include "server.hpp"
@@ -902,6 +903,116 @@ TEST(CheckRuntimes, DropStaleLeasesMatchesGo) {
     ::close(held_fd);
 }
 
+TEST(DaemonRecovery, FinishPurgesAndReleasesMatchGoCrashFixtures) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    ws::Layout layout;
+    layout.state = dir("state");
+    layout.projects = dir("projects");
+    const std::string purged = dir("purged");
+    std::filesystem::create_directories(purged);
+    put(purged + "/left", "crash residue");
+    ASSERT_TRUE(ws::write_purge_journal(layout, "purge", {purged}));
+    ASSERT_TRUE(ws::write_release_journal(layout, "released"));
+
+    ws::finish_purges(layout);
+    ws::finish_releases(layout);
+
+    EXPECT_FALSE(exists(purged));
+    EXPECT_FALSE(exists(ws::purge_journal_path(layout, "purge")));
+    EXPECT_FALSE(exists(ws::release_journal_path(layout, "released")));
+}
+
+TEST(DaemonRecovery, SweepGitLocksRemovesOnlyGoEligibleLocks) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string projects = dir("projects");
+    mkdirs(projects);
+    git_repo(projects + "/one.git");
+    mkdirs(projects + "/one.git/refs/heads");
+    put(projects + "/one.git/HEAD.lock", "", 7200);
+    put(projects + "/one.git/refs/heads/main.lock", "", 7200);
+    put(projects + "/one.git/fresh.lock", "");
+    struct stat fresh_stat {};
+    ASSERT_EQ(::stat((projects + "/one.git/fresh.lock").c_str(), &fresh_stat), 0);
+    ASSERT_GE(fresh_stat.st_mtim.tv_sec, ::time(nullptr) - 1);
+    ws::Layout layout;
+    layout.projects = projects;
+    AuditRecorder audit;
+    ws::sweep_git_locks(layout, std::chrono::system_clock::now(), &audit);
+    ASSERT_EQ(audit.lines.size(), 2u);
+    for (const auto &line : audit.lines) {
+        EXPECT_EQ(line.level, ws::Level::Info);
+        EXPECT_EQ(line.message, "stale git lock removed");
+        ASSERT_EQ(line.attrs.size(), 2u);
+        EXPECT_EQ(line.attrs[0].key, "path");
+        EXPECT_EQ(line.attrs[1].key, "age_s");
+        EXPECT_GE(line.attrs[1].i, 7200);
+    }
+    EXPECT_FALSE(exists(projects + "/one.git/HEAD.lock"));
+    EXPECT_FALSE(exists(projects + "/one.git/refs/heads/main.lock"));
+    EXPECT_TRUE(exists(projects + "/one.git/fresh.lock"));
+}
+
+TEST(DaemonRecovery, GoldenRecoveryCrashStatesMatchGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string state = dir("state");
+    const std::string projects = dir("projects");
+    std::filesystem::create_directories(projects);
+    std::filesystem::create_directories(state + "/mnt");
+    std::filesystem::create_directories(state + "/leases/eisdir.lease");
+    std::filesystem::create_directories(state + "/mnt/eisdir");
+    std::filesystem::create_directories(state + "/folders");
+    put(state + "/folders/f1.json", "{}\n");
+    git_repo(projects + "/one.git");
+    const std::string target = dir("old-target");
+    put(target, "", 7200);
+    const std::string link = projects + "/one.git/refs/heads/link.lock";
+    ASSERT_EQ(::symlink(target.c_str(), link.c_str()), 0) << std::strerror(errno);
+    std::filesystem::create_directories(projects + "/p.modules/lib/sub.git/refs/heads");
+    put(projects + "/p.modules/lib/sub.git/refs/heads/m.lock", "", 7200);
+    const std::string purged = dir("purged");
+    mkdirs(purged);
+    ws::Layout layout{"", state, projects, ""};
+    ASSERT_TRUE(ws::write_purge_journal(layout, "purge", {purged}));
+
+    ws::sweep_mount_points(layout);
+    ws::sweep_git_locks(layout, std::chrono::system_clock::now(), nullptr);
+    ws::finish_purges(layout);
+
+    const std::string golden = ws::test::read_file(std::string(WS_REPO) + "/tests/recovery/recovery_go.golden");
+    EXPECT_NE(golden.find("mnt/eisdir=kept\n"), std::string::npos);
+    EXPECT_NE(golden.find("projects/one.git/refs/heads/link.lock=kept\n"), std::string::npos);
+    EXPECT_NE(golden.find("projects/p.modules/lib/sub.git/refs/heads/m.lock=gone\n"), std::string::npos);
+    EXPECT_NE(golden.find("state/folders/f1.json=kept\n"), std::string::npos);
+    EXPECT_NE(golden.find("msg=\"interrupted purge finished\" component=workspaced project=purge\n"), std::string::npos);
+    EXPECT_TRUE(exists(state + "/mnt/eisdir"));
+    EXPECT_TRUE(exists(projects + "/one.git/refs/heads/link.lock"));
+    EXPECT_FALSE(exists(projects + "/p.modules/lib/sub.git/refs/heads/m.lock"));
+    EXPECT_TRUE(exists(state + "/folders/f1.json"));
+    EXPECT_FALSE(exists(purged));
+}
+
+TEST(DaemonRecovery, SweepMountPointsMatchesGoFreeLeaseRule) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string state = dir("state");
+    mkdirs(state);
+    mkdirs(state + "/mnt");
+    mkdirs(state + "/mnt/dead");
+    mkdirs(state + "/mnt/live");
+    mkdirs(state + "/leases");
+    put(state + "/leases/live.lease", "");
+    const int held = ::open((state + "/leases/live.lease").c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(held, 0);
+    ASSERT_EQ(::flock(held, LOCK_EX | LOCK_NB), 0);
+    ws::sweep_mount_points(ws::Layout{"", state, "", ""});
+    EXPECT_FALSE(exists(state + "/mnt/dead"));
+    EXPECT_TRUE(exists(state + "/mnt/live"));
+    ::close(held);
+}
+
 // startMaintenance's recovery pass over the same fixture (after the start
 // recovery, as the daemon runs it): Go's state after recoveryPass.
 TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
@@ -957,6 +1068,51 @@ TEST(DaemonRecovery, RecoveryPassLeavesWhatGoLeaves) {
     EXPECT_FALSE(exists(f.projects() + "/alpha.git"));
     // loadRestores leaves its series.
     EXPECT_TRUE(exists(f.state() + "/restore/gamma.json"));
+}
+
+TEST(DaemonRecovery, RecoveryPassReexecsFolderRecoverThroughControlBinary) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    {
+        // The remove job unit checks fuseBinary before its operation, as
+        // Go's folder-job command does; the corpus config leaves it unset and
+        // this test's binary has no bin/fuse-overlayfs sibling.
+        std::string doc = ws::test::read_file(f.config);
+        const std::size_t close = doc.rfind('}');
+        if (close != std::string::npos) {
+            doc.insert(close, ",\n \"fuse_overlayfs\": \"" + std::string(WS_FUSE_BIN) + "\"\n");
+            std::ofstream(f.config, std::ios::binary | std::ios::trunc) << doc;
+        }
+    }
+    mkdirs(f.state() + "/folders");
+    // Go's folderRecover reads an actual create journal, so use the same valid
+    // record shape rather than a parser refusal from a synthetic byte string.
+    ws::FolderRecord interrupted;
+    interrupted.id = "interrupted";
+    interrupted.project = "gone";
+    interrupted.kind = "overlay";
+    interrupted.owner_uid = ::geteuid();
+    interrupted.owner_gid = ::getegid();
+    ASSERT_TRUE(ws::write_folder_create_journal(ws::Layout{f.root, f.state(), f.projects(), f.s("s/control.sock")}, interrupted));
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    ASSERT_GE(log.fd(), 0);
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(f.s("s/plugin.sock")));
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--ready", f.s("ready"), "--config", f.config,
+                              "--request-timeout-seconds", "20", "--max-clients", "2", "--max-clients-per-uid", "2",
+                              "--read-only-clients", "2", "--cleanup-timeout-seconds", "1"}, log, f.s("ready")))
+        << log.take();
+    ASSERT_EQ(request_exit(sock, f.root, {"status"}), 0);
+    const std::string records = log.take();
+    EXPECT_EQ(records.find("folder recovery failed; retried next pass"), std::string::npos) << records;
+    EXPECT_FALSE(exists(f.state() + "/folders/interrupted.create"));
+    // The Go-recorded recovery pass re-execs `folder -op recover`; its valid
+    // create journal is removed by recoverCreate instead of leaving a retry.
+    EXPECT_EQ(records.find("folder interrupted:"), std::string::npos) << records;
 }
 
 // The start through the socket: wscore_control --config over the fixture
@@ -1020,11 +1176,10 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     EXPECT_FALSE(exists(f.state() + "/ups/alpha.json"));
     EXPECT_FALSE(exists(f.state() + "/ups/beta.json"));
     EXPECT_FALSE(exists(f.projects() + "/.incoming/sp1"));
-    // The boot and store decisions of a first start over another boot's
-    // state: the old lease and mount point are kept, because the recovery
-    // recorded this boot rather than clearing the previous one.
+    // resetBoot records this boot, so it leaves the old lease. recoveryPass's
+    // later sweepMountPoints takes the free lease and removes its empty mount.
     EXPECT_TRUE(exists(f.state() + "/leases/orphan.lease"));
-    EXPECT_TRUE(exists(f.state() + "/mnt/orphan"));
+    EXPECT_FALSE(exists(f.state() + "/mnt/orphan"));
     // The request left no refusal on the server's stderr: the daemon's start
     // is not the program's refusal stream.
     const std::string served = log.take();
@@ -1064,12 +1219,45 @@ TEST(StateFormat, FutureStateRefusesEverySocketRequestAsGoRecorded) {
     ASSERT_NE(expected_reply, nullptr);
     EXPECT_EQ(reply.exit, oracle_int(*expected_reply, "exit"));
     const std::string expected_error = oracle_string(*expected_reply, "error");
-    const std::string release = ws::release_id(WS_RELEASE_COMMIT);
+    const std::string release = ws::release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0);
     const std::size_t release_at = expected_error.find("<release>");
     ASSERT_NE(release_at, std::string::npos);
     EXPECT_EQ(reply.error, expected_error.substr(0, release_at) + release + expected_error.substr(release_at + 9));
     EXPECT_FALSE(exists(ready));
     EXPECT_FALSE(exists(f.state() + "/daemon.json"));
+}
+
+// A FIFO makes fopen in fs-read block before a descriptor exists. The helper
+// owns that blocked call, so serve must bind its listener and refuse requests
+// instead of directly rereading format_version at daemon start.
+TEST(StateFormat, HungFormatReadIsBoundedThenRefusesEverySocketRequest) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const Fixture f = make_fixture(dir, true);
+    const std::string format = f.state() + "/format_version";
+    ASSERT_EQ(::unlink(format.c_str()), 0);
+    ASSERT_EQ(::mkfifo(format.c_str(), 0600), 0);
+    const std::string sock = f.s("s/control.sock");
+    mkdirs(f.s("s"));
+    Log log(f.s("server.err"));
+    Started server;
+    ASSERT_TRUE(server.start({"--control", sock, "--config", f.config, "--request-timeout-seconds", "1"}, log, f.s("ready"), false));
+    SocketReply reply;
+    for (int i = 0; i < 400; ++i) {
+        reply = request_reply(sock, f.root, {"status"});
+        if (reply.exit != -1) break;
+        ::usleep(5000);
+    }
+    EXPECT_EQ(reply.exit, 75) << reply.error;
+    // Go's boundedFS sentence; the elapsed time is rounded wall clock.
+    EXPECT_TRUE(reply.error.starts_with("state format: filesystem unresponsive: read the state format " + format +
+                                        " has not returned for "))
+        << reply.error;
+    EXPECT_TRUE(reply.error.ends_with(" (bound 1s)")) << reply.error;
+    EXPECT_FALSE(exists(f.state() + "/daemon.json"));
+    struct stat info {};
+    ASSERT_EQ(::stat(format.c_str(), &info), 0);
+    EXPECT_TRUE(S_ISFIFO(info.st_mode));
 }
 
 // Go oracle: tests/protocol/record_startgate.py makes root a file, records the

@@ -88,6 +88,8 @@ struct ProjectConfig {
     std::string config_path;
     std::chrono::milliseconds lock_wait{5000};
     std::chrono::milliseconds lock_timeout{5000};
+    /// config.readonly_plugin_timeout_seconds (0: Go's 10-second default).
+    int64_t readonly_plugin_timeout_seconds = 0;
     /// The request child's slog writer. project.cpp calls it at the same
     /// lifecycle boundaries as git_source.go's logger.Info records.
     std::function<void(std::string_view, std::vector<Attr>)> info;
@@ -128,6 +130,27 @@ struct MissingRuntime {
     bool generation_missing = false;
 };
 std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project);
+
+/// project.go upLock within a Layout (the restore-runtime command's hold).
+std::expected<UpLockHold, IoError> acquire_project_up_lock(const Layout &layout, std::string_view name,
+                                                           std::string_view what);
+/// git_source.go preparePath: create and own-check a project's landing path.
+std::expected<void, IoError> prepare_project_path(std::string_view path);
+
+/// prepareSourceSnapshotCommand (project.go:626-666): the engine's
+/// `run -config FILE -commit NAME [--generation PARENT] -- bash -euc
+/// sourceCheckout seed PATH REPO TIP MIRRORS` in the project's sandbox. NOOP
+/// is Go's `true` command: the generation snapshot already exists committed.
+struct SourceSnapshotCommand {
+    bool noop = false;
+    std::string program;
+    std::vector<std::string> args;
+    std::vector<std::pair<std::string, std::string>> env;
+    std::string dir;
+};
+std::expected<SourceSnapshotCommand, IoError> prepare_source_snapshot_command(const ProjectConfig &cfg,
+                                                                              const ProjectRecord &project,
+                                                                              int64_t epoch, std::string_view tip);
 
 /// git_source.go up. FILE is the project file. OBJECTS is the client's pack
 /// (empty: no --source). MODULES is the submodule tar, or nullptr. TIP is the

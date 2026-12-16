@@ -38,8 +38,11 @@
 #include <string>
 #include <vector>
 
+#include "core/folder_lifecycle.hpp"
 #include "core/folder_rechain.hpp"
 #include "core/folder_restore.hpp"
+#include "core/folder_tick.hpp"
+#include "core/journal_folder.hpp"
 #include "core/journal_points.hpp"
 #include "core/json_go.hpp"
 #include "support.hpp"
@@ -1162,4 +1165,46 @@ TEST(FolderRestore, KillPointsConverge) {
             }
         }
     }
+}
+
+TEST(FolderRestore, RecoveryLogsMatchGo) {
+    const auto run_case = [](bool restored, const std::string &expected,
+                             const std::vector<std::pair<std::string, std::string>> &expected_attrs) {
+        ws::test::TempDir dir;
+        ws::Layout layout;
+        layout.state = dir("state");
+        std::filesystem::create_directories(layout.state + "/folders");
+        ws::FolderRecord record;
+        record.id = "f";
+        record.project = "p";
+        record.kind = "overlay";
+        record.store = dir("store");
+        ASSERT_TRUE(ws::save_folder_record(layout, record));
+        ws::FolderRestoreJournal journal;
+        journal.why = "upper gone";
+        if (restored) {
+            ws::FolderRestored done;
+            done.at = "2026-01-01T00:00:00Z";
+            done.shadow = std::string(40, 'a');
+            done.shadow_taken = "2026-01-01T00:00:00Z";
+            done.base = std::string(40, 'b');
+            done.head = std::string(40, 'c');
+            journal.restored = done;
+        }
+        ASSERT_TRUE(ws::write_folder_restore_journal(layout, "f", journal));
+        ws::LifecycleWorld world;
+        world.layout = layout;
+        std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> logs;
+        world.info_log = [&](std::string_view message,
+                             const std::vector<std::pair<std::string, std::string>> &attrs) {
+            logs.emplace_back(std::string(message), attrs);
+        };
+        auto ran = ws::recover_folder_restore(world, "f");
+        ASSERT_TRUE(ran) << ran.error().to_string();
+        ASSERT_EQ(logs.size(), 1u);
+        EXPECT_EQ(logs[0].first, expected);
+        EXPECT_EQ(logs[0].second, expected_attrs);
+    };
+    run_case(true, "folder restore recovered: finished from its journal", {{"folder", "f"}});
+    run_case(false, "folder restore recovered: run again", {{"folder", "f"}, {"store", "upper gone"}});
 }

@@ -15,13 +15,17 @@
 #include "core/control_protocol.hpp"
 #include "core/control_sweep.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/fsread.hpp"
+#include "core/handover.hpp"
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/snapclient.hpp"
 #include "core/snapserve.hpp"
+#include "core/store_maintenance.hpp"
 #include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
@@ -102,7 +106,7 @@ void on_stop_signal(int sig) {
     const int saved_errno = errno;
     const int fd = g_stop_pipe.load(std::memory_order_relaxed);
     if (fd >= 0) {
-        const char byte = sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't');
+        const char byte = sig == SIGUSR2 ? 'u' : (sig == SIGHUP ? 'h' : (sig == SIGINT ? 'i' : 't'));
         const ssize_t n = ::write(fd, &byte, 1);
         (void)n;
     }
@@ -327,25 +331,26 @@ ReadResult read_request(int fd, const std::string &socket_path, int timeout_seco
     return out;
 }
 
-void write_all(int fd, std::string_view bytes) {
+std::expected<void, int> write_all(int fd, std::string_view bytes) {
     while (!bytes.empty()) {
         const ssize_t n = ::write(fd, bytes.data(), bytes.size());
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            return;
+            return std::unexpected(errno);
         }
         if (n == 0) {
-            return;
+            return std::unexpected(EIO);
         }
         bytes.remove_prefix(static_cast<std::size_t>(n));
     }
+    return {};
 }
 
-void write_reply(int fd, const Reply &reply, int timeout_seconds) {
+std::expected<void, int> write_reply(int fd, const Reply &reply, int timeout_seconds) {
     set_timeout(fd, SO_SNDTIMEO, timeout_seconds);
-    write_all(fd, marshal_reply(reply) + "\n");
+    return write_all(fd, marshal_reply(reply) + "\n");
 }
 
 // daemon.go's startGate: the listener stays reachable before the first start
@@ -541,6 +546,50 @@ std::vector<std::string> fields_of_text(std::string_view text) {
     return words;
 }
 
+// Go's slog TextHandler writes a group value as dotted keys, one leaf per
+// attribute (slog text_handler.go appendAttr): the peer_cmdline and argv
+// groups the request logger carries reach stderr as peer_cmdline.command=...
+// peer_cmdline.args=1 peer_cmdline.ref=.... The group is already the encoded
+// JSON object RequestLog and AuditSession hold; this flattens it into the
+// pairs slog_text_line writes, in the object's order.
+void append_group_fields(const std::string &prefix, const json::Value &value,
+                         std::vector<std::pair<std::string, std::string>> &fields) {
+    switch (value.kind()) {
+    case json::Value::Kind::Object:
+        for (const auto &[key, child] : value.object()) {
+            append_group_fields(prefix + "." + key, child, fields);
+        }
+        break;
+    case json::Value::Kind::String:
+        fields.emplace_back(prefix, value.str());
+        break;
+    case json::Value::Kind::Int:
+        fields.emplace_back(prefix, std::to_string(value.integer()));
+        break;
+    case json::Value::Kind::Bool:
+        fields.emplace_back(prefix, value.boolean() ? "true" : "false");
+        break;
+    case json::Value::Kind::Array: {
+        // Go's TextHandler appends a []string through fmt.Sprintf("%+v"):
+        // [word word].
+        std::string text = "[";
+        for (std::size_t i = 0; i < value.array().size(); ++i) {
+            if (i != 0) {
+                text.push_back(' ');
+            }
+            const json::Value &item = value.array()[i];
+            text += item.kind() == json::Value::Kind::String ? item.str() : item.dump();
+        }
+        text.push_back(']');
+        fields.emplace_back(prefix, std::move(text));
+        break;
+    }
+    case json::Value::Kind::Null:
+        fields.emplace_back(prefix, "<nil>");
+        break;
+    }
+}
+
 // handle's log := logger.With(carrier): the attributes every record about
 // this request carries, in this order (daemon.go:1073). One of them,
 // peer_cmdline, is a command line: the audit log holds its redacted group
@@ -586,6 +635,63 @@ private:
         if (sink_ != nullptr) {
             sink_->request_record(level, msg, all);
         }
+        std::vector<std::pair<std::string, std::string>> fields{
+            {"component", std::string(kProgramName)}, {"op", "daemon"},
+            {"invocation", daemon_log_invocation()}, {"pid", std::to_string(sysx::get_pid())}};
+        for (const Attr &attr : all) {
+            switch (attr.kind) {
+            case Attr::Kind::String:
+                fields.emplace_back(attr.key, attr.text);
+                break;
+            case Attr::Kind::Int:
+            case Attr::Kind::Duration:
+                fields.emplace_back(attr.key, std::to_string(attr.i));
+                break;
+            case Attr::Kind::Uint:
+                fields.emplace_back(attr.key, std::to_string(attr.u));
+                break;
+            case Attr::Kind::Float:
+                fields.emplace_back(attr.key, json_float_text(attr.f));
+                break;
+            case Attr::Kind::Bool:
+                fields.emplace_back(attr.key, attr.b ? "true" : "false");
+                break;
+            case Attr::Kind::List: {
+                if (attr.key == "argv" || attr.key == "args") {
+                    // redactingHandler.rewrite replaces a command line with
+                    // its redacted group before either handler sees it.
+                    const std::string group = redacted_argv_json(attr.list, new_short_id(), attr.key != "args");
+                    const auto parsed = json::parse(group);
+                    if (parsed && parsed->is_object()) {
+                        append_group_fields(attr.key, *parsed, fields);
+                        break;
+                    }
+                }
+                std::string text = "[";
+                for (std::size_t i = 0; i < attr.list.size(); ++i) {
+                    if (i != 0) {
+                        text.push_back(' ');
+                    }
+                    text += attr.list[i];
+                }
+                text.push_back(']');
+                fields.emplace_back(attr.key, std::move(text));
+                break;
+            }
+            case Attr::Kind::Json: {
+                const auto parsed = json::parse(attr.text);
+                if (parsed && parsed->is_object()) {
+                    append_group_fields(attr.key, *parsed, fields);
+                } else {
+                    fields.emplace_back(attr.key, attr.text);
+                }
+                break;
+            }
+            }
+        }
+        std::fputs(ws::slog_text_line(msg, fields,
+                                      level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+        std::fflush(stderr);
     }
 
     std::vector<Attr> carrier_;
@@ -652,7 +758,7 @@ public:
         line.push_back('\n');
         std::lock_guard lock(mu_);
         if (fd_ >= 0) {
-            write_all(fd_, line);
+            (void)write_all(fd_, line);
         }
         if (inner_ != nullptr) {
             inner_->request_record(level, msg, attrs);
@@ -745,9 +851,8 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     }
     // The code the stub exits with belongs to the stub mode, which reads the
     // flag after its own two words (stub_main). The command child never reads
-    // it, and it would land between "--request" and the command name, which
-    // request_main takes as the command ("--stub-exit=0 is not a domain
-    // command of this slice").
+    // it, and it would become the command name of the direct Go-shaped child
+    // invocation ("--stub-exit=0 is not a domain command of this slice").
     if (!domain && !sweep && !options.stub_hold) {
         argv.push_back("--stub-exit=" + std::to_string(stub_exit));
     }
@@ -1007,7 +1112,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     } fds{&read.fds};
     auto reply = [&](Reply body) {
         body.request = request_id;
-        write_reply(fd, body, options.request_timeout_seconds);
+        (void)write_reply(fd, body, options.request_timeout_seconds);
     };
     // Every error reply is a "client request refused" record in the audit log
     // once, under the request's id, flushed to it before the client gets the
@@ -1035,7 +1140,12 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // daemon.go:1142-1153 checks the start gate before parse/schema refusal.
     // Consequently a gated daemon returns 75 even for garbage or no descriptors.
     if (const std::string reason = start_gate.reason(); !reason.empty()) {
-        reply_refused(kExitTempfail, reason, {Attr::str("reason", reason)});
+        // daemon.go handle writes both records through the daemon's logger,
+        // whose handler is the MultiHandler of stderr and the audit log
+        // (ops.go setupLogging). RequestLog::write is that one writer.
+        log.warn("client request refused: the daemon is not serving",
+                 {Attr::argv("argv", read.request.argv), Attr::str("reason", reason)});
+        reply_refused(kExitTempfail, reason, {});
         return;
     }
     if (!read.ok) {
@@ -1262,31 +1372,8 @@ int stub_main(int argc, char **argv) {
     if (mode != "--request-stub") {
         return 2;
     }
-    // argv as the daemon forwards it: the command name starts right after the
-    // mode word. The sweep is the one command whose domain this slice runs
-    // (control_sweep.hpp); every other command keeps the stub report below,
-    // which is the shape that command's slice will replace.
     if (argc >= 3 && std::string(argv[2]) == "sweep") {
-        std::vector<std::string> request(argv + 2, argv + argc);
-        const std::string peer_uid = sysx::get_env(kPeerUidEnv);
-        ControlSweepRun run = control_sweep_run(request, peer_uid.empty() ? 0 : std::strtol(peer_uid.c_str(), nullptr, 10));
-        // read(2) loops: a command that writes more than a pipe carries in one
-        // call must not be cut, exactly as Go's writes see every byte.
-        for (const std::string *stream : {&run.stdout_text, &run.stderr_text}) {
-            const int fd = stream == &run.stdout_text ? STDOUT_FILENO : STDERR_FILENO;
-            std::size_t at = 0;
-            while (at < stream->size()) {
-                const ssize_t n = ::write(fd, stream->data() + at, stream->size() - at);
-                if (n < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    break;
-                }
-                at += static_cast<std::size_t>(n);
-            }
-        }
-        return run.code;
+        return commands::dispatch_main(argc - 1, argv + 1);
     }
     int extras = 0;
     for (int fd = 3;; ++fd) {
@@ -1333,10 +1420,6 @@ int serve(const ServerOptions &options) {
         std::fprintf(stderr, "control: refusing a socket path that is not absolute: %s\n", options.socket_path.c_str());
         return 2;
     }
-    if (is_live_socket(options.socket_path)) {
-        std::fprintf(stderr, "control: refusing to bind the live service socket %s\n", std::string(kLiveSocket).c_str());
-        return 2;
-    }
     ovl::sys::ignore_sigpipe();
     int pipes[2] = {-1, -1};
     int starter_stop[2] = {-1, -1};
@@ -1361,7 +1444,22 @@ int serve(const ServerOptions &options) {
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
     ::sigaction(SIGHUP, &action, nullptr);
+    ::sigaction(SIGUSR2, &action, nullptr);
+    sigset_t start_signals {};
+    sigemptyset(&start_signals);
+    sigaddset(&start_signals, SIGTERM);
+    sigaddset(&start_signals, SIGINT);
+    ::sigprocmask(SIG_UNBLOCK, &start_signals, nullptr);
 
+    // A successor gets the predecessor's descriptors before any open or bind.
+    // take_inherited also removes the marker, so request children cannot inherit
+    // a false handover state (daemon.go:281-295, handover.go:70-108).
+    auto inherited = handover::take_inherited();
+    if (!inherited) {
+        std::fprintf(stderr, "%s\n", inherited.error().c_str());
+        return 1;
+    }
+    const bool successor = inherited->has_value();
     // daemon.go:290-296. The lock is taken before listen_socket unlinks a stale
     // path, so a second process cannot remove the live socket and then fail.
     // Held until this function returns (Go defers lock.Close); O_CLOEXEC so a
@@ -1375,11 +1473,37 @@ int serve(const ServerOptions &options) {
             }
         }
     } instance_lock;
-    instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (instance_lock.fd < 0) {
-        // os.OpenFile's PathError: "open <path>: <errno>".
-        std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
-        return 1;
+    std::optional<ws::SnapListener> inherited_plugin;
+    ovl::sys::UniqueFd inherited_ready;
+    int inherited_listen = -1;
+    if (successor) {
+        handover::Inherited adopted = std::move(**inherited);
+        inherited_listen = adopted.control;
+        instance_lock.fd = adopted.control_lock;
+        inherited_plugin.emplace();
+        inherited_plugin->socket.reset(adopted.plugin);
+        inherited_plugin->lock.reset(adopted.plugin_lock);
+        const int inherited_ready_fd = adopted.ready;
+        adopted.control = adopted.control_lock = adopted.plugin = adopted.plugin_lock = adopted.ready = -1;
+        // fd 7 is below the ordinary client range and accept4 may reuse it
+        // before startup reports readiness. Move this owner before the control
+        // loop can admit a client, then close the inherited number exactly once.
+        const int ready_copy = ::fcntl(inherited_ready_fd, F_DUPFD_CLOEXEC, handover::kReadyFd + 1);
+        if (ready_copy < 0) {
+            const int saved = errno;
+            ::close(inherited_ready_fd);
+            std::fprintf(stderr, "daemon: handover: duplicate readiness descriptor: %s\n", go_errno_text(saved).c_str());
+            return 1;
+        }
+        ::close(inherited_ready_fd);
+        inherited_ready.reset(ready_copy);
+    } else {
+        instance_lock.fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (instance_lock.fd < 0) {
+            // os.OpenFile's PathError: "open <path>: <errno>".
+            std::fprintf(stderr, "daemon: open control lock: open %s: %s\n", lock_path.c_str(), go_errno_text(errno).c_str());
+            return 1;
+        }
     }
     if (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
         const ws::Holders held = ws::lock_holders(instance_lock.fd);
@@ -1430,7 +1554,38 @@ int serve(const ServerOptions &options) {
     if (serving_config) {
         ws::Layout format_layout;
         format_layout.state = serving_config->state;
-        if (auto migrated = ws::migrate_state(format_layout); !migrated) {
+        // daemon.go:318 first reads through boundedFS. At format 1 the
+        // migration ladder is empty: only an absent record is written. Never
+        // reread here, because a FIFO that the helper bounded could block a
+        // second direct read forever and Go's daemon must instead listen.
+        std::expected<void, std::string> migrated;
+        auto bounded_format = fsread::read_format_bounded(options.config_path, serving_config->state,
+                                                          serving_config->request_timeout_seconds);
+        if (!bounded_format) {
+            std::string error = bounded_format.error();
+            const std::string helper = "filesystem unresponsive: fs-read format (" + serving_config->state + ")";
+            if (error.starts_with(helper)) {
+                error.replace(0, helper.size(), "filesystem unresponsive: read the state format " +
+                                                join_path(serving_config->state, "format_version"));
+                if (const std::size_t helper_pid = error.find("; its helper pid "); helper_pid != std::string::npos) {
+                    error.erase(helper_pid);
+                }
+            }
+            migrated = std::unexpected("state format: " + error);
+        } else if (!bounded_format->error.empty()) {
+            migrated = std::unexpected(bounded_format->error);
+        } else if (bounded_format->value > kStateFormatVersion) {
+            migrated = std::unexpected("state format " + std::to_string(bounded_format->value) +
+                                       " is not supported by this release (" + release_id(WS_RELEASE_COMMIT, WS_RELEASE_DIRTY != 0) +
+                                       " reads format " + std::to_string(kStateFormatVersion) +
+                                       " and migrates older ones at the daemon's start): activate a release that supports format " +
+                                       std::to_string(bounded_format->value));
+        } else if (!bounded_format->recorded) {
+            if (auto wrote = write_format_version(format_layout, kStateFormatVersion); !wrote) {
+                migrated = std::unexpected(wrote.error().to_string());
+            }
+        }
+        if (!migrated) {
             std::string error;
             const int listen_fd = listen_socket(options.socket_path, error);
             if (listen_fd < 0) {
@@ -1438,24 +1593,60 @@ int serve(const ServerOptions &options) {
                 return 1;
             }
             const std::string reason = migrated.error();
-            std::fprintf(stderr, "daemon: state not usable by this release; every request is refused: %s\n", reason.c_str());
-            struct RefuseState {
-                explicit RefuseState(int stop) : stop_fd(stop) {}
-                ~RefuseState() { ::close(stop_fd); }
-                std::atomic<int> count = 0;
-                int stop_fd = -1;
-            };
-            const int refuse_stop = ::fcntl(starter_stop[0], F_DUPFD_CLOEXEC, 3);
-            if (refuse_stop < 0) {
+            LogConfig refusal_log_config;
+            refusal_log_config.config_path = options.config_path;
+            refusal_log_config.config_json = serving_config->config_json;
+            refusal_log_config.log_file = serving_config->log_file;
+            refusal_log_config.state_dir = serving_config->state;
+            refusal_log_config.helper_bound = std::chrono::seconds(options.request_timeout_seconds);
+            refusal_log_config.append_bound = refusal_log_config.helper_bound + std::chrono::seconds(2);
+            // One invocation for every line, as Go's single daemon logger.
+            auto refusal_audit = AuditSession::open(
+                refusal_log_config, "daemon",
+                LogIdentity{std::string(kProgramName), "daemon", daemon_invocation, daemon_invocation, sysx::get_pid(), false});
+            if (!refusal_audit) {
+                std::fprintf(stderr, "daemon: setup logging: %s\n", refusal_audit.error().to_string().c_str());
                 ::close(listen_fd);
-                ::close(pipes[0]);
-                ::close(pipes[1]);
-                ::close(starter_stop[0]);
-                ::close(starter_stop[1]);
-                g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
                 return 1;
             }
-            const auto refusing = std::make_shared<RefuseState>(refuse_stop);
+            const auto refusal_sink = std::shared_ptr<AuditSession>(std::move(*refusal_audit));
+            const auto refusal_log = [refusal_sink](Level level, std::string_view message, std::vector<Attr> attrs = {}) {
+                const auto &identity = refusal_sink->identity();
+                std::vector<std::pair<std::string, std::string>> fields{{"component", identity.component}, {"op", identity.op},
+                                                                         {"invocation", identity.invocation}, {"pid", std::to_string(identity.pid)}};
+                for (const Attr &attr : attrs) {
+                    if (attr.kind == Attr::Kind::String) fields.emplace_back(attr.key, attr.text);
+                    if (attr.kind == Attr::Kind::Int) fields.emplace_back(attr.key, std::to_string(attr.i));
+                    if (attr.kind == Attr::Kind::Json) {
+                        if (const auto group = json::parse(attr.text); group && group->is_object()) {
+                            for (const auto &[key, value] : group->object()) {
+                                fields.emplace_back(attr.key + "." + key, value.kind() == json::Value::Kind::String ? value.str() : value.dump());
+                            }
+                        }
+                    }
+                }
+                std::fputs(slog_text_line(message, fields, level == Level::Warn ? "WARN" : level == Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+                refusal_sink->record(level, message, std::move(attrs));
+                refusal_sink->flush();
+            };
+            // Go's setupLogging opened the audit log before setupJobCgroups,
+            // so its cgroup record (already on stderr above) is in the audit.
+            if (!cgroups.error.empty()) {
+                refusal_sink->record(Level::Error,
+                                     "cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes",
+                                     {Attr::str("error", cgroups.error)});
+            }
+            refusal_log(Level::Error, "daemon: state not usable by this release; every request is refused", {Attr::str("error", reason)});
+            refusal_log(Level::Info, "daemon listening (refusing every request)", {Attr::str("control", options.socket_path), Attr::str("reason", reason), Attr::integer("max_clients", serving_config->max_clients)});
+            struct RefuseState {
+                std::atomic<int> count = 0;
+            };
+            const auto refusing = std::make_shared<RefuseState>();
+            // daemon.go's reserved descriptor: freed to accept, answer and
+            // close one connection while the process is out of descriptors,
+            // so the refusing daemon keeps answering.
+            int spare_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            auto last_descriptor_log = std::chrono::steady_clock::time_point{};
             for (;;) {
                 pollfd waits[2]{{listen_fd, POLLIN, 0}, {pipes[0], POLLIN, 0}};
                 if (::poll(waits, 2, -1) < 0 && errno == EINTR) {
@@ -1468,8 +1659,11 @@ int serve(const ServerOptions &options) {
                     for (ssize_t i = 0; i < count; ++i) {
                         if (bytes[i] == 'h') {
                             log_ignored_hup(daemon_invocation);
+                            refusal_sink->record(Level::Warn, "SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)", {});
                         } else if (bytes[i] == 'i' || bytes[i] == 't') {
                             log_stopping(bytes[i], daemon_invocation);
+                            refusal_sink->record(Level::Info, "daemon stopping",
+                                                 {Attr::str("signal", bytes[i] == 'i' ? "interrupt" : "terminated")});
                             stop = true;
                         }
                     }
@@ -1481,35 +1675,66 @@ int serve(const ServerOptions &options) {
                     continue;
                 }
                 const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-                if (fd >= 0) {
-                    // refuseAll writes before reading, but Go runs this work
-                    // per accepted connection. An idle peer therefore holds
-                    // only its own worker, never the accept loop.
-                    int held = refusing->count.load();
-                    while (held < serving_config->max_clients &&
-                           !refusing->count.compare_exchange_weak(held, held + 1)) {
-                    }
-                    if (held >= serving_config->max_clients) {
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
-                        ::close(fd);
-                        continue;
-                    }
-                    const ServerOptions refusal_options = options;
-                    std::thread([refusing, reason, refusal_options, fd] {
-                        const int flags = ::fcntl(fd, F_GETFL);
-                        if (flags >= 0) {
-                            ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                if (fd < 0) {
+                    const int accept_errno = errno;
+                    if (accept_errno == EMFILE || accept_errno == ENFILE) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_descriptor_log >= std::chrono::seconds(1)) {
+                            // Go's OpError around Accept4's syscall error.
+                            const std::string error =
+                                "accept unix " + options.socket_path + ": accept4: " + go_errno_text(accept_errno);
+                            refusal_log(Level::Warn, "out of descriptors; answering with the reserved one",
+                                        {Attr::str("error", error)});
+                            last_descriptor_log = now;
                         }
-                        write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
-                        pollfd waits[2]{{fd, POLLIN, 0}, {refusing->stop_fd, POLLIN, 0}};
-                        const int timeout_ms = refusal_options.request_timeout_seconds * 1000;
-                        while (::poll(waits, 2, timeout_ms) < 0 && errno == EINTR) {
+                        if (spare_fd >= 0) {
+                            ::close(spare_fd);
+                            spare_fd = -1;
+                            if (const int reserved = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+                                reserved >= 0) {
+                                (void)write_reply(reserved, Reply{kExitTempfail, reason, {}, {}}, 1);
+                                ::close(reserved);
+                            }
+                            spare_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                            continue;
                         }
-                        ::close(fd);
-                        --refusing->count;
-                    }).detach();
+                    }
+                    // Go sleeps 10 ms on any other accept failure before retrying.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
                 }
+                // refuseAll writes before reading, but Go runs this work
+                // per accepted connection. An idle peer therefore holds
+                // only its own worker, never the accept loop.
+                int held = refusing->count.load();
+                while (held < serving_config->max_clients &&
+                       !refusing->count.compare_exchange_weak(held, held + 1)) {
+                }
+                if (held >= serving_config->max_clients) {
+                    (void)write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                    ::close(fd);
+                    continue;
+                }
+                const ServerOptions refusal_options = options;
+                std::thread([refusing, reason, refusal_options, fd, refusal_log, refusal_sink] {
+                    const int flags = ::fcntl(fd, F_GETFL);
+                    if (flags >= 0) {
+                        ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                    }
+                    (void)write_reply(fd, Reply{kExitTempfail, reason, {}, {}}, 1);
+                    ReadResult read = read_request(fd, refusal_options.socket_path, refusal_options.request_timeout_seconds);
+                    close_fds(read.fds);
+                    const std::string ref = new_short_id();
+                    refusal_sink->request_command_line("argv", read.request.argv, ref, refusal_sink->identity().invocation);
+                    refusal_log(Level::Warn, "client request refused: state format",
+                                {Attr::json("argv", redacted_argv_json(read.request.argv, ref, true))});
+                    // daemon.go:640-647 closes the connection and frees its
+                    // slot at once once the request was read and logged.
+                    ::close(fd);
+                    --refusing->count;
+                }).detach();
             }
+            ::close(spare_fd);
             ::close(listen_fd);
             ::close(pipes[0]);
             ::close(pipes[1]);
@@ -1517,6 +1742,8 @@ int serve(const ServerOptions &options) {
             ::close(starter_stop[1]);
             g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
             log_stopped(daemon_invocation);
+            refusal_sink->record(Level::Info, "daemon stopped", {});
+            refusal_sink->flush();
             return 0;
         }
     }
@@ -1527,10 +1754,16 @@ int serve(const ServerOptions &options) {
         }
     }
     std::string error;
-    const int listen_fd = listen_socket(options.socket_path, error);
+    const int listen_fd = successor ? inherited_listen : listen_socket(options.socket_path, error);
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
+    }
+    if (successor) {
+        const int flags = ::fcntl(listen_fd, F_GETFL);
+        if (flags >= 0) {
+            ::fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK);
+        }
     }
     // Go logs the listener before its asynchronous start attempt, while every
     // request remains behind the gate until that attempt completes.
@@ -1563,9 +1796,14 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<AuditSession> session;
     if (!options.log_file.empty()) {
         LogConfig log_config;
+        log_config.config_path = options.config_path;
+        log_config.config_json = serving_config->config_json;
         log_config.log_file = options.log_file;
         log_config.state_dir = options.state_dir;
-        log_config.append_bound = options.audit_bound;
+        // auditbound.go gives audit-append cfg.fsTimeout(), exactly
+        // RequestTimeoutSeconds, while flush/Close retain its +2s outer wait.
+        log_config.helper_bound = std::chrono::seconds(options.request_timeout_seconds);
+        log_config.append_bound = log_config.helper_bound + std::chrono::seconds(2);
         auto opened = AuditSession::open(log_config, "daemon");
         if (!opened) {
             std::fprintf(stderr, "control: audit log %s: %s\n", options.log_file.c_str(),
@@ -1606,9 +1844,25 @@ int serve(const ServerOptions &options) {
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
     std::unique_ptr<FolderPass> folder_pass;
-    std::thread plugin_server;
-    std::atomic<bool> plugin_stop{false};
+    // One PluginRun owns one server thread. Its stop bit is monotonic and the
+    // mutex serializes assignment and its sole join between the starter and an
+    // attempt's readiness-failure path.
+    struct PluginRun {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> stopped{false};
+        std::thread thread;
+        ovl::sys::UniqueFd listener;
+        ovl::sys::UniqueFd lock;
+    };
+    std::mutex plugin_run_mu;
+    std::shared_ptr<PluginRun> plugin_run;
+    std::mutex plugin_failure_mu;
+    std::string plugin_failure;
     std::atomic<bool> start_stop{false};
+    // A start attempt may be uninterruptibly asleep in a filesystem syscall.
+    // Go returns from daemon in that case; serve() records this handoff and
+    // takes the process-exit path after the starter has detached it.
+    std::atomic<bool> start_abandoned{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
     std::thread starter;
@@ -1618,7 +1872,7 @@ int serve(const ServerOptions &options) {
         starter = std::thread([&] {
             const auto period = std::chrono::seconds{serving_config->reap_interval_seconds};
             const auto deadline = std::chrono::seconds{30};
-            const std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
+            std::string since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
             struct AttemptState {
                 AttemptState(int done_read, int done_write) : done_read(done_read), done_write(done_write) {}
                 ~AttemptState() {
@@ -1632,6 +1886,56 @@ int serve(const ServerOptions &options) {
             };
             bool attempt_inflight = false;
             std::shared_ptr<AttemptState> attempt;
+            std::thread attempt_thread;
+            // The starter exclusively owns the attempt it spawned. On the
+            // normal path it joins that attempt and its plugin thread before
+            // they are destroyed; only the abandoned path detaches them, and
+            // serve() _exit()s right after this starter returns.
+            const auto stop_plugin = [&](bool detach) {
+                std::shared_ptr<PluginRun> run;
+                {
+                    std::lock_guard run_lock(plugin_run_mu);
+                    run = std::move(plugin_run);
+                    if (run != nullptr) {
+                        run->stop.store(true);
+                    }
+                }
+                // Never hold plugin_run_mu while joining: serve_plugin_on may
+                // need this state to report its stop and wake the starter.
+                if (run != nullptr && run->thread.joinable()) {
+                    if (detach) {
+                        run->thread.detach();
+                    } else {
+                        run->thread.join();
+                    }
+                }
+            };
+            const auto stop_and_join_plugin = [&] { stop_plugin(false); };
+            const auto cancel_and_join_attempt = [&] {
+                // A completed attempt is owned and joined by this starter.
+                stop_and_join_plugin();
+                if (attempt_thread.joinable()) {
+                    attempt_thread.join();
+                }
+                // The attempt may have published its plugin after the first
+                // look; stop and join that one too, exactly once.
+                stop_and_join_plugin();
+                attempt_inflight = false;
+                attempt.reset();
+            };
+            const auto abandon_attempt = [&] {
+                // Go's daemon returns after cancellation even if its attempt
+                // goroutine is blocked in the kernel. serve() _exit()s right
+                // after this starter returns, so no state is destroyed while
+                // the detached threads still execute.
+                stop_plugin(true);
+                if (attempt_thread.joinable()) {
+                    attempt_thread.detach();
+                }
+                attempt_inflight = false;
+                attempt.reset();
+                start_abandoned.store(true);
+            };
             while (!start_stop.load()) {
                 if (!attempt_inflight) {
                     int done_pipe[2] = {-1, -1};
@@ -1640,7 +1944,8 @@ int serve(const ServerOptions &options) {
                     }
                     attempt = std::make_shared<AttemptState>(done_pipe[0], done_pipe[1]);
                     const commands::EngineConfig config = *serving_config;
-                    std::thread([config, attempt] {
+                    attempt_thread = std::thread([config, attempt, &plugin_run_mu, &plugin_run, &plugin_failure_mu,
+                                                  &plugin_failure, &start_wait, &daemon_invocation, &inherited_plugin] {
                         ws::Layout store_layout;
                         store_layout.root = config.root;
                         store_layout.state = config.state;
@@ -1653,8 +1958,107 @@ int serve(const ServerOptions &options) {
                             ws::Layout restore_layout;
                             restore_layout.state = config.state;
                             (void)ws::load_restores(restore_layout);
-                            if (auto prepared = commands::prepare_serving(config); !prepared) {
-                                failure = prepared.error();
+                            {
+                                std::expected<ws::SnapListener, std::string> listener = std::unexpected("");
+                                if (inherited_plugin.has_value()) {
+                                    listener.emplace(std::move(*inherited_plugin));
+                                    inherited_plugin.reset();
+                                } else {
+                                    listener = ws::plugin_listen(config.socket);
+                                }
+                                if (!listener) {
+                                    failure = "plugin server: " + listener.error();
+                                } else {
+                                    auto run = std::make_shared<PluginRun>();
+                                    {
+                                        std::lock_guard lock(plugin_run_mu);
+                                        if (plugin_run != nullptr) {
+                                            failure = "plugin server: previous server still running";
+                                        } else {
+                                            // PluginRun becomes the sole owner of both descriptors.
+                                            // The serving thread gets a temporary duplicate below;
+                                            // it can never close a number PluginRun still owns.
+                                            run->listener = std::move(listener->socket);
+                                            run->lock = std::move(listener->lock);
+                                            plugin_run = run;
+                                        }
+                                    }
+                                    if (!failure.empty()) {
+                                        // The previous run owns the listener until it has ended.
+                                    } else {
+                                    run->thread = std::thread([config, run, &plugin_failure_mu, &plugin_failure,
+                                                                 &start_wait, &daemon_invocation] () mutable {
+                                        const auto log = [&daemon_invocation](ws::Level level, std::string_view message,
+                                                                              const std::vector<std::pair<std::string, std::string>> &attrs) {
+                                            std::vector<std::pair<std::string, std::string>> fields{
+                                                {"component", std::string(kProgramName)}, {"op", "daemon"},
+                                                {"invocation", std::string(daemon_invocation)}, {"pid", std::to_string(sysx::get_pid())}};
+                                            fields.insert(fields.end(), attrs.begin(), attrs.end());
+                                            std::fputs(ws::slog_text_line(message, fields,
+                                                level == ws::Level::Warn ? "WARN" : level == ws::Level::Error ? "ERROR" : "INFO").c_str(), stderr);
+                                            std::fflush(stderr);
+                                        };
+                                        auto maintenance = [&config, run, log](ws::SnapshotStore &) {
+                                            commands::fill_reserve(config);
+                                            auto runner = std::make_shared<ws::StoreMaintenance>(config, log);
+                                            runner->start([run] { return run->stop.load(); });
+                                            return [runner] { runner->stop(); };
+                                        };
+                                        // The daemon owns the listener before this attempt can pass its Stat gate.
+                                        // The standalone `serve` path keeps using the same serve_plugin composition.
+                                        const int socket = ::fcntl(run->listener.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
+                                        const int lock = ::fcntl(run->lock.as_raw_fd(), F_DUPFD_CLOEXEC, 0);
+                                        if (socket < 0 || lock < 0) {
+                                            if (socket >= 0) ::close(socket);
+                                            if (lock >= 0) ::close(lock);
+                                            std::lock_guard guard(plugin_failure_mu);
+                                            plugin_failure = "plugin server: duplicate listener: " + go_errno_text(errno);
+                                            run->stopped.store(true);
+                                            start_wait.notify_all();
+                                            return;
+                                        }
+                                        ws::SnapListener listener{ovl::sys::UniqueFd(lock), ovl::sys::UniqueFd(socket)};
+                                        auto served = ws::serve_plugin_on(config.root, config.socket, config.path, std::move(listener),
+                                                                          [run] { return run->stop.load(); }, maintenance, log, false);
+                                        if (!run->stop.load()) {
+                                            std::lock_guard lock(plugin_failure_mu);
+                                            plugin_failure = served ? std::string("<nil>") : served.error();
+                                            run->stopped.store(true);
+                                            start_wait.notify_all();
+                                        }
+                                    });
+                                    auto ready = ws::dial_snapshot_plugin(config.socket, config.request_timeout_seconds);
+                                    if (!ready) {
+                                        bool owns_thread = false;
+                                        {
+                                            std::lock_guard lock(plugin_run_mu);
+                                            run->stop.store(true);
+                                            // The mutex serializes the sole join:
+                                            // if the starter already took the
+                                            // run, it joins or detaches it.
+                                            if (plugin_run == run) {
+                                                plugin_run.reset();
+                                                owns_thread = true;
+                                            }
+                                        }
+                                        if (owns_thread && run->thread.joinable()) {
+                                            run->thread.join();
+                                        }
+                                        if (run->stopped.load()) {
+                                            std::lock_guard lock(plugin_failure_mu);
+                                            failure = "plugin server: daemon: plugin server did not start: " + plugin_failure;
+                                        } else if (ready.error().starts_with("plugin unresponsive: Stat timed out after ")) {
+                                            failure = "plugin server: daemon: plugin server " + config.socket +
+                                                      " did not answer a Stat within request_timeout_seconds=" +
+                                                      std::to_string(config.request_timeout_seconds) +
+                                                      " (it accepts but its store is not serving)";
+                                        } else {
+                                            failure = "plugin server: daemon: plugin server " + config.socket +
+                                                      ": readiness Stat failed: " + ready.error();
+                                        }
+                                    }
+                                    }
+                                }
                             }
                         }
                         {
@@ -1664,20 +2068,26 @@ int serve(const ServerOptions &options) {
                         const char done = 1;
                         const ssize_t wrote = ::write(attempt->done_write, &done, 1);
                         (void)wrote;
-                    }).detach();
+                    });
                     attempt_inflight = true;
                 }
                 std::string failure;
                 pollfd waits[2]{{attempt->done_read, POLLIN, 0}, {starter_stop[0], POLLIN, 0}};
                 const int waited = ::poll(waits, 2, static_cast<int>(deadline.count() * 1000));
                 if (waited > 0 && (waits[1].revents & POLLIN) != 0) {
+                    abandon_attempt();
                     return;
                 }
                 if (waited > 0 && (waits[0].revents & POLLIN) != 0) {
                     char done = 0;
                     (void)::read(attempt->done_read, &done, 1);
-                    std::lock_guard lock(attempt->mu);
-                    failure = attempt->failure;
+                    {
+                        std::lock_guard lock(attempt->mu);
+                        failure = attempt->failure;
+                    }
+                    if (attempt_thread.joinable()) {
+                        attempt_thread.join();
+                    }
                     attempt_inflight = false;
                     attempt.reset();
                 } else if (waited == 0) {
@@ -1685,6 +2095,7 @@ int serve(const ServerOptions &options) {
                 } else if (errno == EINTR) {
                     continue;
                 } else {
+                    cancel_and_join_attempt();
                     return;
                 }
                 if (failure.empty()) {
@@ -1735,20 +2146,9 @@ int serve(const ServerOptions &options) {
                                        stderr);
                             std::fflush(stderr);
                         });
-                    const std::string serving_line = ws::slog_text_line(
-                        "serving", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
-                                    {"pid", std::to_string(sysx::get_pid())}, {"root", serving_config->root},
-                                    {"socket", serving_config->socket}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
-                    std::fputs(serving_line.c_str(), stderr);
                     reaper->start();
-                    plugin_stop.store(false);
-                    plugin_server = std::thread([config = *serving_config, &plugin_stop] {
-                        (void)ws::serve_plugin(config.root, config.socket, config.path,
-                                               [&plugin_stop] { return plugin_stop.load(); });
-                    });
-                    for (int i = 0; i < 500 && ::access(serving_config->socket.c_str(), F_OK) != 0; ++i) {
-                        ::usleep(2000);
-                    }
+                    // The plugin server emitted "serving" only after it opened
+                    // its store; its Stat above is the start gate, not a socket-file poll.
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
@@ -1771,6 +2171,35 @@ int serve(const ServerOptions &options) {
                                             {"socket", serving_config->socket}, {"max_clients", std::to_string(serving_config->max_clients)},
                                             {"pid", std::to_string(sysx::get_pid())}}, "INFO");
                     std::fputs(listening_line.c_str(), stderr);
+                    const std::string pid_path = options.socket_path + ".pid";
+                    if (auto wrote = atomic_write(pid_path, std::to_string(sysx::get_pid()) + "\n"); !wrote) {
+                        const std::string line = ws::slog_text_line(
+                            "daemon: pid file not written: a handover cannot find this daemon",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"path", pid_path}, {"error", wrote.error().to_string()}}, "ERROR");
+                        std::fputs(line.c_str(), stderr);
+                    }
+                    const std::string ready_state = successor
+                                                        ? "MAINPID=" + std::to_string(sysx::get_pid()) + "\nREADY=1"
+                                                        : "READY=1";
+                    if (auto notified = handover::sd_notify(ready_state); !notified) {
+                        const std::string line = ws::slog_text_line(
+                            "systemd notification failed",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"state", ready_state}, {"error", notified.error()}}, "WARN");
+                        std::fputs(line.c_str(), stderr);
+                    }
+                    if (successor) {
+                        const char ready[] = "ready\n";
+                        if (::write(inherited_ready.as_raw_fd(), ready, sizeof ready - 1) != sizeof ready - 1) {
+                            const std::string line = ws::slog_text_line(
+                                "daemon: handover: readiness not reported; the predecessor keeps serving and stops this daemon",
+                                {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                                 {"pid", std::to_string(sysx::get_pid())}, {"error", go_errno_text(errno)}}, "ERROR");
+                            std::fputs(line.c_str(), stderr);
+                        }
+                        inherited_ready.reset();
+                    }
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
                         if (ready >= 0) {
@@ -1780,18 +2209,56 @@ int serve(const ServerOptions &options) {
                             ::close(ready);
                         }
                     }
-                    return;
+                    // A later plugin exit closes Go's gate and resumes start
+                    // attempts. Its thread owns the error because it owns serveOn.
+                    std::unique_lock lock(start_wait_mu);
+                    start_wait.wait(lock, [&] {
+                        std::lock_guard run_lock(plugin_run_mu);
+                        return start_stop.load() || (plugin_run != nullptr && plugin_run->stopped.load());
+                    });
+                    if (start_stop.load()) {
+                        lock.unlock();
+                        stop_and_join_plugin();
+                        return;
+                    }
+                    lock.unlock();
+                    stop_and_join_plugin();
+                    {
+                        std::lock_guard failure_lock(plugin_failure_mu);
+                        failure = plugin_failure;
+                    }
+                    since = ws::utc_rfc3339(ws::sysx::realtime_clock().sec);
                 }
-                start_gate.arm(std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
-                               "; every request is refused until a start attempt succeeds (retried every " +
-                               go_duration(period) + ")");
+                const std::string refusal = std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
+                                            "; every request is refused until a start attempt succeeds (retried every " +
+                                            go_duration(period) + ")";
+                start_gate.arm(refusal);
+                std::fputs(ws::slog_text_line(
+                    "daemon listening (refusing: start failed; retried every reap interval)",
+                    {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                     {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path}, {"error", failure}}, "ERROR").c_str(), stderr);
+                std::fflush(stderr);
                 std::unique_lock lock(start_wait_mu);
                 start_wait.wait_for(lock, period, [&] { return start_stop.load(); });
+            }
+            // The loop condition only sees a stop after poll returned; its
+            // outstanding attempt can still be blocked in a filesystem.
+            if (start_stop.load() && attempt_inflight) {
+                abandon_attempt();
+            } else {
+                cancel_and_join_attempt();
             }
         });
     }
     std::mutex threads_mu;
     std::vector<std::thread> threads;
+    // R18: each accepted descriptor has one owning worker. A predecessor that
+    // hands over closes only its listener and waits for this count to reach
+    // zero before it stops plugin or background work.
+    std::mutex live_mu;
+    std::condition_variable live_done;
+    int live = 0;
+    std::atomic<int64_t> in_flight {0};
     std::mutex conns_mu;
     // release_unread is a copy of the admission once() held by the worker.
     // The accept loop calls it when the peer has already hung up, so the next
@@ -1826,14 +2293,32 @@ int serve(const ServerOptions &options) {
         }
     };
     std::atomic<bool> stopping{false};
+    std::atomic<bool> handed_over{false};
     std::atomic<bool> stopped{false};
+    std::atomic<bool> handover_drain{false};
+    // The predecessor's Close is performed by the handover worker, immediately
+    // after successor readiness.  The atomic owner ensures later normal-stop
+    // cleanup cannot close a descriptor number that a worker has reused.
+    std::atomic<int> listener_owner{listen_fd};
+    auto close_listener = [&] {
+        const int fd = listener_owner.exchange(-1);
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    };
     auto stop = [&] {
         if (stopped.exchange(true)) {
             return;
         }
         stopping.store(true);
-        ::shutdown(listen_fd, SHUT_RDWR);
-        ::close(listen_fd);
+        // Closing is sufficient for this daemon's listener. shutdown() acts on
+        // the shared open socket, so a predecessor would disable the successor
+        // listener inherited through start_successor; Go's listener.Close only
+        // releases the predecessor descriptor (daemon.go:349-354).
+        close_listener();
+        if (handover_drain.load()) {
+            return;
+        }
         std::lock_guard lock(conns_mu);
         for (Conn &c : conns) {
             if (c.fd >= 0) {
@@ -1860,6 +2345,80 @@ int serve(const ServerOptions &options) {
             }
         }
     } on_exit{stop, &threads_mu, &threads};
+    // SIGUSR2 is buffered by the self-pipe. Like daemon.go's one-slot
+    // handoverRequests channel, one worker performs the potentially slow
+    // release validation and successor readiness while this loop keeps
+    // accepting requests. Its completion wakes this loop with 'x'.
+    std::optional<std::thread> handover_worker;
+    bool handover_running = false;
+    // daemon.go:258, 263-269: Go's SIGUSR2 goroutine deposits into a channel
+    // of capacity one, so a request arriving while startSuccessor runs is kept
+    // (one, not a count) and taken as soon as that attempt's record is
+    // written. Dropping it left a failed handover (a bad release, then the
+    // repaired one) with no retry: Handover.BadReleaseKeepsServing.
+    bool handover_pending = false;
+    auto start_handover = [&] {
+        if (handed_over.load()) {
+            return;
+        }
+        if (handover_running) {
+            handover_pending = true;
+            return;
+        }
+        handover_running = true;
+        handover_worker.emplace([&, path = options.argv.empty() ? std::string() : options.argv.front()] {
+            std::fprintf(stderr, "handover requested: starting the daemon of the release os.Args[0] names now: %s\n", path.c_str());
+            handover::Record record;
+            record.old_pid = sysx::get_pid();
+            record.time = rfc3339_nano(sysx::realtime_clock().sec, sysx::realtime_clock().nsec);
+            std::expected<handover::Successor, handover::StartFailure> successor = std::unexpected(
+                handover::StartFailure{"this daemon's plugin server is not running (its start has not succeeded); nothing to hand over", 0, {}});
+            {
+                std::lock_guard lock(plugin_run_mu);
+                if (plugin_run != nullptr && !plugin_run->stopped.load()) {
+                    handover::StartRequest request;
+                    request.path = path;
+                    for (std::size_t i = 1; i < options.argv.size(); ++i) {
+                        request.args.push_back(options.argv[i]);
+                    }
+                    request.control_fd = listen_fd;
+                    request.control_lock_fd = instance_lock.fd;
+                    request.plugin_fd = plugin_run->listener.as_raw_fd();
+                    request.plugin_lock_fd = plugin_run->lock.as_raw_fd();
+                    successor = handover::start_successor(request);
+                }
+            }
+            record.in_flight = in_flight.load();
+            if (!successor) {
+                record.new_pid = successor.error().pid;
+                record.new_exe = successor.error().exe;
+                record.outcome = "failed: " + successor.error().error;
+                std::fprintf(stderr, "handover failed; this daemon keeps serving: %s\n", successor.error().error.c_str());
+                const std::string pid_body = std::to_string(sysx::get_pid()) + "\n";
+                (void)atomic_write(options.socket_path + ".pid", pid_body);
+            } else {
+                record.new_pid = successor->pid;
+                record.new_exe = successor->exe;
+                record.outcome = "handed over";
+            }
+            if (auto wrote = handover::write_record(options.socket_path, record); !wrote) {
+                std::fprintf(stderr, "handover: write record: %s\n", wrote.error().to_string().c_str());
+            }
+            if (successor) {
+                std::fprintf(stderr, "handed over: no longer accepting; finishing the requests in flight, then exiting\n");
+                // Go closes the predecessor listener in this SIGUSR2 owner
+                // immediately after startSuccessor returns ready, before its
+                // handover notification reaches the accept loop (daemon.go:443-448).
+                // This prevents the old daemon from accepting a queued client
+                // after the successor is ready and then exiting before replying.
+                handed_over.store(true);
+                close_listener();
+            }
+            const char completed = 'x';
+            const ssize_t wrote = ::write(pipes[1], &completed, 1);
+            (void)wrote;
+        });
+    };
     // startMaintenance's recoveryPass: one pass now (this server's start,
     // after the audit session opened, before the first request) and one per
     // reap interval while the server serves (daemon.go 850-866). The pass
@@ -1905,6 +2464,26 @@ int serve(const ServerOptions &options) {
                         log_ignored_hup(daemon_invocation);
                         continue;
                     }
+                    if (bytes[i] == 'u') {
+                        start_handover();
+                        continue;
+                    }
+                    if (bytes[i] == 'x') {
+                        if (handover_worker) {
+                            handover_worker->join();
+                            handover_worker.reset();
+                        }
+                        handover_running = false;
+                        if (handed_over.load()) {
+                            handover_pending = false;
+                            handover_drain.store(true);
+                            stopping.store(true);
+                        } else if (handover_pending) {
+                            handover_pending = false;
+                            start_handover();
+                        }
+                        continue;
+                    }
                     if (bytes[i] == 'i' || bytes[i] == 't') {
                         if (!stopping.exchange(true)) {
                             log_stopping(bytes[i], daemon_invocation);
@@ -1945,7 +2524,9 @@ int serve(const ServerOptions &options) {
         release_closed_unread();
         Admission::Hold unread = admission.connect(cred->uid);
         if (!unread.why.empty()) {
-            write_reply(fd, Reply{kExitTempfail, unread.why, {}, {}}, 1);
+            if (auto wrote = write_reply(fd, Reply{kExitTempfail, unread.why, {}, {}}, 1); !wrote) {
+                std::fprintf(stderr, "control: admission refusal reply: %s\n", go_errno_text(wrote.error()).c_str());
+            }
             ::close(fd);
             continue;
         }
@@ -1959,22 +2540,43 @@ int serve(const ServerOptions &options) {
         // that cannot start leaves no child behind: the server stops, and the
         // exit path kills this connection's child with the rest.
         try {
-            std::lock_guard lock(threads_mu);
-            threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
-                handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get(), folder_pass.get());
-                // Removed from the stop list before close, so stop() cannot
-                // shut down an fd number a new connection already holds.
-                {
-                    std::lock_guard lock(conns_mu);
-                    for (auto it = conns.begin(); it != conns.end(); ++it) {
-                        if (it->fd == fd) {
-                            conns.erase(it);
-                            break;
+            {
+                std::lock_guard lock(live_mu);
+                ++live;
+            }
+            in_flight.fetch_add(1);
+            try {
+                std::lock_guard lock(threads_mu);
+                threads.emplace_back([&, fd, cred, hold = std::move(unread)]() mutable {
+                    handle_connection(options, fd, *cred, admission, std::move(hold), start_gate, reaper.get(), folder_pass.get());
+                    // Removed from the stop list before close, so stop() cannot
+                    // shut down an fd number a new connection already holds.
+                    {
+                        std::lock_guard lock(conns_mu);
+                        for (auto it = conns.begin(); it != conns.end(); ++it) {
+                            if (it->fd == fd) {
+                                conns.erase(it);
+                                break;
+                            }
                         }
                     }
+                    ::close(fd);
+                    in_flight.fetch_sub(1);
+                    {
+                        std::lock_guard lock(live_mu);
+                        --live;
+                    }
+                    live_done.notify_all();
+                });
+            } catch (...) {
+                in_flight.fetch_sub(1);
+                {
+                    std::lock_guard lock(live_mu);
+                    --live;
                 }
-                ::close(fd);
-            });
+                live_done.notify_all();
+                throw;
+            }
         } catch (const std::exception &error) {
             std::fprintf(stderr, "control: stopping: worker thread: %s\n", error.what());
             {
@@ -1991,6 +2593,13 @@ int serve(const ServerOptions &options) {
             break;
         }
     }
+    if (handover_worker) {
+        handover_worker->join();
+    }
+    if (handed_over.load()) {
+        std::unique_lock lock(live_mu);
+        live_done.wait(lock, [&] { return live == 0; });
+    }
     // daemon.go:349-352 SetUnlinkOnClose(false). The socket file may be shared
     // with a handover successor; closing must not remove it. A later start
     // replaces a stale file itself, after it holds control+".lock".
@@ -2001,11 +2610,13 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     start_stop.store(true);
-    plugin_stop.store(true);
+    // The starter owns its active attempt and PluginRun and joins both on the
+    // normal path. Wake its poll even when serve() reached shutdown through an
+    // error rather than SIGTERM.
+    const char starter_cancel = 1;
+    const ssize_t starter_woke = ::write(starter_stop[1], &starter_cancel, 1);
+    (void)starter_woke;
     start_wait.notify_all();
-    if (plugin_server.joinable()) {
-        plugin_server.join();
-    }
     if (starter.joinable()) {
         starter.join();
     }
@@ -2028,6 +2639,28 @@ int serve(const ServerOptions &options) {
         const std::string line = slog_daemon_text_line(Level::Error, "daemon stopped by an error", daemon_invocation,
                                                        sysx::get_pid(), " error=\"control server failed\"");
         std::fputs(line.c_str(), stderr);
+    }
+    if (start_abandoned.load()) {
+        // The stop above has closed the listener and all accepted connections;
+        // OnExit joins their workers before their audit records are flushed.
+        // AuditSession::flush is bounded as Go's flushAudit is. Do not return:
+        // destructing serve() locals while the abandoned filesystem attempt
+        // still executes would race those references and std::thread cannot be
+        // left joinable. Go's main returning ends every goroutine here.
+        on_exit.stop();
+        {
+            std::lock_guard lock(threads_mu);
+            for (std::thread &worker : threads) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        }
+        if (session != nullptr) {
+            session->flush();
+        }
+        std::fflush(stderr);
+        ::_exit(rc);
     }
     g_stop_pipe.exchange(-1, std::memory_order_acq_rel);
     ::close(pipes[0]);

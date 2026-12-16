@@ -1,0 +1,143 @@
+[status-missing]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<time> level=ERROR msg="folder missing does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder missing does not exist","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+
+[pid-not-int]
+exit=2
+stdout=''
+stderr='invalid value "abc" for flag -pid: parse error\nUsage of folder:\n  -base string\n    \tfull commit id\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -id string\n    \tfolder id\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -objects-fd int\n    \tdescriptor carrying a pack with the base\'s objects (create) (default -1)\n  -op string\n    \tcreate, release, ls or rechain\n  -pid int\n    \tholder process (lease, unlease)\n  -project string\n    \tproject (create)\ntime=<time> level=ERROR msg="invalid value \\"abc\\" for flag -pid: parse error" component=workspaced exit=2\n'
+audit=''
+
+[pid-trailing]
+exit=2
+stdout=''
+stderr='invalid value "12abc" for flag -pid: parse error\nUsage of folder:\n  -base string\n    \tfull commit id\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -id string\n    \tfolder id\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -objects-fd int\n    \tdescriptor carrying a pack with the base\'s objects (create) (default -1)\n  -op string\n    \tcreate, release, ls or rechain\n  -pid int\n    \tholder process (lease, unlease)\n  -project string\n    \tproject (create)\ntime=<time> level=ERROR msg="invalid value \\"12abc\\" for flag -pid: parse error" component=workspaced exit=2\n'
+audit=''
+
+[json-bad-bool]
+exit=2
+stdout=''
+stderr='invalid boolean value "maybe" for -json: parse error\nUsage of folder:\n  -base string\n    \tfull commit id\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -id string\n    \tfolder id\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -objects-fd int\n    \tdescriptor carrying a pack with the base\'s objects (create) (default -1)\n  -op string\n    \tcreate, release, ls or rechain\n  -pid int\n    \tholder process (lease, unlease)\n  -project string\n    \tproject (create)\ntime=<time> level=ERROR msg="invalid boolean value \\"maybe\\" for -json: parse error" component=workspaced exit=2\n'
+audit=''
+
+[unknown-flag]
+exit=2
+stdout=''
+stderr='flag provided but not defined: -bogus\nUsage of folder:\n  -base string\n    \tfull commit id\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -id string\n    \tfolder id\n  -json\n    \tprint one JSON object\n  -label string\n    \tholder label (lease)\n  -objects-fd int\n    \tdescriptor carrying a pack with the base\'s objects (create) (default -1)\n  -op string\n    \tcreate, release, ls or rechain\n  -pid int\n    \tholder process (lease, unlease)\n  -project string\n    \tproject (create)\ntime=<time> level=ERROR msg="flag provided but not defined: -bogus" component=workspaced exit=2\n'
+audit=''
+
+[lease-missing-id]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op lease needs -id" component=workspaced exit=2\n'
+audit=''
+
+[unknown-op]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]" component=workspaced exit=2\n'
+audit=''
+
+[unknown-op-peer]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]" component=workspaced exit=2\n'
+audit=''
+
+[empty-id-status]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op status needs -id" component=workspaced exit=2\n'
+audit=''
+
+[id-dotdot]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="open folder ../x lock <fixture>/state/locks/folder-../x: open <fixture>/state/locks/folder-../x: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="open folder ../x lock <fixture>/state/locks/folder-../x: open <fixture>/state/locks/folder-../x: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"open folder ../x lock <fixture>/state/locks/folder-../x: open <fixture>/state/locks/folder-../x: no such file or directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[id-slash-unlease]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="open folder a/b lock <fixture>/state/locks/folder-a/b: open <fixture>/state/locks/folder-a/b: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="open folder a/b lock <fixture>/state/locks/folder-a/b: open <fixture>/state/locks/folder-a/b: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"open folder a/b lock <fixture>/state/locks/folder-a/b: open <fixture>/state/locks/folder-a/b: no such file or directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[rechain-empty-id]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder  does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<time> level=ERROR msg="folder  does not exist" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder  does not exist","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+
+[lease-other-uid]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder leased belongs to uid 1000, not to the caller (uid <pid>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<time> level=ERROR msg="folder leased belongs to uid 1000, not to the caller (uid <pid>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder leased belongs to uid 1000, not to the caller (uid <pid>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+
+[lease-holder-not-callers]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease foreign refused: holder pid <pid> belongs to uid 0, not to the caller (uid <pid>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<time> level=ERROR msg="folder lease foreign refused: holder pid <pid> belongs to uid 0, not to the caller (uid <pid>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder lease foreign refused: holder pid <pid> belongs to uid 0, not to the caller (uid <pid>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+
+[lease-conflict]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder lease leased refused: it is leased by pid <pid> (uid <pid>, label \\"h\\", leased <time>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<time> level=ERROR msg="folder lease leased refused: it is leased by pid <pid> (uid <pid>, label \\"h\\", leased <time>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder lease leased refused: it is leased by pid <pid> (uid <pid>, label \\"h\\", leased <time>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+
+[lease-renew]
+exit=0
+stdout='leased leased by pid <pid> (uid <pid>, label "h", leased <time>)\n'
+stderr=''
+audit=''
+
+[lease-fresh-nolabel]
+exit=0
+stdout='leased leased by pid <pid> (uid <pid>, label "", leased <time>)\n'
+stderr='time=<time> level=INFO msg="folder leased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=leased holder_pid=<pid> holder_uid=<pid> label=""\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder leased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"leased","holder_pid":<pid>,"holder_uid":<pid>,"label":""}\n'
+
+[lease-json]
+exit=0
+stdout='{"id":"leased","lease":{"at":"<time>","idle_seconds":300,"label":"","live":true,"pid":<pid>,"renewed":"<time>","start":<pid>,"uid":1000}}\n'
+stderr='time=<time> level=INFO msg="folder leased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=leased holder_pid=<pid> holder_uid=<pid> label=""\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder leased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"leased","holder_pid":<pid>,"holder_uid":<pid>,"label":""}\n'
+
+[unlease-none]
+exit=0
+stdout='leased has no lease\n'
+stderr=''
+audit=''
+
+[unlease-wrong-pid-peer]
+exit=0
+stdout='unleased leased\n'
+stderr='time=<time> level=INFO msg="folder unleased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=leased holder_pid=<pid> by_pid=<pid>\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder unleased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"leased","holder_pid":<pid>,"by_pid":<pid>}\n'
+
+[peer-uid-without-pid]
+exit=0
+stdout='leased foreign by pid <pid> (uid <pid>, label "", leased <time>)\n'
+stderr='time=<time> level=INFO msg="folder leased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=foreign holder_pid=<pid> holder_uid=<pid> label=""\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder leased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"foreign","holder_pid":<pid>,"holder_uid":<pid>,"label":""}\n'
+
+[undelete-dotdot]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder undelete: path \\"a/../b\\" has an empty, \'.\' or \'..\' component" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<time> level=ERROR msg="folder undelete: path \\"a/../b\\" has an empty, \'.\' or \'..\' component" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder undelete: path \\"a/../b\\" has an empty, \'.\' or \'..\' component","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'
+
+[positional-ls]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]" component=workspaced exit=2\n'
+audit=''
+
+[release-foreign-leasecheck-order]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid <pid>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\ntime=<time> level=ERROR msg="folder foreign belongs to uid 1001, not to the caller (uid <pid>)" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=2\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder foreign belongs to uid 1001, not to the caller (uid <pid>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":2}\n'

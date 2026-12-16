@@ -31,4 +31,8 @@ bool snapserve_open_delay(std::string_view, const std::function<bool()> &) { ret
 
 void die_store(std::string_view) noexcept {}
 
+std::string test_hook(std::string_view) { return {}; }
+
+std::string test_hook_prefix() { return {}; }
+
 } // namespace ws::testhook
