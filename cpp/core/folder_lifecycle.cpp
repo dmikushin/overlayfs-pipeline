@@ -1844,6 +1844,7 @@ std::expected<std::string, IoError> overlay_create_base(LifecycleWorld &world, c
     if (auto chained = chain_lowers(world, gen, record.view, record.lowers); !chained) {
         return std::unexpected(chained.error());
     }
+    record.lowers_null = false;
     record.pending = FolderPending{"prepare", {}, gen, {}, {}};
     return gen;
 }

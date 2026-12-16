@@ -109,6 +109,24 @@ def unit_env(binname):
     return make
 
 
+def recover_journal_extra(fx, state, rec):
+    lower = str(fx / "root" / "snapshots" / "1" / "fs")
+    journal_record = {
+        "id": "x", "project": "p", "owner_uid": os.geteuid(), "owner_gid": os.getegid(),
+        "kind": "overlay", "generation": "p.1.dir-1", "lowers": [lower],
+        "view": "folder-x-1", "views": 1,
+        "mount": f"/run/{fx.name}-folders/x/p", "parent": f"/run/{fx.name}-folders/x",
+        "path_in_container": "/source/p", "store": str(fx / "root" / "folders" / "x"),
+        "max_upper_bytes": 536870912, "trash_max_bytes": 1073741824,
+        "created": "2026-01-01T00:00:00Z",
+        "pending": {"op": "prepare", "base": "p.1.dir-1"}, "git": None,
+    }
+    (state / "folders" / "x.create").write_text(json.dumps(journal_record, separators=(",", ":")) + "\n")
+    saved = dict(journal_record)
+    saved.pop("pending")
+    (state / "folders" / "x.json").write_text(json.dumps(saved, indent=1) + "\n")
+
+
 def snapshot(fx):
     out = []
     for p in sorted((fx / "state").rglob("*")):
@@ -295,6 +313,8 @@ CASES = [
     ("create-git-base-not-commit", ["-op", "create", "-project", "p", "-id", "x", "-base", "a" * 40], quiet_env, {"project_kind": "git", "extra": git_project_repo_extra}, None, "ready"),
     ("create-overlay-active", ["-op", "create", "-project", "p", "-id", "x"], unit_env("activebin"), {"extra": overlay_snapshot_extra}, None, "ready"),
     ("create-overlay-mount-fail", ["-op", "create", "-project", "p", "-id", "x"], unit_env("failbin"), {"extra": overlay_snapshot_extra}, None, "ready"),
+    ("create-overlay-undo-fail", ["-op", "create", "-project", "p", "-id", "x"], unit_env("stopfailbin"), {"extra": overlay_snapshot_extra}, None, "ready"),
+    ("recover-created-journal", ["-op", "recover"], unit_env("failbin"), {"extra": recover_journal_extra}, None, "ready"),
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),
@@ -417,6 +437,20 @@ esac
 exit 0
 """)
     os.chmod(failing / "systemd-run", 0o755)
+    stopfail = out / "stopfailbin"
+    stopfail.mkdir()
+    (stopfail / "systemd-run").write_text("""#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+*"/usr/bin/systemctl"*)
+  case "$*" in *"is-active"*) exit 0 ;; esac
+  echo "fake stop refused" >&2; exit 1 ;;
+*folder-mount*) echo "fake mount failed" >&2; exit 1 ;;
+*-folder-job@*) echo '{"mode":"prepare","written":[]}'; exit 0 ;;
+esac
+exit 0
+""")
+    os.chmod(stopfail / "systemd-run", 0o755)
     for name, cmd, env, opts, hold, silent in cases:
         fx = out / name
         fx.mkdir()

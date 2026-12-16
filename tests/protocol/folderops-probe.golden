@@ -686,6 +686,70 @@ state/locks/maintenance.lock
 state/locks/project-p.up.lock
 state/runtime/
 
+[create-overlay-undo-fail]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder x: start unit create-overlay-undo-fail-folder@x.service: exit status 1: fake mount failed; undoing the create: folder x: stop unit create-overlay-undo-fail-folder@x.service: exit status 1: fake stop refused (the next recovery pass retries)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder x: start unit create-overlay-undo-fail-folder@x.service: exit status 1: fake mount failed; undoing the create: folder x: stop unit create-overlay-undo-fail-folder@x.service: exit status 1: fake stop refused (the next recovery pass retries)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder x: start unit create-overlay-undo-fail-folder@x.service: exit status 1: fake mount failed; undoing the create: folder x: stop unit create-overlay-undo-fail-folder@x.service: exit status 1: fake stop refused (the next recovery pass retries)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=create-overlay-undo-fail-folder-job@x.<attempt>.service -p Description=overlayfs-pipeline folder x prepare <self> folder-job -config <fx>/config.json -id x\n--user --wait --pipe --quiet --collect --unit=create-overlay-undo-fail-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active create-overlay-undo-fail-folder@x.service\n--user --wait --pipe --quiet --collect --unit=create-overlay-undo-fail-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemd-run --user --quiet --collect --unit=create-overlay-undo-fail-folder@x.service -p Description=overlayfs-pipeline folder x (p) tree -p Type=forking -p Restart=on-failure -p RestartSec=1 -p ExecStopPost=-/usr/bin/fusermount3 -u -z /run/create-overlay-undo-fail-folders/x/p <self> folder-mount -config <fx>/config.json -id x\n--user --wait --pipe --quiet --collect --unit=create-overlay-undo-fail-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop create-overlay-undo-fail-folder@x.service\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/folders/x.create {"id":"x","project":"p","owner_uid":<n>,"owner_gid":<n>,"kind":"overlay","generation":"p.1.dir-1","lowers":["<fx>/root/snapshots/1/fs"],"view":"folder-x-1","views":1,"mount":"/run/create-overlay-undo-fail-folders/x/p","parent":"/run/create-overlay-undo-fail-folders/x","path_in_container":"/source/p","store":"<fx>/root/folders/x","max_upper_bytes":536870912,"trash_max_bytes":1073741824,"created":"<time>","pending":{"op":"prepare","base":"p.1.dir-1"},"git":null}
+state/folders/x.json {
+ "id": "x",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "overlay",
+ "generation": "p.1.dir-1",
+ "lowers": [
+  "<fx>/root/snapshots/1/fs"
+ ],
+ "view": "folder-x-1",
+ "views": 1,
+ "mount": "/run/create-overlay-undo-fail-folders/x/p",
+ "parent": "/run/create-overlay-undo-fail-folders/x",
+ "path_in_container": "/source/p",
+ "store": "<fx>/root/folders/x",
+ "max_upper_bytes": 536870912,
+ "trash_max_bytes": 1073741824,
+ "created": "<time>",
+ "git": null
+}
+state/format_version 1
+state/locks/
+state/locks/folder-x
+state/locks/job-x
+state/locks/maintenance.gate
+state/locks/maintenance.lock
+state/locks/project-p.up.lock
+state/runtime/
+
+[recover-created-journal]
+exit=0
+stdout=''
+stderr='time=<t> level=INFO msg="folder create recovered: undone" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=x\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder create recovered: undone","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"x"}\n'
+calls='--user --wait --pipe --quiet --collect --unit=recover-created-journal-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop recover-created-journal-folder@x.service\n--user --wait --pipe --quiet --collect --unit=recover-created-journal-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop recover-created-journal-folder-git@x.service\n--user --wait --pipe --quiet --collect --unit=recover-created-journal-folder-job@x.<attempt>.service -p Description=overlayfs-pipeline folder x remove <self> folder-job -config <fx>/config.json -id x\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+
 [recover-sock]
 exit=1
 stdout=''
