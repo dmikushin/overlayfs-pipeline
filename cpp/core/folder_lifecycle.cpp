@@ -4,6 +4,7 @@
 #include "core/folder_tick.hpp"
 
 #include "core/atomic_write.hpp"
+#include "core/control_config.hpp"
 #include "core/sysx.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_rechain.hpp"
@@ -680,33 +681,12 @@ std::expected<void, IoError> undo_create(LifecycleWorld &world, const FolderReco
 
 namespace {
 
-std::string go_json_type_word(const json::Value &value) {
-    switch (value.kind()) {
-    case json::Value::Kind::Null:
-        return "null";
-    case json::Value::Kind::Bool:
-        return "bool";
-    case json::Value::Kind::Int:
-        return "number";
-    case json::Value::Kind::String:
-        return "string";
-    case json::Value::Kind::Array:
-        return "array";
-    case json::Value::Kind::Object:
-        return "object";
-    }
-    return "value";
-}
-
 // json.Unmarshal into folderRecord: the parse failure in Go's words.
 std::expected<FolderRecord, std::string> parse_journal_record(std::string_view bytes, const std::string &path) {
-    auto parsed = json::parse(bytes);
-    if (!parsed) {
-        return std::unexpected("json: " + parsed.error());
-    }
-    if (!parsed->is_object()) {
-        return std::unexpected("json: cannot unmarshal " + go_json_type_word(*parsed) +
-                               " into Go value of type engine.folderRecord");
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(bytes, "engine.folderRecord", members, decode_error)) {
+        return std::unexpected(decode_error);
     }
     auto record = parse_folder_record_json(bytes, path);
     if (!record) {

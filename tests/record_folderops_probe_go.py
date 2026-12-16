@@ -49,6 +49,12 @@ def journal(name, body):
     return make
 
 
+def raw(name, text):
+    def make(fx, state, rec):
+        (state / "folders" / name).write_text(text)
+    return make
+
+
 def snapshot(fx):
     out = []
     for p in sorted((fx / "state").rglob("*")):
@@ -92,6 +98,7 @@ CASES = [
     ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
     ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
     ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),
+    ("remove-garbage", ["-op", "recover"], {}, {"extra": raw("x.remove", "garbage\n")}, None, False),
     ("busy-release", ["-op", "release", "-id", "leased"], {}, {}, "folder-leased", False),
 ]
 
