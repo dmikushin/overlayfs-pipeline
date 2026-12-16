@@ -448,7 +448,7 @@ TEST(RunGoParity, SigtermDuringBuild) {
     if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
     Process go_serve, cpp_serve, go_run, cpp_run;
     ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
-    const std::vector<std::string> args{"run", "-config", fixture.go_config, "-commit", "term", "--", "sh", "-c", "sleep 30"};
+    const std::vector<std::string> args{"run", "-config", fixture.go_config, "-commit", "term", "--", "sh", "-c", "echo build-started >&2; sleep 30"};
     const std::string go_capture = fixture.dir("go-run");
     const std::string cpp_capture = fixture.dir("cpp-run");
     std::filesystem::create_directories(go_capture);
@@ -457,8 +457,11 @@ TEST(RunGoParity, SigtermDuringBuild) {
     auto cpp_args = args;
     cpp_args[2] = fixture.cpp_config;
     ASSERT_TRUE(cpp_run.start(WS_CONTROL, cpp_args, cpp_capture, fixture.environment));
-    ASSERT_TRUE(go_run.wait_stderr("build prepared"));
-    ASSERT_TRUE(cpp_run.wait_stderr("build prepared"));
+    // TERM once the build command itself runs on both sides; a TERM between
+    // "build prepared" and the exec is a different, racy outcome in Go too
+    // ("context canceled" instead of "signal: killed").
+    ASSERT_TRUE(go_run.wait_stderr("build-started"));
+    ASSERT_TRUE(cpp_run.wait_stderr("build-started"));
     ASSERT_EQ(::kill(go_run.pid, SIGTERM), 0);
     ASSERT_EQ(::kill(cpp_run.pid, SIGTERM), 0);
     EXPECT_EQ(cpp_run.wait(), go_run.wait());

@@ -1952,16 +1952,16 @@ void log_info(std::string_view message, const std::vector<std::pair<std::string,
     };
     fields.insert(fields.end(), attrs.begin(), attrs.end());
     write_fd(STDERR_FILENO, slog_text_line(message, fields, "INFO"));
-    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty()) return;
+    if (g_log_cfg == nullptr || g_log_cfg->log_file.empty() || !g_audit_session) return;
+    // As Go's logger: the record goes through the request's audit session, the
+    // only writer of the audit log (auditbound.go).
     std::vector<Attr> audit_attrs;
     audit_attrs.reserve(attrs.size());
     for (const auto &[key, value] : attrs) audit_attrs.push_back(Attr::str(key, value));
-    const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, pid, true};
-    const std::string line = audit_json_record(identity, Level::Info, message, audit_attrs);
-    auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                 static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                 std::chrono::milliseconds{5000});
-    if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+    g_audit_session->record(Level::Info, message, audit_attrs);
+    // Flushed before returning, so no session thread is mid-append when the
+    // caller forks (the mount worker); the order stays the queue's order.
+    g_audit_session->flush();
 }
 
 void log_info(std::string_view message, std::string_view snapshot) {
@@ -3690,6 +3690,23 @@ void restore_workdirs(const std::vector<SnapMount> &mounts) {
 }
 
 int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
+    // Go's request context is cancelled by SIGTERM from the start of the
+    // request (signal.NotifyContext in Main), not only while the command runs:
+    // a TERM before the build starts cancels it ("context canceled").
+    struct sigaction run_term {};
+    struct sigaction old_term {};
+    run_term.sa_handler = run_cancel;
+    ::sigemptyset(&run_term.sa_mask);
+    run_term.sa_flags = 0;
+    g_run_cancelled = 0;
+    g_run_child = -1;
+    if (::sigaction(SIGTERM, &run_term, &old_term) != 0) {
+        return fail_with("sigaction: " + std::string(std::strerror(errno)));
+    }
+    struct RestoreTerm {
+        struct sigaction old;
+        ~RestoreTerm() { (void)::sigaction(SIGTERM, &old, nullptr); }
+    } restore_term{old_term};
     const RequestFlagSet flags = parse_flags(args, {"config", "commit", "generation", "protect"}, {});
     if (flags.help) {
         write_fd(STDERR_FILENO, flag_usage("run"));
@@ -3864,26 +3881,19 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                     std::pair<std::string, std::string>{"commit", commit->second}});
     WS_KILL_POINT("vfolder-prepared");
     auto forked = run_fork_mounts(*mounts);
-    struct sigaction action {};
-    struct sigaction old_term {};
-    action.sa_handler = run_cancel;
-    ::sigemptyset(&action.sa_mask);
-    action.sa_flags = 0;
-    if (::sigaction(SIGTERM, &action, &old_term) != 0) {
-        return fail_with("sigaction: " + std::string(std::strerror(errno)));
-    }
-    g_run_cancelled = 0;
+    // Cancelled before the command started: Go's exec refuses a done context.
+    const bool cancelled_before = g_run_cancelled != 0;
+    int status = forked && !cancelled_before
+                     ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd(), &g_run_child)
+                     : 1;
     g_run_child = -1;
-    int status = forked ? run_mount_worker(active->mountpoint(), *forked, flags.positional, active->lease_fd(),
-                                            &g_run_child) : 1;
-    g_run_child = -1;
-    (void)::sigaction(SIGTERM, &old_term, nullptr);
     restore_workdirs(*mounts);
     WS_KILL_POINT("vfolder-ran");
     if (!forked) return fail_with(forked.error().text);
     if (g_run_cancelled != 0) {
-        g_last_error = "build cancelled (its request was stopped): signal: killed";
-        log_info("build cancelled", {{"build", active->id()}, {"build_exit", "signal: killed"}});
+        const std::string build_exit = cancelled_before ? "context canceled" : "signal: killed";
+        g_last_error = "build cancelled (its request was stopped): " + build_exit;
+        log_info("build cancelled", {{"build", active->id()}, {"build_exit", build_exit}});
         return kExitFailure;
     }
     if (status != 0) {
@@ -3897,14 +3907,9 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                                                 {"request", g_request_id}, {"invocation", g_invocation},
                                                 {"pid", std::to_string(sysx::get_pid())}, {"build", active->id()},
                                                 {"error", exit}}, "WARN"));
-        if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty()) {
-            const LogIdentity identity{std::string(kProgramName), g_op, g_request_id, g_invocation, sysx::get_pid(), true};
-            const std::string line = audit_json_record(identity, Level::Warn, "build command failed",
-                                                       {Attr::str("build", active->id()), Attr::str("error", exit)});
-            auto fd = open_rotating_path(g_log_cfg->log_file, static_cast<int64_t>(g_log_cfg->log_max_bytes),
-                                         static_cast<int>(g_log_cfg->log_keep), kAuditLogMode,
-                                         std::chrono::milliseconds{5000});
-            if (fd) (void)ovl::sys::stdfs::write_all(fd->as_raw_fd(), line);
+        if (g_log_cfg != nullptr && !g_log_cfg->log_file.empty() && g_audit_session) {
+            g_audit_session->record(Level::Warn, "build command failed",
+                                    {Attr::str("build", active->id()), Attr::str("error", exit)});
         }
         log_error(code);
         g_audit_session.reset();
