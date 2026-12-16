@@ -606,6 +606,104 @@ std::string make_pack_repo(const std::string &root, const std::string &id) {
     return commit;
 }
 
+std::string make_published_repo(const std::string &root, const std::string &project) {
+    const std::string repo = root + "/projects/" + project + ".git";
+    make_dir(root + "/projects");
+    const std::string log = root + "/git-" + project + ".log";
+    std::string out;
+    if (!run_git_fixture({"/usr/bin/git", "init", "-q", "--bare", repo}, root, "", log, out)) return {};
+    make_dir(repo + "/refs/heads");
+    const std::string seed = root + "/seed-" + project;
+    write_file(seed, "hello\n");
+    std::string blob;
+    if (!run_git_fixture({"/usr/bin/git", "--git-dir", repo, "hash-object", "-w", seed}, root, "", log, blob))
+        return {};
+    const std::string tree_in = root + "/tree-" + project;
+    write_file(tree_in, "100644 blob " + blob + "\tfile.txt\n");
+    std::string tree;
+    if (!run_git_fixture({"/usr/bin/git", "--git-dir", repo, "mktree"}, root, tree_in, log, tree)) return {};
+    std::string commit;
+    if (!run_git_fixture({"/usr/bin/git", "--git-dir", repo, "commit-tree", tree, "-m", "c"}, root, "", log, commit))
+        return {};
+    write_file(repo + "/refs/heads/published", commit + "\n");
+    write_file(repo + "/refs/heads/main", commit + "\n");
+    write_file(repo + "/HEAD", "ref: refs/heads/main\n");
+    return commit;
+}
+
+// Adds the folders config, an overlay version for p, and a git project g with
+// a published line and a committed snapshot for the create chord.
+std::string prepare_create_side(const std::string &root, const std::string &source) {
+    const std::string config_path = root + "/config.json";
+    auto parsed = ws::json::parse(ws::test::read_file(config_path));
+    if (!parsed || !parsed->is_object()) {
+        ADD_FAILURE() << "config.json does not parse: " << config_path;
+        return {};
+    }
+    auto fields = parsed->object();
+    bool replaced = false;
+    bool paths_replaced = false;
+    for (auto &[key, value] : fields) {
+        if (key == "folders") {
+            value = Value::string(root + "/folders");
+            replaced = true;
+        }
+        if (key == "project_paths") {
+            value = Value::array({Value::string(source)});
+            paths_replaced = true;
+        }
+    }
+    if (!replaced) fields.emplace_back("folders", Value::string(root + "/folders"));
+    if (!paths_replaced) fields.emplace_back("project_paths", Value::array({Value::string(source)}));
+    write_file(config_path, Value::object(std::move(fields)).dump() + "\n");
+    write_file(root + "/projects/p.json",
+               Value::object({
+                   {"file", Value::string("version: 1\nproject: p\npath: " + source + "/p\n")},
+                   {"epoch", Value::integer(1)},
+                   {"down", Value::boolean(false)},
+                   {"kind", Value::string("overlay")},
+               }).dump() +
+                   "\n");
+    make_dir(root + "/root");
+    make_dir(root + "/root/snapshots/1/fs");
+    make_dir(root + "/root/snapshots/2/fs");
+    const std::string commit = make_published_repo(root, "g");
+    if (commit.empty()) return {};
+    auto snap = [](const char *id, const std::string &name) {
+        return Value::object({
+            {"id", Value::string(id)},
+            {"name", Value::string(name)},
+            {"parent", Value::string("")},
+            {"kind", Value::string("committed")},
+            {"size", Value::integer(0)},
+            {"inodes", Value::integer(1)},
+            {"created", Value::integer(0)},
+            {"updated", Value::integer(0)},
+        });
+    };
+    write_file(root + "/root/metadata.db",
+               Value::object({
+                   {"version", Value::integer(1)},
+                   {"next", Value::integer(3)},
+                   {"snaps", Value::array({snap("1", "p.1.dir-1"), snap("2", "g.1.git-" + commit)})},
+               }).dump() + "\n");
+    make_dir(root + "/projects/p.overlay");
+    write_file(root + "/projects/p.overlay/versions.json",
+               Value::object({{"versions", Value::array({Value::object({
+                                  {"n", Value::integer(1)}, {"key", Value::string("p.1.dir-1")}})})}})
+                       .dump() +
+                   "\n");
+    write_file(root + "/projects/g.json",
+               Value::object({
+                   {"file", Value::string("version: 1\nproject: g\npath: " + source + "/p\n")},
+                   {"epoch", Value::integer(1)},
+                   {"down", Value::boolean(false)},
+                   {"kind", Value::string("git")},
+               }).dump() +
+                   "\n");
+    return commit;
+}
+
 std::string prepare_side(const std::string &root, const std::string &workspaced, const std::string &scripts,
                          int reap_interval = 3600) {
     make_dir(root);
@@ -1892,6 +1990,124 @@ TEST(AgentServer, DeliveryToWaitingFolderKicksTheFolderPassMatchesGo) {
     const std::string go_record = normalized_folder_record(go.root + "/state/folders/fpack.json", go.root);
     const std::string cpp_record = normalized_folder_record(cpp.root + "/state/folders/fpack.json", cpp.root);
     EXPECT_EQ(cpp_record, go_record) << "fpack folder record";
+}
+
+// The create half of daemon.go's create/release agent-channel hook (AGENTSRV-PLAN
+// scope note): a successful `folder create` syncs the agent channels after the
+// reply. An overlay folder has no repository and no socket; a git folder opens
+// its channel. Both daemons run the same create through the control socket.
+TEST(FolderCreateChord, MatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string workspaced = dir("workspaced");
+    const std::string workspace = dir("workspace");
+    ASSERT_TRUE(go_build("./cmd/workspaced", workspaced, dir("go-build-daemon.log")));
+    ASSERT_TRUE(go_build("./cmd/workspace", workspace, dir("go-build-client.log")));
+    const std::string scripts = make_dir(dir("scripts"));
+    ASSERT_FALSE(scripts.empty());
+    write_fake_systemd(scripts);
+
+    Daemon go{dir("go"), workspaced, scripts};
+    Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
+    const std::string go_commit = prepare_side(go.root, workspaced, scripts);
+    ASSERT_FALSE(go_commit.empty());
+    ASSERT_EQ(prepare_side(cpp.root, workspaced, scripts), go_commit);
+    const std::string source = make_dir(dir("source"));
+    ASSERT_FALSE(source.empty());
+    ASSERT_FALSE(make_dir(source + "/p").empty());
+    const std::string go_create_commit = prepare_create_side(go.root, source);
+    ASSERT_FALSE(go_create_commit.empty());
+    const std::string cpp_create_commit = prepare_create_side(cpp.root, source);
+    ASSERT_EQ(cpp_create_commit, go_create_commit);
+    struct StopBoth {
+        Daemon *go;
+        Daemon *cpp;
+        ~StopBoth() {
+            go->stop();
+            cpp->stop();
+        }
+    } stop_both{&go, &cpp};
+    ASSERT_TRUE(go.start());
+    ASSERT_TRUE(cpp.start());
+    ASSERT_TRUE(probe_ready(go, workspace, scripts)) << ws::test::read_file(go.root + "/daemon.log");
+    ASSERT_TRUE(probe_ready(cpp, workspace, scripts)) << ws::test::read_file(cpp.root + "/daemon.log");
+    settle({&go, &cpp});
+    const std::size_t go_audit_mark = file_size_of(go.audit());
+    const std::size_t cpp_audit_mark = file_size_of(cpp.audit());
+    const std::string out_dir = make_dir(dir("out"));
+    ASSERT_FALSE(out_dir.empty());
+    const auto record_without_pending = [](const std::string &path, const std::string &root) {
+        auto parsed = ws::json::parse(ws::test::read_file(path));
+        if (!parsed || !parsed->is_object()) {
+            return "<unparseable:" + path + ">";
+        }
+        std::vector<std::pair<std::string, Value>> fields;
+        for (const auto &[key, value] : parsed->object()) {
+            if (key != "pending") fields.emplace_back(key, value);
+        }
+        return canonical_json(normalize_record_value(Value::object(std::move(fields)), root));
+    };
+
+    struct CreateCase {
+        const char *name;
+        const char *project;
+        bool expect_channel;
+    };
+    for (const CreateCase &test_case : {CreateCase{"newov", "p", false}, CreateCase{"newg", "g", true}}) {
+        const std::string id = test_case.name;
+        const RunResult go_create =
+            run_client(workspace, {"folder", "create", "--project", test_case.project, "--name", id, "--json"},
+                       go.root, scripts, go.agent_sock(id), out_dir, std::string("go-create-") + id,
+                       go.control_sock());
+        const RunResult cpp_create =
+            run_client(workspace, {"folder", "create", "--project", test_case.project, "--name", id, "--json"},
+                       cpp.root, scripts, cpp.agent_sock(id), out_dir, std::string("cpp-create-") + id,
+                       cpp.control_sock());
+        EXPECT_EQ(go_create.code, 0) << id << " Go create: " << go_create.err;
+        EXPECT_EQ(cpp_create.code, go_create.code) << id << " exit: " << cpp_create.err;
+        EXPECT_EQ(normalize_output(cpp_create.out, cpp.root), normalize_output(go_create.out, go.root))
+            << id << " stdout";
+        EXPECT_EQ(normalize_output(cpp_create.err, cpp.root), normalize_output(go_create.err, go.root))
+            << id << " stderr";
+        const std::string go_record = record_without_pending(go.root + "/state/folders/" + id + ".json", go.root);
+        const std::string cpp_record = record_without_pending(cpp.root + "/state/folders/" + id + ".json", cpp.root);
+        EXPECT_EQ(cpp_record, go_record) << id << " folder record";
+        if (test_case.expect_channel) {
+            ASSERT_TRUE(wait_until(
+                [&] {
+                    struct stat gs {};
+                    struct stat cs {};
+                    return ::lstat(go.agent_sock(id).c_str(), &gs) == 0 &&
+                           ::lstat(cpp.agent_sock(id).c_str(), &cs) == 0;
+                },
+                5000ms))
+                << id << ": create did not open its agent channel: " << ws::test::read_file(go.root + "/daemon.log")
+                << "\n" << ws::test::read_file(cpp.root + "/daemon.log");
+        } else {
+            EXPECT_NE(::access(go.agent_sock(id).c_str(), F_OK), 0) << id << " Go channel";
+            EXPECT_NE(::access(cpp.agent_sock(id).c_str(), F_OK), 0) << id << " C++ channel";
+        }
+    }
+    EXPECT_EQ(::waitpid(go.pid, nullptr, WNOHANG), 0) << "Go daemon exited after create";
+    EXPECT_EQ(::waitpid(cpp.pid, nullptr, WNOHANG), 0) << "C++ daemon exited after create";
+
+    go.stop();
+    cpp.stop();
+    const std::string go_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(go.audit()), go_audit_mark), go.root);
+    const std::string cpp_audit_tail = normalize_audit_for(tail_from(ws::test::read_file(cpp.audit()), cpp_audit_mark), cpp.root);
+    const auto chord_audit = [](const std::string &data) {
+        std::vector<std::string> out;
+        for (const std::string &line : split_lines(data)) {
+            if (line.find("\"msg\":\"folder created\"") != std::string::npos ||
+                line.find("\"msg\":\"agent channel open\"") != std::string::npos ||
+                line.find("\"msg\":\"client request started\"") != std::string::npos ||
+                line.find("\"msg\":\"client request finished\"") != std::string::npos) {
+                out.push_back(line);
+            }
+        }
+        return out;
+    };
+    EXPECT_EQ(chord_audit(cpp_audit_tail), chord_audit(go_audit_tail)) << "audit.jsonl";
 }
 
 } // namespace

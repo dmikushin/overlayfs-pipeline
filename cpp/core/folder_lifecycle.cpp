@@ -786,77 +786,7 @@ std::expected<void, IoError> stop_mount_units_impl(const Layout &layout, const F
     return {};
 }
 
-// folderUnitStateOf (folder.go:1120): hostCtl(... systemctl --user is-active
-// unit).Output() trimmed; a failed query reads as empty.
-std::string folder_unit_state_of(const Layout &layout, std::string_view id, std::string_view unit) {
-    auto ran = run_host_ctl(layout, id, {"/usr/bin/systemctl", "--user", "is-active", std::string(unit)});
-    if (!ran) {
-        return {};
-    }
-    return trim_go_space(ran->out);
-}
-
-// Go's startFolderMount (folder.go:1071-1104): start the repository unit first
-// for a git folder, then the tree unit, skipping a unit that is active.
-std::expected<void, IoError> start_folder_mount_units(LifecycleWorld &world, const FolderRecord &record) {
-    struct MountUnit {
-        std::string unit;
-        std::string mountpoint;
-        std::string what;
-    };
-    const std::string service = control_service_name(world.layout);
-    std::vector<MountUnit> units;
-    if (record.git && !record.git->repo.empty()) {
-        units.push_back({service + "-folder-git@" + record.id + ".service", record.git->repo_mount, "repository"});
-    }
-    units.push_back({service + "-folder@" + record.id + ".service", record.mount, "tree"});
-    std::string self = world.self_path;
-    if (self.empty()) {
-        std::error_code ec;
-        self = std::filesystem::canonical("/proc/self/exe", ec).string();
-        if (ec) {
-            return std::unexpected(fail(ec.value(), "folder " + record.id + ": mount unit: executable path: " +
-                                                         ec.message()));
-        }
-    }
-    for (const MountUnit &u : units) {
-        if (folder_unit_state_of(world.layout, record.id, u.unit) == "active") {
-            continue;
-        }
-        std::vector<std::string> args = {"/usr/bin/systemd-run", "--user", "--quiet", "--collect",
-                                         "--unit=" + u.unit,
-                                         "-p", "Description=overlayfs-pipeline folder " + record.id + " (" +
-                                                   record.project + ") " + u.what,
-                                         "-p", "Type=forking",
-                                         "-p", "Restart=on-failure",
-                                         "-p", "RestartSec=1",
-                                         "-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z " + u.mountpoint,
-                                         self, "folder-mount", "-config", world.config_path, "-id", record.id};
-        if (u.what == "repository") {
-            args.push_back("-git");
-        }
-        auto ran = run_host_ctl(world.layout, record.id, args);
-        if (!ran) {
-            return std::unexpected(ran.error());
-        }
-        if (ran->exit_code != 0) {
-            const std::string detail = trim_go_space(ran->out);
-            std::string status_text;
-            if (ran->exit_code < 0) {
-                std::string name = ::strsignal(-ran->exit_code);
-                for (char &c : name) {
-                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                }
-                status_text = "signal: " + name;
-            } else {
-                status_text = "exit status " + std::to_string(ran->exit_code);
-            }
-            return std::unexpected(fail(EIO, "folder " + record.id + ": start unit " + u.unit + ": " +
-                                                  status_text + ": " + detail));
-        }
-    }
-    return {};
-}
+// folderUnitStateOf and startFolderMount live below with run_folder_job.
 
 } // namespace
 

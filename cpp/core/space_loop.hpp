@@ -149,7 +149,7 @@ class SpaceLoopRunner {
     Sampler sampler_;
     std::string state_path_;
     std::shared_ptr<SpaceAdmissionLedger> admission_;
-    std::mutex ledger_mu_;
+    mutable std::mutex ledger_mu_;
     mutable std::mutex mu_;
     std::condition_variable wake_;
     bool stopping_ = false;
