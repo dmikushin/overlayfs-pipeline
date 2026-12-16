@@ -706,11 +706,13 @@ GitOutputResult git_output_in(const std::string &dir, const std::vector<std::str
     err_reader.join();
     const auto waited = ovl::sys::wait(child.pid);
     const int code = waited ? *waited : 127;
+    // Go's gitOutput sets cmd.Stderr = os.Stderr (project.go ~761-763): git's
+    // stderr passes through on success as well as on failure.
+    write_stderr_text(err);
     if (code == 0) {
         result.out = ws::trim_space(out);
         return result;
     }
-    write_stderr_text(err);
     result.ok = false;
     result.failure = Failure{"git " + join_strings(args, " ") + ": " + exit_status_text(code), code > 0 ? code : 1};
     return result;
@@ -761,8 +763,10 @@ std::optional<Failure> prepare_client_up(const std::vector<std::string> &args, w
         const std::string tip = resolved.out;
         const ws::GitCaptured packed =
             ws::git_capture({"-C", source_dir, "pack-objects", "--stdout", "--revs", "--thin", "-q"}, tip + "\n");
+        // Go's packObjects also passes the child's stderr through always
+        // (pack.Stderr = os.Stderr).
+        write_stderr_text(packed.err);
         if (packed.code != 0) {
-            write_stderr_text(packed.err);
             close_extra_fds(request);
             return Failure{"client: prepare objects: " + exit_status_text(packed.code), packed.code > 0 ? packed.code : 1};
         }
