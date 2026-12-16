@@ -16,6 +16,20 @@ bool ascii(std::string_view s) {
     return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c < 0x80; });
 }
 
+std::string strip_non_ascii(std::string_view name) {
+    std::string clean;
+    for (unsigned char c : name) if (c < 0x80) clean.push_back(static_cast<char>(c));
+    return clean;
+}
+
+std::string pax_header_name(std::string_view name) {
+    std::string clean = strip_non_ascii(name);
+    if (!name.empty() && name.back() == '/') return clean + "PaxHeaders.0";
+    const std::size_t slash = clean.find_last_of('/');
+    return (slash == std::string::npos ? "" : clean.substr(0, slash + 1)) + "PaxHeaders.0/" +
+           clean.substr(slash == std::string::npos ? 0 : slash + 1);
+}
+
 bool fits_octal(std::size_t n, std::int64_t value) {
     return value >= 0 && (n >= 22 || value < (std::int64_t{1} << ((n - 1) * 3)));
 }
@@ -108,6 +122,9 @@ std::expected<std::string, IoError> tar_write(const std::vector<TarWriteEntry> &
         if (entry.name.empty() || entry.body.size() > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
             return std::unexpected(IoError{EINVAL, "tar: invalid entry"});
         }
+        if (entry.name.size() > 255 && entry.name.back() == '/') {
+            return std::unexpected(IoError{EINVAL, "archive/tar: cannot encode header: filename may not have trailing slash"});
+        }
         std::map<std::string, std::string> pax = entry.pax;
         std::string ignored_prefix, ignored_suffix;
         if ((!ascii(entry.name) || (entry.name.size() > 100 && !split_ustar(entry.name, ignored_prefix, ignored_suffix))) &&
@@ -122,12 +139,13 @@ std::expected<std::string, IoError> tar_write(const std::vector<TarWriteEntry> &
                 if (!record) return std::unexpected(record.error());
                 records += *record;
             }
-            const std::size_t slash = entry.name.find_last_of('/');
-            const std::string pax_name = (slash == std::string::npos ? "" : entry.name.substr(0, slash + 1)) +
-                                         "PaxHeaders.0/" + entry.name.substr(slash == std::string::npos ? 0 : slash + 1);
-            if (auto wrote = append_raw(out, pax_name, records, 'x', 0, 0, 0, 0, true, false); !wrote) return std::unexpected(wrote.error());
+            if (auto wrote = append_raw(out, pax_header_name(entry.name), records, 'x', 0, 0, 0, 0, true, false); !wrote) return std::unexpected(wrote.error());
         }
-        if (auto wrote = append_raw(out, entry.name, entry.body, entry.typeflag, entry.mode, entry.uid, entry.gid, entry.mtime,
+        const std::string header_name = ascii(entry.name) ? entry.name : strip_non_ascii(entry.name);
+        const std::int64_t header_uid = fits_octal(8, entry.uid) ? entry.uid : 0;
+        const std::int64_t header_gid = fits_octal(8, entry.gid) ? entry.gid : 0;
+        const std::int64_t header_mtime = fits_octal(12, entry.mtime) ? entry.mtime : 0;
+        if (auto wrote = append_raw(out, header_name, entry.body, entry.typeflag, entry.mode, header_uid, header_gid, header_mtime,
                                     false, pax.empty()); !wrote)
             return std::unexpected(wrote.error());
     }
