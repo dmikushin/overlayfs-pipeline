@@ -6718,6 +6718,8 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.line_max_bytes = source.line_max_bytes;
     cfg.request_timeout_seconds = source.request_timeout_seconds;
     cfg.max_clients = static_cast<int>(source.max_clients);
+    cfg.max_clients_per_uid = static_cast<int>(source.max_clients_per_uid);
+    cfg.read_only_clients = static_cast<int>(source.read_only_clients);
     return cfg;
 }
 

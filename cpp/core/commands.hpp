@@ -98,6 +98,10 @@ struct EngineConfig {
     int64_t restore_timeout_seconds = 0;
     std::vector<std::string> protect;
     int max_clients = 0;
+    /// max_clients_per_uid and read_only_clients (Go's
+    /// Config.MaxClientsPerUID/ReadOnlyClients): the daemon's admission caps.
+    int max_clients_per_uid = 0;
+    int read_only_clients = 0;
     /// project_paths (Go's Config ProjectPaths): the directories a project
     /// file's path must lie under.
     std::vector<std::string> project_paths;

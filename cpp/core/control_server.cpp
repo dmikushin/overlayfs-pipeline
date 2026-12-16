@@ -2054,7 +2054,7 @@ public:
         // fd numbers copied from the set. A worker that loses the exchange
         // leaves the close to close_all once every worker has returned; the
         // fd therefore cannot be closed and reused under another request.
-        std::vector<std::shared_ptr<std::atomic<int>>> owners;
+        std::set<std::shared_ptr<std::atomic<int>>> owners;
         std::vector<int> owned_fds;
         for (;;) {
             {
