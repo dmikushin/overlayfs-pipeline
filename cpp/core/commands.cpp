@@ -4459,8 +4459,16 @@ int dispatch_main(int argc, char **argv) {
                 } else if (op->second != "recover") {
                     code = fail_with("folder " + op->second + " not implemented");
                 } else {
-                    // With no journals, Go's service-only recovery succeeds without requiring systemd or FUSE.
-                    code = 0;
+                    LifecycleWorld world;
+                    world.layout = Layout{cfg->root, cfg->state, cfg->projects, cfg->control};
+                    world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
+                    world.project_paths = cfg->project_paths;
+                    auto recovered = recover_folder_journals(world, id->second);
+                    if (!recovered) {
+                        code = fail_with(recovered.error().to_string());
+                    } else {
+                        code = 0;
+                    }
                 }
             } else if (op->second == "release") {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
