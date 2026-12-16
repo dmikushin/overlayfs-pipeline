@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"build-snapshotter/internal/engine"
 )
@@ -45,8 +46,32 @@ func decoded[T any](in []byte) result {
 	return result{OK: true, Value: out}
 }
 
+func decodedFsRead(in []byte) result {
+	var request fsReadRequest
+	if err := json.NewDecoder(bytes.NewReader(in)).Decode(&request); err != nil {
+		// fsReadRequest is private to engine; its local copy only records Go's
+		// behavior, so restore the production type name in diagnostic bytes.
+		return result{Error: "read the request on stdin: " + strings.ReplaceAll(err.Error(), "main.fsReadRequest", "engine.fsReadRequest")}
+	}
+	if request.Group != "config" && request.Group != "format" {
+		return result{Error: fmt.Sprintf("unknown group %q", request.Group)}
+	}
+	// Record the production decoder's three fields. Config is the RawMessage
+	// token the helper passes to Config; its bytes are represented as a string
+	// so the outer differential record remains valid JSON.
+	out, err := json.Marshal(struct {
+		Group      string `json:"group"`
+		ConfigPath string `json:"config_path"`
+		Config     string `json:"config"`
+	}{request.Group, request.ConfigPath, string(request.Config)})
+	if err != nil {
+		panic(err)
+	}
+	return result{OK: true, Value: out}
+}
+
 func decode(in []byte) line {
-	return line{Config: decoded[engine.Config](in), FsRead: decoded[fsReadRequest](in)}
+	return line{Config: decoded[engine.Config](in), FsRead: decodedFsRead(in)}
 }
 
 func main() {

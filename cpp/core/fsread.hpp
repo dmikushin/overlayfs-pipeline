@@ -10,6 +10,18 @@ namespace ws::fsread {
 
 inline constexpr char kHelperEnv[] = "BUILD_SNAPSHOTTER_FS_READ_HELPER";
 
+struct Request {
+    std::string group;
+    std::string config_path;
+    std::string config_raw;
+    bool has_config = false;
+};
+
+/// Decode the request exactly as fs-read's production helper does. The config
+/// member remains its original RawMessage bytes for the subsequent Config
+/// decoder.
+std::expected<Request, std::string> decode_request(std::string_view input);
+
 /// `fs-read`: one JSON request on stdin, one JSON reply on stdout.
 int main();
 

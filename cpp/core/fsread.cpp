@@ -351,61 +351,62 @@ bool go_fold_equal(std::string_view key, std::string_view field) {
     return at == key.size() && want == field.size();
 }
 
-int main() {
-    const std::string input = stdin_text();
-    const std::size_t first = input.find_first_not_of(" \t\n\r");
-    if (first == std::string::npos) {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: EOF\n");
-        return 2;
+std::expected<Request, std::string> decode_request(std::string_view input) {
+    if (input.find_first_not_of(" \t\n\r") == std::string_view::npos) {
+        return std::unexpected("read the request on stdin: EOF");
     }
     std::vector<std::pair<std::string, JsonMember>> members;
     std::string decode_error;
     if (!go_json_decode_members(input, "engine.fsReadRequest", members, decode_error)) {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + decode_error + "\n");
-        return 2;
+        return std::unexpected("read the request on stdin: " + decode_error);
     }
-    std::string group;
-    std::string path;
+    Request request;
     std::string member_error;
     for (const auto &[key, value] : members) {
         if (go_fold_equal(key, "group")) {
             if (value.kind != "string" && value.kind != "null") {
                 if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", key, "string");
             } else if (value.kind == "string") {
-                group = value.text;
+                request.group = value.text;
             }
         } else if (go_fold_equal(key, "config_path")) {
             if (value.kind != "string" && value.kind != "null") {
                 if (member_error.empty()) member_error = go_json_field_type_error(value.kind, "fsReadRequest", key, "string");
             } else if (value.kind == "string") {
-                path = value.text;
+                request.config_path = value.text;
             }
+        } else if (go_fold_equal(key, "config")) {
+            request.has_config = true;
+            request.config_raw = value.raw;
         }
     }
-    if (!member_error.empty()) {
-        write_all(STDERR_FILENO, "fs-read: read the request on stdin: " + member_error + "\n");
-        return 2;
+    if (!member_error.empty()) return std::unexpected("read the request on stdin: " + member_error);
+    if (request.group != "config" && request.group != "format") {
+        return std::unexpected("unknown group " + go_rune_quote(request.group));
     }
-    if (group != "config" && group != "format") {
-        write_all(STDERR_FILENO, "fs-read: unknown group " + go_rune_quote(group) + "\n");
+    return request;
+}
+
+int main() {
+    const auto request = decode_request(stdin_text());
+    if (!request) {
+        write_all(STDERR_FILENO, "fs-read: " + request.error() + "\n");
         return 2;
-    }
-    const JsonMember *config = nullptr;
-    for (const auto &[key, value] : members) {
-        if (go_fold_equal(key, "config")) config = &value;
     }
     std::string state;
-    if (config != nullptr) {
+    if (request->has_config) {
         // fsReadMain decodes RawMessage into the real Config type. The request
         // decoder retained its original JSON token so numeric range failures
         // reach decode_control_config without a parse->dump round trip.
-        const auto decoded = decode_control_config(config->raw);
+        const auto decoded = decode_control_config(request->config_raw);
         if (!decoded) {
             write_all(STDERR_FILENO, "fs-read: parse the config on stdin: " + decoded.error() + "\n");
             return 2;
         }
         state = decoded->state;
     }
+    const std::string &group = request->group;
+    const std::string &path = request->config_path;
 
     json::Value value = json::Value::null();
     std::string error;

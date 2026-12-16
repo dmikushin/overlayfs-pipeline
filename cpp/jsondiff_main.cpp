@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Differential-test driver for the production encoding/json-compatible decoder.
 #include "core/control_config.hpp"
+#include "core/fsread.hpp"
 #include "core/json_go.hpp"
 
 #include <fstream>
@@ -88,30 +89,36 @@ ws::json::Value decoded_config(std::string_view input) {
     return V::object({{"ok", V::boolean(true)}, {"value", config_value(*value)}});
 }
 
-ws::json::Value decoded_fsread(std::string_view input) {
-    using V = ws::json::Value;
-    std::vector<std::pair<std::string, ws::JsonMember>> members;
-    std::string error;
-    if (!ws::go_json_members(input, "main.fsReadRequest", members, error)) {
-        return V::object({{"error", V::string(error)}});
-    }
-    std::string group;
-    std::string path;
-    // The generated corpus keeps config absent. fs-read itself uses this exact
-    // member decoder for group/config_path; RawMessage is tested separately by
-    // its production helper cases.
-    for (const auto &[key, value] : members) {
-        if (key == "group") {
-            if (value.kind != "string" && value.kind != "null")
-                return V::object({{"error", V::string(ws::go_json_field_type_error(value.kind, "fsReadRequest", key, "string"))}});
-            if (value.kind == "string") group = value.text;
-        } else if (key == "config_path") {
-            if (value.kind != "string" && value.kind != "null")
-                return V::object({{"error", V::string(ws::go_json_field_type_error(value.kind, "fsReadRequest", key, "string"))}});
-            if (value.kind == "string") path = value.text;
+std::string json_string_bytes(std::string_view input) {
+    std::string out;
+    for (std::size_t at = 0; at < input.size();) {
+        const auto lead = static_cast<unsigned char>(input[at]);
+        std::size_t width = lead < 0x80 ? 1 : (lead >= 0xc2 && lead <= 0xdf ? 2 : (lead >= 0xe0 && lead <= 0xef ? 3 : (lead >= 0xf0 && lead <= 0xf4 ? 4 : 0)));
+        bool valid = width != 0 && at + width <= input.size();
+        for (std::size_t i = 1; valid && i < width; ++i) valid = (static_cast<unsigned char>(input[at + i]) & 0xc0) == 0x80;
+        if (valid && width == 3 && ((lead == 0xe0 && static_cast<unsigned char>(input[at + 1]) < 0xa0) ||
+                                    (lead == 0xed && static_cast<unsigned char>(input[at + 1]) >= 0xa0))) valid = false;
+        if (valid && width == 4 && ((lead == 0xf0 && static_cast<unsigned char>(input[at + 1]) < 0x90) ||
+                                    (lead == 0xf4 && static_cast<unsigned char>(input[at + 1]) > 0x8f))) valid = false;
+        if (valid) {
+            out.append(input.substr(at, width));
+            at += width;
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++at;
         }
     }
-    return V::object({{"ok", V::boolean(true)}, {"value", V::object({{"group", V::string(group)}, {"config_path", V::string(path)}})}});
+    return out;
+}
+
+ws::json::Value decoded_fsread(std::string_view input) {
+    using V = ws::json::Value;
+    const auto request = ws::fsread::decode_request(input);
+    if (!request) return V::object({{"error", V::string(request.error())}});
+    return V::object({{"ok", V::boolean(true)},
+                      {"value", V::object({{"group", V::string(request->group)},
+                                             {"config_path", V::string(request->config_path)},
+                                             {"config", V::string(request->has_config ? json_string_bytes(request->config_raw) : "")}})}});
 }
 
 } // namespace

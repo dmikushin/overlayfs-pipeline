@@ -14,6 +14,13 @@ numbers = [x for x in fields if x not in strings + arrays]
 nums = [b"0", b"-0", b"1", b"-1", b"1.0", b"1e2", b"1E-2", b"9223372036854775807", b"9223372036854775808", b"18446744073709551615", b"18446744073709551616"]
 vals = [b"null", b"true", b"false", b"[]", b"{}", b'"x"'] + nums
 cases = [b"", b" \t\r\n", b"\xef\xbb\xbf{}", b"{} trailing", b"{", b"[", b"{\"x\":}", b"01", b"1.", b"1e", b"--1", b"\x80", b'"\xc0\x80"', b'"\xed\xa0\x80"', b'"\xf4\x90\x80\x80"', b'"\xe2\x82"', b'"\x80"', b'"\\uD800"', b'"\\uDC00"', b'"\\uD83D\\uDE00"']
+fsread_values = [b"null", b"{}", b'{"log_keep":9223372036854775808}', b'{"min_free_bytes":18446744073709551616}', b'{"state":"\\xff"}', b'{"log_file":"\\u200b\\u2028"}', b'{"root":"\xff"}']
+for group in [b"config", b"format", b"FORMAT", b"\\u200b\\u2028", b"\\udbff\\udfff"]:
+    for config in fsread_values:
+        cases.append(b'{"GROUP":"' + group + b'","CONFIG_PATH":"x","CONFIG":' + config + b"}")
+for key in [b"group", b"GROUP", b"GrOuP", b"config_path", b"CONFIG_PATH", b"config", b"CONFIG"]:
+    for value in fsread_values + [b'"\xff"', b'"\\u0080\\u200b\\u2028\\ufffe"']:
+        cases.append(b'{"' + key + b'":' + value + b"}")
 for field in fields:
     for value in vals:
         cases.append(b'{"' + field.encode() + b'":' + value + b"}")
