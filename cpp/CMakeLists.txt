@@ -167,6 +167,9 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_plan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/gc_sweep.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapclient.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapserve.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/store_maintenance.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapshot_chain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/workspace_record.cpp"
@@ -176,6 +179,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_rechain.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_gitstate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_shadow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_lifecycle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
@@ -368,6 +372,7 @@ endif()
 # format refusal: "<commit> reads format 1", identity.go:74-78), so the request
 # child needs the same stamp the tests assert against.
 target_compile_definitions(wscore PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"" "WS_FUSE_BIN=\"${WS_FUSE_BIN}\"")
+target_compile_definitions(wscore_control PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60
     PROPERTIES ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")

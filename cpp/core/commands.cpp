@@ -62,6 +62,7 @@
 #include "core/runtime_state.hpp"
 #include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
+#include "core/snapclient.hpp"
 #include "core/space_ledger.hpp"
 #include "core/space_loop.hpp"
 #include "core/sysx.hpp"
@@ -411,6 +412,11 @@ bool managed_name(std::string_view name) {
 
 Walked walk_records(const EngineConfig &cfg) {
     Walked out;
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        out.error = plugin.error();
+        return out;
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
         out.error = store.error().text.empty() ? "open snapshot store" : store.error().text;
@@ -1360,6 +1366,7 @@ void log_failure(std::string_view command, std::string_view message, int code) {
 
 std::string flag_usage(std::string_view command);
 int command_usage_error(std::string_view command, std::string_view message);
+int fail_with(const std::string &message);
 
 int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
@@ -1376,7 +1383,6 @@ int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
 }
 
 int fail_with(const std::string &message);
-std::optional<std::string> plugin_socket_error(const EngineConfig &cfg);
 
 int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config", "usage"}, {"usage"});
@@ -1388,13 +1394,13 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
-    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
-        return fail_with(*socket_error);
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
     }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + store.error().text);
     }
     std::vector<SnapInfo> infos;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1402,8 +1408,7 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + walked.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + walked.error().text);
     }
     std::sort(infos.begin(), infos.end(),
               [](const SnapInfo &a, const SnapInfo &b) { return a.name < b.name; });
@@ -1427,9 +1432,6 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
     if (!flags.error.empty() || !flags.positional.empty()) {
         return command_usage_error("ps", flags.error.empty() ? "ps takes no positional arguments" : flags.error);
     }
-    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
-        return fail_with(*socket_error);
-    }
     std::string list_error;
     const std::vector<std::string> names = project_names(cfg, list_error);
     if (!list_error.empty()) {
@@ -1437,10 +1439,13 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return kExitFailure;
     }
     // ps dials the store even when no project is recorded (git_source.go).
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
+    }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, store.error().text + "\n");
-        return kExitFailure;
+        return fail_with(store.error().text);
     }
     std::vector<std::pair<std::string, SnapKind>> records;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1448,8 +1453,7 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, walked.error().text + "\n");
-        return kExitFailure;
+        return fail_with(walked.error().text);
     }
     write_fd(STDOUT_FILENO, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\n");
     const ws::ProjectConfig pcfg = project_config_of(cfg);
@@ -1507,48 +1511,6 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         }
     }
     return 0;
-}
-
-std::optional<std::string> plugin_socket_error(const EngineConfig &cfg) {
-    struct stat st {};
-    if (::stat(cfg.socket.c_str(), &st) != 0) {
-        return "plugin socket " + cfg.socket + " is missing or not a socket (is `serve` running?): stat " +
-               cfg.socket + ": " + go_errno_text(errno);
-    }
-    if (!S_ISSOCK(st.st_mode)) {
-        return "plugin socket " + cfg.socket + " is missing or not a socket (is `serve` running?)";
-    }
-
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return "connect to plugin " + cfg.socket + ": " + go_errno_text(errno);
-    sockaddr_un address {};
-    address.sun_family = AF_UNIX;
-    if (cfg.socket.size() >= sizeof address.sun_path) {
-        ::close(fd);
-        return "connect to plugin " + cfg.socket + ": invalid argument";
-    }
-    std::memcpy(address.sun_path, cfg.socket.data(), cfg.socket.size());
-    if (::connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address) != 0) {
-        const std::string error = go_errno_text(errno);
-        ::close(fd);
-        return "connect to plugin " + cfg.socket + ": " + error;
-    }
-    static constexpr char probe[] = "stat\n";
-    if (::write(fd, probe, sizeof probe - 1) != sizeof probe - 1) {
-        const std::string error = go_errno_text(errno);
-        ::close(fd);
-        return "connect to plugin " + cfg.socket + ": " + error;
-    }
-    char reply[16] {};
-    const ssize_t read_count = ::read(fd, reply, sizeof reply - 1);
-    const std::string error = read_count < 0 ? go_errno_text(errno) : "snapshot store: readiness reply \"" +
-        std::string(reply, static_cast<std::size_t>(read_count)) + "\"";
-    ::close(fd);
-    if (read_count < 0 || (std::string_view(reply, static_cast<std::size_t>(read_count)) != "notfound\n" &&
-                           std::string_view(reply, static_cast<std::size_t>(read_count)) != "ok\n")) {
-        return "connect to plugin " + cfg.socket + ": " + error;
-    }
-    return std::nullopt;
 }
 
 int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
@@ -1691,13 +1653,9 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
     // Open the store before counting snapshots: a fresh root has no snapshots
     // directory until the store is initialized, and status then reports 0.
-    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
-        return fail_with("status: walk snapshots: " + *socket_error);
-    }
     Walked records = walk_records(cfg);
     if (!records.error.empty()) {
-        write_fd(STDERR_FILENO, "status: walk snapshots: " + records.error + "\n");
-        return 1;
+        return fail_with("status: walk snapshots: " + records.error);
     }
     add(fields, "records", json::Value::integer(records.total));
     // status.go: records_<kind> is the count of one Kind, lowercased.
@@ -3982,8 +3940,9 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     }
     const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
-    if (const auto socket_error = plugin_socket_error(cfg); socket_error) {
-        return fail_with(*socket_error);
+    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
+    if (!plugin) {
+        return fail_with(plugin.error());
     }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
@@ -4170,14 +4129,24 @@ int dispatch_main(int argc, char **argv) {
             g_log_cfg = &*cfg;
         }
     }
-    g_request_id = sysx::get_env(control::kRequestEnv);
     g_invocation = control::new_request_id();
+    g_request_id = sysx::get_env(control::kRequestEnv);
+    const bool top_of_request = !g_request_id.empty() && sysx::get_env(control::kRequestNestedEnv).empty();
+    if (g_request_id.empty()) {
+        // ops.go setupLogging gives an operator invocation its invocation id as
+        // requestID; only a daemon request brings an already assigned id.
+        g_request_id = g_invocation;
+    }
     g_op = command;
-    // setupLogging's topOfRequest branch (ops.go): only daemon requests have
-    // a request id and therefore an id line; operator invocations do not.
-    if (!g_request_id.empty() && sysx::get_env(control::kRequestQuietEnv) != "1") {
-        write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
-                                    std::string(kProgramName) + " explain " + g_request_id + ")\n");
+    // setupLogging's topOfRequest branch (ops.go): a daemon-provided request
+    // id prints once, before a nested child marks itself; operator invocations
+    // still record their own request id but never print a banner.
+    if (top_of_request) {
+        ::setenv(std::string(control::kRequestNestedEnv).c_str(), "1", 1);
+        if (sysx::get_env(control::kRequestQuietEnv).empty()) {
+            write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
+                                        std::string(kProgramName) + " explain " + g_request_id + ")\n");
+        }
     }
     g_last_error.clear();
     g_recorded = false;
@@ -4221,8 +4190,9 @@ int dispatch_main(int argc, char **argv) {
         }
         return 0;
     } else if (command == "sweep") {
-        if (const auto socket_error = plugin_socket_error(*cfg); socket_error) {
-            code = fail_with(*socket_error);
+        auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
+        if (!plugin) {
+            code = fail_with(plugin.error());
         } else {
             std::vector<std::string> request;
             request.push_back(command);
@@ -4294,6 +4264,10 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.reap_interval_seconds = static_cast<int>(source.reap_interval_seconds);
     cfg.lock_timeout_seconds = static_cast<int>(source.lock_timeout_seconds);
     cfg.cleanup_timeout_seconds = static_cast<int>(source.cleanup_timeout_seconds);
+    cfg.readonly_plugin_timeout_seconds = source.readonly_plugin_timeout_seconds;
+    cfg.maintenance_interval_seconds = static_cast<int>(source.maintenance_interval_seconds);
+    cfg.sweep_timeout_seconds = static_cast<int>(source.sweep_timeout_seconds);
+    cfg.protect = source.protect;
     cfg.project_paths = source.project_paths;
     cfg.control = source.control;
     cfg.line_max_bytes = source.line_max_bytes;
@@ -4560,6 +4534,11 @@ std::expected<void, std::string> prepare_daemon_record(const EngineConfig &cfg) 
     return {};
 }
 
+void fill_reserve(const EngineConfig &cfg) {
+    (void)AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
+    fill_spares(join_path(cfg.state, std::string(kReserveDirName)));
+}
+
 std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
@@ -4802,16 +4781,22 @@ RestoreState start_restore_series(const Layout &layout, std::string_view name, i
 
 } // namespace
 
-void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit) {
+void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, SnapshotStore *open_store) {
     // dropStaleLeases is deliberately before every later checkRuntimes step.
-    // Unlike Go's helper return, the maintenance pass continues when no lease
-    // directory is present.
+    // serveOn supplies its already-open plugin store; daemon attempts open one
+    // only when no store is supplied.
     const std::string leases = join_path(cfg.state, "leases");
     auto entries = ovl::sys::stdfs::read_dir(leases);
     if (entries && !entries->empty()) {
-        auto store = SnapshotStore::open_shared(cfg.root);
-        if (!store) {
-            std::fputs(slog_text("stale lease check: dial", {{"error", store.error().text}}, "ERROR").c_str(), stderr);
+        auto owned_store = open_store == nullptr ? SnapshotStore::open_shared(cfg.root) :
+                                                   std::expected<SnapshotStore, SnapError>{std::unexpected(SnapError{})};
+        SnapshotStore *store = open_store;
+        if (store == nullptr && owned_store) {
+            store = &*owned_store;
+        }
+        if (store == nullptr) {
+            const std::string error = owned_store.error().text;
+            std::fputs(slog_text("stale lease check: dial", {{"error", error}}, "ERROR").c_str(), stderr);
         } else {
             std::set<std::string> keys;
             auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -4988,8 +4973,8 @@ void run_recovery_pass(const EngineConfig &cfg, AuditRecordSink *audit, bool nee
     pass.run();
 }
 
-RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit)
-    : cfg_(std::move(cfg)), audit_(audit), needs_audit_(needs_audit) {}
+RecoveryRunner::RecoveryRunner(EngineConfig cfg, AuditRecordSink *audit, bool needs_audit, SnapshotStore *store)
+    : cfg_(std::move(cfg)), audit_(audit), needs_audit_(needs_audit), store_(store) {}
 
 RecoveryRunner::~RecoveryRunner() { stop(); }
 
@@ -4998,7 +4983,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
     interval_ = interval;
     // Go's successful start attempt checks runtimes before serving; its
     // recovery pass starts later in startMaintenance.
-    run_check_runtimes(cfg_, audit_);
+    run_check_runtimes(cfg_, audit_, store_);
     // startMaintenance: recoveryPass(ctx, cfg) before the ticker, then one
     // per tick. The first pass is here, on the caller's thread, so nothing
     // that started after it (a request) can run before it.
@@ -5014,7 +4999,7 @@ void RecoveryRunner::start(std::function<bool()> panic, std::chrono::seconds int
             const bool done = panic_ && panic_();
             // Go's maintenance ticker calls checkRuntimes first, then the
             // separately-started recoveryPass ticker. Both use reap_interval.
-            run_check_runtimes(cfg_, audit_);
+            run_check_runtimes(cfg_, audit_, store_);
             run_recovery_pass(cfg_, audit_, needs_audit_);
             lock.lock();
             if (done) {

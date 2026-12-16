@@ -20,6 +20,7 @@
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/store_loss.hpp"
+#include "core/snapserve.hpp"
 #include "core/supervisor.hpp"
 #include "core/sysx.hpp"
 #include "sys/process.hpp"
@@ -1597,6 +1598,8 @@ int serve(const ServerOptions &options) {
     // session it records into is destroyed.
     std::unique_ptr<commands::RecoveryRunner> recovery;
     std::unique_ptr<SnapshotReaper> reaper;
+    std::thread plugin_server;
+    std::atomic<bool> plugin_stop{false};
     std::atomic<bool> start_stop{false};
     std::mutex start_wait_mu;
     std::condition_variable start_wait;
@@ -1730,6 +1733,14 @@ int serve(const ServerOptions &options) {
                                     {"socket", serving_config->socket}, {"pid", std::to_string(sysx::get_pid())}}, "INFO");
                     std::fputs(serving_line.c_str(), stderr);
                     reaper->start();
+                    plugin_stop.store(false);
+                    plugin_server = std::thread([config = *serving_config, &plugin_stop] {
+                        (void)ws::serve_plugin(config.root, config.socket, config.path,
+                                               [&plugin_stop] { return plugin_stop.load(); });
+                    });
+                    for (int i = 0; i < 500 && ::access(serving_config->socket.c_str(), F_OK) != 0; ++i) {
+                        ::usleep(2000);
+                    }
                     // Go starts every maintenance loop only after the first
                     // successful attempt, before it opens the gate.
                     recovery = std::make_unique<commands::RecoveryRunner>(*serving_config, session.get(), true);
@@ -1972,7 +1983,11 @@ int serve(const ServerOptions &options) {
     // and the audit session it writes to are gone (Go's background context
     // ends with the daemon's).
     start_stop.store(true);
+    plugin_stop.store(true);
     start_wait.notify_all();
+    if (plugin_server.joinable()) {
+        plugin_server.join();
+    }
     if (starter.joinable()) {
         starter.join();
     }

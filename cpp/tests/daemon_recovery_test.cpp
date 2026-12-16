@@ -67,6 +67,7 @@
 #include "core/folder_restore_state.hpp"
 #include "core/store_loss.hpp"
 #include "corpus_config.hpp"
+#include "server.hpp"
 #include "support.hpp"
 #include "sys/stdfs.hpp"
 
@@ -991,6 +992,8 @@ TEST(DaemonRecovery, ServeStartSweepsTheLeftoversAndAnswersStatus) {
     Log log(f.s("server.err"));
     ASSERT_GE(log.fd(), 0);
     const std::string ready = f.s("ready");
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(f.s("s/plugin.sock")));
     Started server;
     ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "20",
                               "--max-clients", "2", "--max-clients-per-uid", "2", "--read-only-clients", "2",
@@ -1276,6 +1279,8 @@ TEST(Reaper, ServeRemovesAbandonedSnapshotsAtStartRequestAndInterval) {
     Log log(f.s("reaper.err"));
     ASSERT_GE(log.fd(), 0);
     const std::string ready = f.s("reaper.ready");
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(f.s("s/plugin.sock")));
     Started server;
     ASSERT_TRUE(server.start({"--control", sock, "--ready", ready, "--config", f.config, "--request-timeout-seconds", "20",
                               "--max-clients", "2", "--max-clients-per-uid", "2", "--read-only-clients", "2",

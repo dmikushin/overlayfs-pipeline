@@ -16,9 +16,13 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
+#include <thread>
 
 namespace ws::testhook {
 
@@ -119,6 +123,36 @@ void die(std::string_view point) noexcept {
     }
     ::kill(::getpid(), SIGKILL);
     ::_exit(137);
+}
+
+bool snapserve_silent() { return !read_env("BUILD_SNAPSHOTTER_TEST_PLUGIN_SILENT").empty(); }
+
+bool snapserve_open_delay(std::string_view config_path, const std::function<bool()> &stop) {
+    const std::string path(config_path);
+    const std::size_t slash = path.rfind('/');
+    const std::string hook = (slash == std::string::npos ? "." : path.substr(0, slash)) +
+                             "/test-hooks/STORE_OPEN_DELAY_SECONDS";
+    std::ifstream input(hook);
+    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::size_t begin = text.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos) {
+        return true;
+    }
+    const std::size_t end = text.find_last_not_of(" \t\r\n");
+    int64_t seconds = 0;
+    const std::string value = text.substr(begin, end - begin + 1);
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), seconds);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || seconds <= 0) {
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!stop()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
 }
 
 void publish_delay() {

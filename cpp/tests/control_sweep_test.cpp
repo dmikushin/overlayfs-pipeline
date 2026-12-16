@@ -19,22 +19,18 @@
 
 #include <fcntl.h>
 #include <sys/prctl.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
-#include <cstring>
 #include <filesystem>
-#include <thread>
 #include <fstream>
 #include <string>
 #include <vector>
 
 #include "core/snapstore.hpp"
+#include "server.hpp"
 #include "support.hpp"
 
 #ifndef WS_CONTROL
@@ -152,44 +148,6 @@ bool contains(const std::string &haystack, const std::string &needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
-// Go's dial(cfg) probes a real plugin before sweep: after connecting it writes
-// readinessProbe and accepts the plugin's "ok\n" readiness reply. The sweep
-// fixture owns a metadata store directly, so it provides precisely that
-// readiness endpoint without starting a daemon or touching a live socket.
-class ReadyPlugin {
-public:
-    explicit ReadyPlugin(const std::string &path) : path_(path), fd_(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
-        EXPECT_GE(fd_, 0);
-        std::filesystem::create_directories(std::filesystem::path(path).parent_path());
-        sockaddr_un addr {};
-        addr.sun_family = AF_UNIX;
-        EXPECT_LT(path.size(), sizeof addr.sun_path);
-        std::memcpy(addr.sun_path, path.data(), path.size());
-        EXPECT_EQ(::bind(fd_, reinterpret_cast<const sockaddr *>(&addr), sizeof addr), 0) << std::strerror(errno);
-        EXPECT_EQ(::listen(fd_, 1), 0) << std::strerror(errno);
-        thread_ = std::thread([this] {
-            const int peer = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
-            if (peer < 0) return;
-            std::array<char, 256> bytes {};
-            (void)::read(peer, bytes.data(), bytes.size());
-            static constexpr char reply[] = "ok\n";
-            (void)::write(peer, reply, sizeof(reply) - 1);
-            ::close(peer);
-        });
-    }
-
-    ~ReadyPlugin() {
-        if (fd_ >= 0) ::close(fd_);
-        if (thread_.joinable()) thread_.join();
-        (void)::unlink(path_.c_str());
-    }
-
-private:
-    std::string path_;
-    int fd_ = -1;
-    std::thread thread_;
-};
-
 void commit_snapshot(ws::SnapshotStore &store, const std::string &name, const std::string &parent) {
     const std::string active = name + "-active";
     if (auto prepared = store.prepare(active, parent); !prepared) {
@@ -264,7 +222,8 @@ void populate(const ws::test::TempDir &dir) {
 TEST(ControlSweepGoValues, AnUnmanagedSnapshotWarningPrecedesItsPlanRefusal) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
-    ReadyPlugin plugin(dir("s/plugin.sock"));
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(dir("s/plugin.sock")));
     {
         ws::SnapshotStore store = open_store(dir("root"));
         commit_snapshot(store, "free", "");
@@ -317,7 +276,8 @@ TEST(ControlSweepGoValues, ADryRunPrintsThePlanNamesThenTheResultLine) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     populate(dir);
-    ReadyPlugin plugin(dir("s/plugin.sock"));
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(dir("s/plugin.sock")));
     const ChildRun run = request_child({"sweep", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=0 failed=0 left=0 leases_removed=0 apply=false\n");
@@ -370,7 +330,8 @@ TEST(ControlSweepGoValues, ApplyPrintsTheNamesThenRemovesThemAndStamps) {
     ws::test::TempDir dir;
     const std::string config = write_config(dir);
     populate(dir);
-    ReadyPlugin plugin(dir("s/plugin.sock"));
+    ws::PluginServer plugin;
+    ASSERT_TRUE(plugin.start(dir("s/plugin.sock")));
     const ChildRun run = request_child({"sweep", "-apply", "-config", config, "rootname"}, daemon_env());
     EXPECT_EQ(run.code, 0) << run.err;
     EXPECT_EQ(run.out, "alpha\nbeta\nkept=1 eligible=2 removed=2 failed=0 left=0 leases_removed=2 apply=true\n");

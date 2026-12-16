@@ -6,6 +6,7 @@
 // TestFolderShadowBoundaryIsThePublishedTip.
 
 #include "core/folder_rechain.hpp"
+#include "core/folder_gitstate.hpp"
 #include "core/folder_shadow.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
@@ -19,8 +20,13 @@
 #include <cstdlib>
 #include <functional>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <tuple>
+
+#ifndef WS_REPO
+#error "WS_REPO"
+#endif
 
 #ifndef WS_FUSE_BIN
 #error "WS_FUSE_BIN"
@@ -272,6 +278,8 @@ void shadow_fixture(const std::string &root, Fixture &f) {
     f.folder.git = git;
 }
 
+std::string git_stdin(const std::string &git_dir, const std::string &input, const std::vector<std::string> &args);
+
 ws::ShadowRun make_run(const Fixture &f) {
     ws::ShadowRun run;
     run.folder = f.folder;
@@ -438,6 +446,174 @@ TEST(FolderShadow, MatchesRecordedGolden) {
 
 // Go's upperFiles keeps a fifo (folder_rechain_go.go:346-357). W4G's
 // upper_files must do the same; a private copy used to drop it.
+TEST(FolderShadow, JobReportJsonMatchesGoMapOrderingAndOmitEmpty) {
+    ws::ShadowJobReport report;
+    report.shadow.mode = "shadow";
+    report.shadow.head = "head";
+    report.shadow.head_tree = "head-tree";
+    report.shadow.index_tree = "index-tree";
+    report.shadow.w_tree = "work-tree";
+    report.shadow.clean = true;
+    report.shadow.ignored_work = {"ignored"};
+    report.shadow.ignored_work_not_stored = {"outside"};
+    report.shadow.ignored_build = 3;
+    report.shadow.modes = {{"b", "0644"}, {"a", "0755"}};
+    report.shadow.unchanged = false;
+    report.shadow.seconds = 1.5;
+    report.git_work = {"stash"};
+    report.gitstate = "gitstate";
+    report.shadow_bytes = 42;
+    report.shadow_cap = 64;
+    EXPECT_EQ(ws::folder_shadow_job_json(report),
+              "{\"clean\":true,\"git_work\":[\"stash\"],\"gitstate\":\"gitstate\",\"head\":\"head\",\"head_tree\":\"head-tree\",\"ignored_build\":3,\"ignored_work\":[\"ignored\"],\"ignored_work_not_stored\":[\"outside\"],\"index_tree\":\"index-tree\",\"mode\":\"shadow\",\"modes\":{\"a\":\"0755\",\"b\":\"0644\"},\"seconds\":1.5,\"shadow_bytes\":42,\"shadow_cap\":64,\"unchanged\":false,\"w_tree\":\"work-tree\"}\n");
+    report.waiting = "objects missing";
+    EXPECT_EQ(ws::folder_shadow_job_json(report), "{\"waiting\":\"objects missing\"}\n");
+}
+
+TEST(FolderShadow, JobMatchesGoRecordedFixtures) {
+    require_fuse();
+    ws::test::TempDir dir;
+    const std::string root = dir.path() + "/fixtures";
+    const std::string fixture_root = root + "/fixture";
+    const std::string go_root = root + "/go";
+    const std::string cpp_root = root + "/cpp";
+    const std::string script = std::string(WS_REPO) + "/tests/gitstate/build_fixtures.py";
+    ASSERT_EQ(::system(("python3 " + script + " " + fixture_root).c_str()), 0);
+    std::filesystem::copy(fixture_root, go_root, std::filesystem::copy_options::recursive);
+    std::filesystem::copy(fixture_root, cpp_root, std::filesystem::copy_options::recursive);
+    const std::vector<std::string> cases = {"clean", "dirty-index", "dirty-worktree", "untracked", "ignored", "stash", "notes", "submodule", "cap-exceeded", "hidden-index-edit", "own-work", "stash-work", "notes-work", "submodule-dirty"};
+    const auto retarget_records = [&](const std::string &target) {
+        for (const std::string &name : cases) {
+            const std::string path = target + "/" + name + "/folderRecord.json";
+            std::string bytes = ws::test::read_file(path);
+            for (std::size_t at = 0; (at = bytes.find(fixture_root, at)) != std::string::npos; at += target.size()) {
+                bytes.replace(at, fixture_root.size(), target);
+            }
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(out) << path;
+            out << bytes;
+        }
+    };
+    retarget_records(go_root);
+    retarget_records(cpp_root);
+    ASSERT_EQ(::setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    ASSERT_EQ(::setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    for (const std::string &name : cases) {
+        SCOPED_TRACE(name);
+        const std::string go_path = go_root + "/" + name;
+        const std::string cpp_path = cpp_root + "/" + name;
+        const std::string command = "cd " + std::string(WS_REPO) + " && GITSTATE_FIXTURE_ROOT=" + go_root +
+                                    " FOLDER_TEST_FUSE=" + std::string(kFuse) + " GO111MODULE=on go test -overlay " +
+                                    dir.path() + "/overlay.json ./internal/engine -run TestFolderShadowJobRecordDifferential/" + name + "$ -count=1";
+        std::ofstream overlay(dir.path() + "/overlay.json");
+        ASSERT_TRUE(overlay);
+        overlay << "{\"Replace\":{\"" << std::string(WS_REPO)
+                << "/internal/engine/folder_shadow_job_recorder_test.go\":\"" << std::string(WS_REPO)
+                << "/tests/gitstate/recorder_test.go\"}}\n";
+        overlay.close();
+        ASSERT_EQ(::system(command.c_str()), 0);
+        auto record = ws::test::read_file(cpp_path + "/folderRecord.json");
+        auto folder = ws::parse_folder_record_json(record, cpp_path + "/folderRecord.json");
+        ASSERT_TRUE(folder) << folder.error().to_string();
+        ws::ShadowRun run;
+        run.folder = *folder;
+        run.fuse_bin = kFuse;
+        run.store = folder->git->canonical + "/objects";
+        run.base = folder->git->base;
+        run.published = folder->pending->base;
+        auto result = ws::folder_shadow_job(run);
+        ASSERT_TRUE(result) << result.error().to_string();
+        // folderShadowJob records its wall-clock taken timestamp; runShadowGo
+        // records its duration.  Both are volatile, unlike every other byte.
+        // `commit` hashes the record's volatile `taken`; the compressed pack
+        // makes refused.bytes vary with that commit. No production hook can
+        // make Go's time.Now deterministic.
+        const std::string raw_want = ws::test::read_file(go_path + "/go-report.json");
+        const std::string raw_got = ws::folder_shadow_job_json(*result);
+        auto original_want = ws::json::parse(raw_want);
+        auto original_got = ws::json::parse(raw_got);
+        ASSERT_TRUE(original_want) << raw_want;
+        ASSERT_TRUE(original_got) << raw_got;
+        if (const auto *want_refused = original_want->field("refused")) {
+            const auto *got_refused = original_got->field("refused");
+            ASSERT_NE(got_refused, nullptr);
+            EXPECT_GT(want_refused->field("bytes")->integer(), want_refused->field("cap")->integer());
+            EXPECT_GT(got_refused->field("bytes")->integer(), got_refused->field("cap")->integer());
+            EXPECT_LE(std::llabs(want_refused->field("bytes")->integer() - got_refused->field("bytes")->integer()), 8);
+        }
+        const std::regex volatile_fields("\\\"(commit|seconds|taken)\\\":[^,}]+", std::regex::ECMAScript);
+        const std::regex refused_bytes("\\\"bytes\\\":[0-9]+", std::regex::ECMAScript);
+        std::string want_text = std::regex_replace(raw_want, volatile_fields, "\"$1\":\"volatile\"");
+        std::string got_text = std::regex_replace(raw_got, volatile_fields, "\"$1\":\"volatile\"");
+        want_text = std::regex_replace(want_text, refused_bytes, "\"bytes\":\"volatile\"");
+        got_text = std::regex_replace(got_text, refused_bytes, "\"bytes\":\"volatile\"");
+        auto want = ws::json::parse(want_text);
+        auto got = ws::json::parse(got_text);
+        ASSERT_TRUE(want) << want_text;
+        ASSERT_TRUE(got) << got_text;
+        EXPECT_EQ(got->dump(), want->dump());
+    }
+}
+
+
+std::vector<std::string> commit_tree_calls(const std::string &root, const std::string &kind) {
+    std::vector<std::string> calls;
+    const std::filesystem::path dir = std::filesystem::path(root) / kind;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() != ".args") continue;
+        auto input = entry.path();
+        input.replace_extension(".stdin");
+        std::string call = ws::test::read_file(entry.path().string());
+        call += ws::test::read_file(input.string());
+        call = std::regex_replace(call, std::regex("\\\"taken\\\":\\\"[^\\\"]*\\\""), "\"taken\":\"masked\"");
+        calls.push_back(std::move(call));
+    }
+    std::sort(calls.begin(), calls.end());
+    return calls;
+}
+
+TEST(FolderShadow, CommitTreeCallsMatchGoRecorder) {
+    require_fuse();
+    ws::test::TempDir dir;
+    const std::string fixture_root = dir("fixture");
+    const std::string saved_root = dir("fixture-before-go");
+    const std::string script = std::string(WS_REPO) + "/tests/gitstate/build_fixtures.py";
+    ASSERT_EQ(::system(("python3 " + script + " " + fixture_root).c_str()), 0);
+    std::filesystem::copy(fixture_root, saved_root, std::filesystem::copy_options::recursive);
+    const std::string logs = dir("git-log");
+    const std::string bin = dir("bin");
+    std::filesystem::create_directories(bin);
+    const std::string wrapper = bin + "/git";
+    write_file(wrapper, "#!/bin/sh\nset -eu\ncase \" $* \" in\n*\" commit-tree \"*) d=\"${GITSTATE_GIT_LOG:?}/$GITSTATE_GIT_KIND\"; mkdir -p \"$d\"; f=$(mktemp \"$d/commit-tree.XXXXXX\"); printf '%s\\0' \"$@\" > \"$f.args\"; tee \"$f.stdin\" | exec /usr/bin/git \"$@\" ;;\n*) exec /usr/bin/git \"$@\" ;;\nesac\n", 0755);
+    const char *old_path = ::getenv("PATH");
+    const std::string saved_path = old_path == nullptr ? std::string() : old_path;
+    ASSERT_EQ(::setenv("PATH", (bin + ":" + saved_path).c_str(), 1), 0);
+    ASSERT_EQ(::setenv("GITSTATE_GIT_LOG", logs.c_str(), 1), 0);
+    ASSERT_EQ(::setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    ASSERT_EQ(::setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z", 1), 0);
+    ASSERT_EQ(::setenv("GITSTATE_GIT_KIND", "go", 1), 0);
+    const std::string overlay = dir("overlay.json");
+    write_file(overlay, "{\"Replace\":{\"" + std::string(WS_REPO) + "/internal/engine/folder_shadow_job_recorder_test.go\":\"" + std::string(WS_REPO) + "/tests/gitstate/recorder_test.go\"}}\n", 0600);
+    ASSERT_EQ(::system(("cd " + std::string(WS_REPO) + " && GITSTATE_FIXTURE_ROOT=" + fixture_root + " FOLDER_TEST_FUSE=" + std::string(kFuse) + " GO111MODULE=on go test -overlay " + overlay + " ./internal/engine -run TestFolderShadowJobRecordDifferential/clean -count=1").c_str()), 0);
+    ASSERT_EQ(::setenv("GITSTATE_GIT_KIND", "cpp", 1), 0);
+    std::filesystem::remove_all(fixture_root);
+    std::filesystem::copy(saved_root, fixture_root, std::filesystem::copy_options::recursive);
+    const std::string record_path = fixture_root + "/clean/folderRecord.json";
+    auto folder = ws::parse_folder_record_json(ws::test::read_file(record_path), record_path);
+    ASSERT_TRUE(folder) << folder.error().to_string();
+    ws::ShadowRun run{.folder = *folder, .fuse_bin = kFuse, .store = folder->git->canonical + "/objects", .base = folder->git->base, .published = folder->pending->base};
+    ASSERT_TRUE(ws::folder_shadow_job(run));
+    ASSERT_EQ(::setenv("PATH", saved_path.c_str(), 1), 0);
+    ::unsetenv("GITSTATE_GIT_LOG");
+    ::unsetenv("GITSTATE_GIT_KIND");
+    ::unsetenv("GIT_AUTHOR_DATE");
+    ::unsetenv("GIT_COMMITTER_DATE");
+    const auto go_calls = commit_tree_calls(logs, "go");
+    const auto cpp_calls = commit_tree_calls(logs, "cpp");
+    ASSERT_FALSE(go_calls.empty());
+    EXPECT_EQ(cpp_calls, go_calls);
+}
+
 TEST(FolderShadow, UpperFilesKeepsAFifo) {
     ws::test::TempDir dir;
     const std::string upper = dir.path() + "/upper";
@@ -578,6 +754,133 @@ std::string mk_commit(const std::string &canon, const std::string &scratch,
         args.push_back(p);
     }
     return git_id(canon, args);
+}
+
+TEST(GitState, RepoRunnerReadsStashNotesAndHelpers) {
+    ws::test::TempDir dir;
+    const std::string repo = dir("repo.git");
+    const std::string canon = dir("canon.git");
+    std::filesystem::create_directories(repo);
+    std::filesystem::create_directories(canon);
+    git_id(repo, {"init", "-q", "--bare"});
+    git_id(canon, {"init", "-q", "--bare"});
+    const std::string commit = mk_commit(repo, dir.path(), {{"a", "100644", "A\n"}}, "state", {});
+    const std::string note = mk_commit(repo, dir.path(), {{"note", "100644", "N\n"}}, "note", {});
+    git_id(repo, {"update-ref", "HEAD", commit});
+    git_id(repo, {"update-ref", "refs/stash", commit});
+    git_id(repo, {"update-ref", "refs/notes/test", note});
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = repo;
+    folder.git->canonical = canon;
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, repo, {}, repo + "/objects", {canon + "/objects"}};
+    EXPECT_EQ(state.rev("HEAD"), commit);
+    EXPECT_EQ(state.stash(), std::vector<std::string>({commit}));
+    EXPECT_EQ(state.notes(), std::vector<std::string>({note}));
+    EXPECT_EQ(ws::git_state_unique_strings({"", commit, note, commit}), std::vector<std::string>({commit, note}));
+    EXPECT_EQ(ws::git_state_first_n(commit, 12), commit.substr(0, 12));
+    EXPECT_EQ(ws::git_state_waiting("objects of refs (deadbeef)"),
+              "objects of refs (deadbeef): not in the service's repositories (the shadow repository, the canonical objects); "
+              "the engine does not read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)");
+    EXPECT_TRUE(ws::git_state_missing(state, {commit, commit}, {}).empty());
+    ASSERT_TRUE(std::filesystem::remove(repo + "/objects/" + commit.substr(0, 2) + "/" + commit.substr(2)));
+    EXPECT_EQ(ws::git_state_missing(state, {commit, commit}, {}), std::vector<std::string>({commit}));
+}
+
+TEST(GitState, HiddenEditsReadNoFollowViewFiles) {
+    ws::test::TempDir dir;
+    const std::string work = dir("work");
+    std::filesystem::create_directories(work);
+    git_id(work, {"init", "-q", "-b", "main"});
+    write_file(work + "/assume.txt", "base assume\n", 0644);
+    write_file(work + "/skip.txt", "base skip\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "base"});
+    git_id(work, {"update-index", "--assume-unchanged", "assume.txt"});
+    git_id(work, {"update-index", "--skip-worktree", "skip.txt"});
+    write_file(work + "/assume.txt", "changed assume\n", 0644);
+    write_file(work + "/skip.txt", "changed skip\n", 0644);
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = work + "/.git";
+    folder.git->canonical = work + "/.git";
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, folder.git->repo, work, folder.git->repo + "/objects", {}};
+    auto edits = ws::git_state_hidden(state, work, {});
+    ASSERT_TRUE(edits) << edits.error().to_string();
+    ASSERT_EQ(edits->size(), 2u);
+    EXPECT_EQ((*edits)[0].path, "assume.txt");
+    EXPECT_EQ((*edits)[0].mode, "100644");
+    EXPECT_EQ((*edits)[0].data, "changed assume\n");
+    EXPECT_EQ((*edits)[1].path, "skip.txt");
+    EXPECT_EQ((*edits)[1].mode, "100644");
+    EXPECT_EQ((*edits)[1].data, "changed skip\n");
+    ASSERT_EQ(::unlink((work + "/skip.txt").c_str()), 0);
+    auto missing = ws::git_state_hidden(state, work, {});
+    ASSERT_TRUE(missing) << missing.error().to_string();
+    ASSERT_EQ(missing->size(), 1u);
+    EXPECT_EQ((*missing)[0].path, "assume.txt");
+}
+
+TEST(GitState, OwnCommitExcludesLandedPatch) {
+    ws::test::TempDir dir;
+    const std::string work = dir("work");
+    std::filesystem::create_directories(work);
+    git_id(work, {"init", "-q", "-b", "main"});
+    write_file(work + "/a.txt", "base\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "base"});
+    const std::string base = git_id(work, {"rev-parse", "HEAD"});
+    git_id(work, {"branch", "published", base});
+    write_file(work + "/a.txt", "same patch\n", 0644);
+    git_id(work, {"commit", "-qam", "local patch"});
+    const std::string local = git_id(work, {"rev-parse", "HEAD"});
+    git_id(work, {"checkout", "-q", "published"});
+    write_file(work + "/a.txt", "same patch\n", 0644);
+    git_id(work, {"commit", "-qam", "published patch"});
+    const std::string published = git_id(work, {"rev-parse", "HEAD"});
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = work + "/.git";
+    folder.git->canonical = work + "/.git";
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, folder.git->repo, work, folder.git->repo + "/objects", {}};
+    EXPECT_EQ(ws::git_state_own(state, {local}, published), "");
+    git_id(work, {"checkout", "-q", local});
+    write_file(work + "/b.txt", "local only\n", 0644);
+    git_id(work, {"add", "-A"});
+    git_id(work, {"commit", "-qm", "local only"});
+    const std::string unlanded = git_id(work, {"rev-parse", "HEAD"});
+    EXPECT_EQ(ws::git_state_own(state, {unlanded}, published), unlanded);
+}
+
+TEST(GitState, SubmoduleMissingRepositoryMatchesGoReason) {
+    ws::test::TempDir dir;
+    const std::string work = dir("work");
+    std::filesystem::create_directories(work + "/sub/.git");
+    git_id(work, {"init", "-q", "-b", "main"});
+    write_file(work + "/a", "a\n", 0644);
+    git_id(work, {"add", "a"});
+    git_id(work, {"commit", "-qm", "base"});
+    const std::string link = git_id(work, {"rev-parse", "HEAD"});
+    git_id(work, {"update-index", "--add", "--cacheinfo", "160000," + link + ",sub"});
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.git = ws::FolderGit{};
+    folder.git->repo = work + "/.git";
+    folder.git->canonical = work + "/.git";
+    folder.git->empty_hooks = dir("hooks");
+    ws::GitStateRepo state{&folder, folder.git->repo, work, folder.git->repo + "/objects", {}};
+    std::vector<ws::GitStateParent> parents;
+    std::vector<std::string> actual;
+    auto result = ws::git_state_submodules(state, work, parents, actual);
+    ASSERT_TRUE(result) << result.error().to_string();
+    EXPECT_TRUE(parents.empty());
+    EXPECT_EQ(actual, std::vector<std::string>({"the submodule sub is checked out but its repository is not in the folder's"}));
 }
 
 TEST(FolderShadow, ExcludesPublishedLineNotTheBase) {
