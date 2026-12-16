@@ -4006,10 +4006,8 @@ int dispatch_main(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    // Operator parsing, configuration loading, logging and the single shared
-    // state-format gate are centralised in dispatch_operator_command. init owns
-    // its migration; journal-points has no FlagSet; check-state deliberately
-    // reports acceptance rather than using the shared gate.
+    // Operator dispatch remains responsible for bodies until their parsed-body
+    // interface is exposed; the client route below is Go's pre-FlagSet rule.
     if (const std::optional<int> code = dispatch_operator_command(command, args)) {
         return *code;
     }
@@ -4017,7 +4015,8 @@ int dispatch_main(int argc, char **argv) {
                                command == "config" || command == "logs" || command == "explain" || command == "pin" ||
                                command == "folder" || command == "sweep" || command == "remove" || command == "archive" ||
                                command == "restore" || command == "run" || command == "restore-runtime" ||
-                               ws::request::handles(command);
+                               command == "pause" || command == "resume" || command == "project" ||
+                               command == "generation" || command == "check-state" || ws::request::handles(command);
     if (!known_command) {
         const std::string error = "unknown command \"" + command + "\"";
         write_fd(STDERR_FILENO, usage_text());
@@ -4062,6 +4061,15 @@ int dispatch_main(int argc, char **argv) {
     } else if (command == "restore") {
         early_flags = parse_flags(args, {"config", "i", "expect", "head"}, {"head"});
         early_usage = flag_usage("restore");
+    } else if (command == "pause") {
+        early_flags = parse_flags(args, {"config", "reason"}, {});
+        early_usage = flag_usage("pause");
+    } else if (command == "resume" || command == "check-state") {
+        early_flags = parse_flags(args, {"config"}, {});
+        early_usage = flag_usage(command);
+    } else if (command == "project" || command == "generation") {
+        early_flags = parse_flags(args, {"config", "project"}, {});
+        early_usage = flag_usage(command);
     }
     if (command == "pin") {
         early_flags = parse_flags(args, {"config"}, {});
