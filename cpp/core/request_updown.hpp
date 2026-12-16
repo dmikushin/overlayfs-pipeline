@@ -55,6 +55,9 @@ std::expected<void, SpoolFailure> spool_bounded(int fd, std::string_view what,
 struct UpPrecheck {
     int exit = 0;
     std::string error;
+    /// Go strictMountOwners returns this parsed name after it replaces fd 3.
+    /// It stays empty when the child must report an invalid project file.
+    std::string project;
 };
 UpPrecheck precheck_up(const commands::EngineConfig &cfg, const std::vector<std::string> &argv,
                        std::vector<int> &fds);
