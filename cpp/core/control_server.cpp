@@ -1194,11 +1194,11 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     if (reaper != nullptr) {
         reaper->trigger();
     }
-    if (folder_pass != nullptr && code == 0 && read.request.argv.size() > 2 && read.request.argv[0] == "folder") {
-        const auto op = std::find(read.request.argv.begin(), read.request.argv.end(), "-op");
-        if (op != read.request.argv.end() && op + 1 != read.request.argv.end() && op[1] != "ls") {
-            folder_pass->kick();
-        }
+    if (folder_pass != nullptr && code == 0 && !read.request.argv.empty() && read.request.argv[0] == "folder") {
+        const auto flags = commands::parse_request_flags(
+            std::vector<std::string>(read.request.argv.begin() + 1, read.request.argv.end()));
+        const auto op = flags.find("op");
+        if ((op == flags.end() ? std::string() : op->second) != "ls") folder_pass->kick();
     }
     // Unblock the watcher (daemon.go:1068 closes the connection after the reply).
     replied.store(true);

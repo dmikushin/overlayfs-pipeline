@@ -2502,7 +2502,7 @@ bool schema_value(std::string_view name) {
 
 /// parseFlags (argv.go): the leading flags of a request's arguments into
 /// name -> value; a boolean flag's entry is empty.
-std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+std::map<std::string, std::string> parse_request_flags_impl(const std::vector<std::string> &args) {
     std::map<std::string, std::string> out;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
@@ -3291,6 +3291,10 @@ int command_usage_error(std::string_view command, std::string_view message) {
 /// supplied definitions. Go accepts one or two leading dashes, stops at the
 /// first positional argument, and lets a defined flag be set repeatedly.
 } // namespace
+
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args) {
+    return parse_request_flags_impl(args);
+}
 
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                     const std::vector<std::string> &bools) {

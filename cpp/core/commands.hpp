@@ -243,6 +243,9 @@ struct RequestFlagSet {
 RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vector<std::string> &defined,
                            const std::vector<std::string> &bools);
 
+/// argv.go parseFlags: leading request flags, stopping at the first positional.
+std::map<std::string, std::string> parse_request_flags(const std::vector<std::string> &args);
+
 /// `--request <command> [flags...]`. Config comes from BUILD_SNAPSHOTTER_CONFIG.
 /// Returns the process exit code.
 int request_main(int argc, char **argv);
