@@ -7,6 +7,7 @@
 
 #include "core/control_client.hpp"
 #include "core/git_source.hpp"
+#include "core/goflag.hpp"
 #include "core/modules.hpp"
 #include "core/path_util.hpp"
 #include "core/workspace_cache.hpp"
@@ -227,70 +228,11 @@ int spool_bytes(std::string_view bytes, std::string_view name, std::string &erro
     return fd;
 }
 
-std::string folder_usage(const std::string &op) {
-    return "Usage of folder " + op + ":\n"
-           "  -base string\n    \tbase commit: a revision of the repository in the current directory (create, rechain)\n"
-           "  -json\n    \tprint one JSON object\n"
-           "  -label string\n    \tholder label (lease)\n"
-           "  -name string\n    \tfolder id (create; default: a generated one)\n"
-           "  -pid int\n    \tholder process (lease, unlease; default: the caller's parent) (default " + std::to_string(::getppid()) + ")\n"
-           "  -project string\n    \tproject name (create)\n";
+// Go's flag.FlagSet.Parse writes the failure itself (the error line, or only
+// the defaults for ErrHelp) before the caller's usageError is logged.
+std::string flag_failure_output(const ws::goflag::FlagSet &flags) {
+    return flags.help() ? flags.PrintDefaults() : flags.error() + "\n" + flags.PrintDefaults();
 }
-
-std::string up_usage() {
-    return "Usage of up:\n"
-           "  -dir string\n    \tdirectory for the project file's relative paths (default: the working directory)\n"
-           "  -f string\n    \tproject file (default \"overlayfs-pipeline.yml\")\n"
-           "  -source string\n    \trepository whose HEAD becomes the source of a new project, or fast-forwards an existing one\n";
-}
-
-struct ClientFlags {
-    struct Flag { std::string name; char type; std::string *text; int *integer; bool *boolean; };
-    std::string usage;
-    std::vector<Flag> flags;
-    std::vector<std::string> positional;
-    std::string failure;
-
-    ClientFlags(std::string text, std::vector<Flag> declared) : usage(std::move(text)), flags(std::move(declared)) {}
-
-    bool parse(const std::vector<std::string> &args) {
-        positional.clear();
-        for (std::size_t at = 0; at < args.size();) {
-            const std::string &arg = args[at];
-            if (arg.size() < 2 || arg[0] != '-') { positional.assign(args.begin() + at, args.end()); return true; }
-            std::size_t minuses = 1;
-            if (arg[1] == '-') { minuses = 2; if (arg.size() == 2) { positional.assign(args.begin() + at + 1, args.end()); return true; } }
-            std::string name = arg.substr(minuses);
-            if (name.empty() || name[0] == '-' || name[0] == '=') return fail("bad flag syntax: " + arg);
-            ++at;
-            bool has_value = false;
-            std::string value;
-            if (const std::size_t equal = name.find('='); equal != std::string::npos) { value = name.substr(equal + 1); name.resize(equal); has_value = true; }
-            Flag *flag = nullptr;
-            for (Flag &candidate : flags) if (candidate.name == name) { flag = &candidate; break; }
-            if (flag == nullptr) {
-                if (name == "h" || name == "help") { std::fputs(usage.c_str(), stderr); failure = "flag: help requested"; return false; }
-                return fail("flag provided but not defined: -" + name);
-            }
-            if (flag->type == 'b') {
-                if (!has_value) value = "true";
-                if (value == "1" || value == "t" || value == "T" || value == "TRUE" || value == "true" || value == "True") *flag->boolean = true;
-                else if (value == "0" || value == "f" || value == "F" || value == "FALSE" || value == "false" || value == "False") *flag->boolean = false;
-                else return fail("invalid boolean value " + ws::go_quote(value) + " for -" + name);
-                continue;
-            }
-            if (!has_value) { if (at == args.size()) return fail("flag needs an argument: -" + name); value = args[at++]; }
-            if (flag->type == 'i') {
-                char *end = nullptr; errno = 0; const long parsed = std::strtol(value.c_str(), &end, 0);
-                if (end == value.c_str() || *end != '\0' || errno == ERANGE) return fail("invalid value " + ws::go_quote(value) + " for flag -" + name + ": parse error");
-                *flag->integer = static_cast<int>(parsed);
-            } else *flag->text = value;
-        }
-        return true;
-    }
-private:
-    bool fail(const std::string &text) { failure = text; std::fputs((text + "\n" + usage).c_str(), stderr); return false; }
-};
 
 bool workspace_frontend(ws::control::Call &request) {
     const std::string &command = request.argv.front();
@@ -310,23 +252,34 @@ bool workspace_frontend(ws::control::Call &request) {
             return false;
         }
         const std::string op = args[0];
-        std::string project, name, base, label;
-        int pid = static_cast<int>(::getppid());
-        bool as_json = false;
-        ClientFlags flags{folder_usage(op), {{"project", 's', &project, nullptr, nullptr}, {"name", 's', &name, nullptr, nullptr}, {"base", 's', &base, nullptr, nullptr}, {"json", 'b', nullptr, nullptr, &as_json}, {"pid", 'i', nullptr, &pid, nullptr}, {"label", 's', &label, nullptr, nullptr}}};
+        ws::goflag::FlagSet flags("folder " + op, ws::goflag::ErrorHandling::ContinueOnError);
+        flags.String("project", "", "project name (create)");
+        flags.String("name", "", "folder id (create; default: a generated one)");
+        flags.String("base", "", "base commit: a revision of the repository in the current directory (create, rechain)");
+        flags.Bool("json", false, "print one JSON object");
+        flags.Int("pid", static_cast<int>(::getppid()), "holder process (lease, unlease; default: the caller's parent)");
+        flags.String("label", "", "holder label (lease)");
         std::vector<std::string> rest = tail(args);
         std::vector<std::string> positional;
         while (!rest.empty()) {
-            if (!flags.parse(rest)) {
-                report_workspace_error(flags.failure, 2, "folder");
+            if (!flags.Parse(rest)) {
+                const std::string text = flag_failure_output(flags);
+                std::fwrite(text.data(), 1, text.size(), stderr);
+                report_workspace_error(flags.error(), 2, "folder");
                 return false;
             }
-            rest = flags.positional;
+            rest = flags.args();
             if (!rest.empty()) {
                 positional.push_back(rest.front());
                 rest.erase(rest.begin());
             }
         }
+        std::string project = flags.StringValue("project");
+        std::string name = flags.StringValue("name");
+        const std::string base = flags.StringValue("base");
+        const std::string label = flags.StringValue("label");
+        const int64_t pid = flags.Int64Value("pid");
+        const bool as_json = flags.BoolValue("json");
         request.argv = {"folder", "-op", op};
         if (op == "create") {
             if (project.empty() || !positional.empty()) { report_workspace_error("folder create --project P [--name N] [--base REV] [--json]", 2, "folder"); return false; }
@@ -414,13 +367,19 @@ bool workspace_frontend(ws::control::Call &request) {
         if (as_json) request.argv.push_back("-json");
     } else if (command == "up") {
         if (!flag_before(args, "name")) {
-            std::string file = "overlayfs-pipeline.yml";
-            std::string source, dir;
-            ClientFlags flags{up_usage(), {{"f", 's', &file, nullptr, nullptr}, {"source", 's', &source, nullptr, nullptr}, {"dir", 's', &dir, nullptr, nullptr}}};
-            if (!flags.parse(args)) {
-                report_workspace_error(flags.failure, 2, "up");
+            ws::goflag::FlagSet flags("up", ws::goflag::ErrorHandling::ContinueOnError);
+            flags.String("f", "overlayfs-pipeline.yml", "project file");
+            flags.String("source", "", "repository whose HEAD becomes the source of a new project, or fast-forwards an existing one");
+            flags.String("dir", "", "directory for the project file's relative paths (default: the working directory)");
+            if (!flags.Parse(args)) {
+                const std::string text = flag_failure_output(flags);
+                std::fwrite(text.data(), 1, text.size(), stderr);
+                report_workspace_error(flags.error(), 2, "up");
                 return false;
             }
+            const std::string file = flags.StringValue("f");
+            const std::string source = flags.StringValue("source");
+            const std::string dir = flags.StringValue("dir");
             const auto local = [&](const std::string &path) {
                 return !dir.empty() && !path.starts_with('/') ? ws::clean_path(dir + "/" + path) : path;
             };
@@ -462,14 +421,14 @@ bool workspace_frontend(ws::control::Call &request) {
                 request.extra_fds.push_back(modules);
             }
         } else {
-            std::string file, name, bwrap;
-            const std::string usage = "Usage of workspace up:\n"
-                                      "  -bwrap string\n    \tthe bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)\n"
-                                      "  -f string\n    \tthe container file\n"
-                                      "  -name string\n    \tthe container's name\n";
-            ClientFlags flags{usage, {{"f", 's', &file, nullptr, nullptr}, {"name", 's', &name, nullptr, nullptr}, {"bwrap", 's', &bwrap, nullptr, nullptr}}};
-            if (!flags.parse(args)) {
-                report_workspace_error(flags.failure, 2);
+            ws::goflag::FlagSet flags("workspace up", ws::goflag::ErrorHandling::ContinueOnError);
+            flags.String("f", "", "the container file");
+            flags.String("name", "", "the container's name");
+            flags.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)");
+            if (!flags.Parse(args)) {
+                const std::string text = flag_failure_output(flags);
+                std::fwrite(text.data(), 1, text.size(), stderr);
+                report_workspace_error(flags.error(), 2);
                 return false;
             }
             report_workspace_error("workspace up container route is excluded from this control-client slice", 2);
