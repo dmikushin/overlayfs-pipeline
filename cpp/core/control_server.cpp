@@ -60,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <functional>
 #include <algorithm>
 #include <future>
@@ -1624,6 +1625,232 @@ AgentListenResult listen_agent_socket(const FolderRecord &record, const std::str
     return {fd, {}};
 }
 
+constexpr std::string_view kDeliveryKeep = "overlayfs-pipeline: the client's newest delivery\n";
+constexpr std::string_view kDeliveredMarker = "overlayfs-pipeline-delivered";
+constexpr std::string_view kFolderHeadFile = "overlayfs-pipeline-folder-head";
+
+std::string agent_exit_text(int code) {
+    if (code >= 0) {
+        return "exit status " + std::to_string(code);
+    }
+    const char *raw = ::strsignal(-code);
+    std::string name = raw != nullptr ? raw : std::to_string(-code);
+    for (char &c : name) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return "signal: " + name;
+}
+
+void env_put(std::vector<std::string> &env, std::string_view key, std::string_view value) {
+    const std::string prefix = std::string(key) + "=";
+    for (std::string &entry : env) {
+        if (entry.rfind(prefix, 0) == 0) {
+            entry = prefix + std::string(value);
+            return;
+        }
+    }
+    env.push_back(prefix + std::string(value));
+}
+
+// Go's serviceGit: git with GIT_DIR=GITDIR, the folder's alternates, our empty
+// hooks and no lazy fetch. OVERRIDES replace environment entries for the one
+// run that needs different object directories (pack-objects of new objects).
+ws::GitRan service_git_capture(const FolderRecord &folder, const std::string &gitdir,
+                               const std::vector<std::string> &args, const std::string &input,
+                               const std::vector<std::pair<std::string, std::string>> &overrides = {}) {
+    auto env = ws::folder_git_env(gitdir, ws::folder_alternates(folder));
+    env.push_back("GIT_NO_LAZY_FETCH=1");
+    env.push_back("GIT_NO_REPLACE_OBJECTS=1");
+    for (const auto &[key, value] : overrides) {
+        env_put(env, key, value);
+    }
+    return ws::service_git_run(ws::service_git_argv(folder, args), env, input);
+}
+
+std::uint64_t agent_dir_bytes(const std::string &root) {
+    std::uint64_t total = 0;
+    std::set<std::uint64_t> seen;
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) {
+        return 0;
+    }
+    const auto note = [&](const std::string &path) {
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) != 0) {
+            return;
+        }
+        if (!seen.insert(st.st_ino).second) {
+            return;
+        }
+        total += static_cast<std::uint64_t>(st.st_blocks) * 512;
+    };
+    note(root);
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+        note(entry.path().string());
+    }
+    return total;
+}
+
+bool agent_file_exists(const std::string &path) {
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0;
+}
+
+bool agent_read_file(const std::string &path, std::string &out, std::string &error) {
+    auto bytes = ovl::sys::stdfs::read(path);
+    if (!bytes) {
+        error = go_path_error("open", path, bytes.error());
+        return false;
+    }
+    out.assign(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+    return true;
+}
+
+bool agent_write_file(const std::string &path, std::string_view data, mode_t mode, std::string &error) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) {
+        error = go_path_error("open", path, errno);
+        return false;
+    }
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error = go_path_error("write", path, errno);
+            ::close(fd);
+            return false;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    if (::close(fd) != 0) {
+        error = go_path_error("close", path, errno);
+        return false;
+    }
+    return true;
+}
+
+// emptyPackFile (folder_agent.go:1067): whether PATH is a PACK header with
+// zero objects.
+bool empty_pack_file(const std::string &path, bool &empty, std::string &error) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        error = go_path_error("open", path, errno);
+        return false;
+    }
+    unsigned char hdr[12] = {};
+    std::size_t got = 0;
+    while (got < sizeof hdr) {
+        const ssize_t n = ::read(fd, hdr + got, sizeof hdr - got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error = "the pack " + path + " has no header: " + go_path_error("read", path, errno);
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    if (got < sizeof hdr) {
+        error = "the pack " + path + " has no header: " + (got == 0 ? "EOF" : "unexpected EOF");
+        return false;
+    }
+    empty = hdr[0] == 'P' && hdr[1] == 'A' && hdr[2] == 'C' && hdr[3] == 'K' &&
+            hdr[8] == 0 && hdr[9] == 0 && hdr[10] == 0 && hdr[11] == 0;
+    return true;
+}
+
+// shadowMissingObjects (folder_agent.go:1181): the objects IN IDX the shadow
+// repository REPO does not hold, and the index's object count.
+bool shadow_missing_objects(const FolderRecord &folder, const std::string &repo, const std::string &idx,
+                            std::vector<std::string> &missing, std::size_t &total, std::string &error) {
+    std::string index_bytes;
+    if (!agent_read_file(idx, index_bytes, error)) {
+        return false;
+    }
+    ws::GitRan listing = service_git_capture(folder, repo, {"show-index"}, index_bytes);
+    if (listing.code != 0) {
+        error = "git show-index " + idx + ": " + agent_exit_text(listing.code);
+        return false;
+    }
+    std::vector<std::string> oids;
+    std::size_t begin = 0;
+    while (begin <= listing.out.size()) {
+        const std::size_t end = listing.out.find('\n', begin);
+        const std::string_view line =
+            std::string_view(listing.out).substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+        const std::vector<std::string> fields = fields_of_text(line);
+        if (fields.size() >= 2) {
+            oids.push_back(fields[1]);
+        }
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    total = oids.size();
+    if (oids.empty()) {
+        return true;
+    }
+    std::string input;
+    for (const std::string &oid : oids) input += oid + "\n";
+    ws::GitRan checked = service_git_capture(folder, repo, {"cat-file", "--batch-check=%(objectname)"}, input);
+    if (checked.code != 0) {
+        error = "git cat-file --batch-check in " + repo + ": " + agent_exit_text(checked.code) + ": " +
+                trim_space(checked.err);
+        return false;
+    }
+    begin = 0;
+    while (begin <= checked.out.size()) {
+        const std::size_t end = checked.out.find('\n', begin);
+        const std::string_view line =
+            std::string_view(checked.out).substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+        const std::vector<std::string> fields = fields_of_text(line);
+        if (fields.size() == 2 && fields[1] == "missing") {
+            missing.push_back(fields[0]);
+        }
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    return true;
+}
+
+std::vector<std::string> held_commits_service(const FolderRecord &folder, const std::string &gitdir,
+                                              const std::vector<std::string> &oids) {
+    if (oids.empty()) {
+        return {};
+    }
+    std::string input;
+    for (const std::string &oid : oids) input += oid + "\n";
+    ws::GitRan ran = service_git_capture(folder, gitdir, {"cat-file", "--batch-check=%(objectname) %(objecttype)"}, input);
+    if (ran.code != 0) {
+        return {};
+    }
+    std::vector<std::string> held;
+    std::size_t begin = 0;
+    while (begin <= ran.out.size()) {
+        const std::size_t end = ran.out.find('\n', begin);
+        const std::string_view line =
+            std::string_view(ran.out).substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+        const std::vector<std::string> fields = fields_of_text(line);
+        if (fields.size() == 2 && fields[1] == "commit" && agent_oid(fields[0])) {
+            held.push_back(fields[0]);
+        }
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    return held;
+}
+
+std::string agent_io_text(const IoError &error) {
+    return error.text.empty() ? error.to_string() : error.text;
+}
+
 /// The daemon's folder agent channels (folder_agent.go): a listener per git
 /// folder in <state>/folders/<id>.json, accepting the folder owner's requests
 /// and forwarding them through the request supervisor.
@@ -1910,8 +2137,386 @@ private:
         }
     }
 
-    bool translate(const std::string &id, const FolderRecord &folder, const Request &request, int client_pack_fd,
-                   std::vector<std::string> &translated, std::string &error) {
+    bool sweep_dead_request_views(const FolderRecord &folder, std::string &error) {
+        const std::string view = ws::git_view_path(folder);
+        if (view.empty()) {
+            return true;
+        }
+        const std::string dir = std::filesystem::path(view).parent_path().string();
+        const std::string prefix = folder.id + ".request-";
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec)) {
+            return true;
+        }
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) {
+                error = ec.message();
+                return false;
+            }
+            const std::string name = entry.path().filename().string();
+            if (!name.starts_with(prefix) || !name.ends_with(".git")) {
+                continue;
+            }
+            const std::string rest = name.substr(prefix.size());
+            const std::size_t dash = rest.find('-');
+            const std::string pid_text = rest.substr(0, dash);
+            int pid = 0;
+            const auto parsed = std::from_chars(pid_text.data(), pid_text.data() + pid_text.size(), pid);
+            const bool live = parsed.ec == std::errc{} && parsed.ptr == pid_text.data() + pid_text.size() &&
+                              pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
+            if (live) {
+                continue;
+            }
+            std::error_code remove_ec;
+            std::filesystem::remove_all(entry.path(), remove_ec);
+            if (remove_ec) {
+                error = remove_ec.message();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool agent_request_known(const FolderRecord &folder, const std::string &request) {
+        const std::string path = join_path(folder_state_dir(layout_), folder.id + ".requests");
+        auto bytes = ovl::sys::stdfs::read(path);
+        if (!bytes) {
+            return false;
+        }
+        const std::string data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        std::size_t begin = 0;
+        while (begin <= data.size()) {
+            const std::size_t end = data.find('\n', begin);
+            if (data.substr(begin, end == std::string::npos ? std::string::npos : end - begin) == request) {
+                return true;
+            }
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+        return false;
+    }
+
+    // sweepDeliveryLeftovers (folder_agent.go:1246), under the objects lock
+    // deliverClientPack holds.
+    bool sweep_delivery_leftovers(const std::string &repo, std::string &error) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(repo, ec)) {
+            for (const auto &entry : std::filesystem::directory_iterator(repo, ec)) {
+                if (entry.path().filename().string().starts_with("incoming-")) {
+                    std::error_code remove_ec;
+                    std::filesystem::remove_all(entry.path(), remove_ec);
+                    if (remove_ec) {
+                        error = remove_ec.message();
+                        return false;
+                    }
+                }
+            }
+        }
+        const std::string pack = join_path(join_path(repo, "objects"), "pack");
+        if (std::filesystem::is_directory(pack, ec)) {
+            for (const auto &entry : std::filesystem::directory_iterator(pack, ec)) {
+                const std::string name = entry.path().filename().string();
+                if (!name.starts_with("pack-") || !name.ends_with(".keep")) {
+                    continue;
+                }
+                const std::string base = entry.path().string().substr(0, entry.path().string().size() - 5);
+                std::string body;
+                std::string read_error;
+                if (agent_file_exists(base + ".idx") || !agent_read_file(entry.path().string(), body, read_error) ||
+                    body != kDeliveryKeep) {
+                    continue;
+                }
+                for (const char *ext : {".pack", ".rev", ".keep"}) {
+                    if (::unlink((base + ext).c_str()) != 0 && errno != ENOENT) {
+                        error = go_path_error("remove", base + ext, errno);
+                        return false;
+                    }
+                }
+            }
+        }
+        const std::string objects = join_path(repo, "objects");
+        if (std::filesystem::is_directory(objects, ec)) {
+            for (const auto &sub : std::filesystem::directory_iterator(objects, ec)) {
+                if (!sub.is_directory(ec)) {
+                    continue;
+                }
+                for (const auto &entry : std::filesystem::directory_iterator(sub.path(), ec)) {
+                    const std::string name = entry.path().filename().string();
+                    if (!name.starts_with('.') || !ws::atomic_temp_name(name)) {
+                        continue;
+                    }
+                    if (::unlink(entry.path().c_str()) != 0 && errno != ENOENT) {
+                        error = go_path_error("remove", entry.path().string(), errno);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    bool deliver_client_pack(const FolderRecord &folder, const std::string &view, const std::string &request,
+                             int pack_fd, const std::vector<std::string> &tips, std::string &error) {
+        const std::string repo = ws::shadow_repo(folder);
+        if (auto ensured = ws::ensure_shadow_repo(folder); !ensured) {
+            error = agent_io_text(ensured.error());
+            return false;
+        }
+        auto lock = ws::lock_objects(repo);
+        if (!lock) {
+            error = agent_io_text(lock.error());
+            return false;
+        }
+        if (!sweep_delivery_leftovers(repo, error)) {
+            return false;
+        }
+        if (::lseek(pack_fd, 0, SEEK_SET) < 0 && errno != ESPIPE) {
+            error = go_path_error("seek", "client-fd-3", errno);
+            return false;
+        }
+        const std::uint64_t limit = static_cast<std::uint64_t>(std::max<int64_t>(folder.max_upper_bytes, 1));
+        const std::uint64_t held = agent_dir_bytes(repo);
+        const std::string tmp_obj = join_path(repo, "incoming-" + request);
+        struct Cleanup {
+            std::string path;
+            ~Cleanup() {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        } cleanup{tmp_obj};
+        const std::string pack_dir = join_path(tmp_obj, "pack");
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(pack_dir, ec);
+            if (ec) {
+                error = "mkdir " + pack_dir + ": " + ec.message();
+                return false;
+            }
+            ::chmod(tmp_obj.c_str(), 0700);
+            ::chmod(pack_dir.c_str(), 0700);
+        }
+        const std::string tmp = join_path(pack_dir, "incoming.pack");
+        const std::string tmp_base = tmp.substr(0, tmp.size() - 5);
+        const int file = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (file < 0) {
+            error = go_path_error("open", tmp, errno);
+            return false;
+        }
+        const std::uint64_t want = limit == UINT64_MAX ? limit : limit + 1;
+        std::uint64_t received = 0;
+        std::string receive_error;
+        char buf[65536];
+        while (received < want) {
+            const std::size_t ask = static_cast<std::size_t>(std::min<std::uint64_t>(sizeof buf, want - received));
+            const ssize_t got = ::read(pack_fd, buf, ask);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                receive_error = go_path_error("read", "client-fd-3", errno);
+                break;
+            }
+            if (got == 0) break;
+            std::size_t off = 0;
+            while (off < static_cast<std::size_t>(got)) {
+                const ssize_t wrote = ::write(file, buf + off, static_cast<std::size_t>(got) - off);
+                if (wrote < 0) {
+                    if (errno == EINTR) continue;
+                    receive_error = go_path_error("write", tmp, errno);
+                    break;
+                }
+                off += static_cast<std::size_t>(wrote);
+            }
+            if (!receive_error.empty()) break;
+            received += static_cast<std::uint64_t>(got);
+        }
+        if (::close(file) != 0 && receive_error.empty()) {
+            receive_error = go_path_error("close", tmp, errno);
+        }
+        if (!receive_error.empty()) {
+            error = "receive the pack into " + tmp + ": " + receive_error;
+            return false;
+        }
+        const auto refuse = [&](std::uint64_t added, bool whole) {
+            const std::string got = whole
+                                        ? std::to_string(added) + " bytes the shadow does not have yet (of a " +
+                                              std::to_string(received) + "-byte pack)"
+                                        : "a pack of more than " + std::to_string(received - 1) +
+                                              " bytes, larger than the whole cap (the rest was not read)";
+            error = "refused by the shadow repository's cap: " + repo + " holds " + std::to_string(held) +
+                    " bytes, this delivery brings " + got + ", the cap is " + std::to_string(limit) +
+                    " bytes (the folder's max_upper_bytes); nothing of it was kept";
+            daemon_record(Level::Warn, "agent channel: delivered pack refused by the shadow repository's cap",
+                          {Attr::str("folder", folder.id), Attr::str("request", request),
+                           Attr::integer("owner_uid", folder.owner_uid), Attr::str("repo", repo),
+                           Attr::uinteger("held_bytes", held), Attr::uinteger("new_bytes", added),
+                           Attr::integer("received_bytes", static_cast<int64_t>(received)),
+                           Attr::boolean("whole", whole), Attr::uinteger("cap", limit)});
+            return false;
+        };
+        if (received > limit) {
+            return refuse(received, false);
+        }
+        bool empty = false;
+        if (!empty_pack_file(tmp, empty, error)) {
+            return false;
+        }
+        std::uint64_t added = 0;
+        if (!empty) {
+            ws::GitRan indexed = service_git_capture(folder, view,
+                                                     {"index-pack", "--strict", "-o", tmp_base + ".idx", tmp}, "");
+            if (indexed.code != 0) {
+                error = "git index-pack --strict: " + agent_exit_text(indexed.code) + ": " + trim_space(indexed.err);
+                return false;
+            }
+            const std::vector<std::string> fields = fields_of_text(indexed.out);
+            if (fields.empty() || !agent_oid(fields.back())) {
+                error = "git index-pack --strict printed no pack name: " + go_quote(indexed.out);
+                return false;
+            }
+            std::vector<std::string> fresh;
+            std::size_t total = 0;
+            if (!shadow_missing_objects(folder, repo, tmp_base + ".idx", fresh, total, error)) {
+                return false;
+            }
+            if (!fresh.empty()) {
+                std::string name = fields.back();
+                std::string src = tmp_base;
+                added = agent_dir_bytes(pack_dir);
+                if (fresh.size() < total) {
+                    if (::rename(tmp.c_str(), join_path(pack_dir, "pack-in.pack").c_str()) != 0) {
+                        error = "rename " + tmp + " " + join_path(pack_dir, "pack-in.pack") + ": " + go_errno_text(errno);
+                        return false;
+                    }
+                    for (const char *ext : {".idx", ".rev"}) {
+                        if (agent_file_exists(tmp_base + ext)) {
+                            const std::string to = join_path(pack_dir, "pack-in" + std::string(ext));
+                            if (::rename((tmp_base + ext).c_str(), to.c_str()) != 0) {
+                                error = "rename " + tmp_base + ext + " " + to + ": " + go_errno_text(errno);
+                                return false;
+                            }
+                        }
+                    }
+                    const std::string out = join_path(tmp_obj, "out");
+                    std::error_code ec;
+                    std::filesystem::create_directories(out, ec);
+                    ::chmod(out.c_str(), 0700);
+                    if (ec) {
+                        error = "mkdir " + out + ": " + ec.message();
+                        return false;
+                    }
+                    std::string input;
+                    for (const std::string &oid : fresh) input += oid + "\n";
+                    ws::GitRan packed = service_git_capture(
+                        folder, repo, {"pack-objects", "-q", join_path(out, "pack")}, input,
+                        {{"GIT_OBJECT_DIRECTORY", tmp_obj}, {"GIT_ALTERNATE_OBJECT_DIRECTORIES", ""}});
+                    if (packed.code != 0) {
+                        error = "git pack-objects of " + std::to_string(fresh.size()) + " new objects: " +
+                                agent_exit_text(packed.code) + ": " + trim_space(packed.err);
+                        return false;
+                    }
+                    name = trim_space(packed.out);
+                    if (!agent_oid(name)) {
+                        error = "git pack-objects printed no pack name: " + go_quote(packed.out);
+                        return false;
+                    }
+                    added = agent_dir_bytes(out);
+                    src = join_path(out, "pack-" + name);
+                }
+                if (held + added > limit) {
+                    return refuse(added, true);
+                }
+                const std::string dst = join_path(join_path(repo, "objects"), "pack");
+                {
+                    std::error_code ec;
+                    std::filesystem::create_directories(dst, ec);
+                    ::chmod(dst.c_str(), 0700);
+                    if (ec) {
+                        error = "mkdir " + dst + ": " + ec.message();
+                        return false;
+                    }
+                }
+                const std::string base = join_path(dst, "pack-" + name);
+                if (!agent_file_exists(base + ".idx")) {
+                    if (!agent_write_file(base + ".keep", kDeliveryKeep, 0600, error)) {
+                        return false;
+                    }
+                    for (const char *ext : {".pack", ".rev", ".idx"}) {
+                        if (agent_file_exists(src + ext)) {
+                            if (::rename((src + ext).c_str(), (base + ext).c_str()) != 0) {
+                                error = "rename " + src + ext + " " + base + ext + ": " + go_errno_text(errno);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            const ws::sysx::Realtime now = ws::sysx::realtime_clock();
+            if (!agent_write_file(join_path(repo, kDeliveredMarker),
+                                  ws::rfc3339_nano(now.sec, now.nsec) + "\n", 0600, error)) {
+                return false;
+            }
+        }
+        daemon_record(Level::Info, "agent channel: pack delivered",
+                      {Attr::str("folder", folder.id), Attr::str("request", request),
+                       Attr::integer("bytes", static_cast<int64_t>(received)), Attr::uinteger("new_bytes", added),
+                       Attr::boolean("empty", empty), Attr::uinteger("shadow_bytes", agent_dir_bytes(repo)),
+                       Attr::uinteger("cap", limit)});
+        const std::vector<std::string> held2 = held_commits_service(folder, view, tips);
+        if (auto wrote = ws::write_folder_head(folder, held2); !wrote) {
+            error = agent_io_text(wrote.error());
+            return false;
+        }
+        return true;
+    }
+
+    void delivered_to_waiting(const FolderRecord &folder) {
+        if (folder.git && folder.git->waiting_rechain) {
+            const std::string base = folder.git->waiting_rechain->base;
+            std::string self;
+            {
+                char buf[4096];
+                const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
+                if (n > 0) self.assign(buf, static_cast<std::size_t>(n));
+            }
+            if (!self.empty()) {
+                auto spawned = sysx::spawn_piped_session(
+                    self, {"folder", "-config", config_.path, "-op", "rechain", "-id", folder.id, "-base", base}, {},
+                    "", true);
+                std::string out;
+                std::string failed;
+                if (!spawned) {
+                    failed = "fork/exec " + self + ": " + go_errno_text(spawned.error());
+                } else {
+                    spawned->stdin_write.reset();
+                    if (auto bytes = ovl::sys::stdfs::read_to_end(spawned->stdout_read.as_raw_fd()); bytes) {
+                        out.assign(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+                    }
+                    spawned->stdout_read.reset();
+                    spawned->stderr_read.reset();
+                    int status = 0;
+                    while (::waitpid(static_cast<pid_t>(spawned->pid), &status, 0) < 0 && errno == EINTR) {
+                    }
+                    failed = wait_status(status) == 0 ? std::string() : agent_exit_text(wait_status(status));
+                }
+                if (!failed.empty()) {
+                    const std::string trimmed = trim_space(out);
+                    const std::string clipped =
+                        trimmed.size() > 2000 ? trimmed.substr(trimmed.size() - 2000) : trimmed;
+                    daemon_record(Level::Warn,
+                                  "folder: the deferred rechain failed inside the request; it stays deferred",
+                                  {Attr::str("folder", folder.id), Attr::str("base", base),
+                                   Attr::str("error", failed), Attr::str("output", clipped)});
+                } else {
+                    daemon_record(Level::Info, "folder: the deferred rechain was performed inside the request",
+                                  {Attr::str("folder", folder.id), Attr::str("base", base)});
+                }
+            }
+        }
+        // Go's kickFolderPass for a waiting shadow has no C++ folder pass yet.
+    }
+
+    bool translate(const std::string &id, const FolderRecord &folder, const std::string &request_id,
+                   const Request &request, int client_pack_fd, std::vector<std::string> &translated,
+                   bool &delivery_only, std::string &error) {
         const auto refuse = [&](const std::string &why) {
             error = agent_refusal_text(id, why);
             return false;
@@ -1974,7 +2579,80 @@ private:
             }
             return refuse(op + " is not ported to the C++ daemon yet");
         }
-        return refuse(op + " is not ported to the C++ daemon yet");
+        // Pack-bearing requests (explain, sync): a git view of the folder's
+        // repository of its own (service-owned, outside every sandbox), the
+        // client's pack imported into the shadow repository, then the request.
+        std::string ignored;
+        if (!sweep_dead_request_views(folder, ignored)) {
+            return refuse(op + ": sweep the git views of killed requests: " + ignored);
+        }
+        const std::string view_root = std::filesystem::path(ws::git_view_path(folder)).parent_path().string();
+        const std::string view = join_path(
+            view_root, folder.id + ".request-" + std::to_string(sysx::get_pid()) + "-" + new_request_id() + ".git");
+        struct ViewCleanup {
+            std::string path;
+            ~ViewCleanup() {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        } view_cleanup{view};
+        if (auto built = ws::build_folder_git_view_at(folder, view); !built) {
+            return refuse(op + ": build the request's git view: " + agent_io_text(built.error()));
+        }
+        if (client_pack_fd < 0) {
+            return refuse(op + ": no pack on descriptor 3 (`agent " + op + "` makes it inside the sandbox)");
+        }
+        std::string pack_error;
+        if (!deliver_client_pack(folder, view, request_id, client_pack_fd, request.tips, pack_error)) {
+            return refuse(op + ": the client's pack: " + pack_error);
+        }
+        delivered_to_waiting(folder);
+        const auto in_repo = [&](const std::string &oid) {
+            if (!agent_oid(oid)) {
+                return refuse(op + ": " + go_quote(clip_client(oid)) + " is not a full commit id");
+            }
+            ws::GitRan check = service_git_capture(folder, view, {"cat-file", "-e", oid + "^{commit}"}, "");
+            if (check.code != 0) {
+                return refuse(op + ": commit " + oid + " is not in this folder's repository");
+            }
+            return true;
+        };
+        if (op == "sync") {
+            if (!args.empty()) {
+                return refuse("sync takes no arguments");
+            }
+            delivery_only = true;
+            translated.clear();
+            return true;
+        }
+        if (op == "explain") {
+            if (args.size() != 1) {
+                return refuse("explain takes one key");
+            }
+            const std::string &key = args[0];
+            const bool is_request_id = [&] {
+                if (key.size() != 12) return false;
+                for (const char c : key) {
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+                }
+                return true;
+            }();
+            if (agent_oid(key)) {
+                if (!in_repo(key)) {
+                    return false;
+                }
+            } else if (is_request_id) {
+                if (!agent_request_known(folder, key)) {
+                    return refuse("explain: request " + key + " did not come through this folder's channel");
+                }
+            } else {
+                return refuse("explain: a commit of this folder's repository or a request of this channel, not " +
+                              go_quote(clip_client(key)));
+            }
+            translated = {"explain", key};
+            return true;
+        }
+        return refuse(go_quote(op) + " is not allowed");
     }
 
     bool record_request(const std::string &id, const std::string &request, std::string &error) {
@@ -2177,11 +2855,26 @@ private:
         }
         const int client_pack = want_files == 4 ? files[3] : -1;
         std::vector<std::string> translated;
+        bool delivery_only = false;
         std::string translate_error;
-        if (!translate(id, *folder, req, client_pack, translated, translate_error)) {
+        if (!translate(id, *folder, request_id, req, client_pack, translated, delivery_only, translate_error)) {
             close_fds(files);
             reply(Reply{kExitUsage, translate_error, {}, {}});
             return;
+        }
+        if (delivery_only) {
+            log.info("agent request forwarded",
+                     {Attr::argv("argv", req.argv), Attr::json("forwarded", "null"),
+                      Attr::boolean("pack", client_pack >= 0)});
+            close_fds(files);
+            reply(Reply{0, {}, {}, {}});
+            return;
+        }
+        if (client_pack >= 0) {
+            if (files.size() > 3) {
+                ::close(files[3]);
+                files.resize(3);
+            }
         }
         if (const std::string why = check_request(translated, static_cast<int>(files.size()) - 3); !why.empty()) {
             close_fds(files);

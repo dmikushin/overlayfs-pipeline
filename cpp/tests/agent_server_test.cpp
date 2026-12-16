@@ -367,18 +367,69 @@ std::string mask_plain_field(std::string text, std::string_view prefix, std::str
     return text;
 }
 
+std::string mask_pid_numbers(std::string text) {
+    static const std::string needle = "pid ";
+    for (std::size_t at = 0; (at = text.find(needle, at)) != std::string::npos;) {
+        const std::size_t begin = at + needle.size();
+        std::size_t end = begin;
+        while (end < text.size() && text[end] >= '0' && text[end] <= '9') ++end;
+        if (end > begin) {
+            text.replace(begin, end - begin, "<pid>");
+            at = begin + 5;
+        } else {
+            at = begin;
+        }
+    }
+    return text;
+}
+
+std::string mask_timestamps(std::string text) {
+    const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (i + 19 <= text.size() && is_digit(text[i]) && is_digit(text[i + 1]) && is_digit(text[i + 2]) &&
+            is_digit(text[i + 3]) && text[i + 4] == '-' && is_digit(text[i + 5]) && is_digit(text[i + 6]) &&
+            text[i + 7] == '-' && is_digit(text[i + 8]) && is_digit(text[i + 9]) && text[i + 10] == 'T' &&
+            is_digit(text[i + 11]) && is_digit(text[i + 12]) && text[i + 13] == ':' && is_digit(text[i + 14]) &&
+            is_digit(text[i + 15]) && text[i + 16] == ':' && is_digit(text[i + 17]) && is_digit(text[i + 18])) {
+            std::size_t end = i + 19;
+            if (end < text.size() && text[end] == '.') {
+                std::size_t frac = end + 1;
+                while (frac < text.size() && is_digit(text[frac])) ++frac;
+                if (frac > end + 1) end = frac;
+            }
+            if (end < text.size() && text[end] == 'Z') {
+                ++end;
+            } else if (end + 6 <= text.size() && (text[end] == '+' || text[end] == '-') &&
+                       is_digit(text[end + 1]) && is_digit(text[end + 2]) && text[end + 3] == ':' &&
+                       is_digit(text[end + 4]) && is_digit(text[end + 5])) {
+                end += 6;
+            }
+            out += "<time>";
+            i = end;
+            continue;
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
 std::string normalize_output(std::string text, const std::string &root) {
     text = replace_all(std::move(text), root, "<root>");
     text = mask_daemon_pid(std::move(text));
     text = mask_plain_field(std::move(text), "time=", "<time>");
     text = mask_plain_field(std::move(text), "pid=", "<pid>");
+    text = mask_pid_numbers(std::move(text));
+    text = mask_timestamps(std::move(text));
     return mask_request_ids(std::move(text));
 }
 
 std::string normalize_audit_for(std::string text, const std::string &root) {
     text = replace_all(std::move(text), root, "<root>");
     text = mask_daemon_pid(std::move(text));
-    return normalize_audit(text);
+    return mask_request_ids(normalize_audit(text));
 }
 
 struct RunResult {
@@ -412,7 +463,8 @@ std::size_t file_size_of(const std::string &path) {
     return ::stat(path.c_str(), &st) == 0 ? static_cast<std::size_t>(st.st_size) : 0;
 }
 
-void write_record(const std::string &root, const std::string &id, int64_t owner_uid, bool with_trash) {
+void write_record(const std::string &root, const std::string &id, int64_t owner_uid, bool with_trash,
+                  int64_t max_upper_bytes = 4096) {
     const std::string parent = root + "/folders/" + id;
     make_dir(parent);
     const std::string store = root + "/store/" + id;
@@ -454,7 +506,7 @@ void write_record(const std::string &root, const std::string &id, int64_t owner_
         {"parent", Value::string(parent)},
         {"path_in_container", Value::string("/work/" + id)},
         {"store", Value::string(store)},
-        {"max_upper_bytes", Value::integer(4096)},
+        {"max_upper_bytes", Value::integer(max_upper_bytes)},
         {"trash_max_bytes", Value::integer(1024)},
         {"created", Value::string("2026-12-16T00:00:00Z")},
         {"pending", Value::object({{"op", Value::string("prepare")}})},
@@ -463,7 +515,71 @@ void write_record(const std::string &root, const std::string &id, int64_t owner_
     write_file(root + "/state/folders/" + id + ".json", record.dump() + "\n");
 }
 
-bool prepare_side(const std::string &root, const std::string &workspaced, const std::string &scripts) {
+std::string git_trim(std::string text) {
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ' || text.back() == '\t')) {
+        text.pop_back();
+    }
+    std::size_t begin = 0;
+    while (begin < text.size() && (text[begin] == '\n' || text[begin] == '\r' || text[begin] == ' ' || text[begin] == '\t')) {
+        ++begin;
+    }
+    return text.substr(begin);
+}
+
+bool run_git_fixture(const std::vector<std::string> &args, const std::string &cwd, const std::string &stdin_path,
+                     const std::string &log_path, std::string &out) {
+    const char *path = std::getenv("PATH");
+    const char *home = std::getenv("HOME");
+    std::vector<std::string> env = {
+        std::string("PATH=") + (path != nullptr ? path : "/usr/bin:/bin"),
+        std::string("HOME=") + (home != nullptr ? home : ""),
+        "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@b", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@b",
+        "GIT_AUTHOR_DATE=1700000000 +0000", "GIT_COMMITTER_DATE=1700000000 +0000"};
+    ::unlink(log_path.c_str());
+    const pid_t pid = run_process(args, env,
+                                  {{0, stdin_path.empty() ? "/dev/null" : stdin_path},
+                                   {STDOUT_FILENO, log_path},
+                                   {STDERR_FILENO, log_path}},
+                                  cwd);
+    if (wait_code(pid, 30000ms) != 0) {
+        ADD_FAILURE() << "git " << args[0] << " failed:\n" << ws::test::read_file(log_path);
+        return false;
+    }
+    out = git_trim(ws::test::read_file(log_path));
+    return true;
+}
+
+std::string make_pack_repo(const std::string &root, const std::string &id) {
+    const std::string repo = root + "/projects/p/folders/" + id + ".git";
+    make_dir(root + "/projects/p");
+    make_dir(root + "/projects/p/folders");
+    make_dir(root + "/projects/p/objects");
+    const std::string log = root + "/git-" + id + ".log";
+    std::string out;
+    if (!run_git_fixture({"/usr/bin/git", "init", "-q", "--bare", repo}, root, "", log, out)) return {};
+    make_dir(repo + "/refs/heads");
+    const std::string seed = root + "/seed-" + id;
+    write_file(seed, "hello\n");
+    std::string blob;
+    if (!run_git_fixture({"/usr/bin/git", "--git-dir", repo, "hash-object", "-w", seed}, root, "", log, blob))
+        return {};
+    const std::string tree_in = root + "/tree-" + id;
+    write_file(tree_in, "100644 blob " + blob + "\tfile.txt\n");
+    std::string tree;
+    if (!run_git_fixture({"/usr/bin/git", "--git-dir", repo, "mktree"}, root, tree_in, log, tree)) return {};
+    std::string commit;
+    if (!run_git_fixture({"/usr/bin/git", "--git-dir", repo, "commit-tree", tree, "-m", "c"}, root, "", log, commit))
+        return {};
+    write_file(repo + "/refs/heads/main", commit + "\n");
+    write_file(repo + "/HEAD", "ref: refs/heads/main\n");
+    const std::string work = root + "/work/" + id;
+    make_dir(work);
+    write_file(work + "/.git", "gitdir: " + repo + "\n");
+    return commit;
+}
+
+std::string prepare_side(const std::string &root, const std::string &workspaced, const std::string &scripts) {
     make_dir(root);
     const std::vector<std::string> init{
         workspaced, "init", "-config", root + "/config.json", "-root", root + "/root", "-socket",
@@ -477,7 +593,7 @@ bool prepare_side(const std::string &root, const std::string &workspaced, const 
     if (wait_code(run_process(init, env, {{STDOUT_FILENO, root + "/init.log"}, {STDERR_FILENO, root + "/init.log"}}),
                   60000ms) != 0) {
         ADD_FAILURE() << "workspaced init:\n" << ws::test::read_file(root + "/init.log");
-        return false;
+        return {};
     }
     make_dir(root + "/state/folders");
     make_dir(root + "/folders");
@@ -486,7 +602,7 @@ bool prepare_side(const std::string &root, const std::string &workspaced, const 
         auto parsed = ws::json::parse(ws::test::read_file(config_path));
         if (!parsed || !parsed->is_object()) {
             ADD_FAILURE() << "config.json does not parse: " << config_path;
-            return false;
+            return {};
         }
         auto fields = parsed->object();
         fields.emplace_back("fuse_overlayfs", Value::string(WS_FUSE_BIN));
@@ -496,7 +612,15 @@ bool prepare_side(const std::string &root, const std::string &workspaced, const 
                "{\"file\":\"version: 1\\nproject: p\\npath: /source/p\\n\",\"epoch\":1,\"down\":false,\"kind\":\"overlay\"}\n");
     write_record(root, "f1", static_cast<int64_t>(::geteuid()), true);
     write_record(root, "foreign", static_cast<int64_t>(::geteuid()) + 1, false);
-    return true;
+    write_record(root, "fpack", static_cast<int64_t>(::geteuid()), false, 64 << 20);
+    write_record(root, "fcap", static_cast<int64_t>(::geteuid()), false, 1);
+    std::string commit = make_pack_repo(root, "fpack");
+    if (commit.empty()) return {};
+    if (make_pack_repo(root, "fcap") != commit) {
+        ADD_FAILURE() << "the fixture repositories' commits differ";
+        return {};
+    }
+    return commit;
 }
 
 struct Daemon {
@@ -594,8 +718,10 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
 
     Daemon go{dir("go"), workspaced, scripts};
     Daemon cpp{dir("cpp"), WS_CONTROL, scripts};
-    ASSERT_TRUE(prepare_side(go.root, workspaced, scripts));
-    ASSERT_TRUE(prepare_side(cpp.root, workspaced, scripts));
+    const std::string go_commit = prepare_side(go.root, workspaced, scripts);
+    ASSERT_FALSE(go_commit.empty());
+    const std::string cpp_commit = prepare_side(cpp.root, workspaced, scripts);
+    ASSERT_EQ(cpp_commit, go_commit);
     struct StopBoth {
         Daemon *go;
         Daemon *cpp;
@@ -634,28 +760,50 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
         const char *folder;
         std::vector<std::string> args;
         int exit_code;
+        std::string cwd;
     };
     const std::vector<Case> cases{
-        {"status", "f1", {"agent", "status"}, 0},
-        {"status-extra", "f1", {"agent", "status", "extra"}, 2},
-        {"status-unknown-op", "f1", {"agent", "frobnicate"}, 2},
-        {"status-foreign-owner", "foreign", {"agent", "status"}, 2},
-        {"ls", "f1", {"agent", "ls"}, 0},
-        {"ls-json", "f1", {"agent", "ls", "-json"}, 0},
-        {"ls-bad-arg", "f1", {"agent", "ls", "extra"}, 2},
-        {"undelete-bad-path", "f1", {"agent", "undelete", "/absolute"}, 2},
-        {"undelete-dotdot", "f1", {"agent", "undelete", "a/../b"}, 2},
-        {"undelete-one", "f1", {"agent", "undelete", "a.txt"}, 0},
-        {"undelete-rest", "f1", {"agent", "undelete"}, 0},
-        {"undelete-missing", "f1", {"agent", "undelete", "missing"}, 0},
+        {"status", "f1", {"agent", "status"}, 0, ""},
+        {"status-extra", "f1", {"agent", "status", "extra"}, 2, ""},
+        {"status-unknown-op", "f1", {"agent", "frobnicate"}, 2, ""},
+        {"status-foreign-owner", "foreign", {"agent", "status"}, 2, ""},
+        {"ls", "f1", {"agent", "ls"}, 0, ""},
+        {"ls-json", "f1", {"agent", "ls", "-json"}, 0, ""},
+        {"ls-bad-arg", "f1", {"agent", "ls", "extra"}, 2, ""},
+        {"undelete-bad-path", "f1", {"agent", "undelete", "/absolute"}, 2, ""},
+        {"undelete-dotdot", "f1", {"agent", "undelete", "a/../b"}, 2, ""},
+        {"undelete-one", "f1", {"agent", "undelete", "a.txt"}, 0, ""},
+        {"undelete-rest", "f1", {"agent", "undelete"}, 0, ""},
+        {"undelete-missing", "f1", {"agent", "undelete", "missing"}, 0, ""},
+        {"fpack-status", "fpack", {"agent", "status"}, 0, ""},
+        {"fpack-sync", "fpack", {"agent", "sync"}, 0, "work/fpack"},
+        {"fpack-sync-again", "fpack", {"agent", "sync"}, 0, "work/fpack"},
+        {"fpack-explain-request", "fpack", {"agent", "explain", "@FPACK_REQUEST@"}, 0, "work/fpack"},
+        {"fpack-explain-unknown-request", "fpack", {"agent", "explain", "0123456789ab"}, 2, "work/fpack"},
+        {"fcap-sync-cap", "fcap", {"agent", "sync"}, 2, "work/fcap"},
+    };
+    const auto side_args = [](const std::vector<std::string> &args, const std::string &root) {
+        std::vector<std::string> out;
+        for (const std::string &arg : args) {
+            if (arg == "@FPACK_REQUEST@") {
+                const std::string data = ws::test::read_file(root + "/state/folders/fpack.requests");
+                const std::size_t nl = data.find('\n');
+                out.push_back(data.substr(0, nl));
+            } else {
+                out.push_back(arg);
+            }
+        }
+        return out;
     };
     for (const Case &test_case : cases) {
-        const RunResult go_result =
-            run_client(workspace, test_case.args, go.root, scripts, go.agent_sock(test_case.folder), out_dir,
-                       std::string("go-") + test_case.name);
-        const RunResult cpp_result =
-            run_client(workspace, test_case.args, cpp.root, scripts, cpp.agent_sock(test_case.folder), out_dir,
-                       std::string("cpp-") + test_case.name);
+        const std::vector<std::string> go_args = side_args(test_case.args, go.root);
+        const std::vector<std::string> cpp_args = side_args(test_case.args, cpp.root);
+        const std::string go_cwd = test_case.cwd.empty() ? go.root : go.root + "/" + test_case.cwd;
+        const std::string cpp_cwd = test_case.cwd.empty() ? cpp.root : cpp.root + "/" + test_case.cwd;
+        const RunResult go_result = run_client(workspace, go_args, go_cwd, scripts, go.agent_sock(test_case.folder),
+                                               out_dir, std::string("go-") + test_case.name);
+        const RunResult cpp_result = run_client(workspace, cpp_args, cpp_cwd, scripts, cpp.agent_sock(test_case.folder),
+                                                out_dir, std::string("cpp-") + test_case.name);
         EXPECT_EQ(go_result.code, test_case.exit_code) << test_case.name << " Go exit";
         EXPECT_EQ(cpp_result.code, go_result.code) << test_case.name << " exit";
         const std::string go_out = normalize_output(go_result.out, go.root);
@@ -665,10 +813,23 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
         const std::string cpp_err = normalize_output(cpp_result.err, cpp.root);
         EXPECT_EQ(cpp_err, go_err) << test_case.name << " stderr";
         if (test_case.exit_code == 0) {
-            EXPECT_FALSE(go_out.empty()) << test_case.name << " stdout";
+            if (std::find(test_case.args.begin(), test_case.args.end(), "sync") == test_case.args.end()) {
+                EXPECT_FALSE(go_out.empty()) << test_case.name << " stdout";
+            } else {
+                EXPECT_TRUE(go_out.empty()) << test_case.name << " stdout";
+            }
         } else {
             EXPECT_TRUE(go_out.empty()) << test_case.name << " stdout";
         }
+    }
+
+    for (const Daemon *daemon : {&go, &cpp}) {
+        const std::string head = ws::test::read_file(daemon->root +
+                                                     "/projects/p/folders/fpack.git/overlayfs-pipeline-folder-head");
+        EXPECT_EQ(head, go_commit + "\n") << daemon->root << " client head file";
+        const std::string shadow_head =
+            ws::test::read_file(daemon->root + "/projects/p/shadows/fpack.git/overlayfs-pipeline-folder-head");
+        EXPECT_EQ(shadow_head, go_commit + "\n") << daemon->root << " shadow head file";
     }
 
     go.stop();
@@ -680,11 +841,14 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
     const std::vector<std::string> cpp_lines = agent_audit_lines(cpp_audit_tail);
     EXPECT_EQ(cpp_lines, go_lines) << "audit.jsonl";
     std::size_t expected_audit_lines = 0;
-    std::size_t expected_requests = 0;
+    std::size_t expected_requests_f1 = 0;
+    std::size_t expected_requests_fpack = 0;
     for (const Case &test_case : cases) {
+        const bool agent_sync = test_case.args.size() >= 2 && test_case.args[1] == "sync";
         if (test_case.exit_code == 0) {
-            expected_audit_lines += 3;
-            if (std::string(test_case.folder) == "f1") ++expected_requests;
+            expected_audit_lines += agent_sync ? 1 : 3;
+            if (std::string(test_case.folder) == "f1" && !agent_sync) ++expected_requests_f1;
+            if (std::string(test_case.folder) == "fpack" && !agent_sync) ++expected_requests_fpack;
         } else {
             expected_audit_lines += 1;
         }
@@ -696,11 +860,18 @@ TEST(AgentServer, GoAndCppStatusOverAgentChannel) {
     EXPECT_EQ(cpp_argv_tail, go_argv_tail) << "audit-argv.jsonl";
     EXPECT_FALSE(go_argv_tail.empty());
 
-    const std::string go_requests = normalize_output(ws::test::read_file(go.root + "/state/folders/f1.requests"), go.root);
-    const std::string cpp_requests = normalize_output(ws::test::read_file(cpp.root + "/state/folders/f1.requests"), cpp.root);
-    EXPECT_EQ(cpp_requests, go_requests) << "state/folders/f1.requests";
-    EXPECT_EQ(static_cast<std::size_t>(std::count(go_requests.begin(), go_requests.end(), '\n')), expected_requests)
-        << go_requests;
+    const auto check_requests = [&](const char *folder, std::size_t expected) {
+        const std::string go_requests =
+            normalize_output(ws::test::read_file(go.root + "/state/folders/" + folder + ".requests"), go.root);
+        const std::string cpp_requests =
+            normalize_output(ws::test::read_file(cpp.root + "/state/folders/" + folder + ".requests"), cpp.root);
+        EXPECT_EQ(cpp_requests, go_requests) << "state/folders/" << folder << ".requests";
+        EXPECT_EQ(static_cast<std::size_t>(std::count(go_requests.begin(), go_requests.end(), '\n')), expected)
+            << folder << ": " << go_requests;
+    };
+    check_requests("f1", expected_requests_f1);
+    check_requests("fpack", expected_requests_fpack);
+    check_requests("fcap", 0);
 }
 
 } // namespace
