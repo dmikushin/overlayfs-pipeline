@@ -1349,6 +1349,10 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             if (!reason.empty()) {
                 log.warn("client request refused: store lost",
                          {Attr::argv("argv", gate_argv), Attr::str("project", gate_name)});
+                // The client may send its next request as soon as it reads
+                // this reply; free the admission slot before the reply bytes
+                // (reply_admitted's rule).
+                slot.release();
                 reply_refused(kExitTempfail, reason, {});
                 return;
             }
@@ -1387,6 +1391,9 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
                                        " invocation=" + invocation + " pid=" + std::to_string(ws::sysx::get_pid()) +
                                        " exit=" + std::to_string(precheck.exit) + "\n";
             (void)::write(read.fds[2], record.data(), record.size());
+            // The client may send its next request as soon as it reads this
+            // reply; release the admission slot first (reply_admitted's rule).
+            slot.release();
             reply_refused(precheck.exit, precheck.error, {});
             return;
         }
