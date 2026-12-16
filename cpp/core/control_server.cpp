@@ -39,6 +39,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -336,13 +337,24 @@ void write_all(int fd, std::string_view bytes) {
             if (errno == EINTR) {
                 continue;
             }
+            std::fprintf(stderr, "handover-diag write fd=%d n=%zd errno=%d\n", fd, n, errno);
             return;
         }
         if (n == 0) {
+            std::fprintf(stderr, "handover-diag write fd=%d n=0 errno=%d\n", fd, errno);
             return;
         }
         bytes.remove_prefix(static_cast<std::size_t>(n));
     }
+}
+
+void handover_diag_fd(std::string_view reason, int fd) {
+    struct stat st {};
+    const int saved = errno;
+    const int rc = ::fstat(fd, &st);
+    std::fprintf(stderr, "handover-diag pid=%d tid=%ld reason=%.*s fd=%d fstat=%d ino=%llu errno=%d\n",
+                 static_cast<int>(::getpid()), static_cast<long>(::syscall(SYS_gettid)), static_cast<int>(reason.size()),
+                 reason.data(), fd, rc, rc == 0 ? static_cast<unsigned long long>(st.st_ino) : 0ULL, rc == 0 ? saved : errno);
 }
 
 void write_reply(int fd, const Reply &reply, int timeout_seconds) {
@@ -2244,6 +2256,7 @@ int serve(const ServerOptions &options) {
             continue;
         }
         const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        handover_diag_fd("control accept", fd);
         if (fd < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
@@ -2300,6 +2313,7 @@ int serve(const ServerOptions &options) {
                             }
                         }
                     }
+                    handover_diag_fd("control worker close", fd);
                     ::close(fd);
                     in_flight.fetch_sub(1);
                     {
