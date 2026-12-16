@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,19 @@ std::string fold(std::string text) {
     return text;
 }
 
+std::optional<int64_t> self_start_ticks() {
+    std::ifstream stat("/proc/self/stat");
+    std::string text((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
+    const auto close = text.rfind(')');
+    if (close == std::string::npos) return std::nullopt;
+    std::istringstream fields(text.substr(close + 1));
+    std::string field;
+    for (int i = 0; i < 20; ++i) {
+        if (!(fields >> field)) return std::nullopt;
+    }
+    return std::stoll(field);
+}
+
 Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::string> &command) {
     const std::string state = dir("state");
     EXPECT_EQ(::mkdir(state.c_str(), 0700), 0);
@@ -54,6 +68,12 @@ Result folder_refusal(const ws::test::TempDir &dir, const std::vector<std::strin
         record.owner_uid = record.id == "foreign" ? ::geteuid() + 1 : ::geteuid();
         record.owner_gid = ::getegid();
         record.kind = "overlay";
+        if (std::find(command.begin(), command.end(), "release") != command.end() && record.id == "leased") {
+            const auto start = self_start_ticks();
+            if (!start) return {-1, {}, "cannot read test-holder start ticks"};
+            record.lease = ws::FolderLease{::getpid(), *start, static_cast<int64_t>(::geteuid()), "go-holder",
+                                            "2026-12-16T00:19:14Z", 0};
+        }
         const auto saved = ws::save_folder(ws::Layout{dir("root"), state, dir("projects"), dir("control.sock")}, record);
         if (!saved) return {-1, {}, saved.error().text};
     }
@@ -93,6 +113,7 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
         {"create-exists", {"-op", "create", "-project", "p", "-id", "leased"}},
         {"release-missing", {"-op", "release", "-id", "missing"}},
         {"release-wrong-owner", {"-op", "release", "-id", "foreign"}},
+        {"release-live-lease", {"-op", "release", "-id", "leased"}},
         {"recover-empty", {"-op", "recover"}},
         {"recover-peer-refused", {"-op", "recover", "-id", "peer"}},
         {"undelete-missing-id", {"-op", "undelete"}},
@@ -104,11 +125,12 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
     };
     const std::string create_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-create-refusals.golden");
     const std::string release_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-release-refusals.golden");
+    const std::string release_live_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-release-live-refusal.golden");
     const std::string recover_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-recover-refusals.golden");
     const std::string undelete_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-undelete-refusals.golden");
     const std::string rechain_want = ws::test::read_file(std::string(WS_PROTOCOL) + "/folder-rechain-refusals.golden");
     for (const auto &[name, command] : cases) {
-        const std::string &want = name.starts_with("release-") ? release_want : name.starts_with("recover-") ? recover_want : name.starts_with("undelete-") ? undelete_want : name.starts_with("rechain-") ? rechain_want : create_want;
+        const std::string &want = name == "release-live-lease" ? release_live_want : name.starts_with("release-") ? release_want : name.starts_with("recover-") ? recover_want : name.starts_with("undelete-") ? undelete_want : name.starts_with("rechain-") ? rechain_want : create_want;
         ws::test::TempDir dir;
         const Result run = folder_refusal(dir, command);
         const std::string actual = "exit=" + std::to_string(run.code) + "\nstdout=" + std::string(run.out.empty() ? "''" : run.out) +
@@ -127,6 +149,7 @@ TEST(FolderOpsGo, RefusalsMatchRecordedGo) {
                                    name == "create-bad-id" ? "folder id \\\"Bad_Name\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$" :
                                    name == "create-exists" ? "folder leased exists" :
                                    name == "release-wrong-owner" ? "folder foreign belongs to uid " + std::to_string(::geteuid() + 1) + ", not to the caller (uid " + std::to_string(::geteuid() + 2) + ")" :
+                                   name == "release-live-lease" ? "folder release leased refused: it is leased by pid " + std::to_string(::getpid()) :
                                    name == "recover-peer-refused" ? "folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick" :
                                    name == "undelete-missing-id" ? "folder -op undelete needs -id" :
                                    name == "undelete-bad-path" ? "folder undelete: path \\\"/absolute\\\" must be relative and must not start with '-'" :

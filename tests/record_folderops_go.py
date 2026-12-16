@@ -48,6 +48,7 @@ def main() -> int:
         "create-exists": ["-op", "create", "-project", "p", "-id", "leased"],
         "release-missing": ["-op", "release", "-id", "missing"],
         "release-wrong-owner": ["-op", "release", "-id", "foreign"],
+        "release-live-lease": ["-op", "release", "-id", "leased"],
         "recover-empty": ["-op", "recover"],
         "recover-peer-refused": ["-op", "recover", "-id", "peer"],
         "undelete-missing-id": ["-op", "undelete"],
