@@ -4177,17 +4177,7 @@ namespace {
 constexpr auto kFolderJobGrace = std::chrono::seconds{3};
 constexpr auto kFolderJobKillWait = std::chrono::seconds{2};
 
-std::vector<std::string> folder_job_fields(const std::string &text) {
-    std::vector<std::string> fields;
-    std::size_t at = 0;
-    while (at < text.size()) {
-        while (at < text.size() && std::isspace(static_cast<unsigned char>(text[at]))) ++at;
-        const std::size_t start = at;
-        while (at < text.size() && !std::isspace(static_cast<unsigned char>(text[at]))) ++at;
-        if (at != start) fields.push_back(text.substr(start, at - start));
-    }
-    return fields;
-}
+std::vector<std::string> strings_fields(const std::string &text);
 
 std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_view id) {
     const pid_t self = ::getpid();
@@ -4198,7 +4188,7 @@ std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_vie
     if (!own.empty() && unit.starts_with(prefix) && unit.ends_with(".service")) {
         std::vector<pid_t> pids;
         if (const auto data = ovl::sys::stdfs::read(own + "/cgroup.procs")) {
-            for (const std::string &word : folder_job_fields(std::string(data->begin(), data->end()))) {
+            for (const std::string &word : strings_fields(std::string(data->begin(), data->end()))) {
                 int pid = 0;
                 const auto [at, error] = std::from_chars(word.data(), word.data() + word.size(), pid);
                 if (error == std::errc{} && at == word.data() + word.size() && pid > 0 && pid != self) {
@@ -4220,7 +4210,7 @@ std::vector<pid_t> folder_job_children(const ControlConfig &cfg, std::string_vie
                 const std::string text(stat->begin(), stat->end());
                 const std::size_t close = text.rfind(')');
                 if (close == std::string::npos) continue;
-                const std::vector<std::string> fields = folder_job_fields(text.substr(close + 1));
+                const std::vector<std::string> fields = strings_fields(text.substr(close + 1));
                 int parent = 0;
                 if (fields.size() >= 2 && fields[0] != "Z") {
                     const auto [parent_at, parent_error] = std::from_chars(fields[1].data(), fields[1].data() + fields[1].size(), parent);
@@ -4312,11 +4302,17 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         write_fd(STDERR_FILENO, cfg.error() + "\n");
         return cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure;
     }
-    if (command == "folder-job") {
-        cancel_folder_job_on_signal(*cfg, id);
-    }
     Layout layout;
     layout.state = cfg->state;
+    std::expected<FolderLock, IoError> held = std::unexpected(IoError(0));
+    if (command == "folder-job") {
+        cancel_folder_job_on_signal(*cfg, id);
+        held = lock_folder_job(layout, id, std::chrono::milliseconds{0});
+        if (!held) {
+            write_fd(STDERR_FILENO, "folder-job: " + held.error().to_string() + "\n");
+            return kExitFailure;
+        }
+    }
     auto record = load_folder(layout, id);
     if (!record) {
         write_fd(STDERR_FILENO, record.error().to_string() + "\n");
@@ -4349,11 +4345,6 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     }
     if (!record->pending) {
         write_fd(STDERR_FILENO, "folder-job: folder " + record->id + " has no pending operation\n");
-        return kExitFailure;
-    }
-    auto held = lock_folder_job(layout, id, std::chrono::milliseconds{0});
-    if (!held) {
-        write_fd(STDERR_FILENO, "folder-job: " + held.error().to_string() + "\n");
         return kExitFailure;
     }
     const std::string &op = record->pending->op;
@@ -4577,7 +4568,7 @@ std::vector<std::string> strings_fields(const std::string &text) {
 
 /// slices.Contains(strings.Fields(TEXT), WANT).
 bool has_fields_word(const std::string &text, std::string_view want) {
-    for (const std::string &word : folder_job_fields(text)) {
+    for (const std::string &word : strings_fields(text)) {
         if (word == want) {
             return true;
         }

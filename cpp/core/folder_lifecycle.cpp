@@ -417,11 +417,6 @@ std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::stri
             EINVAL, "folder " + std::string(id) + ": its record " + path +
                         " predates this release's format (no \"git\" object) and is not migrated; release the folder and create it again"));
     }
-    if (record->kind != "" && record->kind != "git" && record->kind != "overlay") {
-        return std::unexpected(fail(
-            EINVAL, "folder " + std::string(id) + ": its record names kind \"" + record->kind +
-                        "\", and this release knows only \"git\" and \"overlay\""));
-    }
     return record;
 }
 

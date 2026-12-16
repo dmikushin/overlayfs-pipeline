@@ -228,7 +228,7 @@ std::expected<std::string, IoError> readlink_nofollow(const std::string &root, s
     return std::string(buf, static_cast<std::size_t>(n));
 }
 
-std::expected<std::string, IoError> layer_lookup(const std::string &layer, const std::vector<std::string> &parts) {
+[[maybe_unused]] std::expected<std::string, IoError> layer_lookup(const std::string &layer, const std::vector<std::string> &parts) {
     Fd fd(::open(layer.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.fd < 0) {
         if (errno == ENOENT) {
@@ -398,7 +398,7 @@ std::expected<void, IoError> restore_file_nofollow(const std::string &root, std:
         offset += static_cast<std::size_t>(wrote);
     }
     if (::fchmod(file.fd, source.st_mode & 0777) != 0) return std::unexpected(io_errno(errno));
-    const timespec times[] = {source.st_atim, source.st_mtim};
+    const timespec times[] = {source.st_mtim, source.st_mtim};
     if (::futimens(file.fd, times) != 0) return std::unexpected(io_errno(errno));
     if (::fsync(file.fd) != 0) return std::unexpected(io_errno(errno));
     file.reset();
@@ -461,16 +461,24 @@ std::expected<std::vector<TrashEntry>, IoError> trash_entries(const FolderRecord
         auto listed_tree = list_trash_tree(held.fd, "", entry->name, out);
         if (!listed_tree) return std::unexpected(listed_tree.error());
     }
-    const auto stamp_after = [](const std::string &a, const std::string &b) {
+    const auto parse_uint = [](std::string_view text) {
+        uint64_t value = 0;
+        const auto [at, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        return error == std::errc{} && at == text.data() + text.size() ? value : uint64_t{0};
+    };
+    const auto stamp_after = [&](const std::string &a, const std::string &b) {
         const auto dash_a = a.find('-'), dash_b = b.find('-');
-        const uint64_t an = dash_a == std::string::npos ? 0 : std::strtoull(a.c_str(), nullptr, 10);
-        const uint64_t bn = dash_b == std::string::npos ? 0 : std::strtoull(b.c_str(), nullptr, 10);
+        const uint64_t an = parse_uint(dash_a == std::string::npos ? std::string_view(a) : std::string_view(a).substr(0, dash_a));
+        const uint64_t bn = parse_uint(dash_b == std::string::npos ? std::string_view(b) : std::string_view(b).substr(0, dash_b));
         if (an != bn) return an > bn;
-        const uint64_t as = dash_a == std::string::npos ? 0 : std::strtoull(a.c_str() + dash_a + 1, nullptr, 10);
-        const uint64_t bs = dash_b == std::string::npos ? 0 : std::strtoull(b.c_str() + dash_b + 1, nullptr, 10);
+        const uint64_t as = parse_uint(dash_a == std::string::npos ? std::string_view() : std::string_view(a).substr(dash_a + 1));
+        const uint64_t bs = parse_uint(dash_b == std::string::npos ? std::string_view() : std::string_view(b).substr(dash_b + 1));
         return as > bs;
     };
-    std::stable_sort(out.begin(), out.end(), [&](const TrashEntry &a, const TrashEntry &b) { return stamp_after(a.stamp, b.stamp); });
+    std::stable_sort(out.begin(), out.end(), [&](const TrashEntry &a, const TrashEntry &b) {
+        if (a.stamp == b.stamp) return a.path < b.path;
+        return stamp_after(a.stamp, b.stamp);
+    });
     return out;
 }
 
@@ -590,55 +598,26 @@ std::expected<std::string, IoError> lower_shown(const std::string &upper, const 
         return std::unexpected(IoError(EINVAL, "folder path \"" + std::string(rel) + "\": empty"));
     }
     Fd fd(::open(upper.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (fd.fd >= 0) {
-        bool complete = true;
-        for (std::size_t i = 0; i + 1 < parts->size(); ++i) {
-            const std::string &name = (*parts)[i];
-            if (whiteout_at(fd.fd, name)) {
-                return std::string();
-            }
-            struct stat st {};
-            if (fstatat_nofollow(fd.fd, name.c_str(), &st) != 0) {
-                if (errno == ENOENT) {
-                    complete = false;
-                    break;
-                }
-                return std::unexpected(io_errno(errno));
-            }
-            if (is_kind(st, S_IFLNK)) {
-                std::vector<std::string> done(parts->begin(), parts->begin() + static_cast<std::ptrdiff_t>(i) + 1);
-                return std::unexpected(refused(join_root(upper, done), "a symlink"));
-            }
-            if (!is_kind(st, S_IFDIR)) {
-                return std::string();
-            }
-            const int nfd = ::openat(fd.fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (nfd < 0) {
-                std::vector<std::string> done(parts->begin(), parts->begin() + static_cast<std::ptrdiff_t>(i) + 1);
-                return std::unexpected(refuse_at(fd.fd, name, upper, done, errno));
-            }
-            fd = Fd(nfd);
-            if (opaque_fd(fd.fd)) {
-                return std::string();
-            }
+    const std::string parent = parts->size() == 1 ? "." : join_slash(std::vector<std::string>(parts->begin(), parts->end() - 1));
+    const std::string whiteout = parent + "/.wh." + parts->back();
+    for (const std::string &layer : std::vector<std::string>{upper}) {
+        auto entry = lstat_nofollow(layer, rel);
+        if (entry) {
+            return is_whiteout_stat(*entry) ? std::string() : layer;
         }
-        if (complete && whiteout_at(fd.fd, parts->back())) {
-            return std::string();
+        if (entry.error().errno_value != ENOENT) {
+            return std::unexpected(entry.error());
         }
-    } else if (errno != ENOENT) {
-        return std::unexpected(io_errno(errno));
+        auto hidden = lstat_nofollow(layer, whiteout);
+        if (hidden) return std::string();
+        if (hidden.error().errno_value != ENOENT) return std::unexpected(hidden.error());
     }
     for (const std::string &lower : lowers) {
-        auto what = layer_lookup(lower, *parts);
-        if (!what) {
-            return std::unexpected(what.error());
-        }
-        if (*what == "file") {
-            return lower;
-        }
-        if (*what == "hidden" || *what == "stop") {
-            return std::string();
-        }
+        auto entry = lstat_nofollow(lower, rel);
+        if (entry) return is_whiteout_stat(*entry) ? std::string() : lower;
+        if (entry.error().errno_value != ENOENT) continue;
+        auto hidden = lstat_nofollow(lower, whiteout);
+        if (hidden) return std::string();
     }
     return std::string();
 }
