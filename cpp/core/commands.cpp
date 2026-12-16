@@ -4281,26 +4281,29 @@ void cancel_folder_job_on_signal(const ControlConfig &cfg, std::string id) {
 } // namespace
 
 int run_folder_unit(std::string_view command, const std::vector<std::string> &args, std::string_view self_path) {
+    const auto refuse = [](const std::string &message, int code) {
+        write_fd(STDERR_FILENO, slog_text_line(message,
+                                               {{"component", std::string(kProgramName)}, {"exit", std::to_string(code)}}));
+        return code;
+    };
     const RequestFlagSet flags = parse_flags(args, {"config", "id", "git"}, {"git"});
     if (flags.help) {
         write_fd(STDERR_FILENO, "Usage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
-        return 0;
+        return refuse("flag: help requested", kExitUsage);
     }
     if (!flags.error.empty()) {
-        write_fd(STDERR_FILENO, flags.error + "\n");
-        return kExitUsage;
+        write_fd(STDERR_FILENO, flags.error + "\nUsage of " + std::string(command) + ":\n  -config string\n    \tpipeline config file (default $BUILD_SNAPSHOTTER_CONFIG)\n  -git\n    \tfolder-mount: the folder's repository, not its tree\n  -id string\n    \tfolder id\n");
+        return refuse(flags.error, kExitUsage);
     }
     const std::string id = flags.values.count("id") != 0 ? flags.values.at("id") : std::string();
     if (!folder_id_ok(id)) {
-        write_fd(STDERR_FILENO, std::string(command) + ": -id " + control::go_quote(id) + " must match " +
-                                   std::string(kFolderIdPattern) + "\n");
-        return kExitUsage;
+        return refuse(std::string(command) + ": -id " + control::go_quote(id) + " must match " +
+                      std::string(kFolderIdPattern), kExitUsage);
     }
     const std::string config_path = flags.values.count("config") != 0 ? flags.values.at("config") : std::string();
     auto cfg = load_control_config(config_path);
     if (!cfg) {
-        write_fd(STDERR_FILENO, cfg.error() + "\n");
-        return cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure;
+        return refuse(cfg.error(), cfg.error().starts_with("no config:") ? kExitUsage : kExitFailure);
     }
     Layout layout;
     layout.state = cfg->state;
@@ -4315,16 +4318,14 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     }
     auto record = load_folder(layout, id);
     if (!record) {
-        write_fd(STDERR_FILENO, record.error().to_string() + "\n");
-        return record.error().errno_value == ENOENT ? kExitUsage : kExitFailure;
+        return refuse(record.error().to_string(), record.error().errno_value == ENOENT ? kExitUsage : kExitFailure);
     }
     std::string fuse = cfg->fuse_overlayfs;
     if (fuse.empty()) {
         fuse = (std::filesystem::path(self_path).parent_path() / "bin/fuse-overlayfs").string();
         struct stat st {};
         if (::stat(fuse.c_str(), &st) != 0) {
-            write_fd(STDERR_FILENO, "folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat " + fuse + ": " + std::strerror(errno) + "\n");
-            return kExitFailure;
+            return refuse("folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: stat " + fuse + ": " + ws::go_errno_text(errno), kExitFailure);
         }
     }
     if (command == "folder-mount") {
@@ -4383,8 +4384,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return kExitFailure;
     }
     if (!record->pending) {
-        write_fd(STDERR_FILENO, "folder-job: folder " + record->id + " has no pending operation\n");
-        return kExitFailure;
+        return refuse("folder-job: folder " + record->id + " has no pending operation", kExitFailure);
     }
     const std::string &op = record->pending->op;
     const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
@@ -4482,8 +4482,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         }
         return 0;
     }
-    write_fd(STDERR_FILENO, "folder-job: unknown operation " + control::go_quote(op) + "\n");
-    return kExitFailure;
+    return refuse("folder-job: unknown operation " + control::go_quote(op), kExitFailure);
 }
 
 bool domain_command(std::string_view name) {
