@@ -1063,7 +1063,7 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
                     (void)::write(read.fds[2], banner.data(), banner.size());
                 }
                 const std::string record = "time=" + ws::utc_rfc3339(ws::sysx::realtime_clock().sec) +
-                                           " level=ERROR msg=" + ws::control::go_quote(precheck.error) +
+                                           " level=ERROR msg=" + ws::go_quote(precheck.error) +
                                            " component=" + std::string(kProgramName) + " op=up request=" + request_id +
                                            " invocation=" + invocation + " pid=" + std::to_string(ws::sysx::get_pid()) +
                                            " exit=" + std::to_string(precheck.exit) + "\n";

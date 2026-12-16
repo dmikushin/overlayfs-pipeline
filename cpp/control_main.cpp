@@ -9,6 +9,7 @@
 #include "core/build_exec_gate.hpp"
 #include "core/commands.hpp"
 #include "core/control_server.hpp"
+#include "core/fsread.hpp"
 #include "core/identity.hpp"
 #include "core/killpoint.hpp"
 #include "core/mount_worker.hpp"
@@ -180,6 +181,12 @@ int main(int argc, char **argv) {
         }
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
+        }
+        if (mode == "--request") {
+            return ws::commands::request_main(argc, argv);
+        }
+        if (mode == "fs-read") {
+            return ws::fsread::main();
         }
         if (mode == "mount-worker") {
             return ws::mount_worker_main(argc - 2, argv + 2);

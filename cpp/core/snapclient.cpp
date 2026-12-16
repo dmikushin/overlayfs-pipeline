@@ -131,7 +131,7 @@ std::expected<void, std::string> dial_snapshot_plugin(const std::string &socket,
             reply.pop_back();
         }
         return std::unexpected("connect to plugin " + socket + ": snapshot store: readiness reply " +
-                               control::go_quote(reply));
+                               go_quote(reply));
     }
     return {};
 }
