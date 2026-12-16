@@ -157,7 +157,8 @@ int run_mount_worker(const std::string &target, const std::vector<SnapMount> &sn
         if (i != 0) mounts += ',';
         const SnapMount &mount = snapshot[i];
         mounts += "{\"Type\":" + json::Value::string(mount.type).dump() + ",\"Source\":" +
-                  json::Value::string(mount.source).dump() + ",\"Target\":\"\",\"Options\":[";
+                  json::Value::string(mount.source).dump() + ",\"Target\":" +
+                  json::Value::string(mount.target).dump() + ",\"Options\":[";
         for (std::size_t j = 0; j < mount.options.size(); ++j) {
             if (j != 0) mounts += ',';
             mounts += json::Value::string(mount.options[j]).dump();

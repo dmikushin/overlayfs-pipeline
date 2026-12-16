@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "core/journal.hpp"
 #include "core/publication.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
@@ -222,6 +223,33 @@ TEST(Publication, ResolveBuildMatchesGoParentRules) {
     auto missing = ws::resolve_build(store, "next", "absent", 2);
     ASSERT_FALSE(missing);
     EXPECT_EQ(missing.error().text, "inspect parent \"absent\": snapshot: not found");
+}
+
+TEST(Publication, CheckpointReturnsExistingFlatAndRefusesShortSpaceLikeGo) {
+    ws::test::TempDir dir;
+    const ws::Layout layout{dir("root"), dir("state"), dir("projects"), dir("control.sock")};
+    auto opened = ws::SnapshotStore::open_meta(layout.root);
+    ASSERT_TRUE(opened) << opened.error().text;
+    ws::SnapshotStore store = std::move(*opened);
+    ASSERT_TRUE(store.prepare("active-root", ""));
+    ASSERT_TRUE(store.commit("root", "active-root"));
+    ASSERT_TRUE(store.prepare("active-child", "root"));
+    ASSERT_TRUE(store.commit("child", "active-child"));
+
+    const ws::ArchiveAdmissionConfig admission{layout.root, 1, 0};
+    const ws::ArchiveHeadroom no_space{};
+    auto refused = ws::checkpoint_snapshot(layout, store, admission, no_space, dir("view"), "child", kLockWait);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().text,
+              "checkpoint of \"child\" (2 layers, up to 0 bytes) refused: filesystem of " + layout.root +
+                  " has 0 bytes available, need 1");
+    EXPECT_FALSE(store.stat("flat-child"));
+
+    ASSERT_TRUE(store.prepare("active-flat", ""));
+    ASSERT_TRUE(store.commit("flat-child", "active-flat"));
+    auto existing = ws::checkpoint_snapshot(layout, store, admission, no_space, dir("view"), "child", kLockWait);
+    ASSERT_TRUE(existing) << existing.error().text;
+    EXPECT_EQ(*existing, "flat-child");
 }
 
 TEST(Publication, AdmissionMaintenanceRequestMatchesGoTouch) {

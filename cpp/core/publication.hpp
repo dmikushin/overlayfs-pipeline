@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 
+#include "core/archive_admission.hpp"
 #include "core/atomic_write.hpp"
 
 namespace ws {
@@ -53,6 +54,8 @@ std::expected<BuildResolution, IoError> resolve_build(SnapshotStore &store, std:
 /// reached checkpoint_depth. The caller retries resolve_build after this call,
 /// just as runBuild does. Mount execution is host-namespace dependent.
 std::expected<std::string, IoError> checkpoint_snapshot(const Layout &layout, SnapshotStore &store,
+                                                         const ArchiveAdmissionConfig &admission,
+                                                         const ArchiveHeadroom &headroom, std::string_view view,
                                                          std::string_view parent, std::chrono::milliseconds lock_timeout);
 
 /// readHead: the head file's content trimmed, "" when the file is missing. An

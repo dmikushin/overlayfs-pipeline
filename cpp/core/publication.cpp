@@ -17,11 +17,14 @@
 #include <cstdio>
 #include <string>
 
+#include "core/archive_transient.hpp"
+#include "core/control_protocol.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
-#include "core/control_protocol.hpp"
+#include "core/mount_worker.hpp"
 #include "core/path_util.hpp"
 #include "core/project_claim.hpp"
+#include "core/snapshot_chain.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"
@@ -186,6 +189,120 @@ std::expected<BuildResolution, IoError> resolve_build(SnapshotStore &store, std:
         out.compact = true;
     }
     return out;
+}
+
+std::expected<std::vector<SnapMount>, IoError> checkpoint_fork_mounts(std::vector<SnapMount> mounts) {
+    for (SnapMount &mount : mounts) {
+        if (mount.type != "overlay") {
+            continue;
+        }
+        std::vector<std::string> options;
+        bool has_lower = false;
+        for (const std::string &option : mount.options) {
+            if (option.starts_with("lowerdir=") || option.starts_with("upperdir=") || option.starts_with("workdir=")) {
+                options.push_back(option);
+                has_lower = has_lower || option.starts_with("lowerdir=");
+            }
+        }
+        if (!has_lower) {
+            return std::unexpected(IoError{EINVAL, "verification folder: an overlay mount without lowerdir"});
+        }
+        options.push_back("verify_cost");
+        mount.type = "fuse-overlayfs-fork";
+        mount.source = WS_FUSE_BIN;
+        mount.options = std::move(options);
+    }
+    return mounts;
+}
+
+std::string mount_json(const std::vector<SnapMount> &mounts) {
+    std::string out{"["};
+    for (std::size_t i = 0; i < mounts.size(); ++i) {
+        if (i != 0) {
+            out.push_back(',');
+        }
+        out += marshal_mount(mounts[i]);
+    }
+    out.push_back(']');
+    return out;
+}
+
+std::expected<std::string, IoError> checkpoint_snapshot(const Layout &layout, SnapshotStore &store,
+                                                         const ArchiveAdmissionConfig &admission,
+                                                         const ArchiveHeadroom &headroom, std::string_view view,
+                                                         std::string_view parent,
+                                                         std::chrono::milliseconds lock_timeout) {
+    const std::string name = "flat-" + std::string(parent);
+    if (auto made = mkdir_all_0700(locks_dir(layout.state)); !made) {
+        return std::unexpected(made.error());
+    }
+    auto checkpoint_lock = lock_verified(join_path(locks_dir(layout.state), name + ".lock"), LockMode::Exclusive,
+                                         lock_timeout, "checkpoint " + name);
+    if (!checkpoint_lock) {
+        return std::unexpected(checkpoint_lock.error());
+    }
+    auto transient = ArchiveTransient::create(layout, store, "ckpt", lock_timeout);
+    if (!transient) {
+        return std::unexpected(transient.error());
+    }
+    auto maint = lock_maintenance_shared(layout, lock_timeout);
+    if (!maint) {
+        return std::unexpected(maint.error());
+    }
+    auto source = snapshot_depth(store, parent);
+    if (!source) {
+        return std::unexpected(source.error());
+    }
+    if (source->depth == 1) {
+        return source->source;
+    }
+    auto need = chain_usage(store, source->source);
+    if (!need) {
+        return std::unexpected(need.error());
+    }
+    if (const std::string shortfall = archive_shortfall(headroom, admission, *need); !shortfall.empty()) {
+        return std::unexpected(IoError{0, "checkpoint of \"" + std::string(parent) + "\" (" +
+                                              std::to_string(source->depth) + " layers, up to " +
+                                              std::to_string(*need) + " bytes) refused: " + shortfall});
+    }
+    auto source_mounts = store.view(transient->id() + "-view", source->source);
+    if (!source_mounts) {
+        return std::unexpected(IoError{source_mounts.error().errno_value, source_mounts.error().text});
+    }
+    transient->track(transient->id() + "-view");
+    auto root_mounts = store.prepare(transient->id() + "-root", "");
+    if (!root_mounts) {
+        return std::unexpected(IoError{root_mounts.error().errno_value, root_mounts.error().text});
+    }
+    transient->track(transient->id() + "-root");
+    maint->reset();
+    auto forked = checkpoint_fork_mounts(std::move(*source_mounts));
+    if (!forked) {
+        return std::unexpected(forked.error());
+    }
+    char executable[4096];
+    const ssize_t executable_len = ::readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+    if (executable_len <= 0 || executable_len >= static_cast<ssize_t>(sizeof(executable) - 1)) {
+        return std::unexpected(IoError{errno, "checkpoint: readlink /proc/self/exe: " + go_errno_text(errno)});
+    }
+    executable[executable_len] = '\0';
+    const int status = run_mount_worker(transient->mountpoint(), *root_mounts,
+                                        {executable, "mount-worker", std::string(view), mount_json(*forked), "null",
+                                         "cp", "-a", "--", std::string(view) + "/.", transient->mountpoint()},
+                                        transient->lease_fd());
+    if (status != 0) {
+        return std::unexpected(IoError{status, "copy merged snapshot: exit status " + std::to_string(status)});
+    }
+    maint = lock_maintenance_shared(layout, lock_timeout);
+    if (!maint) {
+        return std::unexpected(maint.error());
+    }
+    if (auto committed = store.commit(name, transient->id() + "-root"); !committed) {
+        return std::unexpected(IoError{committed.error().errno_value,
+                                       "commit checkpoint \"" + name + "\": " + committed.error().text});
+    }
+    transient->forget(transient->id() + "-root");
+    return name;
 }
 
 std::expected<bool, IoError> count_admission(std::string_view state, int maintenance_every,
