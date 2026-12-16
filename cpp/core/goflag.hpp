@@ -34,8 +34,9 @@ public:
     void Duration(std::string name, int64_t nanoseconds, std::string usage);
     void StringList(std::string name, std::string usage);
 
-    /// Go FlagSet.Parse.  false means ErrHelp or a refusal; error() is empty
-    /// for ErrHelp and args() always contains the unparsed suffix.
+    /// Go FlagSet.Parse.  false means ErrHelp or a refusal; error() is
+    /// "flag: help requested" for ErrHelp and args() always contains the
+    /// unparsed suffix.
     bool Parse(const std::vector<std::string> &argv);
     const std::string &error() const { return error_; }
     bool help() const { return help_; }
