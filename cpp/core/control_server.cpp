@@ -1748,22 +1748,28 @@ int serve(const ServerOptions &options) {
                     recovery->start([] { return false; }, period);
                     space_loop = commands::start_space_loop(*serving_config, cgroups);
                     start_gate.open();
-                    if (auto wrote = atomic_write(options.socket_path + ".pid",
-                                                  std::to_string(sysx::get_pid()) + "\n"); !wrote) {
-                        std::fprintf(stderr, "daemon: pid file not written: a handover cannot find this daemon: path=%s error=%s\n",
-                                     (options.socket_path + ".pid").c_str(), wrote.error().to_string().c_str());
-                    }
-                    const std::string ready_state = "READY=1";
-                    if (auto notified = handover::sd_notify(ready_state); !notified) {
-                        std::fprintf(stderr, "systemd notification failed: state=%s error=%s\n", ready_state.c_str(),
-                                     notified.error().c_str());
-                    }
                     const std::string listening_line = ws::slog_text_line(
                         "daemon listening", {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
                                             {"pid", std::to_string(sysx::get_pid())}, {"control", options.socket_path},
                                             {"socket", serving_config->socket}, {"max_clients", std::to_string(serving_config->max_clients)},
                                             {"pid", std::to_string(sysx::get_pid())}}, "INFO");
                     std::fputs(listening_line.c_str(), stderr);
+                    const std::string pid_path = options.socket_path + ".pid";
+                    if (auto wrote = atomic_write(pid_path, std::to_string(sysx::get_pid()) + "\n"); !wrote) {
+                        const std::string line = ws::slog_text_line(
+                            "daemon: pid file not written: a handover cannot find this daemon",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"path", pid_path}, {"error", wrote.error().to_string()}}, "ERROR");
+                        std::fputs(line.c_str(), stderr);
+                    }
+                    const std::string ready_state = "READY=1";
+                    if (auto notified = handover::sd_notify(ready_state); !notified) {
+                        const std::string line = ws::slog_text_line(
+                            "systemd notification failed",
+                            {{"component", std::string(kProgramName)}, {"op", "daemon"}, {"invocation", daemon_invocation},
+                             {"pid", std::to_string(sysx::get_pid())}, {"state", ready_state}, {"error", notified.error()}}, "WARN");
+                        std::fputs(line.c_str(), stderr);
+                    }
                     if (!options.ready_path.empty()) {
                         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
                         if (ready >= 0) {
