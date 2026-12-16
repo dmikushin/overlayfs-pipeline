@@ -98,17 +98,12 @@ const char *kTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 } // namespace
 
-TEST(FolderRestoreState, TimeIsGoRfc3339NanoJson) {
-    // Go's encoding/json marshals time.Time with RFC3339Nano in the value's
-    // zone: fractional seconds with trailing zeros dropped, Z for a zero
-    // offset. UTC times (the corpus' time.Date(..., time.UTC)) write "Z"; a
-    // live time.Now() in time.Local writes the local offset.
+TEST(FolderRestoreState, TimeIsGoRfc3339) {
     EXPECT_EQ(ws::restore_time_rfc3339(1796724000, 0), "2026-12-08T10:00:00Z");
     EXPECT_EQ(ws::restore_time_rfc3339(0, 0), "1970-01-01T00:00:00Z");
-    EXPECT_EQ(ws::restore_time_rfc3339(1796724000, 123456789), "2026-12-08T10:00:00.123456789Z");
-    EXPECT_EQ(ws::restore_time_rfc3339(1796724000, 123000000), "2026-12-08T10:00:00.123Z");
-    EXPECT_EQ(ws::restore_time_rfc3339(1796724000, 964944010, 3600), "2026-12-08T11:00:00.96494401+01:00");
-    EXPECT_EQ(ws::restore_time_rfc3339(1796724000, 0, 3600), "2026-12-08T11:00:00+01:00");
+    // Measured Go: a time with .123456789 formats without it (RFC3339 has no
+    // fractional element); the zero time writes 0001-01-01T00:00:00Z.
+    EXPECT_EQ(ws::restore_time_rfc3339(1796724000, 123456789), "2026-12-08T10:00:00Z");
     EXPECT_EQ(ws::restore_time_rfc3339(-62135596800, 0), "0001-01-01T00:00:00Z");
     // Go's time.Parse: an offset converts to UTC, a fraction is kept.
     auto plain = ws::parse_restore_time("2026-12-08T10:00:00Z");

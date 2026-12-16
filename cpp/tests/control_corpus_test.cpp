@@ -7,7 +7,6 @@
 #include "core/control_protocol.hpp"
 #include "core/control_server.hpp"
 #include "core/json_go.hpp"
-#include "core/path_util.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
 
@@ -1062,35 +1061,6 @@ TEST(RequestUpDown, OverSizeAndStalledStreamsAreRefusedAsGoRefusesThem) {
                   std::string::npos)
             << got.stderr_text;
     }
-}
-
-TEST(RequestUpDown, StrictMountOwnersMatchesGoRecordedProjectAndCopy) {
-    const std::string expected = ws::test::read_file(std::string(WS_REPO) + "/tests/runtimerec/strict-mount-owners.golden");
-    ASSERT_FALSE(expected.empty());
-    ws::test::TempDir dir;
-    ws::commands::EngineConfig cfg;
-    cfg.root = dir("root");
-    cfg.state = dir("state");
-    cfg.projects = dir("projects");
-    cfg.project_paths = {dir.path()};
-    cfg.request_timeout_seconds = 1;
-    std::string got;
-    for (const std::string &body : {std::string("version: 1\nproject: runtime\n"),
-                                    std::string("version: 2\nproject: runtime\n")}) {
-        int pipefd[2] = {-1, -1};
-        ASSERT_EQ(::pipe2(pipefd, O_CLOEXEC), 0);
-        ASSERT_EQ(::write(pipefd[1], body.data(), body.size()), static_cast<ssize_t>(body.size()));
-        ASSERT_EQ(::close(pipefd[1]), 0);
-        std::vector<int> fds{-1, -1, -1, pipefd[0]};
-        const auto checked = ws::request::precheck_up(cfg, {"up", "-file-fd", "3"}, fds);
-        ASSERT_TRUE(checked.error.empty()) << checked.error;
-        char copied[64]{};
-        ASSERT_EQ(::read(fds[3], copied, sizeof copied), static_cast<ssize_t>(body.size()));
-        ::close(fds[3]);
-        got += "body=" + ws::go_quote(body) + " project=" + ws::go_quote(checked.project) +
-               " copied=" + ws::go_quote(std::string_view(copied, body.size())) + "\n";
-    }
-    EXPECT_EQ(got, expected);
 }
 
 TEST(RequestUpDown, BoundedSpoolUsesGoLimitRefusal) {

@@ -13,7 +13,6 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
-#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -25,11 +24,9 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cctype>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <array>
@@ -45,12 +42,10 @@
 #include <regex>
 #include <set>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/audit.hpp"
-#include "core/cancel_context.hpp"
 #include "core/archive_snapshot.hpp"
 #include "core/archive_transient.hpp"
 #include "core/control_client.hpp"
@@ -4592,13 +4587,7 @@ void command_record(std::string_view level, std::string_view message, const std:
     std::vector<std::pair<std::string, std::string>> fields;
     fields.reserve(attrs.size());
     for (const Attr &attr : attrs) {
-        if (attr.kind == Attr::Kind::Int) {
-            fields.emplace_back(attr.key, std::to_string(attr.i));
-        } else if (attr.kind == Attr::Kind::Time) {
-            fields.emplace_back(attr.key, rfc3339_millis_at(attr.i, attr.nanos, attr.offset));
-        } else {
-            fields.emplace_back(attr.key, attr.text);
-        }
+        fields.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
     }
     log_info(message, fields, level);
 }
@@ -5363,7 +5352,6 @@ EngineConfig engine_config(const ControlConfig &source) {
     cfg.readonly_plugin_timeout_seconds = source.readonly_plugin_timeout_seconds;
     cfg.maintenance_interval_seconds = static_cast<int>(source.maintenance_interval_seconds);
     cfg.sweep_timeout_seconds = static_cast<int>(source.sweep_timeout_seconds);
-    cfg.restore_timeout_seconds = source.restore_timeout_seconds;
     cfg.protect = source.protect;
     cfg.project_paths = source.project_paths;
     cfg.control = source.control;
@@ -5813,189 +5801,40 @@ void check_adoption(const EngineConfig &cfg) {
 
 namespace {
 
-const char *level_name(Level level) {
-    switch (level) {
-    case Level::Debug: return "DEBUG";
-    case Level::Info: return "INFO";
-    case Level::Warn: return "WARN";
-    case Level::Error: return "ERROR";
-    }
-    return "ERROR";
-}
-
-/// Go's daemon logger: stderr TextHandler plus the audit logger, both with the
-/// daemon's identity fields (component, op=daemon, invocation, pid) before the
-/// record's own attributes.
-void daemon_text_line(Level level, std::string_view message,
-                      const std::vector<std::pair<std::string, std::string>> &attrs) {
-    std::vector<std::pair<std::string, std::string>> fields;
-    fields.reserve(attrs.size() + 4);
-    fields.emplace_back("component", std::string(kProgramName));
-    const std::string invocation = daemon_log_invocation();
-    if (!invocation.empty()) {
-        fields.emplace_back("op", "daemon");
-        fields.emplace_back("invocation", invocation);
-        fields.emplace_back("pid", std::to_string(sysx::get_pid()));
-    }
-    fields.insert(fields.end(), attrs.begin(), attrs.end());
-    std::fputs(slog_text_line(message, fields, level_name(level)).c_str(), stderr);
-}
-
-void daemon_record(AuditRecordSink *audit, Level level, std::string_view message,
-                   const std::vector<std::pair<std::string, std::string>> &attrs) {
-    daemon_text_line(level, message, attrs);
-    if (audit != nullptr) {
-        std::vector<Attr> record_attrs;
-        record_attrs.reserve(attrs.size());
-        for (const auto &[key, value] : attrs) {
-            record_attrs.push_back(Attr::str(key, value));
-        }
-        audit->record(level, message, std::move(record_attrs));
-    }
-}
-
-/// The same with typed attributes, so an integer stays a JSON number in the
-/// audit log as Go's slog attributes do.
-void daemon_record_attrs(AuditRecordSink *audit, Level level, std::string_view message,
-                         const std::vector<Attr> &attrs) {
-    std::vector<std::pair<std::string, std::string>> text_values;
-    text_values.reserve(attrs.size());
-    for (const Attr &attr : attrs) {
-        std::string value;
-        if (attr.kind == Attr::Kind::Int || attr.kind == Attr::Kind::Duration) {
-            value = std::to_string(attr.i);
-        } else if (attr.kind == Attr::Kind::Time) {
-            value = rfc3339_millis_at(attr.i, attr.nanos, attr.offset);
-        } else {
-            value = attr.text;
-        }
-        text_values.emplace_back(attr.key, std::move(value));
-    }
-    daemon_text_line(level, message, text_values);
-    if (audit != nullptr) {
-        audit->record(level, message, attrs);
-    }
-}
-
-/// Go's showRuntime through the daemon logger; returns the time the state was
-/// first seen (kept from the previous record when the state is unchanged).
-std::string show_runtime_logged(const Layout &layout, std::string_view name, std::string_view state,
-                                std::string_view detail, AuditRecordSink *audit,
-                                std::optional<std::chrono::system_clock::time_point> at = std::nullopt) {
-    const auto now = at ? *at : std::chrono::system_clock::now();
-    const auto old = read_runtime_state(layout, name);
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-    // Go's showRuntime uses time.Now().UTC().Format(time.RFC3339): UTC, to
-    // the second (storeloss.go:627). restore_time_rfc3339 is the persisted
-    // series' RFC3339Nano-in-zone text and would carry the local offset.
-    std::string since = utc_rfc3339_seconds(ns / 1000000000LL, static_cast<int32_t>(ns % 1000000000LL));
-    if (old && old->state == state && !old->time.empty()) {
-        since = old->time;
-    }
-    if (auto shown = show_runtime(layout, name, state, detail, now, old); !shown) {
-        daemon_record(audit, Level::Error, "runtime state not shown: status and worktree ls read a stale one",
-                      {{"project", std::string(name)},
-                       {"state", std::string(state)},
-                       {"path", runtime_state_path(layout, name)},
-                       {"error", shown.error().to_string()}});
-    }
-    return since;
-}
-
-/// Go's restorer.state: persisted series are adopted once per daemon state
-/// directory, then running/backoff decisions survive later maintenance ticks.
-/// cancel/done are Go's context.CancelFunc and done channel of the running
-/// restore (an operator's up takes both).
-struct RestoreRun {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::atomic<bool> cancel{false};
-    bool finished = false;
-};
-
+// Go's restorer.state: persisted series are adopted once per daemon state
+// directory, then running/backoff decisions survive later maintenance ticks.
 struct RestoreSeries {
     RestoreState state;
     bool running = false;
-    std::shared_ptr<RestoreRun> run;
 };
-
 std::mutex restore_series_mutex;
 std::map<std::string, std::map<std::string, RestoreSeries>> restore_series;
 std::set<std::string> restore_series_loaded;
-/// Go's restorer.takenOver, keyed as the series map is (state directory and
-/// project).
-std::set<std::string> restore_taken_over;
-/// Go's restorer.self: the executable a restore is started under.
-std::string restore_self_path;
-std::atomic<bool> restore_daemon_stopping{false};
-std::mutex restore_workers_mutex;
-std::condition_variable restore_workers_cv;
-int restore_workers_active = 0;
 
-std::string restore_key(std::string_view state_dir, std::string_view name) {
-    return std::string(state_dir) + "\n" + std::string(name);
-}
-
-void adopt_restore_series(const Layout &layout, AuditRecordSink *audit) {
+void adopt_restore_series(const Layout &layout) {
     std::lock_guard lock(restore_series_mutex);
     if (!restore_series_loaded.insert(layout.state).second) {
         return;
     }
     for (const auto &[name, state] : load_restores(layout).series) {
-        restore_series[layout.state].emplace(name, RestoreSeries{state, false, nullptr});
-        daemon_record_attrs(audit, Level::Info, "restore state resumed",
-                            {Attr::str("project", name), Attr::integer("attempts", state.attempts),
-                             Attr::str("failed", state.failed),
-                             Attr::time("next", state.next, state.next_nanos, state.next_offset)});
+        restore_series[layout.state].emplace(name, RestoreSeries{state});
+        std::fputs(slog_text("restore state resumed", {{"project", name}, {"attempts", std::to_string(state.attempts)},
+                                                      {"failed", state.failed}, {"next", restore_time_rfc3339(state.next, state.next_nanos)}},
+                             "INFO")
+                       .c_str(),
+                   stderr);
     }
 }
 
-std::string gate_reason_locked(const Layout &layout, std::string_view name) {
-    const auto state_dir = restore_series.find(layout.state);
-    if (state_dir == restore_series.end()) {
-        return "";
-    }
-    const auto series = state_dir->second.find(std::string(name));
-    if (series == state_dir->second.end()) {
-        return "";
-    }
-    const RestoreSeries &s = series->second;
-    // Go's gateReason formats s.since/s.next with .UTC().Format(time.RFC3339):
-    // UTC, to the second. The persisted series carries RFC3339Nano in its
-    // zone (restore_time_rfc3339), which is not this text.
-    if (s.running) {
-        return "project " + std::string(name) + ": restoring since " +
-               utc_rfc3339_seconds(s.state.since, s.state.since_nanos) +
-               " (its runtime was missing; restart policy); retry when it is done";
-    }
-    if (!s.state.failed.empty()) {
-        return "project " + std::string(name) + ": restoring-failed since " +
-               utc_rfc3339_seconds(s.state.since, s.state.since_nanos) + ": " + s.state.failed +
-               "; the daemon retries from " + utc_rfc3339_seconds(s.state.next, s.state.next_nanos) +
-               "; the service recorded it";
-    }
-    return "";
-}
-
-std::string gate_reason(const Layout &layout, std::string_view name) {
-    std::lock_guard lock(restore_series_mutex);
-    return gate_reason_locked(layout, name);
-}
-
-bool restore_busy(const Layout &layout, std::string_view name, int64_t now_sec, int32_t now_nanos) {
+bool restore_busy(const Layout &layout, std::string_view name, int64_t now) {
     std::lock_guard lock(restore_series_mutex);
     const auto state_dir = restore_series.find(layout.state);
     if (state_dir == restore_series.end()) {
         return false;
     }
     const auto series = state_dir->second.find(std::string(name));
-    if (series == state_dir->second.end()) {
-        return false;
-    }
-    const RestoreSeries &s = series->second;
-    const bool before_next =
-        s.state.next > now_sec || (s.state.next == now_sec && s.state.next_nanos > now_nanos);
-    return s.running || (!s.state.failed.empty() && before_next);
+    return series != state_dir->second.end() &&
+           (series->second.running || (!series->second.state.failed.empty() && now < series->second.state.next));
 }
 
 void forget_restore_series(const Layout &layout, std::string_view name) {
@@ -6012,821 +5851,20 @@ void forget_restore_series(const Layout &layout, std::string_view name) {
     }
 }
 
-std::vector<std::string> restore_env() {
-    std::vector<std::string> out;
-    for (char **entry = ::environ; entry != nullptr && *entry != nullptr; ++entry) {
-        out.emplace_back(*entry);
+RestoreState start_restore_series(const Layout &layout, std::string_view name, int64_t now, int32_t now_nanos) {
+    std::lock_guard lock(restore_series_mutex);
+    RestoreSeries &series = restore_series[layout.state][std::string(name)];
+    if (series.state.attempts == 0) {
+        series.state.since = now;
+        series.state.since_nanos = now_nanos;
     }
-    return out;
-}
-
-std::string tail_text(std::string_view text, std::size_t n) {
-    return text.size() > n ? std::string(text.substr(text.size() - n)) : std::string(text);
-}
-
-std::string wait_error_text(int status) {
-    if (WIFEXITED(status)) {
-        return "exit status " + std::to_string(WEXITSTATUS(status));
-    }
-    if (WIFSIGNALED(status)) {
-        std::string name = ::strsignal(WTERMSIG(status));
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return "signal: " + name;
-    }
-    return "exit status " + std::to_string(kExitFailure);
-}
-
-struct SpawnedRestore {
-    pid_t pid = -1;
-    int out_fd = -1;
-    int err_fd = -1;
-    std::string error;
-};
-
-/// exec.Command's fork/exec for the restore's supervisor: stdout and stderr
-/// are pipes, stdin is /dev/null, the child becomes a session leader and gets
-/// SIGKILL when the spawning thread exits (Go's Setsid and Pdeathsig).
-SpawnedRestore spawn_restore_supervisor(const std::vector<std::string> &argv,
-                                        const std::vector<std::string> &env) {
-    SpawnedRestore out;
-    if (argv.empty() || argv[0].empty()) {
-        out.error = "exec: no command";
-        return out;
-    }
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    int status_pipe[2] = {-1, -1};
-    if (::pipe2(out_pipe, O_CLOEXEC) != 0 || ::pipe2(err_pipe, O_CLOEXEC) != 0 ||
-        ::pipe2(status_pipe, O_CLOEXEC) != 0) {
-        const int err = errno;
-        for (int fd : {out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1], status_pipe[0], status_pipe[1]}) {
-            if (fd >= 0) {
-                ::close(fd);
-            }
-        }
-        out.error = "pipe: " + go_errno_text(err);
-        return out;
-    }
-    std::vector<char *> argv_p;
-    argv_p.reserve(argv.size() + 1);
-    for (const std::string &word : argv) {
-        argv_p.push_back(const_cast<char *>(word.data()));
-    }
-    argv_p.push_back(nullptr);
-    std::vector<char *> env_p;
-    env_p.reserve(env.size() + 1);
-    for (const std::string &word : env) {
-        env_p.push_back(const_cast<char *>(word.data()));
-    }
-    env_p.push_back(nullptr);
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        const int err = errno;
-        for (int fd : {out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1], status_pipe[0], status_pipe[1]}) {
-            ::close(fd);
-        }
-        out.error = "fork/exec " + argv[0] + ": " + go_errno_text(err);
-        return out;
-    }
-    if (pid == 0) {
-        const auto report = [&](int err) {
-            const ssize_t written = ::write(status_pipe[1], &err, sizeof err);
-            (void)written;
-            ::_exit(127);
-        };
-        if (::setsid() < 0) {
-            report(errno);
-        }
-        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
-        if (::getppid() == 1) {
-            ::_exit(127);
-        }
-        const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (devnull < 0) {
-            report(errno);
-        }
-        ::dup2(devnull, STDIN_FILENO);
-        ::dup2(out_pipe[1], STDOUT_FILENO);
-        ::dup2(err_pipe[1], STDERR_FILENO);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        ::close(status_pipe[0]);
-        if (devnull > STDERR_FILENO) {
-            ::close(devnull);
-        }
-        ::close_range(3, ~0U, 0);
-        ::execve(argv_p[0], argv_p.data(), env_p.data());
-        report(errno);
-    }
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
-    ::close(status_pipe[1]);
-    int child_errno = 0;
-    ssize_t got = 0;
-    do {
-        got = ::read(status_pipe[0], &child_errno, sizeof child_errno);
-    } while (got < 0 && errno == EINTR);
-    ::close(status_pipe[0]);
-    if (got == static_cast<ssize_t>(sizeof child_errno)) {
-        int status = 0;
-        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-        }
-        ::close(out_pipe[0]);
-        ::close(err_pipe[0]);
-        out.error = "fork/exec " + argv[0] + ": " + go_errno_text(child_errno);
-        return out;
-    }
-    out.pid = pid;
-    out.out_fd = out_pipe[0];
-    out.err_fd = err_pipe[0];
-    return out;
-}
-
-struct RestoreSupervision {
-    bool ok = false;
-    bool busy = false;
-    std::string error;
-};
-
-constexpr std::string_view kRestoreBusyLine = "restore-runtime: the project's up lock is held";
-
-/// Go's superviseRestore: the project's restore (`restore-runtime`) under a
-/// request supervisor, bounded by restore_timeout_seconds and the run's
-/// cancel (an up taking over, the daemon stopping). Returns the restore's own
-/// error as Go's errUpBusy / last line of stdout / generic failure.
-RestoreSupervision supervise_restore(const EngineConfig &cfg, std::string_view name, const RestoreRun &run,
-                                     AuditRecordSink *audit) {
-    RestoreSupervision result;
-    const int64_t timeout_seconds = cfg.restore_timeout_seconds == 0 ? 1800 : cfg.restore_timeout_seconds;
-    const auto cleanup = std::chrono::seconds(cfg.cleanup_timeout_seconds);
-    const auto wait_delay = cleanup + std::chrono::seconds(5);
-    std::vector<std::string> argv = {restore_self_path,
-                                     "request-supervisor",
-                                     std::to_string(cfg.cleanup_timeout_seconds),
-                                     "0",
-                                     restore_self_path,
-                                     "restore-runtime",
-                                     "-config",
-                                     cfg.path,
-                                     "-project",
-                                     std::string(name)};
-    std::vector<std::string> env = scrub_env(restore_env());
-    env.push_back(std::string(control::kPeerUidEnv) + "=" + std::to_string(::getuid()));
-    SpawnedRestore child = spawn_restore_supervisor(argv, env);
-    if (!child.error.empty()) {
-        result.error = child.error;
-        return result;
-    }
-    const auto set_nonblock = [](int fd) {
-        const int flags = ::fcntl(fd, F_GETFL);
-        if (flags >= 0) {
-            ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        }
-    };
-    set_nonblock(child.out_fd);
-    set_nonblock(child.err_fd);
-    std::string out_text;
-    std::string err_text;
-    bool out_open = true;
-    bool err_open = true;
-    const auto drain = [&](int fd, bool &open, std::string &into) {
-        if (!open) {
-            return;
-        }
-        for (;;) {
-            char buffer[8192];
-            const ssize_t n = ::read(fd, buffer, sizeof buffer);
-            if (n > 0) {
-                into.append(buffer, static_cast<std::size_t>(n));
-                continue;
-            }
-            if (n == 0) {
-                ::close(fd);
-                open = false;
-                return;
-            }
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return;
-            }
-            ::close(fd);
-            open = false;
-            return;
-        }
-    };
-    const auto started = std::chrono::steady_clock::now();
-    const auto deadline = started + std::chrono::seconds(timeout_seconds);
-    bool context_done = false;
-    bool timed_out = false;
-    bool term_sent = false;
-    int status = 0;
-    bool reaped = false;
-    std::optional<std::chrono::steady_clock::time_point> delay_from;
-    for (;;) {
-        const auto now = std::chrono::steady_clock::now();
-        if (!context_done) {
-            if (run.cancel.load() || restore_daemon_stopping.load()) {
-                context_done = true;
-            } else if (now >= deadline) {
-                context_done = true;
-                timed_out = true;
-            }
-            if (context_done) {
-                ::kill(child.pid, SIGTERM);
-                term_sent = true;
-                delay_from = now;
-            }
-        }
-        if (!reaped) {
-            const pid_t waited = ::waitpid(child.pid, &status, WNOHANG);
-            if (waited == child.pid) {
-                reaped = true;
-            } else if (waited < 0 && errno != EINTR) {
-                reaped = true;
-                status = -1;
-            }
-        }
-        const short out_events = out_open ? static_cast<short>(POLLIN) : static_cast<short>(0);
-        const short err_events = err_open ? static_cast<short>(POLLIN) : static_cast<short>(0);
-        pollfd fds[2] = {{child.out_fd, out_events, 0}, {child.err_fd, err_events, 0}};
-        const int polled = ::poll(fds, 2, (reaped && !out_open && !err_open) ? 0 : 20);
-        if (polled > 0) {
-            if (out_open && (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                drain(child.out_fd, out_open, out_text);
-            }
-            if (err_open && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                drain(child.err_fd, err_open, err_text);
-            }
-        }
-        if (reaped && !delay_from) {
-            delay_from = std::chrono::steady_clock::now();
-        }
-        if (!context_done && delay_from && std::chrono::steady_clock::now() - *delay_from >= wait_delay) {
-            // WaitDelay applies to pipes too: a descendant holding them is cut.
-            if (out_open) {
-                ::close(child.out_fd);
-                out_open = false;
-            }
-            if (err_open) {
-                ::close(child.err_fd);
-                err_open = false;
-            }
-        }
-        if (context_done && !reaped && delay_from && std::chrono::steady_clock::now() - *delay_from >= wait_delay) {
-            ::kill(child.pid, SIGKILL);
-            while (::waitpid(child.pid, &status, 0) < 0 && errno == EINTR) {
-            }
-            reaped = true;
-        }
-        if (reaped && !out_open && !err_open) {
-            break;
-        }
-        if (reaped && delay_from && std::chrono::steady_clock::now() - *delay_from >= wait_delay) {
-            if (out_open) {
-                ::close(child.out_fd);
-                out_open = false;
-            }
-            if (err_open) {
-                ::close(child.err_fd);
-                err_open = false;
-            }
-            break;
-        }
-    }
-    (void)term_sent;
-    const std::string stderr_trimmed = trim_space(err_text);
-    if (!stderr_trimmed.empty()) {
-        daemon_record(audit, Level::Info, "restore output",
-                      {{"project", std::string(name)}, {"stderr", tail_text(stderr_trimmed, 2000)}});
-    }
-    const std::string stdout_trimmed = trim_space(out_text);
-    const std::size_t last_nl = stdout_trimmed.rfind('\n');
-    const std::string last = last_nl == std::string::npos ? stdout_trimmed : stdout_trimmed.substr(last_nl + 1);
-    if (timed_out && !run.cancel.load() && !restore_daemon_stopping.load()) {
-        // Go trims the whole join (strings.TrimSpace(out+"\n"+errOut)), not
-        // only stdout: a trailing newline of either stream does not reach the
-        // error text, the reply, the restore state, the log or the audit.
-        result.error = "the restore of " + std::string(name) + " did not end within restore_timeout_seconds=" +
-                       std::to_string(timeout_seconds) + " and was killed: " +
-                       tail_text(trim_space(out_text + "\n" + err_text), 400);
-        return result;
-    }
-    const bool success = reaped && status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (success) {
-        result.ok = true;
-        return result;
-    }
-    if (last == kRestoreBusyLine) {
-        result.busy = true;
-        return result;
-    }
-    if (!last.empty()) {
-        result.error = last;
-        return result;
-    }
-    result.error = "the restore of " + std::string(name) + " failed (" +
-                   (status == -1 ? std::string("wait: ") + go_errno_text(errno) : wait_error_text(status)) +
-                   "): " + tail_text(stderr_trimmed, 400);
-    return result;
-}
-
-/// The machine's zone offset at UNIX_SEC (Go's time.Local for a live
-/// time.Now(): the offset the zone has at that instant).
-int32_t local_offset_at(int64_t unix_sec) {
-    const sysx::LocalTime lt = sysx::local_time(unix_sec);
-    return lt.ok ? static_cast<int32_t>(lt.offset_seconds) : 0;
-}
-
-/// Go's startRestore: persists the series, shows "restoring", logs, and runs
-/// the restore under its request supervisor on a thread of its own (Go's
-/// goroutine, outliving the caller).
-void start_restore_series(const EngineConfig &cfg, const ProjectConfig &pc, std::string_view name,
-                          std::string_view missing, AuditRecordSink *audit) {
-    const Layout &layout = pc.layout;
-    const std::string state_key = layout.state;
-    const std::string project_name(name);
-    std::shared_ptr<RestoreRun> run;
-    int attempt = 0;
-    {
-        std::lock_guard lock(restore_series_mutex);
-        auto &state_dir = restore_series[state_key];
-        auto it = state_dir.find(project_name);
-        if (it == state_dir.end()) {
-            const sysx::Realtime now = sysx::realtime_clock();
-            RestoreState fresh;
-            fresh.since = now.sec;
-            fresh.since_nanos = now.nsec;
-            // Go's time.Now() is in time.Local: the persisted RFC3339Nano
-            // text carries this offset at that instant.
-            fresh.since_offset = local_offset_at(now.sec);
-            it = state_dir.emplace(project_name, RestoreSeries{fresh, false, nullptr}).first;
-        }
-        RestoreSeries &series = it->second;
-        if (series.running || restore_taken_over.contains(restore_key(state_key, project_name))) {
-            return;
-        }
-        series.running = true;
-        series.run = std::make_shared<RestoreRun>();
-        run = series.run;
-        ++series.state.attempts;
-        (void)persist_restore(layout, project_name, &series.state);
-        attempt = series.state.attempts;
-    }
-    testhook::die_store("restore-started");
-    (void)show_runtime_logged(layout, project_name, "restoring", missing, audit);
-    daemon_record_attrs(audit, Level::Warn, "restoring the project's runtime (restart policy)",
-                        {Attr::str("project", project_name), Attr::str("missing", std::string(missing)),
-                         Attr::integer("attempt", attempt)});
-    EngineConfig worker_cfg = cfg;
-    ProjectConfig worker_pc = pc;
-    {
-        std::lock_guard lock(restore_workers_mutex);
-        ++restore_workers_active;
-    }
-    try {
-        std::thread([worker_cfg, worker_pc, project_name, missing = std::string(missing), run, audit]() {
-            const Layout &worker_layout = worker_pc.layout;
-            const std::string state_key = worker_layout.state;
-            const RestoreSupervision outcome = supervise_restore(worker_cfg, project_name, *run, audit);
-            bool failed = false;
-            bool restored = false;
-            bool stopping_after = restore_daemon_stopping.load();
-            RestoreState failed_state;
-            {
-                std::lock_guard lock(restore_series_mutex);
-                auto state_dir = restore_series.find(state_key);
-                if (state_dir != restore_series.end()) {
-                    auto it = state_dir->second.find(project_name);
-                    if (it != state_dir->second.end()) {
-                        RestoreSeries &series = it->second;
-                        series.running = false;
-                        series.run.reset();
-                        if (outcome.busy || stopping_after) {
-                            // Go deletes the series without persisting a removal.
-                            state_dir->second.erase(it);
-                        } else if (!outcome.ok) {
-                            series.state.failed = outcome.error;
-                            const int shift = std::min(std::max(series.state.attempts - 1, 0), 5);
-                            const int64_t delta = static_cast<int64_t>(worker_cfg.reap_interval_seconds) * (1LL << shift);
-                            const sysx::Realtime now = sysx::realtime_clock();
-                            series.state.next = now.sec + delta;
-                            series.state.next_nanos = now.nsec;
-                            series.state.next_offset = local_offset_at(series.state.next);
-                            (void)persist_restore(worker_layout, project_name, &series.state);
-                            failed_state = series.state;
-                            failed = true;
-                        } else {
-                            state_dir->second.erase(it);
-                            (void)persist_restore(worker_layout, project_name, nullptr);
-                            restored = true;
-                        }
-                    }
-                } else {
-                    restored = outcome.ok && !stopping_after;
-                }
-            }
-            if (failed) {
-                daemon_record_attrs(audit, Level::Error, "restore failed; retried later",
-                                    {Attr::str("project", project_name), Attr::str("error", failed_state.failed),
-                                     Attr::integer("attempt", failed_state.attempts),
-                                     Attr::time("next", failed_state.next, failed_state.next_nanos,
-                                                failed_state.next_offset)});
-                (void)show_runtime_logged(worker_layout, project_name, "restoring-failed", failed_state.failed, audit);
-            } else if (restored) {
-                daemon_record(audit, Level::Info, "project runtime restored", {{"project", project_name}});
-                (void)show_runtime_logged(worker_layout, project_name, "up", "restored", audit);
-            }
-            {
-                std::lock_guard lock(run->mu);
-                run->finished = true;
-            }
-            run->cv.notify_all();
-            {
-                std::lock_guard lock(restore_workers_mutex);
-                --restore_workers_active;
-            }
-            restore_workers_cv.notify_all();
-        }).detach();
-    } catch (const std::exception &error) {
-        // Go's goroutine has no start-failure path; a worker that cannot start
-        // fails its series as a failed start does (failed, attempts kept, next
-        // set by the backoff, persisted, logged and shown), never leaving next
-        // at the zero time the gate would print as 1970-01-01T00:00:00Z.
-        RestoreState failed_state;
-        bool failed = false;
-        {
-            std::lock_guard lock(restore_series_mutex);
-            auto state_dir = restore_series.find(state_key);
-            if (state_dir != restore_series.end()) {
-                auto it = state_dir->second.find(project_name);
-                if (it != state_dir->second.end()) {
-                    RestoreSeries &series = it->second;
-                    series.running = false;
-                    series.run.reset();
-                    series.state.failed = error.what();
-                    const int shift = std::min(std::max(series.state.attempts - 1, 0), 5);
-                    const int64_t delta = static_cast<int64_t>(cfg.reap_interval_seconds) * (1LL << shift);
-                    const sysx::Realtime now = sysx::realtime_clock();
-                    series.state.next = now.sec + delta;
-                    series.state.next_nanos = now.nsec;
-                    series.state.next_offset = local_offset_at(series.state.next);
-                    (void)persist_restore(layout, project_name, &series.state);
-                    failed_state = series.state;
-                    failed = true;
-                }
-            }
-        }
-        if (failed) {
-            daemon_record_attrs(audit, Level::Error, "restore failed; retried later",
-                                {Attr::str("project", project_name), Attr::str("error", failed_state.failed),
-                                 Attr::integer("attempt", failed_state.attempts),
-                                 Attr::time("next", failed_state.next, failed_state.next_nanos,
-                                            failed_state.next_offset)});
-            (void)show_runtime_logged(layout, project_name, "restoring-failed", failed_state.failed, audit);
-        }
-        {
-            std::lock_guard lock(run->mu);
-            run->finished = true;
-        }
-        run->cv.notify_all();
-        {
-            std::lock_guard lock(restore_workers_mutex);
-            --restore_workers_active;
-        }
-        restore_workers_cv.notify_all();
-    }
-}
-
-/// Go time.Duration.String for the non-negative durations fsguard reports: an
-/// integral number of seconds prints "Ns", a 100ms step "1.1s", under a
-/// second "400ms".
-std::string gate_duration_text(std::chrono::milliseconds duration) {
-    const long long count = duration.count();
-    if (count == 0) {
-        return "0s";
-    }
-    if (count % 1000 == 0) {
-        return std::to_string(count / 1000) + "s";
-    }
-    if (count < 1000) {
-        return std::to_string(count) + "ms";
-    }
-    const long long whole = count / 1000;
-    const long long tenths = (count % 1000) / 100;
-    if (tenths == 0) {
-        return std::to_string(whole) + "s";
-    }
-    return std::to_string(whole) + "." + std::to_string(tenths) + "s";
-}
-
-template <typename T>
-struct BoundedGateResult {
-    T value{};
-    std::string error;
-    bool unresponsive = false;
-    bool ok() const { return error.empty(); }
-};
-
-/// Go's fsguard boundedFS: run FN on its own thread and wait at most TIMEOUT;
-/// concurrent callers of one OP share the in-flight call, so a hung filesystem
-/// operation holds one thread however many requests arrive and every caller
-/// past the bound gets the fsguard refusal naming OP and the time waited.
-/// The call's thread outlives the waiter (an abandoned call is not cancelled);
-/// FN must therefore capture by value or through lifetime-safe handles.
-template <typename T>
-BoundedGateResult<T> bounded_fs(const std::string &op, std::chrono::milliseconds timeout,
-                                const std::function<std::pair<T, std::string>()> &fn) {
-    struct Slot {
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done = false;
-        std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-        T value{};
-        std::string error;
-    };
-    static std::mutex map_mu;
-    static std::map<std::string, std::shared_ptr<Slot>> in_flight;
-    std::shared_ptr<Slot> slot;
-    bool owner = false;
-    {
-        std::lock_guard lock(map_mu);
-        auto it = in_flight.find(op);
-        if (it != in_flight.end()) {
-            slot = it->second;
-        } else {
-            slot = std::make_shared<Slot>();
-            in_flight.emplace(op, slot);
-            owner = true;
-        }
-    }
-    if (owner) {
-        std::thread([slot, op, fn]() {
-            auto result = fn();
-            {
-                std::lock_guard lock(map_mu);
-                auto it = in_flight.find(op);
-                if (it != in_flight.end() && it->second == slot) {
-                    in_flight.erase(it);
-                }
-            }
-            {
-                std::lock_guard lock(slot->mu);
-                slot->value = std::move(result.first);
-                slot->error = std::move(result.second);
-                slot->done = true;
-            }
-            slot->cv.notify_all();
-        }).detach();
-    }
-    BoundedGateResult<T> out;
-    std::unique_lock lock(slot->mu);
-    const auto deadline = slot->started + timeout;
-    if (!slot->cv.wait_until(lock, deadline, [&] { return slot->done; })) {
-        if (slot->done) {
-            out.value = slot->value;
-            out.error = slot->error;
-            return out;
-        }
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::steady_clock::now() - slot->started)
-                                 .count();
-        const long long rounded = ((elapsed + 50) / 100) * 100;
-        out.unresponsive = true;
-        out.error = "filesystem unresponsive: " + op + " has not returned for " +
-                    gate_duration_text(std::chrono::milliseconds(rounded)) + " (bound " +
-                    gate_duration_text(timeout) + ")";
-        return out;
-    }
-    out.value = slot->value;
-    out.error = slot->error;
-    return out;
+    series.running = true;
+    ++series.state.attempts;
+    (void)persist_restore(layout, name, &series.state);
+    return series.state;
 }
 
 } // namespace
-
-std::string runtime_gate(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit,
-                         const CancelContext *ctx) {
-    const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
-    adopt_restore_series(layout, audit);
-    if (const std::string reason = gate_reason(layout, name); !reason.empty()) {
-        return reason;
-    }
-    const std::string project_name(name);
-    const ProjectConfig pc = project_config_of(cfg);
-    const auto fs_timeout = std::chrono::milliseconds(1000 * cfg.request_timeout_seconds);
-    const auto hung = [&project_name](const std::string &error) {
-        return "runtime gate of project " + project_name + ": " + error + "; nothing was built";
-    };
-    // Go's boundedFS("load project "+name+" (its record and file in "+cfg.Projects+")").
-    struct LoadedProject {
-        bool ok = false;
-        ProjectRecord record;
-    };
-    const auto loaded = bounded_fs<LoadedProject>(
-        "load project " + project_name + " (its record and file in " + cfg.projects + ")", fs_timeout,
-        [pc, project_name]() -> std::pair<LoadedProject, std::string> {
-            auto project = load_project(pc, project_name);
-            if (!project) {
-                return {LoadedProject{}, project.error().to_string()};
-            }
-            return {LoadedProject{true, std::move(*project)}, std::string()};
-        });
-    if (loaded.unresponsive) {
-        return "runtime gate of project " + project_name + ": " + loaded.error + "; nothing was built";
-    }
-    if (!loaded.ok() || !loaded.value.ok || loaded.value.record.down || loaded.value.record.file.path.empty()) {
-        return ""; // the request itself reports these
-    }
-    const ProjectRecord project = loaded.value.record;
-    auto missing = missing_runtime(pc, project, ctx);
-    if (!missing && ctx != nullptr && ctx->done()) {
-        return "runtime gate of project " + project_name + ": " + missing.error().to_string() +
-               "; it did not finish within " + std::to_string(cfg.request_timeout_seconds) +
-               "s (request_timeout_seconds); nothing was built";
-    }
-    // Go's show closure: every state write is bounded and shares its in-flight
-    // call per project.
-    const auto show = [&](const std::string &state, const std::string &detail) {
-        return bounded_fs<std::string>(
-            "record the runtime state of project " + project_name + " in " + cfg.state, fs_timeout,
-            [layout, project_name, state, detail, audit]() -> std::pair<std::string, std::string> {
-                return {show_runtime_logged(layout, project_name, state, detail, audit), std::string()};
-            });
-    };
-    if (!missing) {
-        const auto shown = show("state unknown", missing.error().to_string());
-        if (shown.unresponsive) {
-            return hung(shown.error);
-        }
-        return "project " + project_name + ": its runtime cannot be checked (" + missing.error().to_string() +
-               "); nothing was built";
-    }
-    if (missing->missing.empty()) {
-        return "";
-    }
-    if (project.file.restart != "unless-stopped") {
-        const auto shown = show("down (runtime missing)", missing->missing + "; restart policy is no");
-        if (shown.unresponsive) {
-            return hung(shown.error);
-        }
-        return "project " + project_name + " is down: " + missing->missing + " missing since " + shown.value +
-               "; the service recorded it";
-    }
-    if (!missing->generation_missing) {
-        const std::string missing_text = missing->missing;
-        const std::string project_path = project.file.path;
-        const auto recreated = bounded_fs<std::string>(
-            "recreate the runtime directories of project " + project_name, fs_timeout,
-            [layout, project_name, missing_text, project_path]() -> std::pair<std::string, std::string> {
-                auto lock = take_project_up_lock(layout, project_name, "restoring");
-                if (!lock) {
-                    return {"project " + project_name + ": its runtime lacks " + missing_text +
-                                " and its up lock is held (an up or a restore of it runs): " +
-                                lock.error().to_string() + "; retry when it is done",
-                            ""};
-                }
-                if (auto prepared = prepare_project_path(project_path); !prepared) {
-                    return {"project " + project_name + ": recreating " + project_path + ": " +
-                                prepared.error().to_string(),
-                            ""};
-                }
-                return {"", ""};
-            });
-        if (recreated.unresponsive) {
-            return hung(recreated.error);
-        }
-        if (!recreated.error.empty()) {
-            return hung(recreated.error);
-        }
-        if (!recreated.value.empty()) {
-            return recreated.value;
-        }
-        daemon_record(audit, Level::Warn, "project runtime directories recreated (restart policy)",
-                      {{"project", project_name}, {"missing", missing->missing}});
-        return "";
-    }
-    const std::string missing_text = missing->missing;
-    const EngineConfig worker_cfg = cfg;
-    const ProjectConfig worker_pc = pc;
-    const auto started = bounded_fs<int>(
-        "start the restore of project " + project_name, fs_timeout,
-        [worker_cfg, worker_pc, project_name, missing_text, audit]() -> std::pair<int, std::string> {
-            start_restore_series(worker_cfg, worker_pc, project_name, missing_text, audit);
-            return {0, std::string()};
-        });
-    if (started.unresponsive) {
-        return hung(started.error);
-    }
-    if (!started.error.empty()) {
-        return hung(started.error);
-    }
-    return gate_reason(layout, name);
-}
-
-std::string gated_project(const std::vector<std::string> &argv) {
-    if (argv.empty()) {
-        return {};
-    }
-    const bool gated = argv[0] == "generation" || (argv[0] == "folder" && flag_value(
-        std::vector<std::string>(argv.begin() + 1, argv.end()), "op") == "create");
-    if (!gated) {
-        return {};
-    }
-    return flag_value(std::vector<std::string>(argv.begin() + 1, argv.end()), "project");
-}
-
-void take_over_restore(const EngineConfig &cfg, std::string_view name, AuditRecordSink *audit) {
-    std::shared_ptr<RestoreRun> run;
-    const std::string state_key = cfg.state;
-    {
-        std::lock_guard lock(restore_series_mutex);
-        restore_taken_over.insert(restore_key(state_key, name));
-        auto state_dir = restore_series.find(state_key);
-        if (state_dir == restore_series.end()) {
-            return;
-        }
-        auto it = state_dir->second.find(std::string(name));
-        if (it == state_dir->second.end() || !it->second.running || !it->second.run) {
-            return;
-        }
-        run = it->second.run;
-    }
-    daemon_record(audit, Level::Warn, "up takes over the project's restore; cancelling it",
-                  {{"project", std::string(name)}});
-    run->cancel.store(true);
-    std::unique_lock lock(run->mu);
-    run->cv.wait(lock, [&run] { return run->finished; });
-}
-
-void release_take_over(const EngineConfig &cfg, std::string_view name) {
-    std::lock_guard lock(restore_series_mutex);
-    restore_taken_over.erase(restore_key(cfg.state, name));
-}
-
-void recheck_after_up(const EngineConfig &cfg, AuditRecordSink *audit) {
-    const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
-    ProjectConfig pc = project_config_of(cfg);
-    std::vector<std::string> candidates;
-    {
-        std::lock_guard lock(restore_series_mutex);
-        auto state_dir = restore_series.find(layout.state);
-        if (state_dir != restore_series.end()) {
-            for (const auto &[name, series] : state_dir->second) {
-                if (!series.running) {
-                    candidates.push_back(name);
-                }
-            }
-        }
-    }
-    for (const std::string &name : candidates) {
-        auto project = load_project(pc, name);
-        if (!project) {
-            continue;
-        }
-        auto missing = missing_runtime(pc, *project);
-        if (!missing || !missing->missing.empty()) {
-            continue;
-        }
-        {
-            std::lock_guard lock(restore_series_mutex);
-            auto state_dir = restore_series.find(layout.state);
-            if (state_dir != restore_series.end()) {
-                auto it = state_dir->second.find(name);
-                if (it != state_dir->second.end() && !it->second.running) {
-                    state_dir->second.erase(it);
-                    (void)persist_restore(layout, name, nullptr);
-                }
-            }
-        }
-        (void)show_runtime_logged(layout, name, "up", "brought back by up", audit);
-    }
-}
-
-void set_restore_self(std::string_view self) { restore_self_path = std::string(self); }
-
-void stop_restore_workers() {
-    restore_daemon_stopping.store(true);
-    {
-        std::lock_guard lock(restore_series_mutex);
-        for (auto &[state_key, state_dir] : restore_series) {
-            for (auto &[name, series] : state_dir) {
-                if (series.running && series.run) {
-                    series.run->cancel.store(true);
-                }
-            }
-        }
-    }
-    {
-        std::unique_lock lock(restore_workers_mutex);
-        restore_workers_cv.wait(lock, [] { return restore_workers_active == 0; });
-    }
-    restore_daemon_stopping.store(false);
-}
 
 void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, SnapshotStore *open_store) {
     // dropStaleLeases is deliberately before every later checkRuntimes step.
@@ -6843,7 +5881,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, Snapsho
         }
         if (store == nullptr) {
             const std::string error = owned_store.error().text;
-            daemon_record(audit, Level::Error, "stale lease check: dial", {{"error", error}});
+            std::fputs(slog_text("stale lease check: dial", {{"error", error}}, "ERROR").c_str(), stderr);
         } else {
             std::set<std::string> keys;
             auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -6851,7 +5889,7 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, Snapsho
                 return {};
             });
             if (!walked) {
-                daemon_record(audit, Level::Error, "stale lease check: records", {{"error", walked.error().text}});
+                std::fputs(slog_text("stale lease check: records", {{"error", walked.error().text}}, "ERROR").c_str(), stderr);
             } else {
                 const time_t now = ::time(nullptr);
                 for (const auto &entry : *entries) {
@@ -6874,8 +5912,11 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, Snapsho
                         continue;
                     }
                     if (::flock(fd, LOCK_EX | LOCK_NB) == 0 && ::unlink(path.c_str()) == 0) {
-                        daemon_record(audit, Level::Info, "stale lease dropped: its snapshot no longer exists",
-                                      {{"lease", key}});
+                        constexpr std::string_view message = "stale lease dropped: its snapshot no longer exists";
+                        if (audit != nullptr) {
+                            audit->record(Level::Info, message, std::vector<Attr>{Attr::str("lease", key)});
+                        }
+                        std::fputs(slog_text(message, {{"lease", key}}, "INFO").c_str(), stderr);
                     }
                     ::close(fd);
                 }
@@ -6886,48 +5927,101 @@ void run_check_runtimes(const EngineConfig &cfg, AuditRecordSink *audit, Snapsho
     enforce_git_fsync(cfg);
 
     // Go's checkRuntimes project loop (storeloss.go:655-685), after its first
-    // three maintenance operations.
+    // three maintenance operations. The C++ tree has no superviseRestore yet;
+    // start_restore records Go's state and log up to that runner boundary.
     std::string list_error;
     const std::vector<std::string> names = project_names(cfg, list_error);
     if (!list_error.empty()) {
-        daemon_record(audit, Level::Error, "runtime check: list projects", {{"error", list_error}});
+        std::fputs(slog_text("runtime check: list projects", {{"error", list_error}}, "ERROR").c_str(), stderr);
         return;
     }
     const Layout layout{cfg.root, cfg.state, cfg.projects, cfg.socket};
-    adopt_restore_series(layout, audit);
+    adopt_restore_series(layout);
     const ProjectConfig project_cfg = project_config_of(cfg);
     for (const std::string &name : names) {
         auto project = load_project(project_cfg, name);
         if (!project) {
             skip_broken_project("runtime check", name, project.error());
-            (void)show_runtime_logged(layout, name, "state unknown", project.error().to_string(), audit);
+            if (auto shown = show_runtime(layout, name, "state unknown", project.error().to_string(),
+                                          std::chrono::system_clock::now());
+                !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "state unknown"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
             continue;
         }
         if (project->down || project->file.path.empty()) {
             continue;
         }
-        const sysx::Realtime check_now = sysx::realtime_clock();
-        if (restore_busy(layout, name, check_now.sec, check_now.nsec)) {
+        const auto check_now = std::chrono::system_clock::now();
+        const auto check_seconds = std::chrono::duration_cast<std::chrono::seconds>(check_now.time_since_epoch()).count();
+        if (restore_busy(layout, name, check_seconds)) {
             continue;
         }
         auto missing = missing_runtime(project_cfg, *project);
         if (!missing) {
-            daemon_record(audit, Level::Error, "runtime check failed; retried next period",
-                          {{"project", name}, {"error", missing.error().to_string()}});
-            (void)show_runtime_logged(layout, name, "state unknown", missing.error().to_string(), audit);
+            std::fputs(slog_text("runtime check failed; retried next period",
+                                 {{"project", name}, {"error", missing.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
+            if (auto shown = show_runtime(layout, name, "state unknown", missing.error().to_string(),
+                                          std::chrono::system_clock::now());
+                !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "state unknown"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
             continue;
         }
         if (missing->missing.empty()) {
             forget_restore_series(layout, name);
-            (void)show_runtime_logged(layout, name, "up", "", audit);
+            if (auto shown = show_runtime(layout, name, "up", "", std::chrono::system_clock::now()); !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "up"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
             continue;
         }
         if (project->file.restart == "unless-stopped") {
-            start_restore_series(cfg, project_cfg, name, missing->missing, audit);
+            const auto now = std::chrono::system_clock::now();
+            const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+            const RestoreState restoring = start_restore_series(layout, name, since / 1000000000LL,
+                                                                 static_cast<int32_t>(since % 1000000000LL));
+            // Go's startRestore persists its adopted series before this point;
+            // superviseRestore remains intentionally unported after it.
+            testhook::die_store("restore-started");
+            if (auto shown = show_runtime(layout, name, "restoring", missing->missing, now);
+                !shown) {
+                std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                     {{"project", name}, {"state", "restoring"}, {"path", runtime_state_path(layout, name)},
+                                      {"error", shown.error().to_string()}}, "ERROR")
+                               .c_str(),
+                           stderr);
+            }
+            std::fputs(slog_text("restoring the project's runtime (restart policy)",
+                                 {{"project", name}, {"missing", missing->missing}, {"attempt", std::to_string(restoring.attempts)}}, "WARN")
+                           .c_str(),
+                       stderr);
+            // Boundary: Go's startRestore now invokes superviseRestore. That
+            // function has no C++ port, so this loop deliberately starts none.
             continue;
         }
         const std::string detail = missing->missing + "; restart policy is no";
-        (void)show_runtime_logged(layout, name, "down (runtime missing)", detail, audit);
+        if (auto shown = show_runtime(layout, name, "down (runtime missing)", detail, std::chrono::system_clock::now());
+            !shown) {
+            std::fputs(slog_text("runtime state not shown: status and worktree ls read a stale one",
+                                 {{"project", name}, {"state", "down (runtime missing)"}, {"path", runtime_state_path(layout, name)},
+                                  {"error", shown.error().to_string()}}, "ERROR")
+                           .c_str(),
+                       stderr);
+        }
     }
 }
 

@@ -53,7 +53,6 @@
 
 #include "core/atomic_write.hpp"
 #include "core/audit.hpp"
-#include "core/runtime_state.hpp"
 #include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
 #include "core/overlay_base.hpp"
@@ -405,8 +404,6 @@ std::string attr_value(const Attr &attr) {
         return json_float_text(attr.f);
     case Attr::Kind::Duration:
         return std::to_string(attr.i);
-    case Attr::Kind::Time:
-        return rfc3339_millis_at(attr.i, attr.nanos, attr.offset);
     case Attr::Kind::List:
     case Attr::Kind::Json:
         return attr.text;
@@ -667,36 +664,28 @@ UpPrecheck precheck_up(const commands::EngineConfig &cfg, const std::vector<std:
     std::string file;
     const ReadIdleResult read = read_idle(fds[3], idle, control::kMaxRequest, &file);
     if (read.kind == ReadIdle::TooLarge) {
-        return {kExitUsage, "up: project file larger than " + std::to_string(control::kMaxRequest) + " bytes", {}};
+        return {kExitUsage, "up: project file larger than " + std::to_string(control::kMaxRequest) + " bytes"};
     }
     if (read.kind == ReadIdle::Idle) {
         return {kExitTempfail, "up: the client sent no project file bytes for " + go_duration(idle) +
-                                  " (request_timeout_seconds); cut off", {}};
+                                  " (request_timeout_seconds); cut off"};
     }
     if (read.kind == ReadIdle::Io) {
-        return {kExitFailure, "up: read the project file: " + IoError{read.errno_value}.to_string(), {}};
+        return {kExitFailure, "up: read the project file: " + IoError{read.errno_value}.to_string()};
     }
     const int copied = static_cast<int>(::syscall(SYS_memfd_create, "project-file", MFD_CLOEXEC));
     if (copied < 0) {
-        return {kExitFailure, "up: read the project file: " + IoError{errno}.to_string(), {}};
+        return {kExitFailure, "up: read the project file: " + IoError{errno}.to_string()};
     }
     const ssize_t written = ::write(copied, file.data(), file.size());
     if (written != static_cast<ssize_t>(file.size()) || ::lseek(copied, 0, SEEK_SET) < 0) {
         const int err = errno;
         ::close(copied);
-        return {kExitFailure, "up: read the project file: " + IoError{err}.to_string(), {}};
+        return {kExitFailure, "up: read the project file: " + IoError{err}.to_string()};
     }
     ::close(fds[3]);
     fds[3] = copied;
-    // daemon.go strictMountOwners parses only to return the project name for
-    // restore takeover. Its parse failure is deliberately not a daemon refusal:
-    // fd 3 is already the identical memory file and the request child reports
-    // the project-file error in its normal command path.
-    auto parsed = parse_project_file(project_config_of(cfg), file);
-    if (!parsed) {
-        return {};
-    }
-    return {0, {}, parsed->project};
+    return {};
 }
 
 bool handles(std::string_view command) { return command == "up" || command == "down"; }

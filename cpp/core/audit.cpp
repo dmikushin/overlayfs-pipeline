@@ -22,7 +22,6 @@
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
-#include "core/runtime_state.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
@@ -533,10 +532,6 @@ std::string encode_attr(const Attr &attr) {
         return json_array(attr.list, false);
     case Attr::Kind::Json:
         return attr.text;
-    case Attr::Kind::Time:
-        // Go's slog JSONHandler writes a time.Time value as time.RFC3339Nano
-        // in the value's zone (json_handler.go appendJSONTime).
-        return json_string(rfc3339_nano_at(attr.i, attr.nanos, attr.offset), false);
     }
     return "null";
 }
@@ -966,16 +961,6 @@ Attr Attr::argv(std::string key, std::vector<std::string> words) {
     a.key = std::move(key);
     a.kind = Kind::List;
     a.list = std::move(words);
-    return a;
-}
-
-Attr Attr::time(std::string key, int64_t unix_sec, int32_t nsec, int32_t offset_seconds) {
-    Attr a;
-    a.key = std::move(key);
-    a.kind = Kind::Time;
-    a.i = unix_sec;
-    a.nanos = nsec;
-    a.offset = offset_seconds;
     return a;
 }
 
