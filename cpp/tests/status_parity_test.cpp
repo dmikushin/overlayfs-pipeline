@@ -712,10 +712,13 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
     ASSERT_TRUE(server.start(config)) << server.log();
     write_file(config, config_doc(dir.path(), "sometimes"));
     EXPECT_EQ(round_trip_status(dir.path()), 1);
-    // The server's stderr is the daemon's own log (Go's stream): the request
-    // wrote nothing there, and the start's records are what it holds.
-    EXPECT_EQ(slurp(dir.path() + "/server.log").find("client request"), std::string::npos)
-        << slurp(dir.path() + "/server.log");
+    // The server's stderr is the daemon's own log (Go's stream). Go's daemon
+    // writes the request's started/finished records to stderr as well as to
+    // the audit log: ops.go setupLogging wraps the text handler over
+    // clientStderr in a MultiHandler with the audit JSON handler.
+    const std::string server_log = slurp(dir.path() + "/server.log");
+    EXPECT_NE(server_log.find("client request started"), std::string::npos) << server_log;
+    EXPECT_NE(server_log.find("client request finished"), std::string::npos) << server_log;
 
     // The record is the request child's stderr (the reply carries only the exit
     // code), and the child is gone once the reply is sent: the files named
@@ -771,7 +774,8 @@ TEST(StatusParity, ConfigLoaderRefusalIsOneSlogRecord) {
 // records here are the pass's (the passes' finishUps warnings and the
 // journal.go lines) and not Go's ten. What this holds is the property that
 // broke the old --lines design: the start's records are on the server's own
-// stderr, the request adds no record, and a second start has the state the
+// stderr, a request's started/finished records are there too (as Go writes
+// them to both stderr and the audit log), and a second start has the state the
 // first left (its recovery records differ from the first start's, whose
 // store-loss and rollbacks are gone).
 TEST(StatusParity, ServerLogIsTheDaemonsOwnStderr) {
@@ -787,13 +791,15 @@ TEST(StatusParity, ServerLogIsTheDaemonsOwnStderr) {
     const std::string after = server.log();
     EXPECT_EQ(after.substr(0, start.size()), start) << "the request rewrote what the start had already written";
     EXPECT_FALSE(start.empty()) << "the start wrote nothing to the server's stderr, where Go writes its log";
-    // The request adds no line about the server: the request's records go to
-    // the audit log through the request's own sink (daemon.go handle's
-    // logger.With), and the reply's three descriptors, not the server's stderr.
+    // Go's daemon writes the request's records to its own stderr as well as
+    // to the audit log: handle's log is logger.With(peer_uid, peer_pid,
+    // peer_cmdline, request, daemon_pid) (daemon.go:1108) and logger's handler
+    // is the MultiHandler of stderr and the audit JSON (ops.go setupLogging).
     // The lines a later maintenance pass adds, if any, are the pass's.
     const std::string added = after.substr(start.size());
-    EXPECT_EQ(added.find("client request"), std::string::npos) << added;
-    EXPECT_EQ(added.find("request refused"), std::string::npos) << added;
+    EXPECT_NE(added.find("client request started"), std::string::npos) << added;
+    EXPECT_NE(added.find("client request finished"), std::string::npos) << added;
+    EXPECT_NE(added.find("request refused"), std::string::npos) << added;
     // The server's log is not a stream this program's own refusals use for the
     // start: the log is the daemon's.
     EXPECT_EQ(after.find("control: refusing"), std::string::npos) << after;
