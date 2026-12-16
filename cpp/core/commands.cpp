@@ -1363,6 +1363,7 @@ void log_failure(std::string_view command, std::string_view message, int code) {
 
 std::string flag_usage(std::string_view command);
 int command_usage_error(std::string_view command, std::string_view message);
+int fail_with(const std::string &message);
 
 int cmd_head(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const RequestFlagSet flags = parse_flags(args, {"config"}, {});
@@ -1390,13 +1391,11 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
     auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
-        write_fd(STDERR_FILENO, plugin.error() + "\n");
-        return kExitFailure;
+        return fail_with(plugin.error());
     }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + store.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + store.error().text);
     }
     std::vector<SnapInfo> infos;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1404,8 +1403,7 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, "walk snapshots: " + walked.error().text + "\n");
-        return 1;
+        return fail_with("walk snapshots: " + walked.error().text);
     }
     std::sort(infos.begin(), infos.end(),
               [](const SnapInfo &a, const SnapInfo &b) { return a.name < b.name; });
@@ -1438,13 +1436,11 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
     // ps dials the store even when no project is recorded (git_source.go).
     auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
     if (!plugin) {
-        write_fd(STDERR_FILENO, plugin.error() + "\n");
-        return kExitFailure;
+        return fail_with(plugin.error());
     }
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) {
-        write_fd(STDERR_FILENO, store.error().text + "\n");
-        return kExitFailure;
+        return fail_with(store.error().text);
     }
     std::vector<std::pair<std::string, SnapKind>> records;
     auto walked = store->walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
@@ -1452,8 +1448,7 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return {};
     });
     if (!walked) {
-        write_fd(STDERR_FILENO, walked.error().text + "\n");
-        return kExitFailure;
+        return fail_with(walked.error().text);
     }
     write_fd(STDOUT_FILENO, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\n");
     const ws::ProjectConfig pcfg = project_config_of(cfg);
@@ -1655,8 +1650,7 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
     // directory until the store is initialized, and status then reports 0.
     Walked records = walk_records(cfg);
     if (!records.error.empty()) {
-        write_fd(STDERR_FILENO, "status: walk snapshots: " + records.error + "\n");
-        return 1;
+        return fail_with("status: walk snapshots: " + records.error);
     }
     add(fields, "records", json::Value::integer(records.total));
     // status.go: records_<kind> is the count of one Kind, lowercased.
