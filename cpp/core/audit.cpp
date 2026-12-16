@@ -975,22 +975,14 @@ struct AuditSession::Impl {
     int generation = 0;
     int drained = 0;
     bool closed = false;
-    // The batch the append thread has taken was counted by a timed-out flush
-    // or destructor. The thread skips writing it.
-    bool drop_inflight = false;
-    int inflight = 0;
     bool finished = false;
 };
 
-// The caller holds IMPL.mu. The returned count is what the caller adds to the
-// drop counter after releasing the mutex.
+// The caller holds IMPL.mu. Go's flushAudit only counts records that remain
+// queued: its in-flight helper owns its batch and accounts a failed append.
 int AuditSession::take_undrained(Impl &impl) {
-    const int n = static_cast<int>(impl.queue.size()) + impl.inflight;
+    const int n = static_cast<int>(impl.queue.size());
     impl.queue.clear();
-    if (impl.inflight > 0) {
-        impl.drop_inflight = true;
-    }
-    impl.inflight = 0;
     impl.drained = impl.generation;
     return n;
 }
@@ -1033,16 +1025,6 @@ void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
             }
             batch.swap(impl->queue);
             gen = impl->generation;
-            impl->inflight = static_cast<int>(batch.size());
-        }
-        {
-            std::lock_guard lock(impl->mu);
-            if (impl->drop_inflight) {
-                impl->drop_inflight = false;
-                impl->inflight = 0;
-                impl->drained_cv.notify_all();
-                continue;
-            }
         }
         std::vector<std::string> records;
         std::vector<std::string> argvs;
@@ -1059,7 +1041,6 @@ void AuditSession::audit_thread(std::shared_ptr<Impl> impl) {
             if (gen > impl->drained) {
                 impl->drained = gen;
             }
-            impl->inflight = 0;
         }
         impl->drained_cv.notify_all();
     }
