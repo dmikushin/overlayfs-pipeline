@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -299,6 +300,8 @@ std::vector<ws::json::Value> run_scenario(const ws::json::Value &scenario) {
         } else if (op == "folder_created") {
             const int job = static_cast<int>(json_field_i64(action, "job"));
             ledger.folder_created(admitted.at(static_cast<std::size_t>(job)), json_field_bool(action, "ok"));
+        } else if (op == "drop_folder") {
+            ledger.drop_folder(json_str(action, "key"));
         }
         const ws::SpaceLedgerSnapshot snap = ledger.snapshot();
         live = static_cast<int>(snap.state.live.size());
@@ -703,6 +706,158 @@ bool run_daemon_refusal(const std::string &root, const std::vector<std::string> 
     return true;
 }
 
+class PathGuard {
+  public:
+    explicit PathGuard(const std::string &prepend) {
+        if (const char *old = ::getenv("PATH")) {
+            old_ = old;
+            had_ = true;
+        }
+        const std::string value = prepend + ":" + old_;
+        ::setenv("PATH", value.c_str(), 1);
+    }
+    ~PathGuard() {
+        if (had_) {
+            ::setenv("PATH", old_.c_str(), 1);
+        } else {
+            ::unsetenv("PATH");
+        }
+    }
+    PathGuard(const PathGuard &) = delete;
+    PathGuard &operator=(const PathGuard &) = delete;
+
+  private:
+    std::string old_;
+    bool had_ = false;
+};
+
+bool status_folder_jobs(ws::Server &server, std::vector<ws::json::Value> *jobs, std::string *why) {
+    const ws::Reply reply = server.request({"status", "-json"});
+    if (!reply.fail.empty() || reply.exit != 0) {
+        *why = "status: " + reply.fail + " exit=" + std::to_string(reply.exit) + " " + reply.stderr_text;
+        return false;
+    }
+    const auto parsed = ws::json::parse(reply.stdout_text);
+    if (!parsed || !parsed->is_object()) {
+        *why = "status json: " + reply.stdout_text;
+        return false;
+    }
+    std::vector<ws::json::Value> out;
+    const ws::json::Value *space = parsed->field("space");
+    const ws::json::Value *list = space != nullptr ? space->field("jobs") : nullptr;
+    if (list != nullptr && list->is_array()) {
+        for (const ws::json::Value &job : list->array()) {
+            if (json_str(job, "Kind") != "folder") {
+                continue;
+            }
+            out.push_back(ws::json::Value::object({
+                {"Kind", ws::json::Value::string(json_str(job, "Kind"))},
+                {"Project", ws::json::Value::string(json_str(job, "Project"))},
+                {"Key", ws::json::Value::string(json_str(job, "Key"))},
+                {"Basis", ws::json::Value::string(json_str(job, "Basis"))},
+                {"Booked", ws::json::Value::number(std::to_string(json_field_u64(job, "Booked")))},
+                {"Admitted", ws::json::Value::boolean(json_field_bool(job, "Admitted"))},
+            }));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const ws::json::Value &a, const ws::json::Value &b) {
+        const auto ka = std::make_pair(json_str(a, "Key"), json_str(a, "Basis"));
+        const auto kb = std::make_pair(json_str(b, "Key"), json_str(b, "Basis"));
+        return ka < kb;
+    });
+    *jobs = std::move(out);
+    return true;
+}
+
+bool run_daemon_release(const std::string &root, const std::vector<std::string> &request_argv,
+                        ws::json::Value *out, std::string *why) {
+    std::error_code ec;
+    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "s", "logs",
+                            "folders/f1", "folders/f1/mount", "fakebin"}) {
+        std::filesystem::create_directories(root + "/" + sub, ec);
+    }
+    const std::string config = root + "/config.json";
+    if (!write_file_text(config, daemon_fixture_config(root))) {
+        *why = "write config";
+        return false;
+    }
+    const std::string project_file = "version: 1\nproject: alpha\npath: " + root + "/src/alpha\n";
+    const std::string project = ws::json::Value::object({
+        {"file", ws::json::Value::string(project_file)},
+        {"epoch", ws::json::Value::integer(1)},
+        {"down", ws::json::Value::boolean(true)},
+    }).dump() + "\n";
+    if (!write_file_text(root + "/projects/alpha.json", project)) {
+        *why = "write project";
+        return false;
+    }
+    const std::string folder = ws::json::Value::object({
+        {"id", ws::json::Value::string("f1")},
+        {"project", ws::json::Value::string("alpha")},
+        {"owner_uid", ws::json::Value::integer(static_cast<int64_t>(::getuid()))},
+        {"owner_gid", ws::json::Value::integer(static_cast<int64_t>(::getegid()))},
+        {"kind", ws::json::Value::string("overlay")},
+        {"generation", ws::json::Value::string("")},
+        {"lowers", ws::json::Value::strings({})},
+        {"view", ws::json::Value::string("")},
+        {"views", ws::json::Value::integer(0)},
+        {"mount", ws::json::Value::string(root + "/folders/f1/mount")},
+        {"parent", ws::json::Value::string("")},
+        {"path_in_container", ws::json::Value::string("/w")},
+        {"store", ws::json::Value::string(root + "/folders/f1")},
+        {"max_upper_bytes", ws::json::Value::integer(8 << 20)},
+        {"trash_max_bytes", ws::json::Value::integer(0)},
+        {"created", ws::json::Value::string("2026-12-16T00:00:00Z")},
+        {"git", ws::json::Value::null()},
+    }).dump() + "\n";
+    if (!write_file_text(root + "/state/folders/f1.json", folder)) {
+        *why = "write folder";
+        return false;
+    }
+    const std::string shim = root + "/fakebin/systemd-run";
+    if (!write_file_text(shim, "#!/bin/sh\nexit 0\n") || ::chmod(shim.c_str(), 0755) != 0) {
+        *why = "write systemd-run shim";
+        return false;
+    }
+    PathGuard path_guard(root + "/fakebin");
+    ws::Server server(root);
+    if (!server.start(config)) {
+        *why = "server start: " + server.log();
+        return false;
+    }
+    std::vector<ws::json::Value> before;
+    std::vector<ws::json::Value> after;
+    if (!status_folder_jobs(server, &before, why)) {
+        server.stop();
+        return false;
+    }
+    const ws::Reply reply = server.request(request_argv);
+    if (!reply.fail.empty()) {
+        *why = "request: " + reply.fail;
+        server.stop();
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        if (!status_folder_jobs(server, &after, why)) {
+            server.stop();
+            return false;
+        }
+        if (after.empty() || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    server.stop();
+    *out = ws::json::Value::object({
+        {"exit", ws::json::Value::integer(reply.exit)},
+        {"stdout", ws::json::Value::string(reply.stdout_text)},
+        {"before_jobs", ws::json::Value::array(std::move(before))},
+        {"after_jobs", ws::json::Value::array(std::move(after))},
+    });
+    return true;
+}
+
 } // namespace
 
 TEST(SpaceAdmission, GoRecordedKindAndAdmitRows) {
@@ -887,5 +1042,68 @@ TEST(SpaceTrigger, GoRecordedKickAndDaemonRows) {
                       << "\nwant: exit=" << want_exit << " error=" << want_error;
     }
     std::cout << "space-trigger rows=" << rows_equal << "/" << rows_total << std::endl;
+    EXPECT_EQ(rows_equal, rows_total);
+}
+
+TEST(SpaceRelease, GoRecordedDropAndDaemonRows) {
+    const ws::json::Value golden =
+        [&] {
+            const auto parsed = ws::json::parse(ws::test::read_file(std::string(WS_CPP_GOLDENS) +
+                                                                    "/space_admission_go.json"));
+            EXPECT_TRUE(parsed.has_value()) << (parsed ? "" : parsed.error());
+            return parsed ? *parsed : ws::json::Value::object({});
+        }();
+    ASSERT_TRUE(golden.is_object());
+    int rows_equal = 0;
+    int rows_total = 0;
+    const ws::json::Value *releases = golden.field("releases");
+    ASSERT_NE(releases, nullptr);
+    ASSERT_TRUE(releases->is_array());
+    for (const ws::json::Value &scenario : releases->array()) {
+        SCOPED_TRACE(json_str(scenario, "name"));
+        const std::vector<ws::json::Value> got = run_scenario(scenario);
+        const ws::json::Value *want = scenario.field("results");
+        ASSERT_NE(want, nullptr);
+        ASSERT_TRUE(want->is_array());
+        ASSERT_EQ(got.size(), want->array().size());
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            ++rows_total;
+            if (result_equal(got[i], want->array()[i])) {
+                ++rows_equal;
+            } else {
+                ADD_FAILURE() << "release result " << i << " differs\n got: " << got[i].dump()
+                              << "\nwant: " << want->array()[i].dump();
+            }
+        }
+    }
+
+    const auto daemon_golden = ws::json::parse(
+        ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/space_drop_daemon_go.json"));
+    ASSERT_TRUE(daemon_golden.has_value()) << (daemon_golden ? "" : daemon_golden.error());
+    ASSERT_TRUE(daemon_golden->is_object());
+    std::vector<std::string> request_argv;
+    for (const ws::json::Value &word : daemon_golden->field("request")->array()) {
+        request_argv.push_back(word.str());
+    }
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    ws::json::Value got;
+    std::string why;
+    bool ok = run_daemon_release(dir.path(), request_argv, &got, &why);
+    ++rows_total;
+    const bool equal =
+        ok && json_field_i64(got, "exit") == json_field_i64(*daemon_golden, "exit") &&
+        json_str(got, "stdout") == json_str(*daemon_golden, "stdout") &&
+        got.field("before_jobs") != nullptr && daemon_golden->field("before_jobs") != nullptr &&
+        got.field("before_jobs")->dump() == daemon_golden->field("before_jobs")->dump() &&
+        got.field("after_jobs") != nullptr && daemon_golden->field("after_jobs") != nullptr &&
+        got.field("after_jobs")->dump() == daemon_golden->field("after_jobs")->dump();
+    if (equal) {
+        ++rows_equal;
+    } else {
+        ADD_FAILURE() << "daemon release differs: " << why << "\n got: " << got.dump()
+                      << "\nwant: " << daemon_golden->dump();
+    }
+    std::cout << "space-release rows=" << rows_equal << "/" << rows_total << std::endl;
     EXPECT_EQ(rows_equal, rows_total);
 }

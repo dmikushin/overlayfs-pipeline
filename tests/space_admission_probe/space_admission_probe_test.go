@@ -197,6 +197,7 @@ type sp2Golden struct {
 	Episodes  []sp2EpisodeRow `json:"episodes"`
 	Garbage   []sp2GarbageRow `json:"garbage"`
 	Triggers  []sp2EpisodeRow `json:"triggers"`
+	Releases  []sp2Scenario   `json:"releases"`
 }
 
 type sp2State struct {
@@ -331,6 +332,8 @@ func sp2Run(t *testing.T, scenario sp2Scenario) sp2Scenario {
 			}
 		case "folder_created":
 			l.folderCreated(admitted[action.Job], action.OK)
+		case "drop_folder":
+			l.dropFolder(action.Key)
 		default:
 			t.Fatalf("unknown action %q", action.Op)
 		}
@@ -607,6 +610,41 @@ func TestSpaceAdmissionProbe(t *testing.T) {
 
 	golden.Scenarios = []sp2Scenario{refusedCapScenario, cappedWarmScenario, defaultFloorScenario,
 		fitsScenario, failedCreateScenario, reclaimScenario, fuseScenario, memoryScenario}
+
+	// Folder release drops the created booking; while the first folder is
+	// booked a second create does not fit, and after the drop a new one does.
+	releaseBooked := lowQuota(30*mib, 64*mib, 34*mib, 0, 0)
+	releaseBooked.FolderCap = capBytes(12 * mib)
+	releaseBooked.Steps = []sp2Step{{Name: "garbage"}}
+	releaseBookedScenario := sp2Run(t, sp2Scenario{
+		Name:    "created-folder-booked-until-drop",
+		Fixture: releaseBooked,
+		Actions: []sp2Action{
+			{Op: "admit", Kind: "folder", Project: "alpha", Key: "f1"},
+			{Op: "folder_created", Job: 0, OK: true},
+			{Op: "admit", Kind: "folder", Project: "alpha", Key: "f2"},
+			{Op: "drop_folder", Key: "f1"},
+			{Op: "admit", Kind: "folder", Project: "alpha", Key: "f3"},
+		},
+	})
+
+	// dropFolder removes only created folder jobs with the matching key: an
+	// admitted (uncreated) job stays, another key leaves it alone.
+	releaseKeep := lowQuota(30*mib, 64*mib, 34*mib, 0, 0)
+	releaseKeep.FolderCap = capBytes(8 * mib)
+	releaseKeep.Steps = []sp2Step{{Name: "garbage"}}
+	releaseKeepScenario := sp2Run(t, sp2Scenario{
+		Name:    "drop-folder-keeps-uncreated-and-other-keys",
+		Fixture: releaseKeep,
+		Actions: []sp2Action{
+			{Op: "admit", Kind: "folder", Project: "alpha", Key: "a"},
+			{Op: "drop_folder", Key: "a"},
+			{Op: "folder_created", Job: 0, OK: true},
+			{Op: "drop_folder", Key: "other"},
+			{Op: "drop_folder", Key: "a"},
+		},
+	})
+	golden.Releases = []sp2Scenario{releaseBookedScenario, releaseKeepScenario}
 
 	episodeFixture := func(free, freeInodes uint64, steps ...sp2Step) sp2Fixture {
 		return sp2Fixture{

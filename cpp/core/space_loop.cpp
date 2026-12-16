@@ -237,6 +237,8 @@ std::expected<SpaceJob, std::string> SpaceLoopRunner::admit(const CancelContext 
 
 void SpaceLoopRunner::folder_created(const SpaceJob &job, bool ok) { runtime_->folder_created(job, ok); }
 
+void SpaceLoopRunner::drop_folder(const std::string &id) { runtime_->drop_folder(id); }
+
 void SpaceLoopRunner::kick() { runtime_->kick(); }
 
 SpaceLedgerSnapshot SpaceLoopRunner::snapshot() const { return runtime_->snapshot(); }

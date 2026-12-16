@@ -347,6 +347,11 @@ class SpaceLedger {
     /// its lifetime; a failed create releases its booking.
     void folder_created(const SpaceJob &job, bool ok);
 
+    /// dropFolder (spaceloop.go:512): releases a folder's booking (`folder
+    /// release`): removes every created folder live job with key ID,
+    /// broadcasts and publishes.
+    void drop_folder(const std::string &id);
+
     /// observe (spaceloop.go:631): record SAMPLE, wake waiters, return short(s).
     bool observe(const SpaceSample &sample);
 

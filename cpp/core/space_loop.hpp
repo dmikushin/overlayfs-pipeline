@@ -153,6 +153,7 @@ class SpaceLoopRunner {
     std::expected<SpaceJob, std::string> admit(const CancelContext *ctx, const std::string &kind,
                                                const std::string &project, const std::string &key);
     void folder_created(const SpaceJob &job, bool ok);
+    void drop_folder(const std::string &id);
     void kick();
     SpaceLedgerSnapshot snapshot() const;
 

@@ -1636,5 +1636,279 @@
     "sample_psi_mem": "0"
    }
   }
+ ],
+ "releases": [
+  {
+   "name": "created-folder-booked-until-drop",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 31457280,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 35651584,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 12582912,
+    "warm": 0,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f1",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "folder_created",
+     "kind": "",
+     "project": "",
+     "key": "",
+     "job": 0,
+     "ok": true
+    },
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f2",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "drop_folder",
+     "kind": "",
+     "project": "",
+     "key": "f1",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "f3",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 12582912,
+     "basis": "folder cap",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "folder_created",
+     "admitted": false,
+     "error": "",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "admit",
+     "admitted": false,
+     "error": "admission refused (space): folder of project alpha reserves 12582912 bytes (folder cap); filesystem (user quota 67108864 bytes, 35651584 used) of /fake/store: free 31457280 of 1048576000 bytes, booked 25165824 over 2 jobs (a folder's cap each), E=3355443, LOW=6710886: free - booked - E = 2936013 \u003c= LOW; largest consumers: /fake/filler 900 bytes",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [
+      "garbage"
+     ],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "drop_folder",
+     "admitted": false,
+     "error": "",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 0,
+     "queue": 0
+    },
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 12582912,
+     "basis": "folder cap",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    }
+   ]
+  },
+  {
+   "name": "drop-folder-keeps-uncreated-and-other-keys",
+   "fixture": {
+    "sample": {
+     "filesystems": [
+      {
+       "dev": 1,
+       "paths": [
+        "/fake/store"
+       ],
+       "size": 1048576000,
+       "free": 31457280,
+       "inodes": 100000,
+       "free_inodes": 90000,
+       "quota": true,
+       "quota_limit": 67108864,
+       "quota_used": 35651584,
+       "error": ""
+      }
+     ],
+     "mem_headroom": 629145600,
+     "mem_source": "MemAvailable",
+     "mem_size": 1048576000,
+     "psi_mem": 0,
+     "fuse_mounts": 0,
+     "fuse_mount_max": 0
+    },
+    "default_reserve": 67108864,
+    "folder_cap": 8388608,
+    "warm": 0,
+    "ceiling": 262144000,
+    "ceiling_reason": "25% of MemTotal",
+    "consumers": "/fake/filler 900 bytes",
+    "steps": [
+     {
+      "name": "garbage",
+      "free_delta": 0
+     }
+    ]
+   },
+   "actions": [
+    {
+     "op": "admit",
+     "kind": "folder",
+     "project": "alpha",
+     "key": "a",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "drop_folder",
+     "kind": "",
+     "project": "",
+     "key": "a",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "folder_created",
+     "kind": "",
+     "project": "",
+     "key": "",
+     "job": 0,
+     "ok": true
+    },
+    {
+     "op": "drop_folder",
+     "kind": "",
+     "project": "",
+     "key": "other",
+     "job": 0,
+     "ok": false
+    },
+    {
+     "op": "drop_folder",
+     "kind": "",
+     "project": "",
+     "key": "a",
+     "job": 0,
+     "ok": false
+    }
+   ],
+   "results": [
+    {
+     "op": "admit",
+     "admitted": true,
+     "error": "",
+     "reserve": 8388608,
+     "basis": "folder cap",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "drop_folder",
+     "admitted": false,
+     "error": "",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "folder_created",
+     "admitted": false,
+     "error": "",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "drop_folder",
+     "admitted": false,
+     "error": "",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 1,
+     "queue": 0
+    },
+    {
+     "op": "drop_folder",
+     "admitted": false,
+     "error": "",
+     "reserve": 0,
+     "basis": "",
+     "steps_run": [],
+     "live": 0,
+     "queue": 0
+    }
+   ]
+  }
  ]
 }

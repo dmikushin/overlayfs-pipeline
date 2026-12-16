@@ -1643,6 +1643,15 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     if (sink != nullptr) {
         sink->request_flush();
     }
+    // daemon.go:1379-1383: after flushAudit, a successful folder release drops
+    // the folder's ledger booking (dropFolder writes the view).
+    if (!read.request.argv.empty() && read.request.argv[0] == "folder" && code == 0 && space_loop != nullptr) {
+        const auto op = request_flags.find("op");
+        if (op != request_flags.end() && op->second == "release") {
+            const auto id = request_flags.find("id");
+            space_loop->drop_folder(id == request_flags.end() ? std::string() : id->second);
+        }
+    }
     // daemon.go:1388-1390: the folder's agent channel opens with a create and
     // closes with a release, in this request's post-reply phase.
     if (!read.request.argv.empty() && read.request.argv[0] == "folder" && code == 0) {

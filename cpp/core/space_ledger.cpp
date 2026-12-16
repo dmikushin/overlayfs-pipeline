@@ -948,6 +948,20 @@ void SpaceLedger::folder_created(const SpaceJob &job, bool ok) {
     publish();
 }
 
+void SpaceLedger::drop_folder(const std::string &id) {
+    {
+        std::lock_guard lock(lock_mutex());
+        state().live.erase(
+            std::remove_if(state().live.begin(), state().live.end(),
+                           [&id](const SpaceJob &job) {
+                               return job.kind == "folder" && job.key == id && job.created;
+                           }),
+            state().live.end());
+        cond_.notify_all();
+    }
+    publish();
+}
+
 bool SpaceLedger::observe(const SpaceSample &sample) {
     std::lock_guard lock(lock_mutex());
     state().sample = sample;
