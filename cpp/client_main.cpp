@@ -1599,8 +1599,14 @@ int workspace_logs_command(const std::vector<std::string> &args) {
                 }
                 const int err = errno;
                 ::close(fd);
-                report_workspace_error("workspace: container " + name + ": reading " + path + ": " +
-                                           ws::go_path_error("read", path, err),
+                // Go's io.Copy on Linux uses copy_file_range into /dev/stdout,
+                // so a read error (a directory opened as a file) surfaces on
+                // the write side with that call's name (review probe
+                // log-is-dir: "write /dev/stdout: copy_file_range: is a
+                // directory").
+                report_workspace_error("workspace: container " + name + ": reading " + path + ": write /dev/stdout: "
+                                           "copy_file_range: " +
+                                           ws::go_errno_text(err),
                                        1);
                 return 1;
             }
