@@ -6195,23 +6195,19 @@ int dispatch_main(int argc, char **argv) {
                                                                 pending.base = journal.base;
                                                                 pending.old_base = journal.old_base;
                                                                 pending.new_lowers = journal.lowers;
-                                                                auto ran = folder_job_run(world, r, pending);
-                                                                if (!ran) {
+                                                                auto report = folder_job_report(world, r, pending);
+                                                                if (!report) {
                                                                     const std::string plan = join_path(join_path(r.store, "rechain-plan"), "plan.json");
                                                                     struct stat plan_st {};
                                                                     if (::stat(plan.c_str(), &plan_st) == 0) {
-                                                                        code = fail_with(err_text(ran.error()) +
+                                                                        code = fail_with(err_text(report.error()) +
                                                                                          "; the rechain's plan exists, so the next recovery pass finishes it");
                                                                     } else {
-                                                                        const std::string cause = err_text(ran.error());
+                                                                        const std::string cause = err_text(report.error());
                                                                         auto back = folder_rechain_rollback(world, r, journal, cause);
                                                                         code = fail_with(back ? cause : err_text(back.error()));
                                                                     }
                                                                 } else {
-                                                                    auto report = json::parse(*ran);
-                                                                    if (!report || !report->is_object()) {
-                                                                        code = fail_with(report ? "invalid rechain report" : report.error());
-                                                                    } else {
                                                                         std::string waiting;
                                                                         if (const json::Value *w = report->field("waiting");
                                                                             w != nullptr && w->kind() == json::Value::Kind::String) {
@@ -6276,7 +6272,6 @@ int dispatch_main(int argc, char **argv) {
                                                                             }
                                                                         }
                                                                     }
-                                                                }
                                                             }
                                                         }
                                                     }
@@ -6399,12 +6394,8 @@ int dispatch_main(int argc, char **argv) {
                             pending.base = journal.base;
                             pending.old_base = journal.old_base;
                             pending.new_lowers = journal.lowers;
-                            auto ran = folder_job_run(world, r, pending);
-                            if (!ran) return std::unexpected(ran.error());
-                            auto report = json::parse(*ran);
-                            if (!report || !report->is_object()) {
-                                return std::unexpected(IoError(EINVAL, report ? "invalid rechain report" : report.error()));
-                            }
+                            auto report = folder_job_report(world, r, pending);
+                            if (!report) return std::unexpected(report.error());
                             log_recovered("folder rechain recovered: rolled forward from its plan");
                             return folder_rechain_finish(world, r, journal, &*report);
                         }

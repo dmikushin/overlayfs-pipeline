@@ -36,6 +36,7 @@
 #include "core/audit.hpp"
 #include "core/folder_fuse.hpp"
 #include "core/journal_folder.hpp"
+#include "core/json_go.hpp"
 #include "core/snapstore.hpp"
 
 namespace ws {
@@ -324,6 +325,19 @@ std::expected<void, IoError> start_folder_mount_units(const Layout &layout, cons
 /// folderJob (folder.go:989) returning the job unit's stdout (the JSON report).
 std::expected<std::string, IoError> folder_job_run(LifecycleWorld &world, const FolderRecord &source,
                                                    const FolderPending &pending);
+
+/// Go's json.Unmarshal of a folder job's stdout into the report map[string]any
+/// (folder.go:1061-1064): the report as encoding/json holds it, with object
+/// keys sorted, a repeated key's last value and every number in Go's float64
+/// text (5.0 is 5). The error is Go's Unmarshal text: the scanner's sentence,
+/// or the type error for a value that is neither an object nor null.
+std::expected<json::Value, std::string> folder_report_unmarshal(std::string_view stdout_text);
+
+/// folderJob for the rechain operation with Go's report unmarshal
+/// (folder.go:1061-1064): the report, or Go's error
+/// "folder <id>: the <op> job printed no report: <err>: %q".
+std::expected<json::Value, IoError> folder_job_report(LifecycleWorld &world, const FolderRecord &source,
+                                                      const FolderPending &pending);
 
 /// chainLowers (folder.go:562): shared maintenance locks, snapshotDepth of
 /// NAME, the SnapshotStore view KEY over that source and its lowerdirs (top

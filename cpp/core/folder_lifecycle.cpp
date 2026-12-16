@@ -5,6 +5,7 @@
 
 #include "core/atomic_write.hpp"
 #include "core/child_env.hpp"
+#include "core/control_protocol.hpp"
 #include "core/sysx.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_rechain.hpp"
@@ -1256,6 +1257,58 @@ std::expected<void, IoError> start_folder_mount_units(const Layout &layout, cons
 std::expected<std::string, IoError> folder_job_run(LifecycleWorld &world, const FolderRecord &source,
                                                    const FolderPending &pending) {
     return run_folder_job(world, source, pending);
+}
+
+std::expected<json::Value, std::string> folder_report_unmarshal(std::string_view stdout_text) {
+    const std::string syntax = control::json_syntax_error(stdout_text);
+    if (!syntax.empty()) {
+        return std::unexpected(syntax);
+    }
+    auto parsed = json::parse(stdout_text);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    if (!parsed->is_object() && !parsed->is_null()) {
+        const char *what = "value";
+        switch (parsed->kind()) {
+        case json::Value::Kind::Null:
+            what = "null";
+            break;
+        case json::Value::Kind::Bool:
+            what = "bool";
+            break;
+        case json::Value::Kind::Int:
+            what = "number";
+            break;
+        case json::Value::Kind::String:
+            what = "string";
+            break;
+        case json::Value::Kind::Array:
+            what = "array";
+            break;
+        case json::Value::Kind::Object:
+            what = "object";
+            break;
+        }
+        return std::unexpected(std::string("json: cannot unmarshal ") + what +
+                               " into Go value of type map[string]interface {}");
+    }
+    return *parsed;
+}
+
+std::expected<json::Value, IoError> folder_job_report(LifecycleWorld &world, const FolderRecord &source,
+                                                      const FolderPending &pending) {
+    auto ran = run_folder_job(world, source, pending);
+    if (!ran) {
+        return std::unexpected(ran.error());
+    }
+    auto report = folder_report_unmarshal(*ran);
+    if (!report) {
+        return std::unexpected(fail(EINVAL, "folder " + source.id + ": the " + pending.op +
+                                               " job printed no report: " + report.error() + ": " +
+                                               json::Value::string(*ran).dump()));
+    }
+    return *report;
 }
 
 std::expected<std::vector<std::string>, IoError> folder_chain_lowers(LifecycleWorld &world, std::string_view name,
